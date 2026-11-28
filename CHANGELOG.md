@@ -117,6 +117,14 @@ version in [`docs/changelog/`](docs/changelog/):
   diagnostics for Antigravity CLI status line setup. (#2486)
 - Fixed Windows command rendering for the Antigravity CLI status line token
   observer by using the same path rendering as its lifecycle hooks. (#2486)
+- A map-reduce stage whose model reply left input observation ids unaccounted
+  no longer failed the session: an incomplete map block was re-mapped as its
+  two halves, recursively, and at the limit — a one-part block or any reduce
+  group — the unaccounted ids were counted as without a durable fact, so the
+  session kept its page instead of losing it. Finished sub-blocks checkpointed
+  under their own fingerprints, so a resume reused them without another LLM
+  call. Grounding stayed strict: an id cited outside the stage input still
+  failed terminally. (akitaonrails/ai-memory#2558)
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to
