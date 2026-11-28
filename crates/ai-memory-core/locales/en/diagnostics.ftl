@@ -139,6 +139,7 @@ diag-could-not-locate-for-codex-hooks-json = could not locate $HOME for ~/.codex
 diag-could-not-locate-for-commandcode-settings-json = could not locate $HOME for ~/.commandcode/settings.json
 diag-could-not-locate-for-cursor-hooks-json = could not locate $HOME for ~/.cursor/hooks.json
 diag-could-not-locate-for-gemini-settings-json = could not locate $HOME for ~/.gemini/settings.json
+diag-could-not-locate-for-antigravity-cli-settings-json = could not locate $HOME for ~/.gemini/antigravity-cli/settings.json
 diag-could-not-locate-for-gemini-config-hooks = could not locate $HOME for ~/.gemini/config/hooks.json
 diag-could-not-locate-for-factory-hooks-json = could not locate $HOME for ~/.factory/hooks.json
 diag-could-not-locate-for-codebuddy-settings-json = could not locate $HOME for ~/.codebuddy/settings.json
@@ -164,6 +165,7 @@ diag-is-not-auto-wired-by-ai-memory = { $value0 } is not auto-wired by `ai-memor
 diag-invalid-grok-environment-placeholder = invalid Grok environment placeholder `${ "{" }{ $expression }{ "}" }`
 diag-grok-mcp-placeholder-is-unset-pass-explicit = Grok MCP placeholder `${ "{" }{ $name }{ "}" }` is unset; pass explicit --server-url and --auth-token
 diag-hooks-is-present-in-settings-json-but = `hooks` is present in settings.json but not an object
+diag-statusline-is-present-in-settings-json-but = `statusLine` is present in settings.json but not an object
 diag-hooks-is-present-in-ai-memory-json = `hooks` is present in ai-memory.json but not an object
 diag-hooks-is-present-in-config-json-but = `hooks` is present in config.json but not an object
 diag-hooks-is-present-in-the-hooks-file = `hooks` is present in the hooks file but not an object
@@ -752,6 +754,8 @@ diag-retrieval-history-retention-must-be = retrieval.history_retention_per_sessi
 diag-consolidation-input-token-safety-margin-must-be = consolidation.input_token_safety_margin must be in (0.0, 1.0] (got { $safety_margin }); it scales the approximate input-token budget
 diag-consolidation-max-input-tokens-must-leave-at = consolidation.max_input_tokens must leave at least { $required_input_chars } characters for the prompt ({ $min_input_tokens } tokens at the default input_token_safety_margin) (got { $value0 }, which is { $effective_input_chars } at input_token_safety_margin = { $safety_margin }); below that the system prompt and page conventions leave no room for observations. Raise max_input_tokens, or raise input_token_safety_margin towards 1.0
 diag-consolidation-max-output-tokens-must-be-at = consolidation.max_output_tokens must be at least { $min_output_tokens } (got { $value0 }); below that a structured consolidation response is unlikely to fit
+diag-consolidation-chunk-input-tokens-cannot-exceed = consolidation.chunk_input_tokens ({ $chunk }) cannot exceed consolidation.max_input_tokens ({ $max })
+diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_tokens must leave at least { $minimum } characters for a map stage ({ $chunk } tokens at input_token_safety_margin = { $margin } gives { $chars }); raise chunk_input_tokens or input_token_safety_margin
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS is read in seconds
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs must be between { $min } and { $max } seconds (got { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS is read in seconds
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds
@@ -1064,5 +1068,19 @@ diag-verifying-redacted-config = verifying redacted config for { $value0 }
 diag-pi-direct-tools-codemode-conflict = pi_direct_tools and pi_tool_exposure = "codemode" are mutually exclusive; remove pi_direct_tools or set pi_tool_exposure = "direct"
 diag-pi-direct-tools-too-many = pi_direct_tools may list at most { $max } tools (got { $count })
 diag-pi-direct-tools-invalid-entry = pi_direct_tools entry `{ $tool }` is invalid; tool names must be non-empty, at most { $max } characters, and use only ASCII letters, digits, `_`, or `-`
+diag-workstream-search-before-sequence-with-query = before_sequence cannot be combined with a text query
+diag-pi-tool-overrides-invalid-path = pi_tool_overrides must be a non-empty relative path inside the config directory
+diag-pi-tool-overrides-escapes-config-dir = pi_tool_overrides `{ $path }` escapes the config directory
+diag-pi-tool-overrides-not-regular-file = pi_tool_overrides `{ $path }` must point to a regular file
+diag-pi-tool-overrides-resolve-config-dir = resolving pi_tool_overrides config directory `{ $path }`
+diag-pi-tool-overrides-resolve-file = resolving pi_tool_overrides file `{ $path }`
+diag-pi-tool-overrides-read-file = reading pi_tool_overrides file `{ $path }`
+diag-pi-tool-overrides-too-large = pi_tool_overrides file `{ $path }` exceeds the { $max } byte limit
+diag-pi-tool-overrides-parse-json = parsing pi_tool_overrides file `{ $path }`
+diag-pi-tool-overrides-unknown-tool = pi_tool_overrides names unknown tool `{ $tool }`
+diag-pi-tool-overrides-invalid-description = pi_tool_overrides description for `{ $tool }` must be non-empty and at most { $max } characters
+diag-pi-tool-overrides-unknown-param = pi_tool_overrides for `{ $tool }` names unknown parameter `{ $param }`
+diag-pi-tool-overrides-invalid-param-description = pi_tool_overrides description for `{ $tool }.{ $param }` must be non-empty and at most { $max } characters
+diag-pi-tool-overrides-missing-required-param = pi_tool_overrides for `{ $tool }` omits required parameter `{ $param }`
 
 diag-decay-token-call-tool-retention-days-must-be-greater = decay.token_call_tool_retention_days must be greater than or equal to zero (0 disables token call tool pruning)

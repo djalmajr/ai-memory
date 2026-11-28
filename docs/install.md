@@ -1560,10 +1560,21 @@ antigravity-cli` wires five of its
   `Stop`, so the checkpoint includes them. A cancelled, failed or
   budget-limited loop is not a checkpoint.
 
+Global CLI installs also configure the `statusLine` token observer in
+`~/.gemini/antigravity-cli/settings.json`. Antigravity launches the observer
+through `cmd.exe` on Windows and `sh` on macOS and Linux. The observer uses
+the same shell for an existing status line command.
+
 The transcript is read only when `transcriptPath` names the conversation's own
 `~/.gemini/<app>/brain/<conversationId>/.system_generated/logs/transcript.jsonl`
 (or the `transcript_full.jsonl` beside it, which the CLI reports), with
-`<app>` one of `antigravity`, `antigravity-cli` or `antigravity-ide`. Another
+`<app>` one of `antigravity`, `antigravity-cli` or `antigravity-ide`. For
+Antigravity ACP agents whose brain directory lives outside
+`~/.gemini/<app>/brain`, operators may opt in to additional local roots via
+`[capture] antigravity_transcript_roots` in `<data_dir>/config.toml` or
+`AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (OS path-list separated, capped at 16
+absolute roots with no `.`/`..` components; never read from `.ai-memory.toml`
+or hook payloads). Another
 file, another conversation's transcript and a symlinked directory that leads
 out of the conversation are refused. One hook reads at most 8 MiB under a
 100 ms filesystem deadline; a timeout leaves the cursor untouched so the next
@@ -2688,9 +2699,46 @@ register with `exposure: "deferred"`, a concise `promptGuidelines` hint is
 attached once so the model knows to use `tool_search` for deferred memory
 tools, and `session_start` activates `tool_search` when Pi exposes
 `getActiveTools`/`setActiveTools`. Set `pi_direct_tools = []` to defer every
-ai-memory tool while still activating `tool_search`. `pi_direct_tools` is
-mutually exclusive with `pi_tool_exposure = "codemode"`. Remove the key to
+ai-memory tool while still activating `tool_search`. `pi_direct_tools` is mutually exclusive with `pi_tool_exposure = "codemode"`. Remove the key to
 return to the default extension output.
+
+#### Pi tool description and parameter overrides (`pi_tool_overrides`)
+
+To shorten the declared descriptions or trim optional parameters of chosen
+ai-memory tools in the generated Pi extension without modifying the MCP server,
+point `pi_tool_overrides` in `config.toml` (or `AI_MEMORY_PI_TOOL_OVERRIDES`)
+at a JSON file inside the config directory and regenerate the extension:
+
+```toml
+pi_tool_overrides = "pi-tool-overrides.json"
+```
+
+```json
+{
+  "memory_recent": {
+    "description": "List this project's most recently updated wiki pages, newest first.",
+    "params": {
+      "limit": "Max pages (default 10, max 100).",
+      "project": "Omit with workspace for the current project; otherwise pass both.",
+      "workspace": "Omit with project for the current project; otherwise pass both."
+    }
+  }
+}
+```
+
+```bash
+ai-memory install-hooks --agent pi --apply
+```
+
+For each listed tool, the bridge declares the given `description` (when set)
+and, when `params` is set, keeps only those parameters in `inputSchema.properties`
+with their replacement descriptions while preserving parameter types, enums,
+`required`, and `additionalProperties`. Unlisted tools are unchanged, and the
+server still accepts every parameter. `install-hooks` validates the file offline
+against the compiled tool catalog (rejecting path escapes, files over 64 KiB,
+unknown tools or parameters, missing required parameters, and empty or
+overlong descriptions). Works alongside `pi_tool_exposure` and
+`pi_direct_tools`. Remove the key to return to the default extension output.
 
 ### Bind mounts vs docker cp
 

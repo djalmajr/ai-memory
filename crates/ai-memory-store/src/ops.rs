@@ -8669,29 +8669,19 @@ pub fn clear_bootstrap_progress(conn: &Connection, fingerprint: &str) -> StoreRe
     Ok(())
 }
 
-/// One recorded map-reduce consolidation block, as loaded by
-/// [`load_consolidation_chunks`].
-///
-/// `created_at` is bookkeeping only: reuse decisions compare
-/// `chunk_fingerprint`, never the timestamp, so a rolled-back clock cannot
-/// change which blocks a resume reuses.
+/// One recorded map-reduce consolidation stage, loaded for resume.
+/// Reuse decisions compare the content fingerprint, so the table's
+/// `created_at` bookkeeping column cannot change which stages resume.
 #[derive(Debug, Clone)]
 pub struct ConsolidationChunkRecord {
-    /// Content-derived fingerprint of the block (or reduction) this row
-    /// belongs to.
+    /// Content-derived fingerprint of the stage.
     pub chunk_fingerprint: String,
     /// The stage's validated output, serialized as JSON.
     pub extraction_json: String,
-    /// Record time in microseconds (never consulted by the reuse decision).
-    pub created_at: i64,
 }
 
-/// Durably record one validated map-reduce consolidation stage, keyed by the
-/// full typed scope plus a content-derived fingerprint.
-///
-/// `INSERT OR REPLACE` makes this idempotent: re-running the same block just
-/// overwrites its row. The scope triple is part of the primary key, so a
-/// foreign workspace/project/session can neither read nor clobber these rows.
+/// Durably record one validated map-reduce stage. The scope triple is part
+/// of the primary key, so a foreign scope can neither read nor clobber it.
 ///
 /// # Errors
 /// Returns [`StoreError`] if the SQL statement fails.
@@ -8707,7 +8697,7 @@ pub fn record_consolidation_chunk(
         "INSERT OR REPLACE INTO consolidation_chunk_progress \
          (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        rusqlite::params![
+        params![
             workspace_id.as_bytes(),
             project_id.as_bytes(),
             session_id.as_bytes(),
@@ -8719,9 +8709,8 @@ pub fn record_consolidation_chunk(
     Ok(())
 }
 
-/// Load every recorded block for one session's scope, ordered by
-/// `chunk_fingerprint` — a deterministic order that never consults
-/// `created_at`, keeping the resume decision independent of the wall clock.
+/// Load every recorded stage for one session's scope, ordered by
+/// fingerprint — deterministic and independent of the wall clock.
 ///
 /// # Errors
 /// Returns [`StoreError`] if the SQL statement fails.
@@ -8732,23 +8721,22 @@ pub fn load_consolidation_chunks(
     session_id: &SessionId,
 ) -> StoreResult<Vec<ConsolidationChunkRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT chunk_fingerprint, extraction_json, created_at \
+        "SELECT chunk_fingerprint, extraction_json \
          FROM consolidation_chunk_progress \
          WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3 \
          ORDER BY chunk_fingerprint",
     )?;
     let rows = stmt
         .query_map(
-            rusqlite::params![
+            params![
                 workspace_id.as_bytes(),
                 project_id.as_bytes(),
-                session_id.as_bytes()
+                session_id.as_bytes(),
             ],
             |row| {
                 Ok(ConsolidationChunkRecord {
                     chunk_fingerprint: row.get(0)?,
                     extraction_json: row.get(1)?,
-                    created_at: row.get(2)?,
                 })
             },
         )?
@@ -8756,10 +8744,9 @@ pub fn load_consolidation_chunks(
     Ok(rows)
 }
 
-/// Delete every recorded block for one session's scope. Called once a
-/// consolidation publishes successfully — a published wiki has nothing left
-/// to resume; a run that crashes after publishing but before this delete is
-/// reconciled on the next run via the wiki's session-origin stamp.
+/// Delete every recorded stage for one session's scope. Called after a
+/// successful publication; a crash before this delete is reconciled by the
+/// anchor page's marker.
 ///
 /// # Errors
 /// Returns [`StoreError`] if the SQL statement fails.
@@ -8772,10 +8759,10 @@ pub fn clear_consolidation_chunks(
     conn.execute(
         "DELETE FROM consolidation_chunk_progress \
          WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
-        rusqlite::params![
+        params![
             workspace_id.as_bytes(),
             project_id.as_bytes(),
-            session_id.as_bytes()
+            session_id.as_bytes(),
         ],
     )?;
     Ok(())
@@ -11218,15 +11205,19 @@ pub(crate) mod tests {
     fn token_retention_preserves_scope_boundary_tools_and_totals() {
         let (_tmp, mut conn, ws, proj) = fresh_db();
         let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let other_ws = get_or_create_workspace(&mut conn, "other-ws").unwrap();
+        let other_ws_proj = get_or_create_project(&mut conn, &other_ws, "default", None).unwrap();
         let closed = SessionId::new();
         let open = SessionId::new();
         let foreign = SessionId::new();
-        for (sid, project, ended) in [
-            (closed, proj, true),
-            (open, proj, false),
-            (foreign, other, true),
+        let foreign_ws = SessionId::new();
+        for (sid, workspace, project, ended) in [
+            (closed, ws, proj, true),
+            (open, ws, proj, false),
+            (foreign, ws, other, true),
+            (foreign_ws, other_ws, other_ws_proj, true),
         ] {
-            begin_session(&mut conn, &hook_session(sid, ws, project, None)).unwrap();
+            begin_session(&mut conn, &hook_session(sid, workspace, project, None)).unwrap();
             if ended {
                 conn.execute(
                     "UPDATE sessions SET ended_at=1 WHERE id=?1",
@@ -11249,10 +11240,10 @@ pub(crate) mod tests {
             0
         );
         let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
-        assert_eq!(count("SELECT COUNT(*) FROM token_calls"), 6);
-        assert_eq!(count("SELECT COUNT(*) FROM token_call_tools"), 5);
+        assert_eq!(count("SELECT COUNT(*) FROM token_calls"), 8);
+        assert_eq!(count("SELECT COUNT(*) FROM token_call_tools"), 7);
         assert_eq!(count("SELECT input_tokens FROM session_usage"), 25);
-        for sid in [open, foreign] {
+        for sid in [open, foreign, foreign_ws] {
             let n: i64 = conn
                 .query_row(
                     "SELECT count(*) FROM token_call_tools WHERE session_id=?1 AND call_id='old'",

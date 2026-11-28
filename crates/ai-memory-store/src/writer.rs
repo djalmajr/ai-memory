@@ -1650,8 +1650,7 @@ impl WriterHandle {
     }
 
     /// Durably record one validated map-reduce consolidation stage, keyed by
-    /// the full typed scope plus a content-derived fingerprint. See
-    /// [`crate::ops::record_consolidation_chunk`].
+    /// the full typed scope plus a content-derived fingerprint.
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.

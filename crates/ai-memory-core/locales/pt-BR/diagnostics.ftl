@@ -133,6 +133,7 @@ diag-could-not-locate-for-codex-hooks-json = não foi possível localizar $HOME 
 diag-could-not-locate-for-commandcode-settings-json = não foi possível localizar $HOME para ~/.commandcode/settings.json
 diag-could-not-locate-for-cursor-hooks-json = não foi possível localizar $HOME para ~/.cursor/hooks.json
 diag-could-not-locate-for-gemini-settings-json = não foi possível localizar $HOME para ~/.gemini/settings.json
+diag-could-not-locate-for-antigravity-cli-settings-json = não foi possível localizar $HOME para ~/.gemini/antigravity-cli/settings.json
 diag-could-not-locate-for-gemini-config-hooks = não foi possível localizar $HOME para ~/.gemini/config/hooks.json
 diag-could-not-locate-for-factory-hooks-json = não foi possível localizar $HOME para ~/.factory/hooks.json
 diag-could-not-locate-for-codebuddy-settings-json = não foi possível localizar $HOME para ~/.codebuddy/settings.json
@@ -158,6 +159,7 @@ diag-is-not-auto-wired-by-ai-memory = { $value0 } não é configurado automatica
 diag-invalid-grok-environment-placeholder = placeholder de ambiente do Grok inválido: `${ "{" }{ $expression }{ "}" }`
 diag-grok-mcp-placeholder-is-unset-pass-explicit = o placeholder MCP do Grok `${ "{" }{ $name }{ "}" }` não está definido; informe --server-url e --auth-token explicitamente
 diag-hooks-is-present-in-settings-json-but = `hooks` está presente em settings.json, mas não é um objeto
+diag-statusline-is-present-in-settings-json-but = `statusLine` está presente em settings.json, mas não é um objeto
 diag-hooks-is-present-in-ai-memory-json = `hooks` está presente em ai-memory.json, mas não é um objeto
 diag-hooks-is-present-in-config-json-but = `hooks` está presente em config.json, mas não é um objeto
 diag-hooks-is-present-in-the-hooks-file = `hooks` está presente no arquivo de hooks, mas não é um objeto
@@ -746,6 +748,8 @@ diag-retrieval-history-retention-must-be = retrieval.history_retention_per_sessi
 diag-consolidation-input-token-safety-margin-must-be = consolidation.input_token_safety_margin precisa estar em (0.0, 1.0] (recebido { $safety_margin }); ele ajusta o orçamento aproximado de tokens de entrada
 diag-consolidation-max-input-tokens-must-leave-at = consolidation.max_input_tokens precisa deixar pelo menos { $required_input_chars } caracteres para o prompt ({ $min_input_tokens } tokens com o input_token_safety_margin padrão) (recebido { $value0 }, o que equivale a { $effective_input_chars } com input_token_safety_margin = { $safety_margin }); abaixo disso, o prompt de sistema e as convenções de página não deixam espaço para observações. Aumente max_input_tokens ou aproxime input_token_safety_margin de 1.0
 diag-consolidation-max-output-tokens-must-be-at = consolidation.max_output_tokens precisa ser pelo menos { $min_output_tokens } (recebido { $value0 }); abaixo disso, uma resposta estruturada de consolidação dificilmente cabe
+diag-consolidation-chunk-input-tokens-cannot-exceed = consolidation.chunk_input_tokens ({ $chunk }) não pode exceder consolidation.max_input_tokens ({ $max })
+diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_tokens precisa deixar pelo menos { $minimum } caracteres para um estágio do map ({ $chunk } tokens com input_token_safety_margin = { $margin } dão { $chars }); aumente chunk_input_tokens ou input_token_safety_margin
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS é lido em segundos
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs precisa estar entre { $min } e { $max } segundos (recebido { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS é lido em segundos
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS é lido em segundos
@@ -1073,5 +1077,19 @@ diag-verifying-redacted-config = verificando configuração redigida para { $val
 diag-pi-direct-tools-codemode-conflict = pi_direct_tools e pi_tool_exposure = "codemode" são mutuamente exclusivos; remova pi_direct_tools ou defina pi_tool_exposure = "direct"
 diag-pi-direct-tools-too-many = pi_direct_tools pode listar no máximo { $max } ferramentas (recebido { $count })
 diag-pi-direct-tools-invalid-entry = a entrada `{ $tool }` em pi_direct_tools é inválida; nomes de ferramentas não podem ser vazios, devem ter no máximo { $max } caracteres e usar apenas letras ASCII, dígitos, `_` ou `-`
+diag-workstream-search-before-sequence-with-query = before_sequence não pode ser combinado com uma consulta de texto
+diag-pi-tool-overrides-invalid-path = pi_tool_overrides deve ser um caminho relativo não vazio dentro do diretório de configuração
+diag-pi-tool-overrides-escapes-config-dir = pi_tool_overrides `{ $path }` escapa do diretório de configuração
+diag-pi-tool-overrides-not-regular-file = pi_tool_overrides `{ $path }` deve apontar para um arquivo regular
+diag-pi-tool-overrides-resolve-config-dir = resolvendo o diretório de configuração de pi_tool_overrides `{ $path }`
+diag-pi-tool-overrides-resolve-file = resolvendo o arquivo pi_tool_overrides `{ $path }`
+diag-pi-tool-overrides-read-file = lendo o arquivo pi_tool_overrides `{ $path }`
+diag-pi-tool-overrides-too-large = o arquivo pi_tool_overrides `{ $path }` excede o limite de { $max } bytes
+diag-pi-tool-overrides-parse-json = analisando o arquivo pi_tool_overrides `{ $path }`
+diag-pi-tool-overrides-unknown-tool = pi_tool_overrides referencia a ferramenta desconhecida `{ $tool }`
+diag-pi-tool-overrides-invalid-description = a descrição em pi_tool_overrides para `{ $tool }` não pode ser vazia e deve ter no máximo { $max } caracteres
+diag-pi-tool-overrides-unknown-param = pi_tool_overrides para `{ $tool }` referencia o parâmetro desconhecido `{ $param }`
+diag-pi-tool-overrides-invalid-param-description = a descrição em pi_tool_overrides para `{ $tool }.{ $param }` não pode ser vazia e deve ter no máximo { $max } caracteres
+diag-pi-tool-overrides-missing-required-param = pi_tool_overrides para `{ $tool }` omite o parâmetro obrigatório `{ $param }`
 
 diag-decay-token-call-tool-retention-days-must-be-greater = decay.token_call_tool_retention_days precisa ser maior ou igual a zero (0 desativa a remoção de ferramentas das chamadas de tokens)

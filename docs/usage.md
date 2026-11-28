@@ -290,6 +290,7 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 |---|---|---|
 | "Have we discussed X?" / "search memory for Y" | `memory_query` | FTS5 + entity/graph/vector RRF over compiled wiki pages, plus an observation stream (on by default) that lifts a session's page when only its captured turns match, followed by bounded source-authority ranking and raw-observation fallback on a page miss. |
 | Before proposing architecture | `memory_query` | Checks prior decisions and gotchas before suggesting designs. |
+| "List the five most recent decisions" | `memory_recent` with `path_prefix: "decisions/"` and `limit: 5` | Matches the literal prefix before taking the five newest pages. |
 | "Catch me up" / "I've been away" | `memory_explore` | Prose digest whose verbosity scales with time since last activity. |
 | "Where did we leave off?" | Existing handoff block, or `memory_handoff_list` then `memory_handoff_accept` with that `handoff_id` if no block exists | Inspects pending handoffs without claiming, then claims the chosen id once. |
 | "Save context for the next session" | `memory_handoff_begin` | Writes a terse session-end handoff with open questions and next steps. Do not use for status or briefing requests. |
@@ -1117,6 +1118,17 @@ including abandoned branches and history copied into a fork. A fork's total
 therefore includes inherited usage, not only work billed after the fork.
 Pi does **not** yet send individual response records to the Token usage ledger;
 session totals and coverage can be present while its response table is empty.
+
+OpenCode 2 reports measured assistant response usage via its updated generated
+plugin (`ai-memory install-hooks --agent opencode2 --apply`), deduplicated by
+native message ID on `stop` and `session-end` so streaming updates and plugin
+reloads do not double-count. Antigravity CLI reports cumulative session totals
+by observing its `statusLine` payload (`ai-memory install-hooks --agent
+antigravity-cli --apply`), caching measured `total_input_tokens` and
+`total_output_tokens` locally and attaching them on `stop` and `session-end`
+while chaining any pre-existing user `statusLine` command untouched (and
+restoring it on uninstall). Missing, zero, or percentage-only payloads stay
+unknown.
 
 The metric cards are navigation controls. Workspace cards sort the project
 list by the selected count, and Open sessions also selects projects that have
