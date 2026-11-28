@@ -113,6 +113,10 @@ version in [`docs/changelog/`](docs/changelog/):
   `purge-session`, `purge-project` and workspace deletion now remove them, where
   they used to stay in the database. Rows left behind by earlier purges are not
   swept. (#21)
+- Completed the English and Brazilian Portuguese help and installer
+  diagnostics for Antigravity CLI status line setup. (#2486)
+- Fixed Windows command rendering for the Antigravity CLI status line token
+  observer by using the same path rendering as its lifecycle hooks. (#2486)
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to
@@ -260,13 +264,6 @@ version in [`docs/changelog/`](docs/changelog/):
   `<root>/<conversationId>/.system_generated/logs` containment plus regular-file
   `O_NOFOLLOW | O_NONBLOCK` opens, and are never read from repository
   `.ai-memory.toml` files or hook payloads. (#2453)
-
-### Fixed
-
-- Completed the English and Brazilian Portuguese help and installer
-  diagnostics for Antigravity CLI status line setup. (#2486)
-- Fixed Windows command rendering for the Antigravity CLI status line token
-  observer by using the same path rendering as its lifecycle hooks. (#2486)
 
 ## [3.6.4] - 2026-11-27
 
