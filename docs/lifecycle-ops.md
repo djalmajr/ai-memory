@@ -21,6 +21,7 @@ on a homelab box where mistakes are harder to undo.
 | `repair-backfill-timestamps --project --confirm` | ✅ yes | no | yes, if the operator kept the audit row or the CLI's before/after report (nothing else) | Corrects `sessions.started_at`/`ended_at` for sessions an older `backfill` imported before it carried the transcript's own event time. The CLI reads the operator's local transcripts read-only and posts candidate `(session_id, started_at, ended_at)` tuples to `POST /admin/repair-session-times`, which validates each one against `(workspace, project)` (a candidate outside that scope is `not_found` and untouched), only rewrites a row whose `started_at` postdates the candidate's own end (`not_flattened` otherwise, so a correctly hook-captured session or a re-run is a no-op), refuses negative/inverted/future-dated times, and never assigns an end time to a session still open. Without `--confirm` the server validates and reports inside a rolled-back transaction, so it is a real dry run; a confirmed run writes one `audit_log` row per request with the before/after times. Touches only the two timestamp columns of rows already in scope; `observations` and pages (including the session's own page frontmatter) are untouched. |
 | `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball from the server's online `sqlite3 .backup` plus the wiki tree. Safe alongside the live writer. |
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
+| `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
 | `reclaim-ledger-versions` | ✅ yes | superseded pre-#660 ledger page *versions* only | no (the latest page version stays) | Dry-run by default; needs `--confirm` to delete. Online through the writer actor, safe alongside the live writer. Content-gated: only non-latest, non-decay `log.md`/`log-YYYY-MM.md` versions whose body opens with a ledger hook entry are removed; a real page that merely shares the name is untouched. `--compact` additionally rebuilds FTS and `VACUUM`s to reclaim the freed bytes. |
 | `checkpoints` | ✅ yes | no | n/a | Lists recent wiki git checkpoints. Read-only. |
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ yes | overwrites one markdown page version | yes (restore another retained version) | Restores one page from wiki git history or a retained SQLite page version, reindexes it, and writes a post-restore checkpoint. `--page-id` reaches source history preserved by `merge-project`; it does not restore other DB state. |
@@ -1002,6 +1003,18 @@ blobs a checkpoint already captured; deleting a ledger does not shrink
 `wiki/.git` (that needs the repository to be compacted, which ai-memory does not
 do).
 
+### Token-call tool sweep (`forget-sweep`, opt-in)
+
+Tool references on token calls (`token_call_tools`) can be retained indefinitely
+(the default) or pruned by setting `[decay] token_call_tool_retention_days` to a
+positive day count, or setting `AI_MEMORY_DECAY__TOKEN_CALL_TOOL_RETENTION_DAYS`.
+The forget sweep prunes tool references of older calls only for closed sessions
+in the selected workspace and project, in bounded batches using
+`observation_prune_batch`. Calls (`token_calls`) and session usage totals
+(`session_usage`) remain intact. A dry run (`--dry-run` / `dry_run=true`)
+reports matching tool references in `token_call_tools_prunable` without deleting
+anything.
+
 ### `repair-backfill-timestamps`
 
 ```bash
@@ -1531,6 +1544,35 @@ backfill still runs on every boot and repairs a tree written by an older release
 or one whose manifests were removed by hand. If `reindex` reports a missing manifest,
 start the server once against that data directory and let the backfill write
 it, then stop the server and reindex again.
+
+### Map-reduce consolidation (opt-in)
+
+`[consolidation] chunk_input_tokens` (env
+`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`) is `0` by default: consolidation
+keeps the single-request prompt. A positive value enables map-reduce only when
+the normal projection would omit or truncate an observation. A session that
+fits sends exactly the same request as before.
+
+`chunk_input_tokens * 3 * input_token_safety_margin` effective characters is
+the packing target for stages, not a per-call ceiling. Map stages split bodies
+into ordered parts of at most 12,000 characters, still naming every
+observation id, and pack those parts into blocks toward that target; a single
+larger part opens its own block. Every call is hard-capped by
+`max_input_tokens`. Every id in a block must be cited by a grounded extraction or listed as
+having no durable fact; otherwise the job fails terminally on its first
+attempt. Reduce stages merge extractions until the final page prompt fits
+`max_input_tokens` (at most eight levels). The published page carries a
+`consolidation_marker` in its frontmatter: a crash between publication and
+checkpoint cleanup reconciles without another LLM call, while a page written by
+the agent is never reconciled or overwritten.
+
+Completed stages live in `consolidation_chunk_progress`, keyed by
+`(workspace_id, project_id, session_id, chunk_fingerprint)`. Fingerprints come
+from content (prompt versions, model, observation text and ids, stage position),
+never from a timestamp; rows are pruned after publication. A checkpoint from
+another scope is invisible to a resume. The key must not exceed
+`max_input_tokens`, and a positive value must leave room for one minimal map
+part plus the fixed stage prompts at the configured safety margin.
 
 ## Operator workflows
 

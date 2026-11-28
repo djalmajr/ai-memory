@@ -1474,7 +1474,13 @@ antigravity-cli` configura cinco de seus
 A transcrição é lida apenas quando `transcriptPath` aponta para o próprio
 `~/.gemini/<app>/brain/<conversationId>/.system_generated/logs/transcript.jsonl` da conversa
 (ou o `transcript_full.jsonl` ao lado dele, relatado pela CLI), sendo
-`<app>` um entre `antigravity`, `antigravity-cli` ou `antigravity-ide`. Outro
+`<app>` um entre `antigravity`, `antigravity-cli` ou `antigravity-ide`. Para
+agentes Antigravity ACP cujo diretório `brain` fica fora de
+`~/.gemini/<app>/brain`, operadores podem habilitar raízes locais adicionais via
+`[capture] antigravity_transcript_roots` em `<data_dir>/config.toml` ou
+`AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (separadas pelo delimitador de lista de
+caminhos do SO, limitadas a 16 raízes absolutas sem componentes `.`/`..`; nunca
+lidas de `.ai-memory.toml` nem de payloads de hook). Outro
 arquivo, a transcrição de outra conversa e um diretório em symlink que aponte para
 fora da conversa são recusados. Um hook lê no máximo 8 MiB sob um
 limite de tempo de sistema de arquivos de 100 ms; um timeout mantém o cursor intocado para que o próximo
@@ -2586,6 +2592,47 @@ usar `tool_search` para ferramentas de memória adiadas, e `session_start` ativa
 ativação de `tool_search`. `pi_direct_tools` é mutuamente exclusivo com
 `pi_tool_exposure = "codemode"`. Remova a chave para voltar à saída padrão da
 extensão.
+
+#### Sobrescritas de descrição e parâmetros das ferramentas do Pi (`pi_tool_overrides`)
+
+Para encurtar as descrições declaradas ou reduzir parâmetros opcionais de
+ferramentas escolhidas do ai-memory na extensão gerada do Pi sem alterar o
+servidor MCP, aponte `pi_tool_overrides` no `config.toml` (ou
+`AI_MEMORY_PI_TOOL_OVERRIDES`) para um arquivo JSON dentro do diretório de
+configuração e regenere a extensão:
+
+```toml
+pi_tool_overrides = "pi-tool-overrides.json"
+```
+
+```json
+{
+  "memory_recent": {
+    "description": "List this project's most recently updated wiki pages, newest first.",
+    "params": {
+      "limit": "Max pages (default 10, max 100).",
+      "project": "Omit with workspace for the current project; otherwise pass both.",
+      "workspace": "Omit with project for the current project; otherwise pass both."
+    }
+  }
+}
+```
+
+```bash
+ai-memory install-hooks --agent pi --apply
+```
+
+Para cada ferramenta listada, a ponte declara a `description` informada (quando
+presente) e, quando `params` está presente, mantém apenas esses parâmetros em
+`inputSchema.properties` com suas descrições substitutas, preservando tipos,
+enums, `required` e `additionalProperties`. Ferramentas não listadas permanecem
+inalteradas, e o servidor continua aceitando todos os parâmetros. O
+`install-hooks` valida o arquivo offline contra o catálogo compilado de
+ferramentas (rejeitando escapes de caminho, arquivos acima de 64 KiB,
+ferramentas ou parâmetros desconhecidos, parâmetros obrigatórios ausentes e
+descrições vazias ou longas demais). Funciona em conjunto com
+`pi_tool_exposure` e `pi_direct_tools`. Remova a chave para voltar à saída
+padrão da extensão.
 
 ### Montagens bind vs docker cp
 

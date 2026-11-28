@@ -30,6 +30,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `claude_true_yolo` | `false` | `AI_MEMORY_CLAUDE_TRUE_YOLO` | Deprecated and ignored since 3.4.3: `ai-memory run --yolo` on Claude always forces `bypassPermissions` now. Still loads; `ai-memory run` asks you to remove it. |
 | `pi_tool_exposure` | `"direct"` | `AI_MEMORY_PI_TOOL_EXPOSURE` | How the generated Pi extension registers ai-memory's MCP tools: `direct` (declared to the model) or `codemode` (reached through Pi's codemode tool). |
 | `pi_direct_tools` | unset | `AI_MEMORY_PI_DIRECT_TOOLS` | Optional list of ai-memory MCP tool names kept `direct` in the generated Pi extension while deferring all other tools (`exposure: "deferred"`) and activating Pi's `tool_search` on `session_start`. `[]` defers all tools. Mutually exclusive with `pi_tool_exposure = "codemode"`. |
+| `pi_tool_overrides` | unset | `AI_MEMORY_PI_TOOL_OVERRIDES` | Optional relative path inside the config directory to a JSON file (max 64 KiB) that shortens declared `description` and/or filters declared `params` for chosen ai-memory tools in the generated Pi extension. Validated offline against the compiled MCP tool catalog. Orthogonal to `pi_tool_exposure` and `pi_direct_tools`. |
 | `strip_root_combinators` | `false` | `AI_MEMORY_STRIP_ROOT_COMBINATORS` | Strip root level `anyOf`, `oneOf` and `allOf` from MCP tool input schemas on every `tools/list`. |
 | `gemini_safe_schemas` | `false` | `AI_MEMORY_GEMINI_SAFE_SCHEMAS` | Serve MCP tool schemas in the subset Vertex and Gemini accept. Implies `strip_root_combinators`. |
 | `reranker` | unset | `AI_MEMORY_RERANKER` | Post-fusion reranker for `memory_query`: `llm` needs a generative provider; `decisions-choice` needs `OPENAI_API_KEY` and explicit `llm_model`, without a generative provider. Case-insensitive; other values refuse startup. Choice probabilities are relative: leave `min_relevance` unset. |
@@ -230,6 +231,7 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `verbatim_residue` | `false` | `AI_MEMORY_CONSOLIDATION__VERBATIM_RESIDUE` | Add bounded literal excerpts of observations the normal projection omitted or truncated. |
 | `max_input_tokens` | `100000` (`DEFAULT_CONSOLIDATION_MAX_INPUT_TOKENS`) | `AI_MEMORY_CONSOLIDATION__MAX_INPUT_TOKENS` | Approximate token target for the whole consolidation prompt. |
 | `max_output_tokens` | `32000` (`DEFAULT_CONSOLIDATION_MAX_OUTPUT_TOKENS`) | `AI_MEMORY_CONSOLIDATION__MAX_OUTPUT_TOKENS` | Maximum tokens the provider may generate for one consolidation response. |
+| `chunk_input_tokens` | `0` (off) | `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS` | Per-stage map-reduce packing target in the same approximate token unit as `max_input_tokens`; every call stays under the `max_input_tokens` ceiling, and the pipeline runs only when the projection would lose evidence. |
 | `input_token_safety_margin` | `0.8` (`DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN`) | `AI_MEMORY_CONSOLIDATION__INPUT_TOKEN_SAFETY_MARGIN` | Multiplier on the input budget, above 0 and at most 1. |
 | `output_language` | unset (follows the input's dominant language) | `AI_MEMORY_CONSOLIDATION__OUTPUT_LANGUAGE` | Force the natural language of generated memory prose (for example `English`); evidence, code and paths stay verbatim. At most 40 characters, single line. |
 
@@ -353,6 +355,12 @@ Defined by `SanitizeConfig` in `ai-memory-core`. Built-in redaction patterns alw
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
 | `max_attempts` | `8` (`DEFAULT_HOOK_SPOOL_MAX_ATTEMPTS`) | `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS` | Failed drain passes before a spooled hook event is dropped. 0 disables the limit. |
+
+## `[capture]`
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `antigravity_transcript_roots` | `[]` | `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` | Additional operator-owned root directories where Antigravity hooks may read `<root>/<conversationId>/.system_generated/logs/transcript.jsonl` or `transcript_full.jsonl` (for Antigravity ACP agents outside `~/.gemini/<app>/brain`). Each entry must be absolute (or `~`-prefixed), contain no `.` or `..` components, and canonicalize to a real directory; at most 16 roots are checked. Env uses OS path-list separation (`:` on Unix, `;` on Windows). Never read from `.ai-memory.toml` or hook payloads. |
 
 ## `[routing]`
 

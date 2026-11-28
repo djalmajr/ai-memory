@@ -1007,6 +1007,9 @@ pub struct WorkstreamSearchArgs {
     /// Maximum events to return.
     #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub limit: u8,
+    /// Return the page of events older than this sequence. Cannot be combined with a text query.
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    pub before_sequence: Option<i64>,
     /// Emit JSON instead of readable event blocks.
     #[arg(long)]
     pub json: bool,
@@ -3552,6 +3555,11 @@ pub struct HookArgs {
     /// value is a validated profile name, never a token.
     #[arg(long)]
     pub expected_profile: Option<String>,
+    /// Base64-encoded user `statusLine` command to chain after observing an
+    /// Antigravity CLI `statusline` payload. Receives the exact stdin bytes
+    /// and its stdout, stderr and exit code are forwarded untouched (#2486).
+    #[arg(long, hide = true)]
+    pub chain_command_b64: Option<String>,
 }
 
 /// Arguments for hidden `hook-drain`.

@@ -24,8 +24,6 @@ const FORK_CHUNK_PROGRESS_VERSIONS: [u32; 2] = [72, 81];
 /// Version the fork's last numbered chunk-progress migration used; upstream
 /// 3.2.0 ships its own V84.
 const FORK_CHUNK_PROGRESS_V84: u32 = 84;
-/// Fork-only table created outside the refinery numbering, after the runner.
-const FORK_CHUNK_PROGRESS_DDL: &str = include_str!("consolidation_chunk_progress.sql");
 
 /// refinery 0.10 reports `Migration::version()` as signed
 /// (`SchemaVersion` = `i32`) where 0.8 returned `u32`; the values are the
@@ -60,7 +58,6 @@ pub fn run(conn: &mut rusqlite::Connection) -> StoreResult<()> {
         .set_abort_missing(true)
         .run(conn)
         .map_err(classify_run_error)?;
-    conn.execute_batch(FORK_CHUNK_PROGRESS_DDL)?;
     Ok(())
 }
 
@@ -156,9 +153,8 @@ fn checksum_for_sql(version: i32, name: &str, sql: &str) -> u64 {
 /// (recorded before upstream 3.0) and V81 (before 3.1.1) to the embedded
 /// migration of that version. Upstream's V72 and V81 only rebuild `sessions`
 /// with an `agent_kind` list that V73 and V83 rebuild again with the complete
-/// list, so marking them applied describes the real schema; the fork table
-/// itself is created by `run()` after the runner, outside the refinery
-/// numbering, with `IF NOT EXISTS`. Only that exact name is
+/// list, so marking them applied describes the real schema; the table those
+/// old builds wrote is kept by V116's `IF NOT EXISTS` DDL. Only that exact name is
 /// matched, with any checksum: no other build wrote it at these versions.
 /// Every other divergence remains a hard refinery error.
 fn repair_fork_chunk_progress_rows(conn: &rusqlite::Connection) -> StoreResult<()> {
@@ -203,8 +199,8 @@ fn repair_fork_chunk_progress_rows(conn: &rusqlite::Connection) -> StoreResult<(
 /// Delete the history row `84 consolidation_chunk_progress` written by fork
 /// builds that numbered the chunk-progress table V84. No embedded migration
 /// carries that row any more, so `set_abort_missing(true)` would refuse the
-/// store; the table it created stays and `run()` keeps it current. Only that
-/// exact name is deleted: any other V84 row is left for the runner to judge.
+/// store; the table that build wrote stays and V116 keeps it current. Only
+/// that exact name is deleted: any other V84 row is left for the runner to judge.
 fn forget_fork_v84_history_row(conn: &rusqlite::Connection) -> StoreResult<()> {
     let has_history: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master \
@@ -367,6 +363,23 @@ mod tests {
     };
     use rusqlite::{Connection, params};
 
+    /// The exact DDL the fork wrote before V116 existed. Test fixture only:
+    /// it reproduces an already-upgraded store, so V116's `IF NOT EXISTS`
+    /// has to apply over these objects without dropping their rows.
+    const LEGACY_FORK_CHUNK_SCHEMA_SQL: &str = r#"
+        CREATE TABLE IF NOT EXISTS consolidation_chunk_progress (
+            workspace_id      TEXT    NOT NULL,
+            project_id        TEXT    NOT NULL,
+            session_id        TEXT    NOT NULL,
+            chunk_fingerprint TEXT    NOT NULL,
+            extraction_json   TEXT    NOT NULL,
+            created_at        INTEGER NOT NULL,
+            PRIMARY KEY (workspace_id, project_id, session_id, chunk_fingerprint)
+        );
+        CREATE INDEX IF NOT EXISTS idx_consolidation_chunk_progress_at
+            ON consolidation_chunk_progress(created_at);
+    "#;
+
     #[test]
     fn v94_preserves_old_response_rows_and_cascades_context() {
         let mut conn = Connection::open_in_memory().unwrap();
@@ -389,6 +402,73 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    /// V116 adds the map-reduce checkpoint table on top of a V115 store.
+    /// The key carries the full typed scope; timestamps are bookkeeping.
+    #[test]
+    fn v116_adds_consolidation_chunk_progress_over_v115() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run_to(&mut conn, 115).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);\n             INSERT INTO projects(id,workspace_id,name,created_at) VALUES(zeroblob(16),zeroblob(16),'upgrade',1);\n             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at) VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(consolidation_chunk_progress)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            columns,
+            vec![
+                "workspace_id",
+                "project_id",
+                "session_id",
+                "chunk_fingerprint",
+                "extraction_json",
+                "created_at",
+            ]
+        );
+        let version: i32 = conn
+            .query_row(
+                "SELECT MAX(version) FROM refinery_schema_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 116);
+        run(&mut conn).unwrap();
+    }
+
+    /// V116 applies over a V115 store whose table was created by the old
+    /// fork DDL and already holds a checkpoint: `IF NOT EXISTS` must leave
+    /// the row intact and record V116 as applied.
+    #[test]
+    fn v116_applies_over_v115_with_legacy_fork_table_and_keeps_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run_to(&mut conn, 115).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
+        insert_chunk_checkpoint(&conn);
+        assert_eq!(chunk_checkpoint_count(&conn), 1);
+
+        run(&mut conn).expect("V116 must apply over the legacy fork table");
+
+        assert_fork_table_and_index(&conn);
+        assert_eq!(chunk_checkpoint_count(&conn), 1, "the row must survive");
+        let version: i32 = conn
+            .query_row(
+                "SELECT MAX(version) FROM refinery_schema_history",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, 116);
     }
 
     #[test]
@@ -2908,41 +2988,18 @@ mod tests {
         );
     }
 
-    /// The fork table (introduced as V68, then V72, V81 and V84, now outside
-    /// the numbering) is created idempotently: a store that ran an earlier
-    /// numbering already has the `consolidation_chunk_progress` table and
-    /// index, so `run()` must execute the DDL over the existing objects
-    /// without failing on `table already exists`, and keep their rows.
+    /// A fresh store gets the checkpoint table from V116.
     #[test]
-    fn fork_table_ddl_is_idempotent_over_a_store_that_already_has_the_table() {
-        let mut conn = Connection::open_in_memory().unwrap();
-        run_to(&mut conn, 83).unwrap();
-        conn.execute_batch(FORK_CHUNK_PROGRESS_DDL).unwrap();
-        insert_chunk_checkpoint(&conn);
-
-        run(&mut conn).expect("the DDL must apply idempotently over an existing table");
-
-        assert_fork_table_and_index(&conn);
-        assert_eq!(chunk_checkpoint_count(&conn), 1, "the row must survive");
-        assert_eq!(
-            applied_versions(&conn).last(),
-            Some(&i64::from(max_supported_version().unwrap()))
-        );
-    }
-
-    /// A fresh store gets the fork table from `run()` even though no
-    /// embedded migration creates it.
-    #[test]
-    fn a_fresh_store_gets_the_fork_table_after_the_runner() {
+    fn a_fresh_store_gets_the_chunk_progress_table_from_v116() {
         let mut conn = Connection::open_in_memory().unwrap();
         run(&mut conn).unwrap();
         assert_fork_table_and_index(&conn);
     }
 
-    /// Regression guard: the fork table must never come back as a numbered
-    /// migration, where it competes with upstream for a version.
+    /// The checkpoint table is created by exactly one embedded migration:
+    /// V116, not a numbered fork migration competing for an upstream version.
     #[test]
-    fn no_embedded_migration_is_the_fork_chunk_progress_table() {
+    fn the_chunk_progress_table_is_created_by_v116() {
         let runner = migrations::runner();
         let numbered: Vec<u32> = runner
             .get_migrations()
@@ -2950,7 +3007,7 @@ mod tests {
             .filter(|m| m.name() == FORK_CHUNK_PROGRESS_NAME)
             .map(|migration| version_u32(migration.version()).unwrap())
             .collect();
-        assert!(numbered.is_empty(), "numbered as {numbered:?}");
+        assert_eq!(numbered, vec![116], "numbered as {numbered:?}");
     }
 
     /// A store that ran the fork's V84 build carries the history row
@@ -2962,7 +3019,7 @@ mod tests {
     fn a_store_with_the_fork_v84_history_row_forgets_it_and_keeps_the_table() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_to(&mut conn, 83).unwrap();
-        conn.execute_batch(FORK_CHUNK_PROGRESS_DDL).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
         insert_history_row(&conn, 84, FORK_CHUNK_PROGRESS_NAME);
         insert_chunk_checkpoint(&conn);
 
@@ -3062,7 +3119,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_to(&mut conn, 71).unwrap();
 
-        conn.execute_batch(FORK_CHUNK_PROGRESS_DDL).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
         conn.execute(
             "INSERT INTO refinery_schema_history (version, name, applied_on, checksum)              VALUES (72, 'consolidation_chunk_progress', '2026-09-28T00:00:00Z', '0')",
             [],
@@ -3107,7 +3164,7 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         run_to(&mut conn, 80).unwrap();
 
-        conn.execute_batch(FORK_CHUNK_PROGRESS_DDL).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
         conn.execute(
             "INSERT INTO refinery_schema_history (version, name, applied_on, checksum)              VALUES (81, 'consolidation_chunk_progress', '2026-10-15T00:00:00Z', '0')",
             [],
@@ -3200,7 +3257,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rewritten, 1);
-        conn.execute_batch(FORK_CHUNK_PROGRESS_DDL).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
         conn.execute(
             "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
              VALUES (81, 'consolidation_chunk_progress', '2026-10-15T00:00:00Z', \
@@ -3255,7 +3312,7 @@ mod tests {
     fn the_fork_production_history_repaired_through_v83_opens_on_the_current_binary() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_to(&mut conn, 83).unwrap();
-        conn.execute_batch(FORK_CHUNK_PROGRESS_DDL).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
         insert_chunk_checkpoint(&conn);
         for version in FORK_CHUNK_PROGRESS_VERSIONS {
             assert_eq!(

@@ -267,6 +267,16 @@ log_level = "info"
 # `["memory_query","memory_briefing"]`).
 # pi_direct_tools = ["memory_query", "memory_briefing"]
 
+# Optional JSON file (relative to the config directory, max 64 KiB) that
+# overrides declared tool descriptions and narrows declared parameters in the
+# generated Pi extension. Unset by default (output stays unchanged). Each key
+# is an ai-memory MCP tool name with optional `description` and `params`
+# (`{ "<param>": "<description>" }`; must keep all required parameters). Works
+# alongside `pi_tool_exposure` and `pi_direct_tools`. Re-run
+# `ai-memory install-hooks --agent pi --apply` and restart Pi after changing
+# it. Env equivalent: `AI_MEMORY_PI_TOOL_OVERRIDES`.
+# pi_tool_overrides = "pi-tool-overrides.json"
+
 # Cosine-similarity band `memory_lint` uses to flag two cold pages as a likely
 # contradiction: same topic without being a near-duplicate. Pages at or above
 # the min and below the max are flagged; at or above the max they count as
@@ -572,6 +582,17 @@ max_output_tokens = 32000
 # reaches the provider.
 # verbatim_residue = false
 #
+# Opt-in map-reduce for sessions whose observations do not fit the normal
+# projection. 0 (default) keeps the single-request pipeline untouched. A
+# positive value is the packing target in the same approximate token unit
+# as max_input_tokens and cannot exceed it: map/reduce stages pack parts toward
+# chunk_input_tokens * 3 * input_token_safety_margin effective characters.
+# A single larger part opens its own stage; every call is hard-capped by
+# max_input_tokens. Only sessions that would omit or truncate evidence pay
+# for the extra calls;
+# completed stages are checkpointed so an interrupted job resumes them.
+# chunk_input_tokens = 0
+#
 # Multiplier on the max_input_tokens budget, above 0 and at most 1.
 # max_input_tokens is a flat chars-per-token estimate, so it under-budgets denser
 # corpora: pt-BR text and source code tokenize at fewer characters per token
@@ -584,20 +605,6 @@ max_output_tokens = 32000
 # dominant language of the input. Evidence quotes, code, identifiers and paths
 # always stay verbatim. A short single-line language name, at most 40 characters.
 # output_language = "English"
-
-# Opt-in map-reduce consolidation. 0 (the default) keeps the single large
-# prompt. Above zero, a session's observation log is consolidated through
-# sequential, checkpointed stages: typed evidence extraction per token-sized
-# block (grounded in the observations' ids), hierarchical reduction, then the
-# normal final prompt. Every call is sized with the model's own tokenizer so
-# it fits llm_max_input_tokens before reaching the admission guard, and one
-# consolidation run carries one operation id across every call, retry and
-# replay. Durable checkpoints let a crashed or re-run consolidation reuse
-# already-succeeded stages; a published session page is reconciled without a
-# new revision, LLM call, or commit. Requires llm_max_input_tokens > 0 and a
-# readable llm_tokenizer_path, and must not exceed llm_max_input_tokens.
-# Env: AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS.
-# chunk_input_tokens = 0
 
 # Optional hard pre-send ceiling for every chat job, including consolidation,
 # review, bootstrap, lint, dream and LLM reranking. Requires the exact
@@ -790,6 +797,22 @@ brief_on_project_change = false
 # Env equivalent: `AI_MEMORY_HOOK_SPOOL_MAX_ATTEMPTS`.
 # [hook_spool]
 # max_attempts = 8
+
+# Client-side hook capture settings.
+#
+# antigravity_transcript_roots adds operator-owned root directories where
+# Antigravity hooks may read a conversation's transcript
+# (`<root>/<conversationId>/.system_generated/logs/transcript.jsonl` or
+# `transcript_full.jsonl`), for Antigravity ACP agents whose brain root lives
+# outside `~/.gemini/<app>/brain`. Empty by default (only the built-in
+# `~/.gemini/<app>/brain` roots are accepted). Each entry must be absolute (or
+# `~`-prefixed), contain no `.` or `..` components, canonicalize to a real
+# directory, and at most 16 roots are checked; symlink escapes inside a root
+# are refused. Never read from `.ai-memory.toml` or hook payloads. Env
+# equivalent: `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (OS path-list
+# separated: `:` on Unix, `;` on Windows).
+# [capture]
+# antigravity_transcript_roots = []
 
 # Session handoff delivery and creation. These settings apply to every operator
 # on the server.

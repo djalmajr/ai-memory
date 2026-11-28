@@ -224,10 +224,9 @@ pub struct ConsolidatedBatch {
     pub rationale: String,
 }
 
-/// Semantic class of one typed evidence extraction from the map stage of
-/// map-reduce consolidation. Closed vocabulary so the reduce stage can merge
-/// like-with-like and the final stage can route `rule` extractions like
-/// [`PageKind::Rule`].
+/// Semantic class of one typed evidence extraction from map-reduce
+/// consolidation. Closed vocabulary so the reduce stage merges
+/// like-with-like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtractionKind {
@@ -242,14 +241,12 @@ pub enum ExtractionKind {
     /// An evergreen concept the session clarified.
     Concept,
     /// Episodic narrative or anything that fits no stronger category.
-    /// The default — every map chunk must still ground at least one of its
-    /// observations here so the session's story survives the reduction.
     #[default]
     Fact,
 }
 
 impl ExtractionKind {
-    /// Wire string for serialisation.
+    /// Wire string for serialization.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -263,18 +260,15 @@ impl ExtractionKind {
     }
 }
 
-/// One grounded evidence extraction produced by the map stage of
-/// map-reduce consolidation.
+/// One grounded evidence extraction produced by the map stage.
 ///
-/// The load-bearing field is `observation_ids`: every extraction MUST cite
-/// the exact observation ids it is grounded in (the consolidator validates
-/// this against the block the chunk actually saw — a hallucinated id fails
-/// the whole run, fail-closed). The reduce stage unions ids when merging
-/// extractions; the final stage cites them in the page body.
+/// `observation_ids` is the load-bearing field: every extraction must cite
+/// the exact ids of the observations it came from. The reduce stage unions
+/// ids when merging; the final stage cites them in the page body.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct EvidenceExtraction {
-    /// The observation ids this extraction is grounded in. Non-empty; must
-    /// be a subset of the chunk's observation ids.
+    /// Observation ids this extraction is grounded in. Non-empty and
+    /// validated against the stage's input before it is checkpointed.
     pub observation_ids: Vec<String>,
     /// Semantic class of the extraction.
     pub kind: ExtractionKind,
@@ -282,40 +276,30 @@ pub struct EvidenceExtraction {
     pub title: String,
     /// One line of plain prose describing the evidence.
     pub summary: String,
-    /// Short markdown note of what the evidence says. Grounded in the
-    /// cited observations only — no invented detail.
+    /// Short markdown note grounded only in the cited observations.
     pub body_markdown: String,
     /// Optional short tags.
     #[serde(default)]
     pub tags: Vec<String>,
-    /// Specific nouns this extraction names (retrieval stream).
+    /// Specific nouns this extraction names.
     #[serde(default)]
     pub entities: Vec<String>,
-    /// Model confidence in the extraction, 0..=1. Validated at ingestion —
-    /// the schema alone cannot stop a model emitting 7.5.
+    /// Model confidence in the extraction, 0..=1, checked at ingestion.
     #[schemars(range(min = 0.0, max = 1.0))]
     pub confidence: f64,
 }
 
-/// Structured output of one map (per-block extraction) or reduce (merge)
-/// stage. Bounded at validation: at most `MAX_EXTRactions_PER_STAGE`
-/// extractions per stage (schemars in this workspace cannot express
-/// `maxItems`, so the runtime validation is the boundary — the prompt also
-/// states the cap).
+/// Structured output of one map or reduce stage. At most ten extractions;
+/// every input id must be cited or listed in `no_durable_fact_ids`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExtractionResult {
-    /// The stage's extractions. Zero is allowed only when
-    /// `no_durable_fact_ids` covers the stage's whole input (a genuinely
-    /// routine block); validated at ingestion.
+    /// Stage extractions. Empty is allowed only when
+    /// `no_durable_fact_ids` accounts for the whole stage input.
     pub extractions: Vec<EvidenceExtraction>,
     /// Brief LLM-authored note about what the stage did.
     #[serde(default)]
     pub rationale: String,
-    /// Observation ids this stage inspected but judged to carry no durable
-    /// fact. Together with the extractions' `observation_ids` this must
-    /// cover the stage's entire input — `validate_extraction_result`
-    /// enforces the coverage, so a stage cannot silently drop an
-    /// observation.
+    /// Input ids inspected but judged to carry no durable fact.
     #[serde(default)]
     pub no_durable_fact_ids: Vec<String>,
 }

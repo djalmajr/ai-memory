@@ -921,13 +921,11 @@ fn is_terminal_session_consolidation_error(
         ai_memory_consolidate::ConsolidatorError::Llm(llm) => {
             !llm.is_transient() && !llm.is_quota_exhausted() && !llm.is_transport_unreachable()
         }
-        ai_memory_consolidate::ConsolidatorError::Serde(_)
-        // The map-reduce validation failures are deterministic on the
-        // same input (ungrounded stage output, an unaccounted observation
-        // id, a block that cannot fit the ceiling): re-sending the same
-        // prompt reproduces them, so the job ends terminal on the first
-        // failure and the heuristic page the hook already wrote remains.
-        | ai_memory_consolidate::ConsolidatorError::UngroundedExtractions(_)
+        ai_memory_consolidate::ConsolidatorError::Serde(_) => true,
+        // Map-reduce validation is deterministic on unchanged input: a
+        // second attempt re-sends the same expensive stages and fails the
+        // same way. One queue attempt per execution.
+        ai_memory_consolidate::ConsolidatorError::UngroundedExtractions(_)
         | ai_memory_consolidate::ConsolidatorError::IncompleteCoverage(_)
         | ai_memory_consolidate::ConsolidatorError::ChunkDoesNotFit => true,
         _ => false,
@@ -3596,47 +3594,38 @@ fn configure_consolidator(
     let providers = provider_health.wrap_llm_providers(providers, retry_hint);
     server = server.with_llm_providers(providers.clone());
 
-    let consolidator = providers
-        .get(LlmWorkload::Consolidation)
-        .map(|llm| -> Result<Arc<Consolidator>> {
-            info!(
-                provider = llm.name(),
-                model = llm.model(),
-                max_input_tokens = config.consolidation.max_input_tokens,
-                max_output_tokens = config.consolidation.max_output_tokens,
-                verbatim_residue = config.consolidation.verbatim_residue,
-                "memory_consolidate + PreCompact LLM checkpointing enabled",
-            );
-            Ok(Arc::new(
-                Consolidator::new(
-                    store.reader.clone(),
-                    store.writer.clone(),
-                    wiki.clone(),
-                    llm.clone(),
-                    workspace_id,
-                    project_id,
-                )
-                .with_per_user_slots(config.slots.per_user)
-                .with_verbatim_residue(config.consolidation.verbatim_residue)
-                .with_output_language(config.consolidation.output_language.clone())
-                .with_prompt_limits(
-                    config.consolidation.max_input_tokens,
-                    config.consolidation.max_output_tokens,
-                    config.consolidation.input_token_safety_margin,
-                )
-                // Opt-in map-reduce chunking (`[consolidation] chunk_input_tokens > 0`).
-                // Config validation already guarantees the readable tokenizer behind a
-                // positive `llm_max_input_tokens` when the mode is active; the builder
-                // re-checks the same preconditions for off-tree misuse.
-                .with_chunking(
-                    config.consolidation.chunk_input_tokens,
-                    config.llm_max_input_tokens,
-                    config.llm_tokenizer_path.as_deref(),
-                )
-                .context("enabling consolidation map-reduce chunking")?,
-            ))
-        })
-        .transpose()?;
+    let consolidator = providers.get(LlmWorkload::Consolidation).map(|llm| {
+        info!(
+            provider = llm.name(),
+            model = llm.model(),
+            max_input_tokens = config.consolidation.max_input_tokens,
+            max_output_tokens = config.consolidation.max_output_tokens,
+            verbatim_residue = config.consolidation.verbatim_residue,
+            "memory_consolidate + PreCompact LLM checkpointing enabled",
+        );
+        Arc::new(
+            Consolidator::new(
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki.clone(),
+                llm.clone(),
+                workspace_id,
+                project_id,
+            )
+            .with_per_user_slots(config.slots.per_user)
+            .with_verbatim_residue(config.consolidation.verbatim_residue)
+            .with_output_language(config.consolidation.output_language.clone())
+            .with_prompt_limits(
+                config.consolidation.max_input_tokens,
+                config.consolidation.max_output_tokens,
+                config.consolidation.input_token_safety_margin,
+            )
+            .with_chunking(
+                config.consolidation.chunk_input_tokens,
+                config.consolidation.input_token_safety_margin,
+            ),
+        )
+    });
     if let Some(consolidator) = &consolidator {
         server = server.with_consolidator(wiki.clone(), consolidator.clone());
     }
@@ -5966,6 +5955,10 @@ mod tests {
 
         let terminal = [
             ConsolidatorError::Serde("truncated json".into()),
+            // Map-reduce validation is deterministic: one queue attempt.
+            ConsolidatorError::UngroundedExtractions("private id".into()),
+            ConsolidatorError::IncompleteCoverage("private id".into()),
+            ConsolidatorError::ChunkDoesNotFit,
             ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
                 attempted: 1,
                 summary: "mixed provider failure".into(),
@@ -6663,156 +6656,6 @@ mod tests {
         );
     }
 
-    /// A word-level tokenizer sufficient for the opt-in map-reduce path; one
-    /// unknown word is one token, so a generous target keeps the fixture to a
-    /// single map block and one final stage.
-    fn chunked_tokenizer_file(tmp: &TempDir) -> std::path::PathBuf {
-        let path = tmp.path().join("tokenizer.json");
-        std::fs::write(
-            &path,
-            r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":{"type":"Whitespace"},"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"w1":0,"[UNK]":1},"unk_token":"[UNK]"}}"#,
-        )
-        .unwrap();
-        path
-    }
-
-    /// One reply shape serves every map-reduce stage: the stage that wants
-    /// `ExtractionResult` ignores the final-page fields and vice versa. Every
-    /// observation id shown in the request is cited, so the grounding and
-    /// coverage validation passes.
-    struct ChunkedPublishLlm {
-        calls: AtomicUsize,
-    }
-
-    impl ChunkedPublishLlm {
-        fn new() -> Self {
-            Self {
-                calls: AtomicUsize::new(0),
-            }
-        }
-
-        fn calls(&self) -> usize {
-            self.calls.load(Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl LlmProvider for ChunkedPublishLlm {
-        fn name(&self) -> &'static str {
-            "chunked-publish"
-        }
-
-        fn model(&self) -> &str {
-            "chunked-reconcile"
-        }
-
-        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
-            panic!("map-reduce uses only structured completion")
-        }
-
-        async fn complete_structured_raw(
-            &self,
-            request: ChatRequest,
-            _schema: serde_json::Value,
-        ) -> LlmResult<serde_json::Value> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let system = request.system.as_deref().unwrap_or_default();
-            let user = request
-                .messages
-                .first()
-                .map(|message| message.content.as_str())
-                .unwrap_or_default();
-            let mut ids: Vec<String> = if system.contains("map stage") {
-                let re = regex::Regex::new(r"--- observation ([0-9a-fA-F-]{36})").unwrap();
-                re.captures_iter(user)
-                    .map(|captures| captures[1].to_string())
-                    .collect()
-            } else if system.contains("reduce stage") {
-                let re = regex::Regex::new(r"observation_ids: ([0-9a-fA-F, -]+)").unwrap();
-                let mut found = Vec::new();
-                for captures in re.captures_iter(user) {
-                    for piece in captures[1].split(',') {
-                        let id = piece.trim().to_string();
-                        if !id.is_empty() {
-                            found.push(id);
-                        }
-                    }
-                }
-                found
-            } else {
-                Vec::new()
-            };
-            ids.dedup();
-            Ok(serde_json::json!({
-                "extractions": [{
-                    "observation_ids": ids,
-                    "kind": "fact",
-                    "title": "Session event",
-                    "summary": "what the fixture observations show",
-                    "body_markdown": "grounded note",
-                    "tags": [],
-                    "entities": [],
-                    "confidence": 0.9,
-                }],
-                "rationale": "fixture stage ok",
-                "no_durable_fact_ids": [],
-                "title": "Chunked session",
-                "body_markdown": "# Chunked session\n\nPublished by the map-reduce fixture.",
-                "tags": [],
-                "summary": "s",
-                "relations": {"causes": [], "fixes": [], "contradicts": []},
-            }))
-        }
-    }
-
-    /// Same route identity as [`ChunkedPublishLlm`], but any completion means
-    /// the reconcile path missed the already-published page.
-    struct NoProviderCallLlm;
-
-    #[async_trait::async_trait]
-    impl LlmProvider for NoProviderCallLlm {
-        fn name(&self) -> &'static str {
-            "no-provider-call"
-        }
-
-        fn model(&self) -> &str {
-            "chunked-reconcile"
-        }
-
-        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
-            panic!("reconcile must not call the provider")
-        }
-
-        async fn complete_structured_raw(
-            &self,
-            _request: ChatRequest,
-            _schema: serde_json::Value,
-        ) -> LlmResult<serde_json::Value> {
-            panic!("reconcile must not call the provider")
-        }
-    }
-
-    fn chunked_consolidator(
-        tmp: &TempDir,
-        store: &Store,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        llm: Arc<dyn LlmProvider>,
-        tokenizer_path: &std::path::Path,
-    ) -> Consolidator {
-        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
-        Consolidator::new(
-            store.reader.clone(),
-            store.writer.clone(),
-            wiki,
-            llm,
-            workspace_id,
-            project_id,
-        )
-        .with_chunking(4_000, Some(8_000), Some(tokenizer_path))
-        .unwrap()
-    }
-
     /// A queued consolidation that actually wrote a page proves the provider
     /// route is usable again, so the restart deadline persisted by an earlier
     /// quota pause must be cleared — not just the in-memory live deadline.
@@ -6890,135 +6733,6 @@ mod tests {
                 .remaining(jiff::Timestamp::now().as_microsecond())
                 .is_none(),
             "the next boot must not wait out the old quota deadline"
-        );
-    }
-
-    /// A map-reduce reconcile publishes a page without calling the provider.
-    /// That outcome must not clear the restart deadline persisted by an
-    /// earlier quota pause: no provider call proved the route recovered.
-    #[tokio::test]
-    async fn reconcile_without_a_page_keeps_the_persisted_billing_pause() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::open(tmp.path()).unwrap();
-        let workspace_id = store
-            .writer
-            .get_or_create_workspace("default")
-            .await
-            .unwrap();
-        let project_id = store
-            .writer
-            .get_or_create_project(workspace_id, "project", None)
-            .await
-            .unwrap();
-        let session_id = enqueue_test_session(&store, workspace_id, project_id).await;
-        let tokenizer_path = chunked_tokenizer_file(&tmp);
-
-        // Publish once through the real map-reduce path so the session page
-        // carries this run's marker. The queued job from the fixture is
-        // completed without the worker, so it cannot clear the cooldown.
-        let publish_llm = Arc::new(ChunkedPublishLlm::new());
-        let publisher: Arc<dyn LlmProvider> = publish_llm.clone();
-        let publisher = chunked_consolidator(
-            &tmp,
-            &store,
-            workspace_id,
-            project_id,
-            publisher,
-            &tokenizer_path,
-        );
-        let actor = ai_memory_core::ActorContext::anonymous();
-        let published = publisher
-            .consolidate_session_keeping_agent_page(session_id, actor.clone())
-            .await
-            .unwrap();
-        assert!(
-            matches!(published, SessionPageConsolidation::Consolidated(outcome) if outcome.page_id.is_some()),
-            "the first run must publish a real page"
-        );
-        assert!(
-            publish_llm.calls() > 0,
-            "the first run must use the provider"
-        );
-
-        // A second run with the same route identity and inputs reconciles the
-        // published page without any provider call.
-        let reconciler: Arc<dyn LlmProvider> = Arc::new(NoProviderCallLlm);
-        let reconciler = chunked_consolidator(
-            &tmp,
-            &store,
-            workspace_id,
-            project_id,
-            reconciler,
-            &tokenizer_path,
-        );
-        let outcome = reconciler
-            .consolidate_session_keeping_agent_page(session_id, actor)
-            .await
-            .unwrap();
-        assert!(
-            matches!(outcome, SessionPageConsolidation::Consolidated(ref page) if page.page_id.is_none()),
-            "the reconcile path must be the one that carries no page id: {outcome:?}"
-        );
-
-        let mut cooldown = test_consolidation_cooldown(&store);
-        let base = jiff::Timestamp::now().as_microsecond();
-        cooldown.pause(base, Duration::ZERO, Duration::from_secs(3600));
-        assert!(cooldown.remaining(base).is_none());
-        let state_path = tmp
-            .path()
-            .join("db")
-            .join("session-consolidation-cooldown.json");
-        let before: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        let before_at = before["retry_at"].as_i64().unwrap();
-        assert!(before_at > base);
-
-        // Put the original job back without spending an attempt: it carries
-        // the same observation generation, so its marker still reconciles.
-        let now = jiff::Timestamp::now().as_microsecond();
-        let job = store
-            .writer
-            .claim_session_consolidation(now, now - 1)
-            .await
-            .unwrap()
-            .unwrap();
-        store
-            .writer
-            .release_session_consolidation(job)
-            .await
-            .unwrap();
-        let reconciler: Arc<dyn LlmProvider> = Arc::new(NoProviderCallLlm);
-        let reconciler = Arc::new(chunked_consolidator(
-            &tmp,
-            &store,
-            workspace_id,
-            project_id,
-            reconciler,
-            &tokenizer_path,
-        ));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let completed = Arc::new(tokio::sync::Notify::new());
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(run_session_consolidation_worker(
-            store.writer.clone(),
-            store.reader.clone(),
-            reconciler,
-            cooldown,
-            notify.clone(),
-            cancel.child_token(),
-            completed.clone(),
-        ));
-        notify.notify_one();
-        wait_for_worker_settled(&completed, "worker should reconcile the published page").await;
-        cancel.cancel();
-        task.await.unwrap();
-
-        let after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        assert_eq!(
-            after["retry_at"].as_i64().unwrap(),
-            before_at,
-            "a reconcile without a page must not clear the persisted restart deadline"
         );
     }
 

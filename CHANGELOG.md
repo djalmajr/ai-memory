@@ -26,41 +26,6 @@ version in [`docs/changelog/`](docs/changelog/):
   outlasts a proxy timeout is followed instead of cut off with `524`. Both forms
   share one single-flight slot and answer `409` while a compaction runs.
   (#7)
-- Added opt-in map-reduce consolidation: with `[consolidation]
-  chunk_input_tokens > 0` (env `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`),
-  a session's observation log is consolidated through sequential,
-  checkpointed stages — a typed-evidence map grounded in observation ids,
-  a hierarchical reduce, then the normal final prompt fed the merged
-  evidence digest — instead of one large prompt. Every stage request is
-  sized with the model's own tokenizer (the same counter and reserves the
-  admission guard enforces) so each call fits `llm_max_input_tokens` before
-  reaching the guard, and the whole run uses one logical operation id
-  across every stage, retry, and replay. Stage results checkpoint durably
-  under content-derived fingerprints (prompt version, model, exact stage
-  input — never timestamps), so a crashed run resumes without repeating
-  successful calls, a model or prompt change invalidates only the stale
-  stages, and a new observation re-runs only the block that contains it.
-  When the session's anchor page was already published by this pipeline
-  (it carries this run's content marker — prompt versions, model, mode, the
-  RESOLVED consolidation instructions, and a digest of the sanitized
-  observations, every field length-prefixed so distinct inputs can never
-  alias), the run reconciles without a new commit, revision, supersession, or
-  LLM call, then prunes its checkpoints. Changing the consolidation
-  instructions re-runs the pipeline (a different operation) and updates the
-  page, and the multi batch drops any update to the reserved
-  `_prompts/consolidation.md` page — decided on the sanitized path the write
-  actually uses, so the drop holds in any form the model returns (e.g. the
-  extension-less `_prompts/consolidation`) — input, not output. The heuristic
-  SessionEnd page (origin stamp only, no marker) is not a
-  publication, so the pipeline runs and overwrites it. The opt-in is fail-closed at config load (requires
-  `llm_max_input_tokens` and a readable `llm_tokenizer_path`; the target
-  must not exceed the ceiling) and ungrounded or out-of-range stage output
-  fails the run closed; those deterministic failures (ungrounded output,
-  incomplete coverage, a block that cannot fit) end the SessionEnd queue
-  terminal — no re-send of the same prompt — and their persisted and
-  returned error summary is redacted to a fixed class (no body). Off by
-  default; `chunk_input_tokens = 0` keeps the single-prompt pipeline
-  unchanged (#2).
 - Added process-local admission for all server LLM jobs: one chat request in
   flight, a bounded waiting queue with wait logs, and an optional input cap
   counted with the configured model tokenizer before HTTP. Every `[llm.<task>]`
@@ -218,6 +183,90 @@ version in [`docs/changelog/`](docs/changelog/):
   ordinary text outside a span untouched. On the server, the bearer rule
   retains priority over the credential union and redacts the whole header
   value under `bearer_token`. (#33)
+
+- Added opt-in `[consolidation] chunk_input_tokens` (env
+  `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`, default `0` = off). Sessions
+  whose projection would omit or truncate evidence are consolidated through
+  checkpointed, grounded map-reduce stages instead of a lossy single prompt;
+  sessions that fit kept the same request. Completed stages are scoped by
+  `(workspace, project, session, fingerprint)` and pruned after publication (#2550).
+
+- Included provider-reported input and output tokens from successful structured
+  completions in workload health. An explicit zero counts as a usage report.
+  Providers that return only JSON continue to contribute estimates.
+  ([#2498](https://github.com/akitaonrails/ai-memory/pull/2498))
+
+- Added `[decay] token_call_tool_retention_days` (env
+  `AI_MEMORY_DECAY__TOKEN_CALL_TOOL_RETENTION_DAYS`, default `0` = off), a
+  forget-sweep pass that deletes the `token_call_tools` rows of closed-session
+  token calls older than the cutoff, in bounded batches per scope. Token calls
+  and `session_usage` totals are kept. (#2514)
+
+- Auto-improve review prompt compaction: before sampling observations for a
+  per-session review, positively identified machine-generated `## Raw
+  observations` index blocks on the session page are compacted to a count/range
+  note (preserving human-authored Markdown under the same heading), known empty
+  hook envelopes (`PreToolUse`, empty `SessionStart`, empty `Stop`, and
+  non-error empty/`(no output captured)` `PostToolUse`) are collapsed before
+  sampling, and recovered prompt budget is reallocated to render substantive
+  observation bodies unclipped up to 8,000 chars before falling back to
+  1,500-char clipping. Stored session pages, SQLite observations,
+  consolidation, streaming memory bounds, and tool-result-only provenance
+  gating are unchanged. (#2532)
+
+- Pi tool description and parameter overrides (`pi_tool_overrides` /
+  `AI_MEMORY_PI_TOOL_OVERRIDES`): operators can point to a JSON file relative
+  to the config directory (confined to that directory, max 64 KiB) to shorten
+  declared tool descriptions and/or filter declared optional parameters in the
+  generated `ai-memory-pi.ts` extension without changing the MCP server.
+  `install-hooks` validates overrides offline against the compiled MCP tool
+  catalog (`AiMemoryServer::tool_definitions()`), rejecting unknown tools or
+  parameters, missing required parameters, path escapes, and empty or overlong
+  descriptions; works orthogonally with `pi_tool_exposure` and
+  `pi_direct_tools`, and leaves output byte-identical when unset. (#2493)
+
+- Added an optional literal `path_prefix` to `memory_recent`. It lists one
+  page family, such as `decisions/`, newest first, and applies before the
+  `limit` cut, so newer pages elsewhere no longer crowd the family out; it
+  narrows the cross-project `default_global` listing too. The TypeScript SDK
+  sends it from `recent` as `pathPrefix`. (#2501)
+
+- Added `workstream-search --before-sequence` and the `before_sequence` query
+  parameter on `GET /workstream/{id}/events`, so a ledger can be read backwards
+  without a text query. (#2491)
+
+- Added optional `kind`, `tier`, `path_prefix` and `tag` filters to
+  `GET`/`POST /api/v1/search`, applied before ranking and only with an explicit
+  project or scope. (#2492)
+
+- Reported measured session token usage for OpenCode 2 and Antigravity CLI:
+  OpenCode 2's generated plugin records measured assistant message/step token
+  counters keyed by native message ID (`_ai_memory_usage_calls`) on `stop` and
+  `session-end` without double-counting streaming updates or reloads;
+  Antigravity CLI installs a `statusLine` observer in
+  `~/.gemini/antigravity-cli/settings.json` (chaining and restoring any
+  pre-existing user `statusLine` command untouched) that caches cumulative
+  measured token totals per session and attaches `_ai_memory_usage` on `stop`
+  and `session-end`; and the hook router persists `_ai_memory_usage` on
+  `Stop` for OpenCode and Antigravity CLI idempotently alongside Pi. Missing,
+  zero, or percentage-only counters remain unknown. (#2486)
+
+- Opt-in extra Antigravity transcript roots for Antigravity ACP agents whose
+  brain directory lives outside `~/.gemini/<app>/brain`: operators can set
+  `[capture] antigravity_transcript_roots` in `<data_dir>/config.toml` and/or
+  `AI_MEMORY_ANTIGRAVITY_TRANSCRIPT_ROOTS` (OS path-list separated, empty by
+  default so default containment is unchanged). Extra roots are capped at 16
+  absolute directories with no `.` or `..` components, enforce exact canonical
+  `<root>/<conversationId>/.system_generated/logs` containment plus regular-file
+  `O_NOFOLLOW | O_NONBLOCK` opens, and are never read from repository
+  `.ai-memory.toml` files or hook payloads. (#2453)
+
+### Fixed
+
+- Completed the English and Brazilian Portuguese help and installer
+  diagnostics for Antigravity CLI status line setup. (#2486)
+- Fixed Windows command rendering for the Antigravity CLI status line token
+  observer by using the same path rendering as its lifecycle hooks. (#2486)
 
 ## [3.6.4] - 2026-11-27
 

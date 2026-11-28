@@ -567,53 +567,28 @@ validated minimums are 8,350 input and 1,000 output tokens at the default
 `input_token_safety_margin` of 0.8; a lower margin shrinks the character budget
 and needs a proportionally larger input target.
 
-**Map-reduce consolidation (opt-in).** For sessions whose observation log no
-longer fits one prompt — or engines whose context is simply small — set
+**Map-reduce consolidation (opt-in).** With
 `chunk_input_tokens` above zero (config key, or
-`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`). The session log is then
-consolidated through sequential, checkpointed stages instead of one large
-prompt: a **map** stage extracts typed evidence per block, grounded in the
-observation ids the block shows; a hierarchical **reduce** merges the
-extractions until the final request itself fits the ceiling; and the
-**final** stage is the normal single-page or multi-page prompt, fed the
-merged evidence digest. Every stage's request is sized with the model's own tokenizer — the
-same counter and reserves the admission guard enforces — so each call fits
-`llm_max_input_tokens` before it reaches the guard, and the stages run
-sequentially through the same admitted provider.
+`AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS`), a session whose normal
+projection would omit or truncate evidence is consolidated through
+checkpointed, grounded map/reduce stages instead of a lossy single prompt;
+sessions that fit keep the single request byte for byte. The packing target
+uses the same approximate chars-per-token unit and safety margin as
+`max_input_tokens` (no tokenizer path is required), one observation part larger
+than the target opens its own stage, and every call is hard-capped by
+`max_input_tokens`. Completed stages are keyed by
+`(workspace, project, session, fingerprint)` and pruned after publication, so
+an interrupted or quota-paused run resumes them without paying for them twice.
 
-The opt-in is fail-closed at config load: it requires `llm_max_input_tokens`
-(a positive tokenized ceiling) and a readable `llm_tokenizer_path`, and the
-target must not exceed the ceiling. With `chunk_input_tokens = 0` (the
-default) the single-prompt pipeline is unchanged.
-
-Each stage result is checkpointed durably, keyed by a content-derived
-fingerprint (prompt version, model, and the stage's exact input — never
-timestamps). A crashed or restarted run resumes from the checkpoints: stages
-whose fingerprint still matches are reused, only stale or missing blocks are
-re-run, and a new observation re-runs only the block that contains it —
-including a clock rollback, because no reuse decision reads `created_at`.
-A map checkpoint alone never proves publication: the pipeline stamps its own
-content marker (prompt versions, model, mode, the RESOLVED consolidation
-instructions, and a digest of the sanitized observations — every field
-length-prefixed so distinct inputs can never alias) on the session anchor when
-it publishes, and a later run reconciles the already-published state — without
-a new commit, revision, supersession, or LLM call, then pruning its
-checkpoints — only when that marker matches the current inputs. Changing the
-consolidation instructions (`_prompts/consolidation.md` or the per-call
-override) is a different operation, so the pipeline re-runs and updates the
-page instead of reconciling away; the multi batch drops any update to the
-reserved `_prompts/consolidation.md` page (it is input, not output). The
-heuristic SessionEnd page (origin stamp only, no marker) is not a publication,
-so the pipeline runs and overwrites it. One consolidation run uses one logical
-operation id across every stage, retry, and replay (carried as `X-Request-Id`
-on the `openai-compat` path), so the whole run is one correlated stream on
-the provider side. The run's id is generated fresh at the public entry and
-is never the session id; a crash re-entry or a queue re-claim is a new
-operation with a new id, while the checkpoints and the publication marker
-never read it — a resumed run keeps reusing completed stages and
-reconciling without an LLM call. Map and reduce output is validated at ingestion: any
-hallucinated observation id, empty grounding, or out-of-range confidence
-fails the run closed rather than being written.
+Map and reduce output is validated at ingestion: a hallucinated observation
+id, uncovered input id, empty grounding or out-of-range confidence fails the
+run closed. A map checkpoint alone never proves publication: the anchor's
+`consolidation_marker` is matched first, so a crash after publishing reconciles
+without a new commit, revision or LLM call, while a page written by the agent
+is never reconciled or overwritten. One consolidation run uses one logical
+operation id across every stage and retry; the id is generated fresh at the
+public entry and is never the session id, so a resumed run is a new operation
+that still reuses completed stages.
 
 Every chat provider bounds each completion request at 300 seconds
 (`AI_MEMORY_LLM_TIMEOUT_SECS` to override, or `llm_timeout_secs = 900` in
@@ -672,9 +647,10 @@ closes a segment, and a window spanning restarts adds its segments.
 coarse four-characters-per-token estimate so structured and plain calls remain
 comparable. `reported_input_tokens` and `reported_output_tokens` count only
 responses for which the provider supplied usage; `usage_reported_calls` shows
-that coverage. Structured-output provider adapters currently return decoded
-JSON without usage, so their reported counters can remain zero even when the
-estimate is nonzero.
+that coverage. For structured output, the counters use the token counts on
+the response that supplied the decoded JSON. An explicit zero counts as a
+report. Providers that return only text, such as Cursor Agent, contribute
+only to the estimates.
 
 The telemetry stores no prompt, completion, scope, project, or caller-supplied
 label. A fallback chain is measured as one provider-interface invocation, not
