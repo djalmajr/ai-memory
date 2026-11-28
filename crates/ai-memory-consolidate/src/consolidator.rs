@@ -1293,7 +1293,6 @@ impl Consolidator {
             author_id,
             batch,
             &existing_titles,
-            None,
             &projected.source_ids,
             tool_result_only,
         )
@@ -1302,8 +1301,8 @@ impl Consolidator {
 
     /// Write one multi-page consolidation batch: run every model-chosen
     /// update through the slot/pin/portability guards, then apply them all
-    /// atomically and auto-commit. Shared by the single-prompt pipeline and
-    /// the map-reduce pipeline so both publish identically.
+    /// atomically and auto-commit. Used by the single-prompt multi-page
+    /// batch.
     #[allow(clippy::too_many_arguments)]
     async fn apply_batch_pages(
         &self,
@@ -1315,7 +1314,6 @@ impl Consolidator {
         author_id: Option<ai_memory_core::UserId>,
         batch: ConsolidatedBatch,
         existing_titles: &[String],
-        marker: Option<&str>,
         source_ids: &[ai_memory_core::ObservationId],
         tool_result_only: bool,
     ) -> ConsolidatorResult<Vec<ConsolidationOutcome>> {
@@ -1391,18 +1389,6 @@ impl Consolidator {
             }
             if req.path == anchor {
                 stamp_session_origin(&mut req.frontmatter, session_id, agent_kind);
-                // The map-reduce pipeline stamps its own publication marker
-                // on the anchor so a later run can distinguish its own
-                // publication from the heuristic synthesizer's page. The
-                // single-prompt pipeline passes `None`.
-                if let Some(marker) = marker
-                    && let Some(map) = req.frontmatter.as_object_mut()
-                {
-                    map.insert(
-                        CONSOLIDATION_MARKER_KEY.into(),
-                        serde_json::Value::String(marker.to_string()),
-                    );
-                }
                 // Deterministic backstop for the title-uniqueness prompt
                 // rule — see the matching block in `consolidate_session`.
                 disambiguate_anchor_title(&mut req, &mut outcome, existing_titles, session_id);
