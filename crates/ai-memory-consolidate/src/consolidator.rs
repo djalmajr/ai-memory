@@ -85,7 +85,10 @@ pub enum ConsolidatorError {
     IncompleteCoverage(String),
 
     /// A single map block or reduce group still exceeds the char ceiling on
-    /// its own. Silently truncating it would lose evidence.
+    /// its own — or, mid-process, the reduce made no progress. Planning-time
+    /// refusals (too many blocks, a part too large) do not surface this
+    /// variant: the caller falls back to the single-call path. Silently
+    /// truncating it would lose evidence.
     #[error("consolidation chunk does not fit the configured input ceiling")]
     ChunkDoesNotFit,
 
@@ -220,6 +223,18 @@ enum SessionPagePlan {
     /// A crash after publication was reconciled from the anchor marker:
     /// the existing page is reported and no write is needed.
     NoWrite(ConsolidationOutcome),
+}
+
+/// The outcome of a map-reduce run. `PlanningRefused` is not an error: it
+/// tells the caller to fall back to the single-call path (the projection that
+/// omits observations, the behaviour before map-reduce).
+enum ChunkedOutcome {
+    /// The pipeline ran (or reconciled) and produced a page plan. Boxed: it
+    /// is by far the largest variant.
+    Plan(Box<SessionPagePlan>),
+    /// Map-block planning refused the session (too many blocks, or a single
+    /// part too large for the ceiling).
+    PlanningRefused(MapBlockPlanningRefusal),
 }
 /// Fixed, short delay between consolidation retries. Deliberately not
 /// tenacity-style escalating backoff — see the cognee #2840 lesson in
@@ -692,10 +707,10 @@ impl Consolidator {
                     StoreError::SessionCollision => ConsolidatorError::EmptySession(session_id),
                     other => other.into(),
                 })?;
-            return self
+            match self
                 .consolidate_session_chunked(
                     session_id,
-                    path,
+                    path.clone(),
                     ws,
                     proj,
                     agent_kind,
@@ -703,9 +718,43 @@ impl Consolidator {
                     &current_body,
                     instructions.as_deref(),
                     &existing_titles,
-                    operation_id,
+                    operation_id.clone(),
                 )
-                .await;
+                .await
+            {
+                Ok(ChunkedOutcome::Plan(plan)) => return Ok(*plan),
+                // Planning refused (too many blocks, or a part that does not
+                // fit the ceiling): fall back to the single-call path instead
+                // of failing terminally. The projection that omitted these
+                // observations is the pre-map-reduce behaviour. Counts only.
+                Ok(ChunkedOutcome::PlanningRefused(refusal)) => match refusal {
+                    MapBlockPlanningRefusal::TooManyBlocks { planned } => {
+                        warn!(
+                            session = %session_id,
+                            reason = refusal.reason(),
+                            planned_blocks = planned,
+                            cap = MAX_MAP_BLOCKS,
+                            "map-reduce planning refused the session; falling back to the single-call path"
+                        );
+                    }
+                    MapBlockPlanningRefusal::PartDoesNotFit {
+                        planned,
+                        part_chars,
+                        ceiling_chars,
+                    } => {
+                        warn!(
+                            session = %session_id,
+                            reason = refusal.reason(),
+                            planned_blocks = planned,
+                            cap = MAX_MAP_BLOCKS,
+                            part_chars,
+                            ceiling_chars,
+                            "map-reduce planning refused the session; falling back to the single-call path"
+                        );
+                    }
+                },
+                Err(e) => return Err(e),
+            }
         }
         let mut request = assemble_single_request(&plan, &projected, self.budgets);
         request.system = Some(crate::with_output_language(
@@ -1696,24 +1745,20 @@ impl Consolidator {
             .collect())
     }
 
-    /// Map every block in order. A checkpoint whose fingerprint matches is
-    /// reused verbatim (still validated); otherwise one structured call runs
-    /// and its validated (or coverage-repaired) output is durably recorded
-    /// before the next block. A fresh call that leaves ids unaccounted is
+    /// Map every planned block in order. A checkpoint whose fingerprint
+    /// matches is reused verbatim (still validated); otherwise one structured
+    /// call runs and its validated (or coverage-repaired) output is durably
+    /// recorded before the next block. A fresh call that leaves ids
+    /// unaccounted — or is cut off at the provider's output budget — is
     /// retried as the block's two halves, in order, recursively; the failed
     /// block records no checkpoint, and each finished sub-block records its
     /// own so a resume reuses them without another LLM call.
     async fn chunked_map_extractions(
         &self,
         run: &ChunkedRun,
+        blocks: &[MapBlock],
     ) -> ConsolidatorResult<Vec<EvidenceExtraction>> {
         let cfg = self.chunking_config()?;
-        let blocks = plan_map_blocks(
-            run.session,
-            &run.observations,
-            cfg,
-            self.budgets.max_input_chars,
-        )?;
         let checkpoints = self.chunked_load_checkpoints(run).await?;
         let mut all = Vec::new();
         for (idx, block) in blocks.iter().enumerate() {
@@ -1736,12 +1781,16 @@ impl Consolidator {
 
     /// One map block or split sub-block: reuse its checkpoint when present,
     /// otherwise run one structured call and recover from coverage holes.
-    /// Grounding failures always propagate. A result that left ids
+    /// Grounding failures always propagate. A fresh call that leaves ids
     /// unaccounted is retried as the parts' two halves while at least two
-    /// parts remain; a one-part block has nothing smaller to retry, so its
-    /// holes are normalized into `no_durable_fact_ids` and the repaired
-    /// result is what the checkpoint stores. Only a result that passes
-    /// validation — fresh or repaired — is ever recorded.
+    /// parts remain, and a call cut off at the provider's output budget is
+    /// re-run the same way — retrying at the same size would truncate again.
+    /// Either split recursively with the same `split = true` state; a failed
+    /// parent records no checkpoint and each finished half records its own.
+    /// One-part blocks have nothing smaller to retry, so their coverage holes
+    /// are normalized into `no_durable_fact_ids` and a truncated one-part call
+    /// propagates the error. Only a result that passes validation — fresh or
+    /// repaired — is ever recorded.
     // The split recursion threads the whole stage context (run, config,
     // checkpoints, block position) plus its own parts and split state.
     #[allow(clippy::too_many_arguments)]
@@ -1788,16 +1837,74 @@ impl Consolidator {
             split,
             "map-reduce map call starting"
         );
-        let mut result: ExtractionResult = complete_structured_with_retry(
+        let mut result: ExtractionResult = match complete_structured_with_retry(
             &*self.llm,
             request,
             run.operation_id.clone(),
             CONSOLIDATION_LLM_RETRY_DELAY,
         )
-        .await?;
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if let LlmError::TruncatedResponse { .. } = err
+                    && parts.len() >= 2
+                {
+                    // The output budget cut the call off mid-JSON. Retrying at
+                    // the same size would truncate again, so re-map the block
+                    // as its two halves with the same split state as a coverage
+                    // repair; the truncated parent records no checkpoint and
+                    // each half records its own.
+                    warn!(
+                        session = %run.session,
+                        stage = "map",
+                        chunk = chunk_no,
+                        parts = parts.len(),
+                        cause = "truncated-output",
+                        split,
+                        "map call truncated at the output budget; splitting the block"
+                    );
+                    let mid = parts.len() / 2;
+                    // Boxed so the async recursion has a finite future.
+                    let mut extracted = Box::pin(self.map_block_with_coverage_recovery(
+                        run,
+                        cfg,
+                        checkpoints,
+                        &parts[..mid],
+                        chunk_no,
+                        total_chunks,
+                        true,
+                    ))
+                    .await?;
+                    extracted.extend(
+                        Box::pin(self.map_block_with_coverage_recovery(
+                            run,
+                            cfg,
+                            checkpoints,
+                            &parts[mid..],
+                            chunk_no,
+                            total_chunks,
+                            true,
+                        ))
+                        .await?,
+                    );
+                    return Ok(extracted);
+                }
+                return Err(err.into());
+            }
+        };
         if let Err(err) = validate_extraction_result(&result, &allowed) {
             match err {
                 ConsolidatorError::IncompleteCoverage(_) if parts.len() >= 2 => {
+                    warn!(
+                        session = %run.session,
+                        stage = "map",
+                        chunk = chunk_no,
+                        parts = parts.len(),
+                        cause = "incomplete-coverage",
+                        split,
+                        "map coverage incomplete; splitting the block"
+                    );
                     let mid = parts.len() / 2;
                     // Boxed so the async recursion has a finite future.
                     let mut extracted = Box::pin(self.map_block_with_coverage_recovery(
@@ -1859,6 +1966,11 @@ impl Consolidator {
     /// [`MAX_REDUCE_DEPTH`]; a list that cannot shrink fails closed. A
     /// fresh group whose coverage came back incomplete is normalized (its
     /// unaccounted ids become `no_durable_fact_ids`), never failed.
+    /// A group cut off at the provider's output budget is re-run as its two
+    /// halves, in order, recursively — each half records its own checkpoint
+    /// and is reused on a resume — while a group with a single extraction is
+    /// kept unchanged (no re-call, no checkpoint). The depth bound does not
+    /// change.
     async fn chunked_reduce_extractions(
         &self,
         run: &ChunkedRun,
@@ -1894,91 +2006,188 @@ impl Consolidator {
                 let group_no = idx + 1;
                 let group_extractions: Vec<EvidenceExtraction> =
                     group.iter().map(|i| extractions[*i].clone()).collect();
-                let fingerprint = reduce_group_fingerprint(
-                    cfg,
-                    depth,
-                    group_no,
-                    groups.len(),
-                    &group_extractions,
+                merged.extend(
+                    self.reduce_group_with_recovery(
+                        run,
+                        cfg,
+                        &checkpoints,
+                        depth,
+                        group_no,
+                        groups.len(),
+                        &group_extractions,
+                        "",
+                    )
+                    .await?,
                 );
-                let allowed: HashSet<String> = group_extractions
-                    .iter()
-                    .flat_map(|ex| ex.observation_ids.iter().cloned())
-                    .collect();
-                if let Some(json) = checkpoints.get(&fingerprint) {
-                    let result: ExtractionResult = serde_json::from_str(json).map_err(|e| {
-                        ConsolidatorError::Serde(format!(
-                            "unreadable reduce checkpoint at depth {depth} group {group_no}: {e}"
+            }
+            extractions = merged;
+        }
+    }
+
+    /// One reduce group or split sub-group: reuse its checkpoint when present,
+    /// otherwise run one structured call and recover from truncation. A fresh
+    /// call that is cut off at the provider's output budget is re-run as the
+    /// group's two halves, in order, recursively; the truncated parent records
+    /// no checkpoint and each finished half records its own. A group with a
+    /// single extraction is kept unchanged — no re-call, no checkpoint.
+    /// Grounding failures always propagate. A coverage hole is normalized
+    /// (the unaccounted ids become `no_durable_fact_ids`), never failed.
+    /// The split recursion threads the group position (`path` — "0", "1",
+    /// "00", "01", …) alongside the stage context.
+    // The split recursion threads the whole stage context (run, config,
+    // checkpoints, group position, split path) plus the group's own extractions.
+    #[allow(clippy::too_many_arguments)]
+    async fn reduce_group_with_recovery(
+        &self,
+        run: &ChunkedRun,
+        cfg: &ChunkingConfig,
+        checkpoints: &HashMap<String, String>,
+        depth: usize,
+        group_no: usize,
+        total_groups: usize,
+        extractions: &[EvidenceExtraction],
+        path: &str,
+    ) -> ConsolidatorResult<Vec<EvidenceExtraction>> {
+        let allowed: HashSet<String> = extractions
+            .iter()
+            .flat_map(|ex| ex.observation_ids.iter().cloned())
+            .collect();
+        let fingerprint = if path.is_empty() {
+            reduce_group_fingerprint(cfg, depth, group_no, total_groups, extractions)
+        } else {
+            reduce_subgroup_fingerprint(cfg, depth, group_no, total_groups, path, extractions)
+        };
+        if let Some(json) = checkpoints.get(&fingerprint) {
+            let result: ExtractionResult = serde_json::from_str(json).map_err(|e| {
+                ConsolidatorError::Serde(format!(
+                    "unreadable reduce checkpoint at depth {depth} group {group_no}: {e}"
+                ))
+            })?;
+            validate_extraction_result(&result, &allowed)?;
+            debug!(
+                session = %run.session,
+                stage = "reduce",
+                depth,
+                group = group_no,
+                split = !path.is_empty(),
+                "reduce group reused from durable checkpoint"
+            );
+            return Ok(result.extractions);
+        }
+        let request = build_reduce_request(run.session, depth, group_no, total_groups, extractions);
+        info!(
+            session = %run.session,
+            operation_id = %run.operation_id,
+            stage = "reduce",
+            depth,
+            group = group_no,
+            total = total_groups,
+            split = !path.is_empty(),
+            "map-reduce reduce call starting"
+        );
+        let mut result: ExtractionResult = match complete_structured_with_retry(
+            &*self.llm,
+            request,
+            run.operation_id.clone(),
+            CONSOLIDATION_LLM_RETRY_DELAY,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if let LlmError::TruncatedResponse { .. } = err {
+                    if extractions.len() >= 2 {
+                        // The output budget cut the call off mid-JSON. Retrying
+                        // at the same size would truncate again, so re-run the
+                        // group as its two halves with the split path threaded;
+                        // the truncated parent records no checkpoint and each
+                        // finished half records its own.
+                        warn!(
+                            session = %run.session,
+                            stage = "reduce",
+                            depth,
+                            group = group_no,
+                            extractions = extractions.len(),
+                            path,
+                            cause = "truncated-output",
+                            "reduce call truncated at the output budget; splitting the group"
+                        );
+                        let mid = extractions.len() / 2;
+                        // Boxed so the async recursion has a finite future.
+                        let mut extracted = Box::pin(self.reduce_group_with_recovery(
+                            run,
+                            cfg,
+                            checkpoints,
+                            depth,
+                            group_no,
+                            total_groups,
+                            &extractions[..mid],
+                            &format!("{path}0"),
                         ))
-                    })?;
-                    validate_extraction_result(&result, &allowed)?;
-                    debug!(
+                        .await?;
+                        extracted.extend(
+                            Box::pin(self.reduce_group_with_recovery(
+                                run,
+                                cfg,
+                                checkpoints,
+                                depth,
+                                group_no,
+                                total_groups,
+                                &extractions[mid..],
+                                &format!("{path}1"),
+                            ))
+                            .await?,
+                        );
+                        return Ok(extracted);
+                    }
+                    // A group with a single extraction has nothing smaller to
+                    // try: keep it unchanged — no re-call, no checkpoint.
+                    warn!(
                         session = %run.session,
                         stage = "reduce",
                         depth,
                         group = group_no,
-                        "reduce group reused from durable checkpoint"
+                        path,
+                        cause = "truncated-output",
+                        "reduce group truncated with a single extraction; keeping it unchanged"
                     );
-                    merged.extend(result.extractions);
-                    continue;
+                    return Ok(extractions.to_vec());
                 }
-                let request = build_reduce_request(
-                    run.session,
-                    depth,
-                    group_no,
-                    groups.len(),
-                    &group_extractions,
-                );
-                info!(
-                    session = %run.session,
-                    operation_id = %run.operation_id,
-                    stage = "reduce",
-                    depth,
-                    group = group_no,
-                    total = groups.len(),
-                    "map-reduce reduce call starting"
-                );
-                let mut result: ExtractionResult = complete_structured_with_retry(
-                    &*self.llm,
-                    request,
-                    run.operation_id.clone(),
-                    CONSOLIDATION_LLM_RETRY_DELAY,
-                )
-                .await?;
-                if let Err(err) = validate_extraction_result(&result, &allowed) {
-                    match err {
-                        // A reduce group is never split further: its
-                        // coverage holes are normalized so the session
-                        // keeps its page. Grounding failures stay terminal.
-                        ConsolidatorError::IncompleteCoverage(_) => {
-                            let adjusted = normalize_coverage(&mut result, &allowed);
-                            validate_extraction_result(&result, &allowed)?;
-                            warn!(
-                                session = %run.session,
-                                stage = "reduce",
-                                depth,
-                                group = group_no,
-                                adjusted,
-                                input = allowed.len(),
-                                "reduce coverage incomplete: unaccounted ids treated as without a durable fact"
-                            );
-                        }
-                        err => return Err(err),
-                    }
-                }
-                self.writer
-                    .record_consolidation_chunk(
-                        run.ws,
-                        run.proj,
-                        run.session,
-                        fingerprint,
-                        serde_json::to_string(&result)?,
-                    )
-                    .await?;
-                merged.extend(result.extractions);
+                return Err(err.into());
             }
-            extractions = merged;
+        };
+        if let Err(err) = validate_extraction_result(&result, &allowed) {
+            match err {
+                // A reduce group is never split further: its coverage holes
+                // are normalized so the session keeps its page. Grounding
+                // failures stay terminal.
+                ConsolidatorError::IncompleteCoverage(_) => {
+                    let adjusted = normalize_coverage(&mut result, &allowed);
+                    validate_extraction_result(&result, &allowed)?;
+                    warn!(
+                        session = %run.session,
+                        stage = "reduce",
+                        depth,
+                        group = group_no,
+                        split = !path.is_empty(),
+                        adjusted,
+                        input = allowed.len(),
+                        "reduce coverage incomplete: unaccounted ids treated as without a durable fact"
+                    );
+                }
+                err => return Err(err),
+            }
         }
+        self.writer
+            .record_consolidation_chunk(
+                run.ws,
+                run.proj,
+                run.session,
+                fingerprint,
+                serde_json::to_string(&result)?,
+            )
+            .await?;
+        Ok(result.extractions)
     }
 
     /// Count the exact request the final call would send. The char estimate
@@ -2087,9 +2296,11 @@ impl Consolidator {
         }
     }
 
-    /// Reconcile → map → reduce → final → publish → prune, for the
+    /// Reconcile, plan, then map → reduce → final → publish → prune, for the
     /// single-page entry points (`memory_consolidate` and the SessionEnd
-    /// worker).
+    /// worker). Planning is deliberately the last step before the LLM —
+    /// the reconcile runs first so a page already published by map-reduce is
+    /// reported, never rewritten by the single-call fallback.
     #[allow(clippy::too_many_arguments)]
     async fn consolidate_session_chunked(
         &self,
@@ -2103,7 +2314,7 @@ impl Consolidator {
         instructions: Option<&str>,
         existing_titles: &[String],
         operation_id: LlmOperationId,
-    ) -> ConsolidatorResult<SessionPagePlan> {
+    ) -> ConsolidatorResult<ChunkedOutcome> {
         let run = ChunkedRun {
             ws,
             proj,
@@ -2118,16 +2329,28 @@ impl Consolidator {
                 session = %session_id,
                 "map-reduce reconcile: the session page is already published; skipping the pipeline and pruning its checkpoints"
             );
-            return Ok(SessionPagePlan::NoWrite(ConsolidationOutcome {
-                path,
-                dry_run: false,
-                new_title: title,
-                new_body_markdown: body,
-                page_id: None,
-                tags: Vec::new(),
-            }));
+            return Ok(ChunkedOutcome::Plan(Box::new(SessionPagePlan::NoWrite(
+                ConsolidationOutcome {
+                    path,
+                    dry_run: false,
+                    new_title: title,
+                    new_body_markdown: body,
+                    page_id: None,
+                    tags: Vec::new(),
+                },
+            ))));
         }
-        let extractions = self.chunked_map_extractions(&run).await?;
+        let cfg = self.chunking_config()?;
+        let blocks = match plan_map_blocks(
+            session_id,
+            &run.observations,
+            cfg,
+            self.budgets.max_input_chars,
+        ) {
+            Ok(blocks) => blocks,
+            Err(refusal) => return Ok(ChunkedOutcome::PlanningRefused(refusal)),
+        };
+        let extractions = self.chunked_map_extractions(&run, &blocks).await?;
         let extractions = self
             .chunked_reduce_extractions(
                 &run,
@@ -2158,7 +2381,7 @@ impl Consolidator {
             chunked_source_ids(&run, &extractions),
         )
         .await
-        .map(SessionPagePlan::Write)
+        .map(|prepared| ChunkedOutcome::Plan(Box::new(SessionPagePlan::Write(prepared))))
     }
 }
 
@@ -2195,15 +2418,52 @@ struct MapBlock {
     parts: Vec<ChunkPart>,
 }
 
+/// Why map-block planning refused a session. The two causes: the greedy
+/// packing (or the halving loop after it) produced more blocks than
+/// [`MAX_MAP_BLOCKS`], or a single part whose estimated request exceeds the
+/// ceiling on its own. Both are plan-time refusals — the caller falls back to
+/// the single-call path instead of failing terminally. The fields carry only
+/// counts, never observation text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapBlockPlanningRefusal {
+    /// The greedy packing (or the halving loop after it) produced more blocks
+    /// than [`MAX_MAP_BLOCKS`].
+    TooManyBlocks { planned: usize },
+    /// A single part whose estimated request exceeds the ceiling on its own.
+    PartDoesNotFit {
+        planned: usize,
+        part_chars: usize,
+        ceiling_chars: usize,
+    },
+}
+
+impl MapBlockPlanningRefusal {
+    /// The warn-log `reason` for this cause.
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::TooManyBlocks { .. } => "too-many-blocks",
+            Self::PartDoesNotFit { .. } => "part-does-not-fit",
+        }
+    }
+}
+
 const MAP_PROMPT_VERSION: u32 = 1;
 const REDUCE_PROMPT_VERSION: u32 = 1;
 const FINAL_PROMPT_VERSION: u32 = 1;
 /// Marks a map checkpoint recorded for a half of a split block. Not a
 /// prompt version: the prompts are unchanged, so plain-block fingerprints
-/// and their checkpoints stay valid.
+/// and their checkpoints stay valid. Used for both split causes — a fresh
+/// reply that leaves ids unaccounted, and a fresh call cut off at the
+/// provider's output budget.
 const MAP_SPLIT_MARKER: &str = "coverage-halves-v1";
+/// Marks a reduce checkpoint recorded for a half of a split group. Not a
+/// prompt version: the prompts are unchanged, so plain-group fingerprints
+/// and their checkpoints stay valid. Used for the only split cause in
+/// reduce — a call cut off at the output budget.
+const REDUCE_SPLIT_MARKER: &str = "truncation-halves-v1";
 const MAX_CHUNK_PART_CHARS: usize = 12_000;
 const MAX_EXTRACTIONS_PER_STAGE: usize = 10;
+const MAX_MAP_BLOCKS: usize = 64;
 const MAX_REDUCE_DEPTH: usize = 8;
 const MAX_EXTRACTION_RENDER_BODY_CHARS: usize = 2_000;
 const MAP_MAX_OUTPUT_TOKENS: u32 = 8_192;
@@ -2400,12 +2660,16 @@ fn build_map_request(
 
 /// Pack parts greedily by target chars, then halve any block whose complete
 /// estimated request still exceeds the ceiling. Output order is input order.
+/// Returns a [`MapBlockPlanningRefusal`] — never a terminal error — when the
+/// plan cannot be made: the greedy packing (or the halving loop after it)
+/// exceeds [`MAX_MAP_BLOCKS`], or a single part does not fit the ceiling on
+/// its own. Callers fall back to the single-call path.
 fn plan_map_blocks(
     session_id: SessionId,
     observations: &[Observation],
     cfg: &ChunkingConfig,
     ceiling_chars: usize,
-) -> ConsolidatorResult<Vec<MapBlock>> {
+) -> Result<Vec<MapBlock>, MapBlockPlanningRefusal> {
     let parts = plan_map_parts(observations);
     let mut blocks: Vec<Vec<ChunkPart>> = Vec::new();
     let mut current: Vec<ChunkPart> = Vec::new();
@@ -2422,17 +2686,28 @@ fn plan_map_blocks(
     if !current.is_empty() {
         blocks.push(current);
     }
+    let planned = blocks.len();
+    if planned > MAX_MAP_BLOCKS {
+        return Err(MapBlockPlanningRefusal::TooManyBlocks { planned });
+    }
     let mut out = Vec::new();
     for block in blocks {
         let mut stack = vec![block];
         while let Some(block) = stack.pop() {
             let request = build_map_request(session_id, &block, usize::MAX, usize::MAX);
             if estimated_request_chars::<ExtractionResult>(&request) <= ceiling_chars {
+                if out.len() >= MAX_MAP_BLOCKS {
+                    return Err(MapBlockPlanningRefusal::TooManyBlocks { planned });
+                }
                 out.push(MapBlock { parts: block });
                 continue;
             }
             if block.len() == 1 {
-                return Err(ConsolidatorError::ChunkDoesNotFit);
+                return Err(MapBlockPlanningRefusal::PartDoesNotFit {
+                    planned,
+                    part_chars: count_chars(&block[0].text),
+                    ceiling_chars,
+                });
             }
             let mid = block.len() / 2;
             let mut first = block;
@@ -2459,7 +2734,10 @@ fn map_block_fingerprint(cfg: &ChunkingConfig, parts: &[ChunkPart]) -> String {
 /// one block can never alias the fingerprint of a plain block (or of the
 /// parent it was split from) built from the same parts. Parts embed their
 /// observation id, so sub-blocks at different positions hash apart unless
-/// their content is genuinely identical.
+/// their content is genuinely identical. This fingerprint is shared by both
+/// split causes — incomplete coverage and a call truncated at the output
+/// budget — and each sub-block checkpoints here, so a resume reuses a
+/// finished half without another LLM call.
 fn map_subblock_fingerprint(cfg: &ChunkingConfig, parts: &[ChunkPart]) -> String {
     let payload = serde_json::json!({
         "stage": format!("map-v{MAP_PROMPT_VERSION}"),
@@ -2581,12 +2859,43 @@ fn reduce_group_fingerprint(
     total_groups: usize,
     extractions: &[EvidenceExtraction],
 ) -> String {
+    // Plain reduce groups keep this payload byte-for-byte: checkpoints
+    // recorded before split recovery stay reusable, so no prompt version
+    // bumps here.
     let payload = serde_json::json!({
         "stage": format!("reduce-v{REDUCE_PROMPT_VERSION}"),
         "model": cfg.model,
         "depth": depth,
         "group": group_no,
         "total_groups": total_groups,
+        "extractions": extractions,
+    });
+    sha256_hex(&payload.to_string())
+}
+
+/// Split sub-groups carry [`REDUCE_SPLIT_MARKER`] in the payload so a half of
+/// one group can never alias the fingerprint of a plain group built from the
+/// same extractions. The `path` ("0", "1", "00", "01", …) records the half's
+/// position through the halving recursion, so halves at different positions
+/// never alias either, while `depth` and `group`/`total_groups` keep rounds
+/// and groups apart. Each sub-group checkpoints here, so a resume reuses a
+/// finished half without another LLM call.
+fn reduce_subgroup_fingerprint(
+    cfg: &ChunkingConfig,
+    depth: usize,
+    group_no: usize,
+    total_groups: usize,
+    path: &str,
+    extractions: &[EvidenceExtraction],
+) -> String {
+    let payload = serde_json::json!({
+        "stage": format!("reduce-v{REDUCE_PROMPT_VERSION}"),
+        "split_marker": REDUCE_SPLIT_MARKER,
+        "model": cfg.model,
+        "depth": depth,
+        "group": group_no,
+        "total_groups": total_groups,
+        "path": path,
         "extractions": extractions,
     });
     sha256_hex(&payload.to_string())
