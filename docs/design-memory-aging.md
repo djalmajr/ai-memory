@@ -470,14 +470,21 @@ phase, and encodes the lessons from that incident.
 New migrations start at **V65** and are additive. A2's `compacted_at` is an
 `ADD COLUMN` (nullable): instant, no table rewrite, no lock on a large store.
 No shipped migration's SQL is ever edited in place: doing so trips refinery's
-divergence check. V62 is the historical exception. Its exact v2.2.1 checksum is
-repaired to the embedded checksum before the runner starts (#1443), after which
-`set_abort_divergent(true)` keeps every unknown edit fatal. `set_abort_missing(true)`
-also keeps a store *ahead* of the binary fail-closed. Future changes must never
-edit a shipped migration in place or broaden the narrow V62 repair;
-`scripts/check-migrations-immutable.sh` enforces that rule in CI.
+divergence check. The rule carries two narrow, closed-set exceptions, and
+future changes must never broaden them. V62 is the historical one: its SQL was
+never edited — released builds recorded checksums the current file no longer
+produces, and only those exact historical values are rewritten to the embedded
+checksum before the runner starts (#1443). The fork's V116 is the second, and
+the only exception that edits a file: the fork adopted upstream's V116
+byte-for-byte, in place, and
+`scripts/check-migrations-immutable.sh` allows exactly that file with exactly
+that upstream blob in CI — any other changed or deleted migration file stays
+fatal. After these repairs `set_abort_divergent(true)` keeps every unknown
+edit fatal. `set_abort_missing(true)` also keeps a store *ahead* of the binary
+fail-closed.
 
-This fork carries two more repairs of the same kind. The fork recorded its
+This fork carries three boot repairs of that kind, all run by
+`migrations::run` before the strict runner. The fork recorded its
 `consolidation_chunk_progress` table as history rows 72, 81 and 84, numbers
 upstream later gave to its own migrations. `repair_fork_chunk_progress_rows`
 rewrites a row at version 72 or 81 whose name is exactly
@@ -486,10 +493,20 @@ those two upstream migrations applied matches the real schema, since V72 and
 V81 only rebuild `sessions` with a longer `agent_kind` list and V73 and V83
 rebuild it again with the complete list. `forget_fork_v84_history_row` deletes
 the row `84 consolidation_chunk_progress`, so upstream's V84 still applies.
-Any other divergence, or a V84 row with another name, stays fatal. The fork
-table itself no longer has a version: `migrations::run` creates it
-`IF NOT EXISTS` after the runner, so it never competes with upstream for a
-number again.
+`repair_fork_v116_checksum` converts a store that applied the fork's original
+V116: matched only by the exact history-row name and original checksum, it
+renames the old table to a backup name, recreates the table and its three
+indexes by replaying the embedded V116's own statements — so a repaired
+store's stored DDL matches a fresh store's byte-for-byte, where renaming a
+table into place would rewrite it — copies only the rows whose workspace,
+project and session all still exist, drops the backup and rewrites the V116
+history row's checksum in place; the row is never deleted, so a future
+upstream V117 finds it. The whole rebuild is one transaction: a failure at
+any step, including its last UPDATE, leaves the store exactly as it was. Any
+other divergence, or a V84 row with another name, stays fatal. The table has a
+version again — the embedded V116, byte-identical to upstream's, so syncing
+with upstream stays a no-op there; a store that never applied the fork's V116
+gets the table from the runner, and the boot path adds no version of its own.
 
 **Any data backfill runs on the boot path, not inside the migration
 transaction**: chunked, resumable, and WAL-checkpointed, mirroring the #776
