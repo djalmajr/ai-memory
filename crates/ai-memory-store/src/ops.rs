@@ -11517,8 +11517,9 @@ pub(crate) mod tests {
     /// change which rows a resume sees.
     #[test]
     fn consolidation_chunk_progress_round_trips_and_clears() {
-        let (_tmp, conn, ws, proj) = fresh_db();
+        let (_tmp, mut conn, ws, proj) = fresh_db();
         let session = SessionId::new();
+        begin_session(&mut conn, &hook_session(session, ws, proj, None)).unwrap();
 
         record_consolidation_chunk(&conn, &ws, &proj, &session, "fp-b", r#"{"extractions":[]}"#)
             .unwrap();
@@ -11561,11 +11562,13 @@ pub(crate) mod tests {
     /// the lookup key.
     #[test]
     fn consolidation_chunk_progress_is_scoped_per_workspace_project_session() {
-        let (_tmp, conn, ws, proj) = fresh_db();
-        let ws_other = WorkspaceId::new();
-        let proj_other = ProjectId::new();
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let proj_other = get_or_create_project(&mut conn, &ws, "proj-other", None).unwrap();
         let session = SessionId::new();
         let session_other = SessionId::new();
+        begin_session(&mut conn, &hook_session(session, ws, proj, None)).unwrap();
+        begin_session(&mut conn, &hook_session(session_other, ws, proj, None)).unwrap();
 
         record_consolidation_chunk(&conn, &ws, &proj, &session, "fp", "own").unwrap();
         record_consolidation_chunk(&conn, &ws_other, &proj, &session, "fp", "foreign-ws").unwrap();

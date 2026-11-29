@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::error::{StoreError, StoreResult};
 
@@ -24,6 +24,10 @@ const FORK_CHUNK_PROGRESS_VERSIONS: [u32; 2] = [72, 81];
 /// Version the fork's last numbered chunk-progress migration used; upstream
 /// 3.2.0 ships its own V84.
 const FORK_CHUNK_PROGRESS_V84: u32 = 84;
+/// Version and name of the embedded chunk-progress migration. The fork's
+/// original V116 recorded the same name with TEXT scope columns and no
+/// foreign keys; the repair below only rewrites that exact history row.
+const V116_VERSION: i32 = 116;
 
 /// refinery 0.10 reports `Migration::version()` as signed
 /// (`SchemaVersion` = `i32`) where 0.8 returned `u32`; the values are the
@@ -53,6 +57,7 @@ pub fn run(conn: &mut rusqlite::Connection) -> StoreResult<()> {
     repair_known_migration_checksums(conn)?;
     repair_fork_chunk_progress_rows(conn)?;
     forget_fork_v84_history_row(conn)?;
+    repair_fork_v116_checksum(conn)?;
     migrations::runner()
         .set_abort_divergent(true)
         .set_abort_missing(true)
@@ -222,6 +227,141 @@ fn forget_fork_v84_history_row(conn: &rusqlite::Connection) -> StoreResult<()> {
         );
     }
     Ok(())
+}
+
+/// Rebuild the fork's original `consolidation_chunk_progress` table in the
+/// upstream shape before the runner starts, so a store that applied the
+/// original V116 (TEXT scope columns, no foreign keys, no cascade indexes)
+/// opens under the embedded V116 without a manual migration.
+///
+/// Only a history row at V116 whose name is exactly
+/// `consolidation_chunk_progress` and whose checksum is the original fork
+/// V116 — recomputed from the pinned SQL in `testdata/` — is touched. The
+/// rebuild runs in one transaction: create the new table, copy only the rows
+/// whose workspace, project and session all still exist, swap it in, recreate
+/// the V116 indexes and update the history row's checksum to the embedded
+/// one. The row itself is kept: an upstream V117 must find it. Every other
+/// checksum stays untouched and the runner decides, like today. No row
+/// content is logged — counts only.
+fn repair_fork_v116_checksum(conn: &mut rusqlite::Connection) -> StoreResult<()> {
+    let has_history: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'refinery_schema_history')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_history {
+        return Ok(());
+    }
+    let original_sql = include_str!("testdata/V116__consolidation_chunk_progress.original.sql");
+    let original_checksum = checksum_for_sql(V116_VERSION, FORK_CHUNK_PROGRESS_NAME, original_sql);
+    let history = conn
+        .query_row(
+            "SELECT name, checksum FROM refinery_schema_history WHERE version = ?1",
+            rusqlite::params![V116_VERSION],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((name, checksum)) = history else {
+        return Ok(());
+    };
+    if name != FORK_CHUNK_PROGRESS_NAME || checksum != original_checksum.to_string() {
+        return Ok(());
+    }
+    let has_table: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'consolidation_chunk_progress')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Err(StoreError::InvalidState(
+            "V116 history row is recorded but the consolidation_chunk_progress table is missing"
+                .into(),
+        ));
+    }
+    let tx = conn.transaction()?;
+    let total: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM consolidation_chunk_progress",
+        [],
+        |row| row.get(0),
+    )?;
+    // The DDL the new V116 ships. Must mirror `V116__consolidation_chunk_progress.sql`;
+    // the schema-parity test compares a rebuilt store against a fresh one.
+    tx.execute_batch(
+        "CREATE TABLE consolidation_chunk_progress_new (
+            workspace_id      BLOB    NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            project_id        BLOB    NOT NULL REFERENCES projects(id)   ON DELETE CASCADE,
+            session_id        BLOB    NOT NULL REFERENCES sessions(id)   ON DELETE CASCADE,
+            chunk_fingerprint TEXT    NOT NULL,
+            extraction_json   TEXT    NOT NULL,
+            created_at        INTEGER NOT NULL,
+            PRIMARY KEY (workspace_id, project_id, session_id, chunk_fingerprint)
+        );",
+    )?;
+    tx.execute(
+        "INSERT INTO consolidation_chunk_progress_new \
+         (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+         SELECT p.workspace_id, p.project_id, p.session_id, p.chunk_fingerprint, \
+                p.extraction_json, p.created_at \
+         FROM consolidation_chunk_progress p \
+         WHERE EXISTS (SELECT 1 FROM workspaces  w WHERE w.id = p.workspace_id) \
+           AND EXISTS (SELECT 1 FROM projects   pr WHERE pr.id = p.project_id) \
+           AND EXISTS (SELECT 1 FROM sessions   s WHERE s.id = p.session_id)",
+        [],
+    )?;
+    let copied: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM consolidation_chunk_progress_new",
+        [],
+        |row| row.get(0),
+    )?;
+    tx.execute_batch(
+        "DROP TABLE consolidation_chunk_progress;
+         ALTER TABLE consolidation_chunk_progress_new RENAME TO consolidation_chunk_progress;",
+    )?;
+    // The V116 indexes, by name: the at-index goes back even though the old
+    // table already carried one (it is dropped with the table).
+    for index_sql in [
+        "CREATE INDEX IF NOT EXISTS idx_consolidation_chunk_progress_at\n    ON consolidation_chunk_progress(created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_consolidation_chunk_progress_project\n    ON consolidation_chunk_progress(project_id)",
+        "CREATE INDEX IF NOT EXISTS idx_consolidation_chunk_progress_session\n    ON consolidation_chunk_progress(session_id)",
+    ] {
+        tx.execute_batch(index_sql)?;
+    }
+    let updated = tx.execute(
+        "UPDATE refinery_schema_history SET checksum = ?1 \
+         WHERE version = ?2 AND name = ?3 AND checksum = ?4",
+        rusqlite::params![
+            embedded_checksum(V116_VERSION)?.to_string(),
+            V116_VERSION,
+            name,
+            original_checksum.to_string(),
+        ],
+    )?;
+    if updated != 1 {
+        return Err(StoreError::InvalidState(
+            "the V116 history row changed while the rebuild ran; nothing was written".into(),
+        ));
+    }
+    tx.commit()?;
+    tracing::info!(
+        rows_copied = copied,
+        rows_discarded = total - copied,
+        "rebuilt the fork's original V116 checkpoint table"
+    );
+    Ok(())
+}
+
+/// The checksum the embedded migration recorded in `refinery_schema_history`
+/// for `version` — the value the repair must leave behind.
+fn embedded_checksum(version: i32) -> StoreResult<u64> {
+    let embedded = migrations::runner()
+        .get_migrations()
+        .iter()
+        .find(|migration| migration.version() == version)
+        .ok_or_else(|| StoreError::InvalidState(format!("migration V{version} is not embedded")))?
+        .checksum();
+    Ok(embedded)
 }
 
 /// Highest schema version baked into this binary (the max embedded migration).
@@ -416,23 +556,44 @@ mod tests {
         )
         .unwrap();
         run(&mut conn).unwrap();
-        let columns: Vec<String> = conn
+        let columns: Vec<(String, String)> = conn
             .prepare("PRAGMA table_info(consolidation_chunk_progress)")
             .unwrap()
-            .query_map([], |row| row.get(1))
+            .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(
             columns,
             vec![
-                "workspace_id",
-                "project_id",
-                "session_id",
-                "chunk_fingerprint",
-                "extraction_json",
-                "created_at",
+                ("workspace_id".to_owned(), "BLOB".to_owned()),
+                ("project_id".to_owned(), "BLOB".to_owned()),
+                ("session_id".to_owned(), "BLOB".to_owned()),
+                ("chunk_fingerprint".to_owned(), "TEXT".to_owned()),
+                ("extraction_json".to_owned(), "TEXT".to_owned()),
+                ("created_at".to_owned(), "INTEGER".to_owned()),
             ]
+        );
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute(
+            "INSERT INTO consolidation_chunk_progress \
+             (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+             VALUES (zeroblob(16), zeroblob(16), zeroblob(16), 'fp-1', '{}', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM sessions WHERE id = zeroblob(16)", [])
+            .unwrap();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM consolidation_chunk_progress",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "deleting a session must cascade its consolidation_chunk_progress rows"
         );
         let version: i32 = conn
             .query_row(
@@ -443,6 +604,233 @@ mod tests {
             .unwrap();
         assert_eq!(version, 116);
         run(&mut conn).unwrap();
+    }
+
+    fn v116_schema_snapshot(conn: &Connection) -> Vec<(String, String)> {
+        // Index names and DDL, in a stable order. The table's stored DDL is
+        // excluded: SQLite rewrites it on `ALTER TABLE ... RENAME TO`, so a
+        // rebuilt table can never byte-match a fresh one's. The columns,
+        // types, FKs and indexes are what the repair must preserve.
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, sql FROM sqlite_master \
+                 WHERE type = 'index' AND tbl_name = 'consolidation_chunk_progress' \
+                   AND name NOT LIKE 'sqlite_autoindex_%'",
+            )
+            .unwrap();
+        let mut rows: Vec<(String, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        rows.sort();
+        let mut columns: Vec<(String, String, i64, i64)> = conn
+            .prepare("PRAGMA table_info(consolidation_chunk_progress)")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(1)?, row.get(2)?, row.get(3)?, row.get(5)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        columns.sort();
+        let fks: Vec<(i64, String, String, String, String)> = conn
+            .prepare(
+                "SELECT id, \"table\", \"from\", \"to\", on_delete FROM pragma_foreign_key_list('consolidation_chunk_progress')",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut snapshot: Vec<(String, String)> = rows;
+        snapshot.extend(columns.iter().map(|(n, ty, notnull, pk)| {
+            (
+                format!("column:{n}"),
+                format!("{ty}|pk={pk}|notnull={notnull}"),
+            )
+        }));
+        snapshot.extend(fks.iter().map(|(_, table, from, to, on_delete)| {
+            (format!("fk:{table}"), format!("{from}->{to}|{on_delete}"))
+        }));
+        snapshot.sort();
+        snapshot
+    }
+
+    /// A fork store that applied the original V116 (TEXT scope columns, no
+    /// FKs, the single `created_at` index) must be rebuilt at boot: same
+    /// schema as a fresh store, valid rows kept, orphaned rows dropped, and
+    /// the V116 checksum rewritten to the embedded one. Idempotent: a second
+    /// run changes nothing.
+    #[test]
+    fn a_fork_store_with_the_original_v116_is_rebuilt_at_boot() {
+        let original_sql = include_str!("testdata/V116__consolidation_chunk_progress.original.sql");
+        let original_checksum =
+            checksum_for_sql(V116_VERSION, FORK_CHUNK_PROGRESS_NAME, original_sql);
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run_to(&mut conn, 115).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'repair-ws',1);\
+             INSERT INTO projects(id,workspace_id,name,created_at) VALUES(zeroblob(16),zeroblob(16),'repair-proj',1);\
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at) VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1);",
+        )
+        .unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+             VALUES (?1, ?2, '2026-11-01T00:00:00Z', ?3)",
+            params![
+                V116_VERSION,
+                FORK_CHUNK_PROGRESS_NAME,
+                original_checksum.to_string()
+            ],
+        )
+        .unwrap();
+        // One valid row: parents exist. Orphan rows: each missing a parent.
+        conn.execute_batch(
+            "INSERT INTO consolidation_chunk_progress \
+             (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+             VALUES (zeroblob(16), zeroblob(16), zeroblob(16), 'fp-good', '{\"ok\":true}', 1);\
+             INSERT INTO consolidation_chunk_progress \
+             (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+             VALUES (x'03000000000000000000000000000000', zeroblob(16), zeroblob(16), 'fp-bad-ws', '{\"ok\":false}', 2);\
+             INSERT INTO consolidation_chunk_progress \
+             (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+             VALUES (zeroblob(16), x'04000000000000000000000000000000', zeroblob(16), 'fp-bad-project', '{\"ok\":false}', 3);\
+             INSERT INTO consolidation_chunk_progress \
+             (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+             VALUES (zeroblob(16), zeroblob(16), x'05000000000000000000000000000000', 'fp-bad-session', '{\"ok\":false}', 4);",
+        )
+        .unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        // The fresh-store reference: the schema V116 creates from scratch.
+        let mut fresh = Connection::open_in_memory().unwrap();
+        run(&mut fresh).unwrap();
+
+        run(&mut conn).expect("the repair must let the original V116 store open");
+
+        assert_eq!(
+            v116_schema_snapshot(&conn),
+            v116_schema_snapshot(&fresh),
+            "the rebuilt table must match a fresh V116 application"
+        );
+        let kept: Vec<(String, i64)> = conn
+            .prepare(
+                "SELECT chunk_fingerprint, created_at FROM consolidation_chunk_progress ORDER BY chunk_fingerprint",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, vec![("fp-good".to_owned(), 1)]);
+        // A second run must be a no-op: same rows, same checksum, same schema.
+        run(&mut conn).unwrap();
+        assert_eq!(v116_schema_snapshot(&conn), v116_schema_snapshot(&fresh));
+        // The history row stays the original one — updated in place, not
+        // deleted and re-created by the runner. Deleting it would leave a
+        // store that the next upstream migration (V117) refuses.
+        let (_, checksum) = history_row(&conn, 116);
+        let applied_on: String = conn
+            .query_row(
+                "SELECT applied_on FROM refinery_schema_history WHERE version = ?1",
+                params![V116_VERSION],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(checksum, embedded_name_and_checksum(116).1);
+        assert_eq!(
+            applied_on, "2026-11-01T00:00:00Z",
+            "the V116 history row must be updated in place, not re-created"
+        );
+        assert_eq!(chunk_checkpoint_count(&conn), 1);
+    }
+
+    /// The repair only touches the exact original checksum. An unknown
+    /// checksum on the V116 row leaves the table and the history row alone —
+    /// the runner still refuses, exactly as without the repair.
+    #[test]
+    fn an_unknown_v116_checksum_is_left_for_the_runner() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run_to(&mut conn, 115).unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+             VALUES (?1, ?2, '2026-11-01T00:00:00Z', ?3)",
+            params![V116_VERSION, FORK_CHUNK_PROGRESS_NAME, "0".to_string()],
+        )
+        .unwrap();
+        insert_chunk_checkpoint(&conn);
+
+        assert_divergent(
+            run(&mut conn),
+            "an unknown V116 checksum must remain a divergence",
+        );
+        assert_eq!(
+            chunk_checkpoint_count(&conn),
+            1,
+            "the runner must not drop the row"
+        );
+        assert_eq!(
+            history_row(&conn, 116),
+            (FORK_CHUNK_PROGRESS_NAME.to_string(), "0".to_string())
+        );
+    }
+
+    /// Through the rebuilt table, deleting a session cascades the checkpoint
+    /// rows — no explicit delete needed when foreign keys are on.
+    #[test]
+    fn deleting_a_session_cascades_checkpoints_after_the_repair() {
+        let original_sql = include_str!("testdata/V116__consolidation_chunk_progress.original.sql");
+        let original_checksum =
+            checksum_for_sql(V116_VERSION, FORK_CHUNK_PROGRESS_NAME, original_sql);
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run_to(&mut conn, 115).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'repair-ws',1);\
+             INSERT INTO projects(id,workspace_id,name,created_at) VALUES(zeroblob(16),zeroblob(16),'repair-proj',1);\
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at) VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1);",
+        )
+        .unwrap();
+        conn.execute_batch(LEGACY_FORK_CHUNK_SCHEMA_SQL).unwrap();
+        conn.execute(
+            "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+             VALUES (?1, ?2, '2026-11-01T00:00:00Z', ?3)",
+            params![
+                V116_VERSION,
+                FORK_CHUNK_PROGRESS_NAME,
+                original_checksum.to_string()
+            ],
+        )
+        .unwrap();
+        insert_chunk_checkpoint(&conn);
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        run(&mut conn).expect("the repair must let the original V116 store open");
+        // The fixture's chunk row is keyed on the fork id [3u8;16], not the
+        // session in the table above, so it must survive the delete as an
+        // orphan — it is dropped by the repair, not by the cascade.
+        assert_eq!(chunk_checkpoint_count(&conn), 0);
+        conn.execute(
+            "INSERT INTO consolidation_chunk_progress \
+             (workspace_id, project_id, session_id, chunk_fingerprint, extraction_json, created_at) \
+             VALUES (zeroblob(16), zeroblob(16), zeroblob(16), 'fp-cascade', '{}', 9)",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM sessions WHERE id = zeroblob(16)", [])
+            .unwrap();
+        assert_eq!(
+            chunk_checkpoint_count(&conn),
+            0,
+            "deleting the session must cascade its checkpoint rows"
+        );
     }
 
     /// V116 applies over a V115 store whose table was created by the old

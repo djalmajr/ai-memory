@@ -160,6 +160,13 @@ version in [`docs/changelog/`](docs/changelog/):
   publishing a page with little or no evidence. Grounding stayed strict for
   a reused checkpoint and for a reduce stage, which still propagated it
   terminally. (akitaonrails/ai-memory#2565)
+- Adopted upstream's V116 (`consolidation_chunk_progress` with BLOB scope columns,
+  `ON DELETE CASCADE` foreign keys and cascade indexes) over the fork's original
+  V116. A boot repair rebuilds that table in place for a store that applied the
+  original — in one transaction, copying only rows whose workspace, project and
+  session all still exist, dropping the rest, and rewriting the V116 history row's
+  checksum to the embedded one without deleting the row — and every other checksum
+  stays fatal for the runner, as today.
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to
