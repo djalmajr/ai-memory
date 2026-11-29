@@ -1969,8 +1969,9 @@ impl Consolidator {
     /// A group cut off at the provider's output budget is re-run as its two
     /// halves, in order, recursively — each half records its own checkpoint
     /// and is reused on a resume — while a group with a single extraction is
-    /// kept unchanged (no re-call, no checkpoint). The depth bound does not
-    /// change.
+    /// kept unchanged (no re-call, no checkpoint). A round that shrinks
+    /// neither the count nor the rendered size fails closed, and the depth
+    /// bound still applies.
     async fn chunked_reduce_extractions(
         &self,
         run: &ChunkedRun,
@@ -1999,6 +2000,12 @@ impl Consolidator {
             if depth > MAX_REDUCE_DEPTH {
                 return Err(ConsolidatorError::ChunkDoesNotFit);
             }
+            // Strict shrink: a round that reduces neither the count nor the
+            // rendered size would re-send the same work every depth (a
+            // passed-through one-extraction group never shrinks), so it
+            // fails closed instead of burning the remaining depths.
+            let prev_len = extractions.len();
+            let prev_chars = count_chars(&render_extractions(&extractions));
             let groups =
                 plan_reduce_groups(run.session, &extractions, cfg, self.budgets.max_input_chars)?;
             let mut merged = Vec::new();
@@ -2019,6 +2026,10 @@ impl Consolidator {
                     )
                     .await?,
                 );
+            }
+            let merged_chars = count_chars(&render_extractions(&merged));
+            if merged.len() >= prev_len && merged_chars >= prev_chars {
+                return Err(ConsolidatorError::ChunkDoesNotFit);
             }
             extractions = merged;
         }

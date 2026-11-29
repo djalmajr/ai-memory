@@ -2066,3 +2066,107 @@ async fn chunked_truncated_reduce_group_resumes_from_finished_half() {
         "every observation id must stay grounded after the resume"
     );
 }
+
+/// Provider whose reduce stage echoes two distinct extractions back verbatim
+/// without reducing either count or rendered size, verifying the strict-shrink
+/// guard fails closed on the first non-shrinking round.
+struct NonShrinkingReduceLlm {
+    reduce_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for NonShrinkingReduceLlm {
+    fn name(&self) -> &'static str {
+        "non-shrinking"
+    }
+    fn model(&self) -> &str {
+        "non-shrinking"
+    }
+    async fn complete(
+        &self,
+        _request: ChatRequest,
+    ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+        unreachable!("consolidation uses structured output")
+    }
+    async fn complete_structured_raw(
+        &self,
+        request: ChatRequest,
+        _schema: serde_json::Value,
+    ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+        let user = &request.messages[0].content;
+        if request
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("reduce stage"))
+        {
+            self.reduce_calls.fetch_add(1, Ordering::SeqCst);
+            let ids = observation_ids_in_reduce_request(user);
+            let extractions: Vec<serde_json::Value> = ids
+                .into_iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "observation_ids": [id],
+                        "kind": "fact",
+                        "title": "Echoed extraction",
+                        "summary": "Unchanged summary.",
+                        "body_markdown": "z".repeat(1_800),
+                        "confidence": 0.9,
+                    })
+                })
+                .collect();
+            return Ok(serde_json::json!({
+                "extractions": extractions,
+                "rationale": "",
+                "no_durable_fact_ids": [],
+            }));
+        }
+        unreachable!("test invokes chunked_reduce_extractions directly")
+    }
+}
+
+#[tokio::test]
+async fn chunked_reduce_fails_closed_when_round_makes_no_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[1]).await;
+    let llm = Arc::new(NonShrinkingReduceLlm {
+        reduce_calls: AtomicUsize::new(0),
+    });
+    let consolidator = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki,
+        llm.clone(),
+        ws,
+        proj,
+    )
+    .with_prompt_limits(6_000, 32_000, 0.8)
+    .with_chunking(4_000, 0.8);
+    let extractions: Vec<EvidenceExtraction> = (0..10)
+        .map(|i| EvidenceExtraction {
+            observation_ids: vec![format!("00000000-0000-0000-0000-{i:012}")],
+            kind: ExtractionKind::Fact,
+            title: "Echoed extraction".into(),
+            summary: "Unchanged summary.".into(),
+            body_markdown: "z".repeat(1_800),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            confidence: 0.9,
+        })
+        .collect();
+    let run = ChunkedRun {
+        ws,
+        proj,
+        session,
+        observations: Vec::new(),
+        operation_id: LlmOperationId::new(),
+    };
+    let err = consolidator
+        .chunked_reduce_extractions(&run, extractions, "", None, &[])
+        .await
+        .expect_err("a reduce round that shrinks neither count nor size must fail closed");
+    assert!(matches!(err, ConsolidatorError::ChunkDoesNotFit));
+    assert!(
+        llm.reduce_calls.load(Ordering::SeqCst) < MAX_REDUCE_DEPTH,
+        "strict-shrink check must stop after the first non-shrinking round, not burn all {MAX_REDUCE_DEPTH} depths"
+    );
+}

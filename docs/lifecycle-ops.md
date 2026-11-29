@@ -1592,7 +1592,8 @@ a warn is logged with the session, the cause (`too-many-blocks` or
 `part-does-not-fit`) and counts only — the planned block count and the cap for
 the first, the part's character count and the ceiling for the second — never
 observation text. Checkpoints from a previous map-reduce run are
-left alone. Mid-process `ChunkDoesNotFit` failures — a reduce that does not converge
+left alone. Mid-process `ChunkDoesNotFit` failures — a reduce round that shrinks
+neither the count nor the rendered size, a reduce that does not converge
 within the depth bound, and a reduce group that does not fit on its own —
 stay terminal.
 

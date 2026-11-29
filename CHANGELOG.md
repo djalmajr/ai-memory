@@ -143,8 +143,9 @@ version in [`docs/changelog/`](docs/changelog/):
   before any LLM call, a warn was logged with the session, the cause and
   counts only (the planned block count and the cap, or the part's character
   count and the ceiling), and the projection that omitted the observations
-  was used as before. Mid-process `ChunkDoesNotFit` failures (a reduce round
-  that did not shrink, a single-input reduce group that did not fit) still
+  was used as before. Mid-process `ChunkDoesNotFit` failures (a reduce round that shrank neither the count nor the rendered size, a
+  reduce that did not converge within the depth bound, a single-input reduce
+  group that did not fit) still
   failed terminally. (akitaonrails/ai-memory#2565)
 
 ### Security

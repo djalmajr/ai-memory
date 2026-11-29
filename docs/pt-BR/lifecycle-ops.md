@@ -1489,7 +1489,8 @@ sessão, a causa (`too-many-blocks` ou `part-does-not-fit`) e apenas contagens �
 contagem de blocos planejados e o teto para a primeira, a contagem de caracteres
 da parte e o teto para a segunda — nunca texto de observação. Checkpoints de
 map-reduce anterior são deixados intactos.
-Falhas de `ChunkDoesNotFit` no meio do processamento — um reduce que não
+Falhas de `ChunkDoesNotFit` no meio do processamento — uma rodada de reduce
+que não diminui nem a contagem nem o tamanho renderizado, um reduce que não
 converge dentro do limite de profundidade, e um grupo de reduce que não
 cabe sozinho — continuam terminais.
 
