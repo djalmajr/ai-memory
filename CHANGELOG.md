@@ -158,8 +158,14 @@ version in [`docs/changelog/`](docs/changelog/):
   without a checkpoint, and the session kept its page; when such drops were
   more than half the session's map parts, the job failed terminally instead of
   publishing a page with little or no evidence. Grounding stayed strict for
-  a reused checkpoint and for a reduce stage, which still propagated it
-  terminally. (akitaonrails/ai-memory#2565)
+  a reused checkpoint; a fresh reduce reply that was not grounded in its
+  group's input was discarded whole and the group was re-run as its two
+  halves, in order, recursively, with the same split state and sub-group
+  fingerprints (the discarded group recorded no checkpoint; each finished
+  half recorded its own, so a resume reused them without another LLM call).
+  A one-extraction group had nothing smaller to retry, so the extraction
+  passed through unchanged — no re-call, no checkpoint — and the session
+  kept its page. (akitaonrails/ai-memory#2565)
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to
