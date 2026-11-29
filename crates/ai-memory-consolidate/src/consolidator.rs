@@ -1762,6 +1762,7 @@ impl Consolidator {
         let cfg = self.chunking_config()?;
         let checkpoints = self.chunked_load_checkpoints(run).await?;
         let mut all = Vec::new();
+        let mut discarded = 0usize;
         for (idx, block) in blocks.iter().enumerate() {
             let chunk_no = idx + 1;
             all.extend(
@@ -1773,9 +1774,20 @@ impl Consolidator {
                     chunk_no,
                     blocks.len(),
                     false,
+                    &mut discarded,
                 )
                 .await?,
             );
+        }
+        // One-part leaves whose fresh reply was ungrounded are dropped, not
+        // checkpointed. When they are more than half the session's parts the
+        // provider is failing systematically: fail closed instead of
+        // publishing a page with little or no evidence. Counts only.
+        let total: usize = blocks.iter().map(|b| b.parts.len()).sum();
+        if discarded > 0 && discarded.saturating_mul(2) > total {
+            return Err(ConsolidatorError::UngroundedExtractions(format!(
+                "{discarded} of {total} map part(s) came back ungrounded at the one-part limit"
+            )));
         }
         Ok(all)
     }
@@ -1793,9 +1805,11 @@ impl Consolidator {
     /// records no checkpoint and each finished half records its own.
     /// One-part blocks have nothing smaller to retry, so their coverage holes
     /// are normalized into `no_durable_fact_ids`, an ungrounded reply is
-    /// discarded and recorded with the one id marked as without a durable
-    /// fact, and a truncated one-part call propagates the error. Only a
-    /// result that passes validation — fresh or repaired — is ever recorded.
+    /// discarded and the part dropped from this run without a checkpoint
+    /// (counted in `discarded`; the caller fails closed when the drops pass
+    /// half the session's parts), and a truncated one-part call propagates
+    /// the error. Only a result that passes validation — fresh or repaired —
+    /// is ever recorded.
     // The split recursion threads the whole stage context (run, config,
     // checkpoints, block position) plus its own parts and split state.
     #[allow(clippy::too_many_arguments)]
@@ -1808,6 +1822,7 @@ impl Consolidator {
         chunk_no: usize,
         total_chunks: usize,
         split: bool,
+        discarded: &mut usize,
     ) -> ConsolidatorResult<Vec<EvidenceExtraction>> {
         let allowed: HashSet<String> = parts.iter().map(|p| p.observation_id.clone()).collect();
         let fingerprint = if split {
@@ -1879,6 +1894,7 @@ impl Consolidator {
                         chunk_no,
                         total_chunks,
                         true,
+                        discarded,
                     ))
                     .await?;
                     extracted.extend(
@@ -1890,6 +1906,7 @@ impl Consolidator {
                             chunk_no,
                             total_chunks,
                             true,
+                            discarded,
                         ))
                         .await?,
                     );
@@ -1920,6 +1937,7 @@ impl Consolidator {
                         chunk_no,
                         total_chunks,
                         true,
+                        discarded,
                     ))
                     .await?;
                     extracted.extend(
@@ -1931,6 +1949,7 @@ impl Consolidator {
                             chunk_no,
                             total_chunks,
                             true,
+                            discarded,
                         ))
                         .await?,
                     );
@@ -1963,6 +1982,7 @@ impl Consolidator {
                         chunk_no,
                         total_chunks,
                         true,
+                        discarded,
                     ))
                     .await?;
                     extracted.extend(
@@ -1974,6 +1994,7 @@ impl Consolidator {
                             chunk_no,
                             total_chunks,
                             true,
+                            discarded,
                         ))
                         .await?,
                     );
@@ -1981,17 +2002,12 @@ impl Consolidator {
                 }
                 ConsolidatorError::UngroundedExtractions(_) => {
                     // One part: nothing smaller to re-map. Discard the reply
-                    // whole and record the one id as without a durable fact,
-                    // so the session keeps its page. The empty result is
-                    // validated before the checkpoint. Counts only — never
+                    // whole and drop the part from this run without a
+                    // checkpoint, so a resume asks for it again. The caller
+                    // counts the drops and fails closed when they are more
+                    // than half the session's parts. Counts only — never
                     // observation text or the ids the error names.
-                    let id = parts[0].observation_id.clone();
-                    result = ExtractionResult {
-                        extractions: Vec::new(),
-                        rationale: String::new(),
-                        no_durable_fact_ids: vec![id],
-                    };
-                    validate_extraction_result(&result, &allowed)?;
+                    *discarded += 1;
                     warn!(
                         session = %run.session,
                         stage = "map",
@@ -1999,8 +2015,9 @@ impl Consolidator {
                         parts = parts.len(),
                         cause = "ungrounded-extractions",
                         split,
-                        "map output ungrounded; recording the one-part block with no durable fact"
+                        "map output ungrounded; dropping the one-part block without a checkpoint"
                     );
+                    return Ok(Vec::new());
                 }
                 ConsolidatorError::IncompleteCoverage(_) => {
                     // One part: no smaller unit to re-map, so the unaccounted
@@ -2534,8 +2551,9 @@ const REDUCE_PROMPT_VERSION: u32 = 1;
 const FINAL_PROMPT_VERSION: u32 = 1;
 /// Marks a map checkpoint recorded for a half of a split block. Not a
 /// prompt version: the prompts are unchanged, so plain-block fingerprints
-/// and their checkpoints stay valid. Used for both split causes — a fresh
-/// reply that leaves ids unaccounted, and a fresh call cut off at the
+/// and their checkpoints stay valid. Used for all three map split causes —
+/// a fresh reply that leaves ids unaccounted, a fresh reply that is not
+/// grounded in the block's input, and a fresh call cut off at the
 /// provider's output budget.
 const MAP_SPLIT_MARKER: &str = "coverage-halves-v1";
 /// Marks a reduce checkpoint recorded for a half of a split group. Not a
@@ -3056,7 +3074,8 @@ fn build_final_request_single(
 /// through [`normalize_coverage`], so a session keeps its page. Grounding
 /// failures are the recovery signal for a fresh map block as well: the
 /// reply is discarded whole and the block is re-run as its two halves, or —
-/// one part only — the one id is recorded as without a durable fact. A
+/// one part only — the part is dropped without a checkpoint, and the session
+/// fails closed when such drops are more than half its parts. A
 /// reused checkpoint or a reduce group still propagates grounding failures
 /// untouched, and terminal. This function itself is unchanged by that
 /// recovery: reused checkpoints and repaired results are still validated
