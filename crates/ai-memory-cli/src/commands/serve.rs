@@ -2191,6 +2191,8 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                         ai_memory_mcp::page_management::PageManagementState {
                             reader: store.reader.clone(),
                             wiki: wiki.clone(),
+                            per_user_slots: config.slots.per_user,
+                            trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
                         },
                         auth_state.clone(),
                     ))

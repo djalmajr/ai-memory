@@ -78,6 +78,25 @@ pub(crate) fn is_admission_unavailable(err: &WikiError) -> bool {
     }
 }
 
+/// `true` when `err` came from [`AdmissionChain::run`] because a `reject`-
+/// policy webhook gave a refusal verdict for the page — as opposed to being
+/// unreachable, timing out or answering 5xx ([`is_admission_unavailable`]),
+/// or any error from elsewhere in the pipeline.
+///
+/// Public so callers outside this crate (the `/management/v1` page routes)
+/// can classify a refusal without message matching: the refusal message
+/// carries the webhook's own response text, which may quote the rejected
+/// content, so a caller that forwards it forwards a secret.
+pub fn is_admission_rejected(err: &WikiError) -> bool {
+    match err {
+        WikiError::Io(io) => io
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<AdmissionFailure>())
+            .is_some_and(|failure| !failure.unavailable),
+        _ => false,
+    }
+}
+
 /// Lifecycle operation that triggered the chain. Webhooks subscribe via
 /// [`WebhookConfig::events`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1008,6 +1027,35 @@ mod tests {
         assert!(matches!(pol, FailurePolicy::Ignore));
         let op = AdmissionOp::default();
         assert!(matches!(op, AdmissionOp::WritePage));
+    }
+
+    /// The public classification callers outside this crate use: a refusal
+    /// verdict is `true`; unavailability and every other error are `false`,
+    /// so a caller maps the first to its refusal answer and the rest to a
+    /// server-side failure without matching message text.
+    #[test]
+    fn admission_failure_classification_is_typed() {
+        let refusal = WikiError::Io(std::io::Error::other(AdmissionFailure {
+            unavailable: false,
+            message: "admission webhook guard status 422: refused".into(),
+        }));
+        let unavailable = WikiError::Io(std::io::Error::other(AdmissionFailure {
+            unavailable: true,
+            message: "admission webhook guard request failed".into(),
+        }));
+        assert!(is_admission_rejected(&refusal));
+        assert!(!is_admission_rejected(&unavailable));
+        // The sibling predicate stays the exact complement on these two.
+        assert!(is_admission_unavailable(&unavailable));
+        assert!(!is_admission_unavailable(&refusal));
+        // Any other error — a plain I/O failure, a parse failure — is not a
+        // refusal and not unavailability.
+        let plain = WikiError::Io(std::io::Error::other("disk on fire"));
+        let parsed = WikiError::Json("frontmatter json: broken".to_string());
+        assert!(!is_admission_rejected(&plain));
+        assert!(!is_admission_rejected(&parsed));
+        assert!(!is_admission_unavailable(&plain));
+        assert!(!is_admission_unavailable(&parsed));
     }
 
     #[test]

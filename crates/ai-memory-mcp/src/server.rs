@@ -4746,34 +4746,31 @@ impl AiMemoryServer {
         parts: &axum::http::request::Parts,
         op: &str,
     ) -> Result<PagePath, McpError> {
-        if !self.per_user_slots {
-            return Ok(path);
-        }
-        // Paired with `slot_visibility_for` — see there.
         let caller = crate::actor::actor_from_parts(parts);
-        match ai_memory_core::slot_placement(path.as_str(), caller.identity_key().as_ref()) {
-            ai_memory_core::SlotPlacement::AsGiven => Ok(path),
-            ai_memory_core::SlotPlacement::Personal(personal) => {
-                if self.require_admin_capability(parts).await.is_ok() {
-                    return Ok(path);
-                }
-                PagePath::new(personal).map_err(|e| {
-                    McpError::internal_error(format!("invalid personal slot path: {e}"), None)
-                })
-            }
-            ai_memory_core::SlotPlacement::ForeignNamespace => {
-                if self.require_admin_capability(parts).await.is_ok() {
-                    return Ok(path);
-                }
-                Err(McpError::invalid_request(
-                    format!(
-                        "path '{}' belongs to another operator's slot namespace; \
-                         {op} your own slot instead",
-                        path.as_str()
-                    ),
-                    None,
-                ))
-            }
+        let level = parts.extensions.get::<ai_memory_core::AuthLevel>().copied();
+        match place_slot_decision(
+            &self.reader,
+            self.per_user_slots,
+            self.trusted_proxy_identity,
+            &caller,
+            level,
+            &path,
+        )
+        .await
+        {
+            Ok(SlotDecision::AsGiven(path)) => Ok(path),
+            Ok(SlotDecision::Personal(personal)) => PagePath::new(personal).map_err(|e| {
+                McpError::internal_error(format!("invalid personal slot path: {e}"), None)
+            }),
+            Ok(SlotDecision::Foreign) => Err(McpError::invalid_request(
+                format!(
+                    "path '{}' belongs to another operator's slot namespace; \
+                     {op} your own slot instead",
+                    path.as_str()
+                ),
+                None,
+            )),
+            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
         }
     }
 
@@ -9933,6 +9930,79 @@ pub(crate) fn page_precondition(
         (None, true) => Ok(Some(ai_memory_store::PagePrecondition::Absent)),
         (None, false) => Ok(None),
     }
+}
+
+/// The slot-placement outcome, free of any transport: the shared rule the
+/// MCP write tools and the `/management/v1` page routes must answer
+/// identically for the same operator and the same string.
+pub(crate) enum SlotDecision {
+    /// Write the path unchanged (not a slot, feature off, the writer's own
+    /// namespace, or an admin curating any namespace).
+    AsGiven(PagePath),
+    /// A non-admin caller writing a generic slot name: the personal path
+    /// (`_slots/<segment>/…`) the write belongs to.
+    Personal(String),
+    /// A non-admin caller naming another operator's namespace: refuse.
+    Foreign,
+}
+
+/// Where a slot write by `actor` belongs once per-user slots are active:
+/// [`ai_memory_core::slot_placement`] plus the per-call admin override,
+/// resolved exactly as [`AiMemoryServer::require_admin_capability`] does
+/// (`Capability::Admin` at the caller's level, deployment topology per call).
+/// `level` is `None` when no auth middleware ran (stdio / in-process), which
+/// keeps the historical admin behaviour there.
+///
+/// Shared so a door that cannot answer the same as this one would be the only
+/// one that matters: an operator refused here would simply use the looser
+/// door instead.
+pub(crate) async fn place_slot_decision(
+    reader: &ai_memory_store::ReaderPool,
+    per_user_slots: bool,
+    trusted_proxy_identity: bool,
+    actor: &ai_memory_core::ActorContext,
+    level: Option<ai_memory_core::AuthLevel>,
+    path: &PagePath,
+) -> Result<SlotDecision, ai_memory_store::StoreError> {
+    if !per_user_slots {
+        return Ok(SlotDecision::AsGiven(path.clone()));
+    }
+    // Paired with `slot_visibility_for` — see there.
+    match ai_memory_core::slot_placement(path.as_str(), actor.identity_key().as_ref()) {
+        ai_memory_core::SlotPlacement::AsGiven => Ok(SlotDecision::AsGiven(path.clone())),
+        ai_memory_core::SlotPlacement::Personal(personal) => {
+            if slot_admin(reader, trusted_proxy_identity, level).await? {
+                Ok(SlotDecision::AsGiven(path.clone()))
+            } else {
+                Ok(SlotDecision::Personal(personal))
+            }
+        }
+        ai_memory_core::SlotPlacement::ForeignNamespace => {
+            if slot_admin(reader, trusted_proxy_identity, level).await? {
+                Ok(SlotDecision::AsGiven(path.clone()))
+            } else {
+                Ok(SlotDecision::Foreign)
+            }
+        }
+    }
+}
+
+/// The admin rung of [`place_slot_decision`]: the same resolution
+/// `require_admin_capability` runs, without the transport's error shape.
+async fn slot_admin(
+    reader: &ai_memory_store::ReaderPool,
+    trusted_proxy_identity: bool,
+    level: Option<ai_memory_core::AuthLevel>,
+) -> Result<bool, ai_memory_store::StoreError> {
+    let Some(level) = level else {
+        return Ok(true);
+    };
+    let distinguishes = reader
+        .distinguishes_operators(trusted_proxy_identity)
+        .await?;
+    Ok(level
+        .authorize(ai_memory_core::Capability::Admin, distinguishes)
+        .is_ok())
 }
 
 /// The error for a conditional write or delete whose precondition no longer

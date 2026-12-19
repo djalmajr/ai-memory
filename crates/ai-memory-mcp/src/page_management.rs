@@ -24,6 +24,7 @@ use ai_memory_store::{
 };
 use ai_memory_wiki::{
     AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WikiError, WritePageRequest,
+    is_admission_rejected,
 };
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -37,7 +38,7 @@ use serde_json::{Value, json};
 use crate::auth::AuthState;
 use crate::human_auth::require_session;
 use crate::page_patch::{PagePatchEdit, apply};
-use crate::server::page_precondition;
+use crate::server::{SlotDecision, page_precondition};
 use crate::session_management::{no_store, ready};
 
 /// The MCP body ceiling (`BATCH_WRITE_MAX_BODY_BYTES` in `server.rs`): a web
@@ -51,6 +52,13 @@ pub struct PageManagementState {
     pub reader: ReaderPool,
     /// Canonical disk/SQL mutation path (writer + git + admission inside).
     pub wiki: Wiki,
+    /// `[slots] per_user`, the same config bit the MCP server is built with,
+    /// so a slot write answers the same through either door.
+    pub per_user_slots: bool,
+    /// Whether the deployment runs a trusted identity proxy — the second
+    /// input of the admin resolution `place_slot_decision` shares with the
+    /// MCP's `require_admin_capability`.
+    pub trusted_proxy_identity: bool,
 }
 
 /// Authenticated JSON routes for the opt-in management console. Browser
@@ -129,20 +137,15 @@ fn scope_error(e: &ScopeResolutionError) -> Response {
     }
 }
 
-/// True when the admission chain stopped the write: a `reject`-policy webhook
-/// refused the page or was unreachable. `ai-memory-wiki` keeps its
-/// `AdmissionFailure` type crate-private, so the refusal message prefix is
-/// the only signal this crate can read; both refusal shapes start with it.
-/// The 422 answer never carries the webhook's own text: it may quote the
-/// rejected content back.
-fn is_admission_refusal(e: &WikiError) -> bool {
-    matches!(e, WikiError::Io(io) if io.to_string().starts_with("admission webhook"))
-}
-
-/// Map a `Wiki` mutation failure: an admission refusal is a 422 with a fixed
-/// message (no rejected snippet, no secret); anything else is a generic 500.
+/// Map a `Wiki` mutation failure. An admission refusal — a `reject`-policy
+/// webhook's verdict, typed by [`ai_memory_wiki::is_admission_rejected`] —
+/// is a 422 with a fixed message: the refusal text carries the webhook's own
+/// response, which may quote the rejected content back, so nothing of it is
+/// forwarded. A webhook that was unreachable, timed out or answered 5xx is a
+/// server-side problem, not a refusal: the same generic 500 as any other
+/// internal failure.
 fn wiki_error(e: &WikiError) -> Response {
-    if is_admission_refusal(e) {
+    if is_admission_rejected(e) {
         return json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "rejected",
@@ -246,6 +249,53 @@ fn parse_path(raw: &str) -> Result<PagePath, PageError> {
         })
 }
 
+/// The MCP's slot placement on this surface: with `[slots] per_user` on, a
+/// non-admin writing a generic slot name lands in their own namespace and
+/// another operator's namespace is refused — the same rule the MCP write
+/// tools answer through `place_slot_decision`. Admins (the session's
+/// `Capability::Admin`, the same rung `require_admin_capability` resolves)
+/// write the path as given. A refused write must leave nothing behind: the
+/// refusal happens before any scope lookup or write.
+async fn place_slot(
+    state: &PageManagementState,
+    actor: &ActorContext,
+    level: AuthLevel,
+    path: PagePath,
+) -> Result<PagePath, Response> {
+    match crate::server::place_slot_decision(
+        &state.reader,
+        state.per_user_slots,
+        state.trusted_proxy_identity,
+        actor,
+        Some(level),
+        &path,
+    )
+    .await
+    {
+        Ok(SlotDecision::AsGiven(path)) => Ok(path),
+        Ok(SlotDecision::Personal(personal)) => PagePath::new(personal).map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "operation failed",
+            )
+        }),
+        Ok(SlotDecision::Foreign) => Err(json_error(
+            StatusCode::FORBIDDEN,
+            "no_write_access",
+            "that path belongs to another operator's slot namespace",
+        )),
+        Err(e) => {
+            tracing::warn!(error = %e, "slot placement lookup failed");
+            Err(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "operation failed",
+            ))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------
 // GET /management/v1/access
 // ---------------------------------------------------------------------
@@ -336,6 +386,7 @@ async fn write(
     viewer: Option<Extension<AuthorizedViewer>>,
     Extension(actor): Extension<ActorContext>,
     Extension(author): Extension<UserId>,
+    Extension(level): Extension<AuthLevel>,
     Json(body): Json<WriteBody>,
 ) -> Response {
     let workspace = match required(body.workspace.as_ref()) {
@@ -367,6 +418,10 @@ async fn write(
     let path = match parse_path(path_raw) {
         Ok(path) => path,
         Err(e) => return e.into_response(),
+    };
+    let path = match place_slot(&state, &actor, level, path).await {
+        Ok(path) => path,
+        Err(r) => return r,
     };
     // This surface always demands one precondition: no precondition would
     // silently make the write unconditional, the lost update it exists to
@@ -435,6 +490,7 @@ async fn patch(
     viewer: Option<Extension<AuthorizedViewer>>,
     Extension(actor): Extension<ActorContext>,
     Extension(author): Extension<UserId>,
+    Extension(level): Extension<AuthLevel>,
     Json(body): Json<PatchBody>,
 ) -> Response {
     let workspace = match required(body.workspace.as_ref()) {
@@ -463,6 +519,10 @@ async fn patch(
     let path = match parse_path(path_raw) {
         Ok(path) => path,
         Err(e) => return e.into_response(),
+    };
+    let path = match place_slot(&state, &actor, level, path).await {
+        Ok(path) => path,
+        Err(r) => return r,
     };
     // The same pre-check `memory_patch_page` runs: a stale id never reaches
     // the edit pass, so a batch cannot be applied onto a moved page.
@@ -575,6 +635,7 @@ async fn delete(
     viewer: Option<Extension<AuthorizedViewer>>,
     Extension(actor): Extension<ActorContext>,
     Extension(author): Extension<UserId>,
+    Extension(level): Extension<AuthLevel>,
     Json(body): Json<DeleteBody>,
 ) -> Response {
     let workspace = match required(body.workspace.as_ref()) {
@@ -600,6 +661,10 @@ async fn delete(
     let path = match PagePath::new(path_raw) {
         Ok(path) => path,
         Err(e) => return bad_request(format!("invalid path: {e}")),
+    };
+    let path = match place_slot(&state, &actor, level, path).await {
+        Ok(path) => path,
+        Err(r) => return r,
     };
     // A conditional delete that cannot succeed leaves no checkpoint behind.
     let current = match state

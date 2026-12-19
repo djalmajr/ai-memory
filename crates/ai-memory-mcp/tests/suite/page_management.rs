@@ -29,6 +29,8 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 
 const SECRET_MARKER: &str = "TOPSECRET-LEAK-CHECK-9f3";
+/// The probe phrase that makes the guard webhook answer 500 (unavailable).
+const UNAVAILABLE_PROBE: &str = "UNAVAILABLE-PROBE-7c1";
 const WRITE_URI: &str = "/management/v1/pages/write";
 const PATCH_URI: &str = "/management/v1/pages/patch";
 const DELETE_URI: &str = "/management/v1/pages/delete";
@@ -93,7 +95,7 @@ async fn browser(store: &Store, name: &str, role: UserRole) -> Browser {
     }
 }
 
-async fn harness_with_chain(chain: Option<AdmissionChain>) -> Harness {
+async fn harness_with_chain(chain: Option<AdmissionChain>, per_user_slots: bool) -> Harness {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let mut wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -165,6 +167,10 @@ async fn harness_with_chain(chain: Option<AdmissionChain>) -> Harness {
         PageManagementState {
             reader: store.reader.clone(),
             wiki: wiki.clone(),
+            // The same config bit the MCP server is built with; the slot
+            // tests below turn it on.
+            per_user_slots,
+            trusted_proxy_identity: false,
         },
         auth,
     );
@@ -185,7 +191,7 @@ async fn harness_with_chain(chain: Option<AdmissionChain>) -> Harness {
 }
 
 async fn harness() -> Harness {
-    harness_with_chain(None).await
+    harness_with_chain(None, false).await
 }
 
 async fn call(
@@ -937,9 +943,11 @@ async fn delete_requires_a_well_formed_expected_page_id() {
 // admission
 // ---------------------------------------------------------------------
 
-/// A local `reject`-policy webhook that refuses any page carrying the test
-/// secret and echoes the refused content back in its answer — the strongest
-/// form of the leak this route must not forward.
+/// A local `reject`-policy webhook with two faces: a page carrying the test
+/// secret gets a refusal verdict that echoes the refused content back — the
+/// strongest form of the leak this route must not forward — and a page
+/// carrying the unavailability probe answers 500, the webhook-unavailable
+/// shape that must NOT read as a refusal. Everything else passes (204).
 async fn secret_guard() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let log = calls.clone();
@@ -948,11 +956,18 @@ async fn secret_guard() -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
         post(move |body: String| {
             let log = log.clone();
             async move {
-                if body.contains(SECRET_MARKER) {
+                if body.contains(SECRET_MARKER) || body.contains(UNAVAILABLE_PROBE) {
                     log.lock().unwrap().push(body.clone());
+                }
+                if body.contains(SECRET_MARKER) {
                     (
                         StatusCode::UNPROCESSABLE_ENTITY,
                         format!("refused, secret seen in page: {body}"),
+                    )
+                } else if body.contains(UNAVAILABLE_PROBE) {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "webhook unavailable".to_string(),
                     )
                 } else {
                     (StatusCode::NO_CONTENT, String::new())
@@ -982,7 +997,7 @@ async fn admission_refusal_is_422_without_echoing_the_secret() {
         headers: Vec::new(),
     }])
     .unwrap();
-    let h = harness_with_chain(Some(chain)).await;
+    let h = harness_with_chain(Some(chain), false).await;
     let body = json!({
         "workspace": "default",
         "project": "secret",
@@ -1008,4 +1023,224 @@ async fn admission_refusal_is_422_without_echoing_the_secret() {
             .exists()
     );
     assert!(latest(&h, h.secret, "notes/leak.md").await.is_none());
+}
+
+#[tokio::test]
+async fn admission_unavailable_webhook_is_a_generic_500() {
+    let (addr, calls) = secret_guard().await;
+    let chain = AdmissionChain::new(vec![WebhookConfig {
+        name: "guard".into(),
+        url: format!("http://{addr}/guard"),
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Reject,
+        events: vec![AdmissionOp::WritePage],
+        blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap();
+    let h = harness_with_chain(Some(chain), false).await;
+    // No secret in the content: the probe makes the webhook answer 500,
+    // which is unavailability, not a refusal verdict.
+    let body = json!({
+        "workspace": "default",
+        "project": "secret",
+        "path": "notes/unavailable.md",
+        "content": format!("# Down\n\nCarries {UNAVAILABLE_PROBE} and no secret.\n"),
+        "create_only": true,
+    });
+    let (status, out, text) = call(&h, Some(&h.writer), "POST", WRITE_URI, body, true).await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "an unavailable webhook is a server-side problem, not a refusal: {text}"
+    );
+    assert_eq!(out["error"], "internal_error");
+    assert!(
+        !text.contains(UNAVAILABLE_PROBE) && !text.contains("webhook unavailable"),
+        "the 500 carries neither the content nor the webhook's text: {text}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "the webhook must have been tried"
+    );
+    assert!(
+        !h.wiki
+            .abs_path(h.ws, h.secret, &page_path("notes/unavailable.md"))
+            .exists()
+    );
+    assert!(latest(&h, h.secret, "notes/unavailable.md").await.is_none());
+}
+
+#[tokio::test]
+async fn admission_refusal_on_patch_is_422_without_writing() {
+    let (addr, _calls) = secret_guard().await;
+    let chain = AdmissionChain::new(vec![WebhookConfig {
+        name: "guard".into(),
+        url: format!("http://{addr}/guard"),
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Reject,
+        events: vec![AdmissionOp::WritePage],
+        blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap();
+    let h = harness_with_chain(Some(chain), false).await;
+    let path = "notes/patchad.md";
+    let clean = "# P\n\n## A\n\nClean.\n";
+    assert_eq!(
+        call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", path, clean),
+            true,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let current = latest(&h, h.secret, path).await.unwrap();
+    let (status, out, text) = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        PATCH_URI,
+        json!({
+            "workspace": "default", "project": "secret", "path": path,
+            "expected_page_id": current.to_string(),
+            "edits": [{
+                "op": "replace_section", "anchor": "A",
+                "section_sha256": section_sha(clean, "A"),
+                "content": format!("Leak {SECRET_MARKER}"),
+            }],
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(out["error"], "rejected");
+    assert!(
+        !text.contains(SECRET_MARKER),
+        "the refusal must not echo: {text}"
+    );
+    let md = h.wiki.read_page(h.ws, h.secret, &page_path(path)).unwrap();
+    assert!(md.body.contains("Clean."));
+    assert!(!md.body.contains(SECRET_MARKER));
+    assert_eq!(latest(&h, h.secret, path).await.unwrap(), current);
+}
+
+// ---------------------------------------------------------------------
+// per-user slots ([slots] per_user), the MCP's placement on this surface
+// ---------------------------------------------------------------------
+
+async fn slot_harness() -> Harness {
+    harness_with_chain(None, true).await
+}
+
+#[tokio::test]
+async fn foreign_slot_namespace_is_refused_on_all_three_methods() {
+    let h = slot_harness().await;
+    let foreign = "_slots/u-reader/current-focus.md";
+    let attempts: [(&str, Value); 3] = [
+        (
+            WRITE_URI,
+            json!({"workspace": "default", "project": "secret", "path": foreign,
+                   "content": "# Injected\n\nInto somebody's brief.\n",
+                   "create_only": true}),
+        ),
+        (
+            PATCH_URI,
+            json!({"workspace": "default", "project": "secret", "path": foreign,
+                   "expected_page_id": "01234567-0123-4123-8123-012345678901",
+                   "edits": [{"op": "append", "target": "end_of_page", "content": "x"}]}),
+        ),
+        (
+            DELETE_URI,
+            json!({"workspace": "default", "project": "secret", "path": foreign,
+                   "expected_page_id": "01234567-0123-4123-8123-012345678901"}),
+        ),
+    ];
+    for (uri, body) in attempts {
+        let (status, out, _) = call(&h, Some(&h.writer), "POST", uri, body, true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "for {uri}");
+        assert_eq!(out["error"], "no_write_access", "for {uri}");
+    }
+    // Nothing written anywhere: not the foreign namespace, not the writer's
+    // own slot either — the refusal precedes every write.
+    assert!(
+        !h.wiki
+            .abs_path(h.ws, h.secret, &page_path(foreign))
+            .exists()
+    );
+    assert!(
+        !h.wiki
+            .abs_path(
+                h.ws,
+                h.secret,
+                &page_path("_slots/u-writer/current-focus.md")
+            )
+            .exists()
+    );
+    assert!(latest(&h, h.secret, foreign).await.is_none());
+}
+
+#[tokio::test]
+async fn generic_slot_name_lands_in_the_writers_own_namespace() {
+    let h = slot_harness().await;
+    let (status, out, _) = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        WRITE_URI,
+        json!({"workspace": "default", "project": "secret",
+               "path": "_slots/current-focus.md",
+               "content": "# Focus\n\nMine alone.\n", "create_only": true}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let placed = "_slots/u-writer/current-focus.md";
+    assert_eq!(
+        out["path"], placed,
+        "the response names the path actually written"
+    );
+    assert!(h.wiki.abs_path(h.ws, h.secret, &page_path(placed)).exists());
+    assert!(
+        !h.wiki
+            .abs_path(h.ws, h.secret, &page_path("_slots/current-focus.md"))
+            .exists(),
+        "the shared slot must stay untouched"
+    );
+    assert_eq!(
+        latest(&h, h.secret, placed).await.unwrap().to_string(),
+        out["page_id"].as_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn admin_writes_another_operators_slot_as_given() {
+    let h = slot_harness().await;
+    let foreign = "_slots/u-reader/current-focus.md";
+    let (status, out, _) = call(
+        &h,
+        Some(&h.root),
+        "POST",
+        WRITE_URI,
+        json!({"workspace": "default", "project": "secret", "path": foreign,
+               "content": "# Curated\n\nAdmin may curate any namespace.\n",
+               "create_only": true}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out["path"], foreign, "an admin writes the path as given");
+    assert!(
+        h.wiki
+            .abs_path(h.ws, h.secret, &page_path(foreign))
+            .exists()
+    );
 }
