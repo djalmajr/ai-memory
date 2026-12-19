@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
   content). Without an LLM configured, `status` says `not_configured` and a
   turn answers 503 JSON. Answer-citation validation lives in a shared
   `ai-memory-llm` module (`citations`) used by the assistant and by
-  `memory_query`'s synthesis, which keeps its identical rule.
+  `memory_query`'s synthesis, which keeps its identical rule. (#46)
 - Added opt-in age retention for tool references on closed-session token calls, preserving calls and session usage totals.
 - Added `ai-memory backfill-session-summaries` and its admin endpoint to
   preview and repair ended sessions missing a summary, so observation
