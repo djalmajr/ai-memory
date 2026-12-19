@@ -137,7 +137,10 @@ enum SseDispatch {
 
 fn dispatch_sse_event(event: SseEvent, status: u16) -> SseDispatch {
     let joined = event.data_lines.join("\n");
-    if joined.trim().is_empty() && event.event_name.is_none() {
+    // An event without data — an event-only heartbeat, a comment block, an
+    // empty `data:` — carries nothing to parse: ignore it instead of
+    // erroring on it, so the deltas after it still arrive.
+    if joined.trim().is_empty() {
         return SseDispatch::Ignore;
     }
     if joined.trim() == "[DONE]" {

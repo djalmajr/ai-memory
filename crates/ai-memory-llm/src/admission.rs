@@ -334,11 +334,14 @@ impl AdmittedLlmProvider {
 }
 
 /// The admission permit rides with the stream: released when the stream
-/// completes or is dropped. An alive stream is really in flight; a dropped
-/// one never holds admission open.
+/// delivers its terminal item — or when the caller drops it. An alive,
+/// unfinished stream is really in flight; a finished or dropped one never
+/// holds admission open. After the terminal item the stream is fused: it
+/// keeps answering `None` without touching the inner stream.
 struct PermitHeldStream {
     inner: DeltaStream,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
+    finished: bool,
 }
 
 impl futures_util::Stream for PermitHeldStream {
@@ -348,7 +351,22 @@ impl futures_util::Stream for PermitHeldStream {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.inner.as_mut().poll_next(cx)
+        if self.finished {
+            return std::task::Poll::Ready(None);
+        }
+        match self.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(item)) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(None) => {
+                // Terminal item delivered: admission is released here, not
+                // only at drop. An `Err` item passes through — the parser
+                // ends the stream after a terminal one, so its `None`
+                // releases the permit too.
+                self.finished = true;
+                drop(self.permit.take());
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 
@@ -401,7 +419,8 @@ impl LlmProvider for AdmittedLlmProvider {
             .await?;
         Ok(Box::pin(PermitHeldStream {
             inner: result,
-            _permit: permit,
+            permit: Some(permit),
+            finished: false,
         }))
     }
 
@@ -1115,6 +1134,31 @@ mod tests {
         assert!(
             second.is_ok(),
             "dropping the first stream did not release admission"
+        );
+    }
+
+    /// The review's round-2 probe, as a test: a stream drained to its
+    /// terminal item releases admission even while the caller keeps the
+    /// handle; the next stream is admitted.
+    #[tokio::test]
+    async fn probe_exhausted_stream_releases_permit_while_retained() {
+        use futures_util::StreamExt;
+        let inner = streaming_inner(vec![Ok("a".into())]);
+        let admitted = AdmittedLlmProvider::new(inner, None, None).expect("admission builds");
+        let mut first = admitted
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("first stream establishes");
+        assert_eq!(first.next().await.unwrap().unwrap(), "a");
+        assert!(first.next().await.is_none());
+        let second = tokio::time::timeout(
+            Duration::from_millis(100),
+            admitted.complete_stream(ChatRequest::user_prompt("hi")),
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "an exhausted stream still holds the admission permit"
         );
     }
 }

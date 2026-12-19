@@ -1686,4 +1686,74 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(texts, vec!["café ☕".to_string()]);
     }
+
+    // ---- review round 2: events without data are ignored (F1) ----
+
+    /// The review's probe, as a test: an event-only heartbeat (`event:` with
+    /// no `data:`) is ignored — it must not error the stream, and the delta
+    /// after it still arrives.
+    #[tokio::test]
+    async fn probe_event_without_data_is_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "event: message\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(texts, vec!["x".to_string()]);
+    }
+
+    /// A comment-only event block is ignored too.
+    #[tokio::test]
+    async fn a_comment_only_event_is_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                ": ping\n: pong\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(texts, vec!["x".to_string()]);
+    }
+
+    /// An empty `data:` (alone, and after an `event:` line) is ignored.
+    #[tokio::test]
+    async fn an_empty_data_event_is_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data:\n\nevent: message\ndata:\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(texts, vec!["x".to_string()]);
+    }
 }
