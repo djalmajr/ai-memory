@@ -21,7 +21,8 @@ version in [`docs/changelog/`](docs/changelog/):
   tool call (search, read page, briefing, sessions) runs under the requesting
   session's grant through the same `/api/v1` read functions, a project the
   person may not read returns "not permitted" without its content, tool
-  results reach the model inside an escaped third-party data block, citations
+  results reach the model inside an escaped third-party data block and scope
+  names enter the prompt only escaped inside the same fence, citations
   are validated against the sources the turn actually read, and a turn is
   capped at 8 tool steps / 240 s (budget errors carry a code and no partial
   content). Without an LLM configured, `status` says `not_configured` and a
