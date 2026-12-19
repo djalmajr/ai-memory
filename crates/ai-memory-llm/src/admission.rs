@@ -1161,4 +1161,59 @@ mod tests {
             "an exhausted stream still holds the admission permit"
         );
     }
+
+    /// The fusion guard as a committed regression test: the inner stream is
+    /// NOT fused (after its `None` it would produce again); once the wrapper
+    /// delivers its terminal `None` it must keep answering `None` WITHOUT
+    /// polling the inner stream again — and the permit is released at that
+    /// terminal item.
+    #[tokio::test]
+    async fn a_finished_stream_answers_none_without_polling_the_inner_again() {
+        use futures_util::StreamExt;
+        let polls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(0u8));
+        // Non-fused inner: "first", then None, then "late" if polled again.
+        let inner = {
+            let polls = Arc::clone(&polls);
+            let state = Arc::clone(&state);
+            Box::pin(futures_util::stream::poll_fn(move |_cx| {
+                polls.fetch_add(1, Ordering::SeqCst);
+                let mut state = state.lock().unwrap();
+                match *state {
+                    0 => {
+                        *state = 1;
+                        std::task::Poll::Ready(Some(Ok("first".to_string())))
+                    }
+                    1 => {
+                        *state = 2;
+                        std::task::Poll::Ready(None)
+                    }
+                    _ => std::task::Poll::Ready(Some(Ok("late".to_string()))),
+                }
+            })) as DeltaStream
+        };
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let mut stream = PermitHeldStream {
+            inner,
+            permit: Some(permit),
+            finished: false,
+        };
+        assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+        assert!(stream.next().await.is_none(), "the terminal item");
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "the permit is released at the terminal item"
+        );
+        // Fused: further polls answer None without touching the inner
+        // stream, which would have produced "late" again.
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "the inner stream was polled after the stream ended"
+        );
+    }
 }

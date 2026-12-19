@@ -1756,4 +1756,58 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(texts, vec!["x".to_string()]);
     }
+
+    // ---- review round 3: `event: error` with empty/whitespace data (F1) ----
+
+    /// An `event: error` with EMPTY data still ends the stream with an
+    /// error: the data-less ignore must not swallow a provider failure, and
+    /// the delta after it is never delivered.
+    #[tokio::test]
+    async fn error_event_is_not_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"before\"}}]}\n\n\
+                 event: error\ndata:\n\n\
+                 data: {\"choices\":[{\"delta\":{\"content\":\"after\"}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert_eq!(errors.len(), 1, "texts={texts:?}, errors={errors:?}");
+        assert_eq!(texts, vec!["before".to_string()]);
+    }
+
+    /// The whitespace-only variant: same obligation.
+    #[tokio::test]
+    async fn an_error_event_with_whitespace_only_data_is_not_ignored() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"before\"}}]}\n\n\
+                 event: error\ndata:   \n\n\
+                 data: {\"choices\":[{\"delta\":{\"content\":\"after\"}}]}\n\n\
+                 data: [DONE]\n\n",
+            ))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert_eq!(errors.len(), 1, "texts={texts:?}, errors={errors:?}");
+        assert_eq!(texts, vec!["before".to_string()]);
+    }
 }

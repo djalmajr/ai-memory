@@ -137,28 +137,31 @@ enum SseDispatch {
 
 fn dispatch_sse_event(event: SseEvent, status: u16) -> SseDispatch {
     let joined = event.data_lines.join("\n");
-    // An event without data — an event-only heartbeat, a comment block, an
-    // empty `data:` — carries nothing to parse: ignore it instead of
-    // erroring on it, so the deltas after it still arrive.
-    if joined.trim().is_empty() {
-        return SseDispatch::Ignore;
-    }
-    if joined.trim() == "[DONE]" {
-        return SseDispatch::Done;
-    }
-    // An `event: error` — or an error JSON in the data — is the provider
-    // reporting a failure in-band: map it like `complete` maps provider
-    // failures, and end the stream; later deltas must not be delivered.
+    // An `event: error` — with data, empty data, or whitespace-only data —
+    // is the provider reporting a failure in-band: map it like `complete`
+    // maps provider failures, and end the stream; later deltas must not be
+    // delivered. This runs BEFORE the data-less ignore so an empty error
+    // event is never swallowed.
     if event.event_name.as_deref() == Some("error") {
         return SseDispatch::Fail(LlmError::Provider {
             status,
-            body: if joined.is_empty() {
+            body: if joined.trim().is_empty() {
                 "error event".to_string()
             } else {
                 joined
             },
             retry_after: None,
         });
+    }
+    // An event without data — an event-only heartbeat, a comment block, an
+    // empty `data:` — carries nothing to parse: ignore it instead of
+    // erroring on it, so the deltas after it still arrive. (Error events
+    // above are the exception.)
+    if joined.trim().is_empty() {
+        return SseDispatch::Ignore;
+    }
+    if joined.trim() == "[DONE]" {
+        return SseDispatch::Done;
     }
     match serde_json::from_str::<StreamDeltaChunk>(&joined) {
         Ok(chunk) => {
