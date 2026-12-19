@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{FailoverClass, LlmError, LlmResult};
 use crate::health::CandidateHealth;
-use crate::provider::LlmProvider;
+use crate::provider::{DeltaStream, LlmProvider};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
 
 /// How long a candidate's circuit stays open after a fast-retryable failure,
@@ -492,6 +492,66 @@ impl LlmProvider for FallbackLlmProvider {
                 Ok(value) => {
                     self.record_success(i);
                     return Ok(value);
+                }
+                Err(err) => {
+                    let fail_over = err.should_fail_over();
+                    transport_unreachable &= err.is_transport_unreachable();
+                    summary.push(self.describe_failure(i, &err));
+                    self.record_error(i, &err);
+                    if !fail_over {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        Err(Self::exhausted(attempted, summary, transport_unreachable))
+    }
+
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+        // Failover only BEFORE the first delta: once a candidate produced
+        // text, its stream is delivered as-is — a mid-stream error surfaces
+        // to the caller instead of silently restarting generation (and is
+        // not recorded as a candidate error; the call succeeded as far as
+        // the chain is concerned).
+        let mut attempted = 0usize;
+        let mut summary = Vec::new();
+        let mut transport_unreachable = !self.entries.is_empty();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
+                summary.push(description);
+                transport_unreachable &= skipped_for_transport;
+                continue;
+            }
+            attempted += 1;
+            match entry.candidate.inner.complete_stream(request.clone()).await {
+                Ok(mut stream) => {
+                    use futures_util::StreamExt;
+                    match stream.next().await {
+                        Some(Ok(first)) => {
+                            self.record_success(i);
+                            return Ok(Box::pin(
+                                futures_util::stream::once(
+                                    async move { Ok::<String, LlmError>(first) },
+                                )
+                                .chain(stream),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            let fail_over = err.should_fail_over();
+                            transport_unreachable &= err.is_transport_unreachable();
+                            summary.push(self.describe_failure(i, &err));
+                            self.record_error(i, &err);
+                            if !fail_over {
+                                return Err(err);
+                            }
+                        }
+                        None => {
+                            // An empty stream is a successful (if empty)
+                            // answer, like an empty completion.
+                            self.record_success(i);
+                            return Ok(Box::pin(futures_util::stream::empty()));
+                        }
+                    }
                 }
                 Err(err) => {
                     let fail_over = err.should_fail_over();
@@ -1681,5 +1741,127 @@ mod tests {
             "an already-open circuit repeated its warning: {text}"
         );
         assert!(!text.contains("must not leak"), "the body leaked: {text}");
+    }
+
+    /// Stream-capable fake: `establish` makes `complete_stream` fail before
+    /// yielding; `deltas` are the stream items (either kind).
+    struct StreamLlm {
+        calls: AtomicUsize,
+        establish: Mutex<Option<LlmError>>,
+        deltas: Mutex<Vec<Result<String, LlmError>>>,
+    }
+
+    impl StreamLlm {
+        fn new(establish: Option<LlmError>, deltas: Vec<Result<String, LlmError>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                establish: Mutex::new(establish),
+                deltas: Mutex::new(deltas),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for StreamLlm {
+        fn name(&self) -> &'static str {
+            "stream-llm"
+        }
+
+        fn model(&self) -> &str {
+            "sl-1"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_stream(&self, _request: ChatRequest) -> LlmResult<DeltaStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = self.establish.lock().unwrap().take() {
+                return Err(error);
+            }
+            let deltas = std::mem::take(&mut *self.deltas.lock().unwrap());
+            Ok(Box::pin(futures_util::stream::iter(deltas)))
+        }
+    }
+
+    /// A failover-eligible failure: capacity means the request did not
+    /// reach the model, so trying the next candidate cannot duplicate a
+    /// generation (a plain 5xx would NOT fail over — see `should_fail_over`).
+    fn transient_error() -> LlmError {
+        LlmError::Capacity {
+            body: "boom".into(),
+            retry_after_secs: 0,
+        }
+    }
+
+    async fn collect(mut stream: DeltaStream) -> (Vec<String>, Vec<LlmError>) {
+        use futures_util::StreamExt;
+        let mut texts = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(text) => texts.push(text),
+                Err(error) => errors.push(error),
+            }
+        }
+        (texts, errors)
+    }
+
+    #[tokio::test]
+    async fn complete_stream_fails_over_only_before_the_first_delta() {
+        // Candidate 1 fails at establishment (transient): the chain moves on.
+        let first = StreamLlm::new(Some(transient_error()), vec![]);
+        let second = StreamLlm::new(None, vec![Ok("a".into()), Ok("b".into())]);
+        let chain = FallbackLlmProvider::new(vec![
+            Candidate::new("first", "m1", first.clone()),
+            Candidate::new("second", "m2", second.clone()),
+        ]);
+        let (texts, errors) = collect(
+            chain
+                .complete_stream(ChatRequest::user_prompt("hi"))
+                .await
+                .expect("chain falls over to the second candidate"),
+        )
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(texts, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(first.call_count(), 1);
+        assert_eq!(second.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn complete_stream_does_not_fail_over_after_the_first_delta() {
+        // Candidate 1 produced text, then errored mid-stream: the caller
+        // keeps the text and sees the error; candidate 2 is never tried.
+        let first = StreamLlm::new(None, vec![Ok("first".into()), Err(transient_error())]);
+        let second = StreamLlm::new(None, vec![Ok("never".into())]);
+        let chain = FallbackLlmProvider::new(vec![
+            Candidate::new("first", "m1", first.clone()),
+            Candidate::new("second", "m2", second.clone()),
+        ]);
+        let (texts, errors) = collect(
+            chain
+                .complete_stream(ChatRequest::user_prompt("hi"))
+                .await
+                .expect("stream establishes"),
+        )
+        .await;
+        assert_eq!(texts, vec!["first".to_string()]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(first.call_count(), 1);
+        assert_eq!(second.call_count(), 0, "no failover after a delta");
     }
 }

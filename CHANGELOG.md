@@ -12,6 +12,19 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added output streaming to the assistant turn: `POST /api/v1/assistant/turn`
+  now emits the final answer as `delta` events (`{"text": …}`) before the
+  `answer` event, which still carries the full text and the validated
+  citations. The structured loop is unchanged — the answer step only decides
+  citations — and the final prose comes from one
+  `LlmProvider::complete_stream` call with the same context; the trait default
+  streams `complete` as a single delta, and the openai-compat provider
+  (production and devint) implements real SSE Chat Completions streaming
+  (`stream: true` per call, deltas until `data: [DONE]`, `reasoning_content`
+  ignored). The admission, fallback (failover only before the first delta)
+  and health wrappers forward the stream. A mid-stream error ends the turn
+  with `error` and no `answer` (deltas already sent stay), and closing the
+  client cancels the provider call.
 - Added the assistant query engine under `/api/v1`: `GET /assistant/status`
   reports whether the server's `QueryAnswer` LLM is configured
   (`{"available": …, "reason": "ok"|"not_configured"}`), and

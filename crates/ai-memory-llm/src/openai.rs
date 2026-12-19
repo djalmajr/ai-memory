@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use crate::api_key_file::ApiKeyFile;
 use crate::error::{LlmError, LlmResult};
-use crate::provider::LlmProvider;
+use crate::provider::{DeltaStream, LlmProvider};
 use crate::response::{provider_error, response_json_limited};
 use reqwest::header::{HeaderName, HeaderValue};
 
@@ -89,6 +89,114 @@ fn last_segment_is_version(url: &str) -> bool {
         let digits = seg.strip_prefix('v').unwrap_or("");
         !digits.is_empty() && digits.len() <= 2 && digits.chars().all(|c| c.is_ascii_digit())
     })
+}
+
+/// One Chat Completions streaming chunk. Only `choices[0].delta.content` is
+/// read; `reasoning_content` and every other field are deliberately not
+/// deserialized — they are ignored.
+#[derive(Deserialize)]
+struct StreamDeltaChunk {
+    #[serde(default)]
+    choices: Vec<StreamDeltaChoice>,
+}
+
+#[derive(Deserialize)]
+struct StreamDeltaChoice {
+    #[serde(default)]
+    delta: Option<StreamDelta>,
+}
+
+#[derive(Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Parse a Chat Completions SSE body into text deltas: `data: {...}` lines
+/// until `data: [DONE]`. Comment, `event:`, `id:` and `retry:` lines are
+/// ignored; a chunk without `delta.content` yields nothing. A transport
+/// error mid-body, a malformed chunk, or a body that ends without `[DONE]`
+/// surfaces as an `Err` item (the caller keeps the deltas already received).
+fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
+    use futures_util::{StreamExt, stream::unfold};
+
+    let chunks = response.bytes_stream();
+    Box::pin(unfold(
+        (chunks, Vec::<u8>::new(), false, model),
+        |(mut chunks, mut buf, done, model)| async move {
+            if done {
+                return None;
+            }
+            loop {
+                // One complete line per iteration; pull more bytes until one
+                // is available.
+                let raw = if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    Some(buf.drain(..=pos).collect::<Vec<u8>>())
+                } else {
+                    match chunks.next().await {
+                        Some(Ok(chunk)) => {
+                            buf.extend_from_slice(&chunk);
+                            continue;
+                        }
+                        Some(Err(error)) => {
+                            return Some((Err(LlmError::from(error)), (chunks, buf, true, model)));
+                        }
+                        None => {
+                            if buf.is_empty() {
+                                // Ended without `[DONE]`: truncated.
+                                return Some((
+                                    Err(LlmError::TruncatedResponse {
+                                        model: model.clone(),
+                                        completion_tokens: None,
+                                    }),
+                                    (chunks, buf, true, model),
+                                ));
+                            }
+                            // A final line without its trailing newline still
+                            // counts; `[DONE]` in it ends the stream.
+                            Some(std::mem::take(&mut buf))
+                        }
+                    }
+                };
+                let Some(raw) = raw else { continue };
+
+                let mut line = String::from_utf8_lossy(&raw).into_owned();
+                while line.ends_with('\n') || line.ends_with('\r') {
+                    line.pop();
+                }
+                let Some(payload) = line.strip_prefix("data:") else {
+                    continue;
+                };
+                let payload = payload.strip_prefix(' ').unwrap_or(payload);
+                if payload == "[DONE]" {
+                    return None;
+                }
+                if payload.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<StreamDeltaChunk>(payload) {
+                    Ok(chunk) => {
+                        let content = chunk
+                            .choices
+                            .into_iter()
+                            .next()
+                            .and_then(|choice| choice.delta)
+                            .and_then(|delta| delta.content)
+                            .unwrap_or_default();
+                        if !content.is_empty() {
+                            return Some((Ok(content), (chunks, buf, done, model)));
+                        }
+                    }
+                    Err(error) => {
+                        return Some((
+                            Err(LlmError::Serde(error.to_string())),
+                            (chunks, buf, true, model),
+                        ));
+                    }
+                }
+            }
+        },
+    ))
 }
 
 /// Request dialect — picks which OpenAI quirks the provider applies.
@@ -666,34 +774,65 @@ impl OpenAiProvider {
         body: &B,
         operation_id: LlmOperationId,
     ) -> LlmResult<OpenAiResponse> {
-        let resp = match &self.api_key_file {
-            None => self.send(body, &operation_id, &self.api_key).await?,
-            Some(file) => {
-                let key = file.current().await?;
-                let resp = self.send(body, &operation_id, &key).await?;
-                // One retry, and only when the file now holds a different
-                // key: a file still holding the rejected key returns the
-                // 401 as is, so a stale token never loops.
-                if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
-                    resp
-                } else {
-                    match file.rotated(&key).await {
-                        Ok(Some(rotated)) => self.send(body, &operation_id, &rotated).await?,
-                        Ok(None) => resp,
-                        // The 401 is the failure to report; an unreadable
-                        // file mid-rewrite is only why it was not retried.
-                        Err(error) => {
-                            tracing::warn!(%error, "API key file not re-read after a 401");
-                            resp
-                        }
-                    }
-                }
-            }
-        };
+        let resp = self.send_resolved(body, &operation_id).await?;
         if !resp.status().is_success() {
             return Err(provider_error(resp).await);
         }
         response_json_limited::<OpenAiResponse>(resp).await
+    }
+
+    /// Resolve the API key (including the key-file 401 retry) and send;
+    /// status checking and body handling stay with the caller. Shared by
+    /// `post` and `complete_stream` so both keep one transport contract.
+    async fn send_resolved<B: Serialize>(
+        &self,
+        body: &B,
+        operation_id: &LlmOperationId,
+    ) -> LlmResult<reqwest::Response> {
+        match &self.api_key_file {
+            None => self.send(body, operation_id, &self.api_key).await,
+            Some(file) => {
+                let key = file.current().await?;
+                let resp = self.send(body, operation_id, &key).await?;
+                // One retry, and only when the file now holds a different
+                // key: a file still holding the rejected key returns the
+                // 401 as is, so a stale token never loops.
+                if resp.status() != reqwest::StatusCode::UNAUTHORIZED {
+                    Ok(resp)
+                } else {
+                    match file.rotated(&key).await {
+                        Ok(Some(rotated)) => self.send(body, operation_id, &rotated).await,
+                        Ok(None) => Ok(resp),
+                        // The 401 is the failure to report; an unreadable
+                        // file mid-rewrite is only why it was not retried.
+                        Err(error) => {
+                            tracing::warn!(%error, "API key file not re-read after a 401");
+                            Ok(resp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Real streaming over the Chat Completions wire format: `stream: true`
+    /// on THIS call only (the configured `stream` field still gates
+    /// `complete`, and the compat builder still refuses `Some(true)`), with
+    /// the same client, timeout, headers, auth and status/error handling as
+    /// `post`. The returned stream yields `choices[0].delta.content` pieces
+    /// until `data: [DONE]`; `reasoning_content` is ignored.
+    pub(crate) async fn complete_stream(
+        &self,
+        request: ChatRequest,
+        operation_id: LlmOperationId,
+    ) -> LlmResult<DeltaStream> {
+        let mut body = self.build_request(&request, None);
+        body.stream = Some(true);
+        let resp = self.send_resolved(&body, &operation_id).await?;
+        if !resp.status().is_success() {
+            return Err(provider_error(resp).await);
+        }
+        Ok(sse_delta_stream(resp, self.model.clone()))
     }
 
     async fn send<B: Serialize>(

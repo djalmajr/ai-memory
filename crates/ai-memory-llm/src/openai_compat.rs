@@ -18,7 +18,7 @@ use crate::error::{LlmError, LlmResult};
 use crate::openai::{
     OpenAiProvider, RequestDialect, enforce_strict_object_schemas, is_length_truncated,
 };
-use crate::provider::LlmProvider;
+use crate::provider::{DeltaStream, LlmProvider};
 use crate::text::{suffix_within_bytes, truncate_with_ellipsis};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
 
@@ -295,6 +295,15 @@ impl LlmProvider for OpenAiCompatProvider {
     ) -> LlmResult<ChatResponse> {
         self.inner
             .complete_with_operation_id(request, operation_id)
+            .await
+    }
+
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+        // Real SSE streaming through the inner OpenAI provider: same client,
+        // headers, timeout, auth and error mapping as `complete` (they all
+        // live there); `stream: true` is set per call, never from config.
+        self.inner
+            .complete_stream(request, LlmOperationId::new())
             .await
     }
 
@@ -1281,5 +1290,159 @@ mod tests {
         let cleaned = strip_reasoning_blocks(input);
         let v: serde_json::Value = serde_json::from_str(&cleaned).expect("parse");
         assert_eq!(v["ok"], true);
+    }
+
+    // ---- complete_stream: real SSE over the Chat Completions wire ----
+
+    fn sse_body(chunks: &[&str]) -> String {
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str("data: ");
+            body.push_str(chunk);
+            body.push_str("\n\n");
+        }
+        body
+    }
+
+    async fn collect_deltas(mut stream: crate::DeltaStream) -> (Vec<String>, Vec<crate::LlmError>) {
+        use futures_util::StreamExt;
+        let mut texts = Vec::new();
+        let mut errors = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(text) => texts.push(text),
+                Err(error) => errors.push(error),
+            }
+        }
+        (texts, errors)
+    }
+
+    #[tokio::test]
+    async fn complete_stream_yields_delta_content_until_done() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body(&[
+                r#"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+                r#"{"choices":[{"delta":{"content":"lo"}}]}"#,
+                "[DONE]",
+            ])))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(texts, vec!["Hel".to_string(), "lo".to_string()]);
+        // `stream: true` went out on THIS call.
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(request_body(&requests[0])["stream"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn complete_stream_ignores_reasoning_content_and_non_data_lines() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_string(
+                    ": ping\nevent: message\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\",\"content\":null}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: [DONE]\n\n",
+                ),
+            )
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(texts, vec!["x".to_string()], "reasoning is ignored");
+    }
+
+    #[tokio::test]
+    async fn complete_stream_maps_http_errors_like_complete() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let error = match provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+        {
+            Ok(_) => panic!("500 is an error"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, crate::LlmError::Provider { status: 500, .. }),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stream_truncated_body_errors_after_the_deltas() {
+        let server = MockServer::start().await;
+        // One delta, then the body ends without `[DONE]`.
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"),
+            )
+            .mount(&server)
+            .await;
+        let provider =
+            OpenAiCompatProvider::new(server.uri(), None, "model-x").expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let (texts, errors) = collect_deltas(stream).await;
+        assert_eq!(texts, vec!["x".to_string()], "received deltas are kept");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            matches!(&errors[0], crate::LlmError::TruncatedResponse { .. }),
+            "{:?}",
+            errors[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_stream_carries_the_same_auth_as_complete() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(sse_body(&["[DONE]"])))
+            .mount(&server)
+            .await;
+        let provider = OpenAiCompatProvider::new(
+            server.uri(),
+            Some(SecretString::from("sk-stream")),
+            "model-x",
+        )
+        .expect("provider builds");
+        let stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        collect_deltas(stream).await;
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(
+            requests[0]
+                .headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer sk-stream")
+        );
     }
 }

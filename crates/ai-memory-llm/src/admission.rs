@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::error::{LlmError, LlmResult};
-use crate::provider::LlmProvider;
+use crate::provider::{DeltaStream, LlmProvider};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId};
 
 const MAX_WAITERS: usize = 32;
@@ -339,6 +339,17 @@ impl LlmProvider for AdmittedLlmProvider {
     ) -> LlmResult<serde_json::Value> {
         self.complete_structured_raw_with_operation_id(request, schema, LlmOperationId::new())
             .await
+    }
+
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+        // The same admission as `complete` — input limit, queue permit,
+        // ambiguous-delivery replay — wrapped around the inner provider's
+        // stream. Mid-stream errors belong to the stream itself and are not
+        // replayed.
+        self.execute(&request, None, || {
+            self.inner.complete_stream(request.clone())
+        })
+        .await
     }
 
     async fn complete_structured_raw_with_operation_id(
@@ -945,5 +956,67 @@ mod tests {
             ),
             "one token below the counter's count the guard rejects"
         );
+    }
+
+    /// Inner provider whose `complete_stream` yields scripted deltas; its
+    /// `complete` fails, so a wrapper that does not forward the stream gets
+    /// an error instead of deltas.
+    struct StreamProvider {
+        calls: AtomicUsize,
+        deltas: Mutex<Vec<Result<String, LlmError>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for StreamProvider {
+        fn name(&self) -> &'static str {
+            "stream-provider"
+        }
+
+        fn model(&self) -> &str {
+            "sp-1"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_stream(&self, _request: ChatRequest) -> LlmResult<DeltaStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let deltas = std::mem::take(&mut *self.deltas.lock().unwrap());
+            Ok(Box::pin(futures_util::stream::iter(deltas)))
+        }
+    }
+
+    fn streaming_inner(deltas: Vec<Result<String, LlmError>>) -> Arc<StreamProvider> {
+        Arc::new(StreamProvider {
+            calls: AtomicUsize::new(0),
+            deltas: Mutex::new(deltas),
+        })
+    }
+
+    #[tokio::test]
+    async fn complete_stream_is_admitted_and_forwarded_to_the_inner_provider() {
+        use futures_util::StreamExt;
+        let inner = streaming_inner(vec![Ok("a".into()), Ok("b".into())]);
+        let admitted =
+            AdmittedLlmProvider::new(inner.clone(), None, None).expect("admission builds");
+        let mut stream = admitted
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes through admission");
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            texts.push(item.expect("ok"));
+        }
+        assert_eq!(texts, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
     }
 }
