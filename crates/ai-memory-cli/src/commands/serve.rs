@@ -2178,14 +2178,22 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             #[cfg(feature = "management-ui")]
             let management_ui_enabled = args.enable_management_ui;
             let router = if args.enable_session_management || management_ui_enabled {
-                router.merge(ai_memory_mcp::session_management::router(
-                    ai_memory_mcp::session_management::SessionManagementState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        wiki: wiki.clone(),
-                    },
-                    auth_state.clone(),
-                ))
+                router
+                    .merge(ai_memory_mcp::session_management::router(
+                        ai_memory_mcp::session_management::SessionManagementState {
+                            reader: store.reader.clone(),
+                            writer: store.writer.clone(),
+                            wiki: wiki.clone(),
+                        },
+                        auth_state.clone(),
+                    ))
+                    .merge(ai_memory_mcp::page_management::router(
+                        ai_memory_mcp::page_management::PageManagementState {
+                            reader: store.reader.clone(),
+                            wiki: wiki.clone(),
+                        },
+                        auth_state.clone(),
+                    ))
             } else {
                 router
             };

@@ -9900,7 +9900,11 @@ fn profile_page_path(path: PagePath) -> Result<PagePath, McpError> {
 
 /// The precondition a conditional page write or delete asked for, `None` for
 /// a normal one.
-fn page_precondition(
+///
+/// Shared with the `/management/v1` page routes (`page_management.rs`) so the
+/// web surface and the MCP tools read `expected_page_id`/`create_only` with
+/// one set of rules; the MCP behavior is unchanged.
+pub(crate) fn page_precondition(
     expected_page_id: Option<&str>,
     create_only: bool,
 ) -> Result<Option<ai_memory_store::PagePrecondition>, McpError> {
