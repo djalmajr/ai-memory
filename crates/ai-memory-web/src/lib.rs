@@ -31,7 +31,10 @@
 //! - `GET /static/*`                      → embedded CSS + logo (public)
 //!
 //! The companion `api_router` exposes the same read-only data as JSON
-//! for custom frontends. It intentionally does not expose write/admin
+//! for custom frontends, plus the assistant query engine:
+//! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired)
+//! and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
+//! answered as SSE). It intentionally does not expose write/admin
 //! operations. `clippy.toml` in this crate forbids the `Wiki` write and
 //! destructive methods, keeping wiki mutations outside this surface.
 //!

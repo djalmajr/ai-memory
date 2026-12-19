@@ -45,6 +45,7 @@ async fn dashboard_hook_counters_follow_the_upstream_admin_gate() {
             recall: ai_memory_web::Recall::default(),
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap();
@@ -3694,6 +3695,7 @@ async fn api_cors_supports_conditional_page_reads() {
             recall: ai_memory_web::Recall::default(),
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap();
@@ -7385,6 +7387,7 @@ async fn web_pages_refuse_browser_caching() {
             recall: ai_memory_web::Recall::default(),
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap();

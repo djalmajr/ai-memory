@@ -16,6 +16,7 @@ mod workstreams;
 #[cfg(feature = "management-ui")]
 mod management;
 
+mod assistant;
 mod contextual;
 
 mod design_tokens;

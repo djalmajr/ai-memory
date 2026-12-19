@@ -317,6 +317,9 @@ pub struct WebMountSpec<'a> {
     /// The server's configured embedder and reranker, so project search in
     /// `/web` and `/api/v1` ranks like `memory_query`.
     pub recall: crate::Recall,
+    /// The `QueryAnswer`-workload provider for the `/api/v1` assistant turn;
+    /// `None` keeps the assistant `not_configured` (the zero-LLM default).
+    pub llm: Option<Arc<dyn ai_memory_llm::LlmProvider>>,
     /// Safe configuration switches read once by the host.
     pub runtime: Option<crate::features::RuntimeFeatures>,
     /// Process-side sources for the root-only health page.
@@ -431,6 +434,9 @@ fn split_web_routers_unframed(
         .with_trusted_proxy_identity(spec.trusted_proxy_identity)
         .with_recall(spec.recall)
         .with_runtime(spec.runtime);
+    if let Some(llm) = spec.llm {
+        state = state.with_llm(llm);
+    }
     if let Some(health) = spec.health {
         state = state.with_health(health);
     }
@@ -787,6 +793,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1203,6 +1210,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1284,6 +1292,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1375,6 +1384,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1450,6 +1460,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1513,6 +1524,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1605,6 +1617,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1665,6 +1678,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -1714,6 +1728,7 @@ mod tests {
                 recall: crate::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();

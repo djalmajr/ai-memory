@@ -39,6 +39,7 @@ fn mounted(store: &Store, wiki: Wiki, runtime: Option<RuntimeFeatures>) -> axum:
             recall: Recall::default(),
             runtime,
             health: None,
+            llm: None,
         },
     )
     .unwrap()

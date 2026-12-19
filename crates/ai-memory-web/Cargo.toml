@@ -22,6 +22,9 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The shared answer-citation module carries the LLM structured-output schema
+# type (`JsonSchema`); the workspace already pins schemars for the LLM crate.
+schemars.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 axum.workspace = true
@@ -35,6 +38,9 @@ tower-http.workspace = true
 # `askama.toml`, which this crate does not have, and pulls in the
 # unmaintained `basic-toml` (RUSTSEC-2026-0374).
 askama.workspace = true
+# Stream adapter for the assistant's SSE responses (already a workspace dep;
+# axum's `Sse` needs a `Stream`, and tokio's channel is not one by itself).
+futures-util.workspace = true
 pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
 
 [build-dependencies]
@@ -43,6 +49,9 @@ sha2.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+# The assistant tests drive the production `require_dual_auth` session + CSRF
+# stack (the `admin_pending_writes_session` pattern), which lives in this crate.
+ai-memory-mcp.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 tower.workspace = true

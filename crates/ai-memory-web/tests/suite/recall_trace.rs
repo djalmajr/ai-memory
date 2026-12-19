@@ -130,6 +130,7 @@ fn web(f: &Fixture, recall: Recall) -> axum::Router {
             recall,
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap()

@@ -93,6 +93,7 @@ async fn localized_root_page_keeps_the_existing_admin_gate() {
             recall: crate::Recall::default(),
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap();
@@ -355,6 +356,7 @@ async fn language_picker_uses_the_dashboard_select_style() {
             recall: crate::Recall::default(),
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap();

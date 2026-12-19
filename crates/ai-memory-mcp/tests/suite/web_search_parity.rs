@@ -210,6 +210,7 @@ fn web(s: &Seeded, embedder: Option<Arc<dyn Embedder>>) -> Router {
             },
             runtime: None,
             health: None,
+            llm: None,
         },
     )
     .unwrap()

@@ -81,6 +81,14 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             "/workspaces/{workspace}/projects/{project}/graph",
             axum::routing::get(project_graph_handler),
         )
+        .route(
+            "/assistant/status",
+            axum::routing::get(super::assistant::status_handler),
+        )
+        .route(
+            "/assistant/turn",
+            axum::routing::post(super::assistant::turn_handler),
+        )
         .with_state(state)
 }
 
@@ -93,7 +101,7 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
 /// the server ever running his grant check. `no-store` forbids the browser
 /// from keeping the body at all, so the authorization/filtering path runs on
 /// every request.
-fn with_no_store(resp: Response) -> Response {
+pub(crate) fn with_no_store(resp: Response) -> Response {
     let mut resp = resp;
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -1435,7 +1443,7 @@ pub(crate) fn cap_body(body: &str, max_chars: usize) -> String {
 /// therefore covers every posture that authorizes identically — no auth, auth
 /// without authorization, and the operator — which is what keeps existing
 /// installs behaving exactly as they did before the guard existed.
-fn viewer_of(
+pub(crate) fn viewer_of(
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
 ) -> Option<ai_memory_core::UserId> {
     viewer.map(|axum::Extension(viewer)| viewer.user())
@@ -1445,7 +1453,7 @@ fn viewer_of(
 ///
 /// Every `/api/v1` route is a GET, so the whole surface needs exactly
 /// [`ai_memory_store::ProjectAccess::Read`] and no caller has to choose a level.
-async fn lookup_project(
+pub(crate) async fn lookup_project(
     state: &WebState,
     workspace: &str,
     project: &str,
@@ -1512,7 +1520,7 @@ fn scope_error_response(err: ScopeResolutionError) -> Response {
     }
 }
 
-fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn json_error(status: StatusCode, message: impl Into<String>) -> Response {
     (
         status,
         Json(ErrorResponse {
