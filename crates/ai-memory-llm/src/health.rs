@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding::Embedder;
 use crate::error::{LlmError, LlmResult};
-use crate::provider::LlmProvider;
+use crate::provider::{DeltaStream, LlmProvider};
 use crate::routes::LlmProviders;
 use crate::types::{
     ChatRequest, ChatResponse, LlmOperationId, LlmWorkload, StructuredResponse, Usage,
@@ -824,6 +824,24 @@ impl LlmProvider for HealthRecordingLlmProvider {
             &result,
             |response| estimate_text_tokens(&response.text),
             |response| response.usage,
+        );
+        result
+    }
+
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+        // Record the call like `complete` does. Output tokens are unknown
+        // until the deltas are consumed and the wire carries no usage, so
+        // they are not counted for streams; latency is time-to-stream.
+        let estimated_input = estimate_request_tokens(&request);
+        let started = Instant::now();
+        let result = self.inner.complete_stream(request).await;
+        self.record(
+            LlmWorkload::Unspecified,
+            started,
+            estimated_input,
+            &result,
+            |_| 0,
+            |_| None,
         );
         result
     }
@@ -1799,5 +1817,55 @@ mod tests {
                 status
             );
         }
+    }
+
+    /// Stream-capable inner fake: `complete` fails, so a wrapper that does
+    /// not forward the stream gets an error instead of deltas.
+    struct StreamInner;
+
+    #[async_trait]
+    impl LlmProvider for StreamInner {
+        fn name(&self) -> &'static str {
+            "stream-inner"
+        }
+
+        fn model(&self) -> &str {
+            "si-1"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_stream(&self, _request: ChatRequest) -> LlmResult<DeltaStream> {
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok("x".to_string()),
+                Ok("y".to_string()),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_stream_is_forwarded_through_the_health_wrapper() {
+        use futures_util::StreamExt;
+        let health = ProviderHealth::default();
+        let provider = health.wrap_llm_provider(Arc::new(StreamInner), "p", "si-1", None);
+        let mut stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes through the wrapper");
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            texts.push(item.expect("ok"));
+        }
+        assert_eq!(texts, vec!["x".to_string(), "y".to_string()]);
     }
 }

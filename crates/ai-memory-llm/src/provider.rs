@@ -8,6 +8,14 @@ use serde::de::DeserializeOwned;
 use crate::error::LlmResult;
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
 
+/// A streaming completion: text deltas as they arrive, in order. A failure
+/// to establish the stream is the establishing call's own `LlmResult`;
+/// failures during the stream surface as `Err` items (the caller may keep
+/// the deltas already received). Sendable so it crosses task boundaries like
+/// the rest of the trait's surface.
+pub type DeltaStream =
+    std::pin::Pin<Box<dyn futures_util::Stream<Item = LlmResult<String>> + Send>>;
+
 /// Provider-agnostic chat-completion + structured-output API.
 ///
 /// Implementations must be `Send + Sync` so the MCP server / hook
@@ -96,6 +104,21 @@ pub trait LlmProvider: Send + Sync {
     fn candidate_health(&self) -> Vec<crate::health::CandidateHealth> {
         Vec::new()
     }
+
+    /// Streaming text completion: yields the answer text as deltas as the
+    /// provider produces them.
+    ///
+    /// The default runs [`LlmProvider::complete`] and yields its text as a
+    /// single delta, so every existing provider keeps working unchanged;
+    /// providers with a real streaming wire format override it, and every
+    /// wrapper must forward this to its inner provider (the default would
+    /// otherwise swallow the streaming through a non-streaming `complete`).
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+        let response = self.complete(request).await?;
+        Ok(Box::pin(futures_util::stream::once(async move {
+            Ok::<String, crate::LlmError>(response.text)
+        })))
+    }
 }
 
 /// Typed wrapper around [`LlmProvider::complete_structured_raw`].
@@ -134,4 +157,53 @@ where
         .complete_structured_raw_with_operation_id(request, schema, operation_id)
         .await?;
     serde_json::from_value::<T>(value).map_err(crate::LlmError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A provider that only implements `complete`: the trait's streaming
+    /// default must still deliver its text, as one delta.
+    struct CompleteOnly;
+
+    #[async_trait]
+    impl LlmProvider for CompleteOnly {
+        fn name(&self) -> &'static str {
+            "complete-only"
+        }
+
+        fn model(&self) -> &str {
+            "co-1"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            Ok(ChatResponse {
+                text: "one delta".into(),
+                usage: None,
+                model: "co-1".into(),
+            })
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            Err(crate::LlmError::Serde("unused".into()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_stream_default_yields_complete_text_as_one_delta() {
+        use futures_util::StreamExt;
+        let provider = CompleteOnly;
+        let mut stream = provider
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        let first = stream.next().await.expect("one delta").expect("ok");
+        assert_eq!(first, "one delta");
+        assert!(stream.next().await.is_none());
+    }
 }

@@ -172,7 +172,9 @@ pub use openai_oauth::{
 pub use opencode::{
     OPENCODE_DEFAULT_MODEL, OPENCODE_GO_BASE_URL, OPENCODE_SESSION_HEADER, OpenCodeProvider,
 };
-pub use provider::{LlmProvider, complete_structured, complete_structured_with_operation_id};
+pub use provider::{
+    DeltaStream, LlmProvider, complete_structured, complete_structured_with_operation_id,
+};
 pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;

@@ -24,6 +24,10 @@ tokio.workspace = true
 tracing.workspace = true
 reqwest.workspace = true
 async-trait.workspace = true
+# SSE delta streaming (`bytes_stream` → line parser): the stream adapters
+# (`unfold`, `StreamExt`, `once`, `chain`) live here; reqwest's `stream`
+# feature is already enabled at the workspace level.
+futures-util.workspace = true
 regex.workspace = true
 base64.workspace = true
 ring.workspace = true

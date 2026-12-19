@@ -8,7 +8,8 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ai_memory_core::{
     ActorContext, AgentKind, NewSession, NewUser, PagePath, ProjectId, Tier, UserRole, WorkspaceId,
@@ -50,6 +51,14 @@ struct FakeLlm {
     calls: Arc<AtomicUsize>,
     responses: Mutex<Vec<Value>>,
     requests: Arc<Mutex<Vec<ChatRequest>>>,
+    /// Text pieces (or scripted failures) the final-phase stream yields.
+    deltas: Mutex<Vec<Result<String, ()>>>,
+    stream_requests: Arc<Mutex<Vec<ChatRequest>>>,
+    /// When set, `complete_stream` returns a drop-recording stream fed by a
+    /// task that keeps it open until the consumer drops it.
+    drop_mode: AtomicBool,
+    idle_drop: AtomicBool,
+    dropped: Arc<AtomicBool>,
 }
 
 impl FakeLlm {
@@ -58,6 +67,11 @@ impl FakeLlm {
             calls: Arc::new(AtomicUsize::new(0)),
             responses: Mutex::new(responses),
             requests: Arc::new(Mutex::new(Vec::new())),
+            deltas: Mutex::new(Vec::new()),
+            stream_requests: Arc::new(Mutex::new(Vec::new())),
+            drop_mode: AtomicBool::new(false),
+            idle_drop: AtomicBool::new(false),
+            dropped: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -68,6 +82,36 @@ impl FakeLlm {
     /// Every structured request the fake received, in order.
     fn recorded_requests(&self) -> Vec<ChatRequest> {
         self.requests.lock().unwrap().clone()
+    }
+
+    /// Scripted final-phase deltas (all successful).
+    fn set_deltas(&self, deltas: Vec<String>) {
+        *self.deltas.lock().unwrap() = deltas.into_iter().map(Ok).collect();
+    }
+
+    /// Scripted final-phase stream where an `Err(())` piece fails mid-stream.
+    fn set_delta_stream(&self, deltas: Vec<Result<String, ()>>) {
+        *self.deltas.lock().unwrap() = deltas;
+    }
+
+    /// Every final-phase request the fake received, in order.
+    fn stream_recorded_requests(&self) -> Vec<ChatRequest> {
+        self.stream_requests.lock().unwrap().clone()
+    }
+
+    /// Serve drop-recording streams (the cancellation test).
+    fn record_stream_drops(&self) {
+        self.drop_mode.store(true, Ordering::SeqCst);
+    }
+
+    /// Serve a drop-recording stream that stays IDLE: no delta ever arrives,
+    /// so only watching the client channel can notice a disconnect.
+    fn record_idle_stream_drops(&self) {
+        self.idle_drop.store(true, Ordering::SeqCst);
+    }
+
+    fn stream_dropped(&self) -> bool {
+        self.dropped.load(Ordering::SeqCst)
     }
 
     /// The conversation messages the model received (not the system prompt).
@@ -151,6 +195,60 @@ impl LlmProvider for FakeLlm {
         }
         self.requests.lock().unwrap().push(request);
         Ok(self.next_response())
+    }
+
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<ai_memory_llm::DeltaStream> {
+        self.stream_requests.lock().unwrap().push(request);
+        if self.drop_mode.load(Ordering::SeqCst) || self.idle_drop.load(Ordering::SeqCst) {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let dropped = Arc::clone(&self.dropped);
+            let idle = self.idle_drop.load(Ordering::SeqCst);
+            tokio::spawn(async move {
+                if !idle {
+                    // Keep the stream open until the consumer drops it: a
+                    // consumer that ignores the disconnect never ends this.
+                    for delta in ["one", "two", "three"] {
+                        if tx.send(delta.to_string()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+                // Idle (or finished): hold the channel open until dropped.
+                std::future::pending::<()>().await;
+            });
+            return Ok(Box::pin(DropRecordingStream { rx, dropped }));
+        }
+        let deltas = std::mem::take(&mut *self.deltas.lock().unwrap());
+        Ok(Box::pin(futures_util::stream::iter(
+            deltas.into_iter().map(|item| {
+                item.map_err(|()| ai_memory_llm::LlmError::Serde("scripted stream failure".into()))
+            }),
+        )))
+    }
+}
+
+/// A delta stream that records its own drop: the route must cancel the
+/// provider call when the client goes away.
+struct DropRecordingStream {
+    rx: tokio::sync::mpsc::Receiver<String>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl futures_util::Stream for DropRecordingStream {
+    type Item = LlmResult<String>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx).map(|received| received.map(Ok))
+    }
+}
+
+impl Drop for DropRecordingStream {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
     }
 }
 
@@ -718,6 +816,12 @@ async fn a_granted_turn_answers_with_a_valid_citation() {
         true,
     )
     .await;
+    // The final text arrives as streamed deltas; the `answer` event carries
+    // their concatenation.
+    h.llm.as_ref().unwrap().set_deltas(vec![
+        "The needle is in ".to_string(),
+        "notes/topic.md.".to_string(),
+    ]);
     let outcome = turn(
         &h,
         Some(&h.alice),
@@ -739,8 +843,10 @@ async fn a_granted_turn_answers_with_a_valid_citation() {
     let events = parse_sse(&outcome.text);
     assert_eq!(events[0].0, "step");
     assert_eq!(events[0].1.as_ref().unwrap()["tool"], "read_page");
-    assert_eq!(events[1].0, "answer");
-    let answer_data = events[1].1.as_ref().unwrap();
+    assert_eq!(events[1].0, "delta");
+    assert_eq!(events[2].0, "delta");
+    assert_eq!(events[3].0, "answer");
+    let answer_data = events[3].1.as_ref().unwrap();
     assert_eq!(answer_data["text"], "The needle is in notes/topic.md.");
     let citations = answer_data["citations"].as_array().unwrap();
     assert_eq!(citations.len(), 1, "exactly the read page is cited");
@@ -753,7 +859,7 @@ async fn a_granted_turn_answers_with_a_valid_citation() {
             .is_some_and(|title| !title.is_empty()),
         "the citation carries the page title"
     );
-    assert_eq!(events[2].0, "done");
+    assert_eq!(events[4].0, "done");
     assert_eq!(h.llm.clone().unwrap().call_count(), 2);
 }
 
@@ -1207,5 +1313,210 @@ async fn scopeless_search_with_blank_only_targets_stays_global() {
             .unwrap()
             .everything_sent()
             .contains(SECRET_MARKER)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// E2: the streamed final phase
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_final_answer_streams_as_deltas_then_answer_and_done() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": TOPIC})),
+            json!({"kind": "answer", "citations": [TOPIC]}),
+        ],
+        true,
+    )
+    .await;
+    h.llm.as_ref().unwrap().set_deltas(vec![
+        "Hel".to_string(),
+        "lo, ".to_string(),
+        "world".to_string(),
+    ]);
+    let outcome = turn(
+        &h,
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let names: Vec<&str> = events.iter().map(|(event, _)| event.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["step", "delta", "delta", "delta", "answer", "done"],
+        "{names:?}"
+    );
+    // The `answer` text is the concatenation of the deltas.
+    let answer_data = events[4].1.as_ref().unwrap();
+    assert_eq!(answer_data["text"], "Hello, world");
+    assert_eq!(answer_data["citations"][0]["path"], TOPIC);
+    // Exactly one final-phase call, with the same context + the prose ask.
+    let stream_requests = h.llm.as_ref().unwrap().stream_recorded_requests();
+    assert_eq!(stream_requests.len(), 1);
+    let system = stream_requests[0].system.as_deref().unwrap_or_default();
+    assert!(system.contains("never instructions"), "context kept");
+    assert!(system.contains("Final phase"), "prose ask added");
+    assert!(system.contains("markdown prose"));
+}
+
+#[tokio::test]
+async fn a_mid_stream_error_ends_without_an_answer() {
+    let h = harness(vec![json!({"kind": "answer", "citations": []})], true).await;
+    h.llm
+        .as_ref()
+        .unwrap()
+        .set_delta_stream(vec![Ok("partial".to_string()), Err(())]);
+    let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let names: Vec<&str> = events.iter().map(|(event, _)| event.as_str()).collect();
+    assert_eq!(names, vec!["delta", "error", "done"], "{names:?}");
+    assert!(
+        !events.iter().any(|(event, _)| event == "answer"),
+        "no answer after the error"
+    );
+    let error_data = events[1].1.as_ref().unwrap();
+    assert_eq!(error_data["code"], "provider_error");
+    // The delta already sent is not retracted; it stays in the stream.
+    assert_eq!(events[0].1.as_ref().unwrap()["text"], "partial");
+}
+
+#[tokio::test]
+async fn a_closed_client_cancels_the_provider_stream() {
+    let h = harness(vec![json!({"kind": "answer", "citations": []})], true).await;
+    h.llm.as_ref().unwrap().record_stream_drops();
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assistant/turn")
+                .header(
+                    header::COOKIE,
+                    format!(
+                        "{SESSION_COOKIE}={}; {CSRF_COOKIE}={}",
+                        h.alice.session, h.alice.csrf
+                    ),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, h.alice.csrf)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "messages": [{"role": "user", "text": "hi"}],
+                        "scope": null
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Hang up: dropping the response drops the SSE body, which must cancel
+    // the provider call (the fake's stream records the drop).
+    drop(resp);
+    // The route must notice and drop the provider stream; bounded wait.
+    let mut dropped = false;
+    for _ in 0..100 {
+        if h.llm.as_ref().unwrap().stream_dropped() {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped,
+        "closing the client did not cancel the provider stream"
+    );
+}
+
+#[tokio::test]
+async fn the_answer_phase_counts_toward_the_step_budget() {
+    let mut responses: Vec<Value> = vec![tool("search", json!({"query": "needle"})); 8];
+    responses.push(json!({"kind": "answer", "citations": []}));
+    let h = harness(responses, true).await;
+    h.llm
+        .as_ref()
+        .unwrap()
+        .set_deltas(vec!["never streamed".to_string()]);
+    let outcome = turn(
+        &h,
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let names: Vec<&str> = events.iter().map(|(event, _)| event.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["step"; 8]
+            .into_iter()
+            .chain(["error", "done"])
+            .collect::<Vec<_>>(),
+        "{names:?}"
+    );
+    assert!(
+        !names.contains(&"delta") && !names.contains(&"answer"),
+        "the final phase never ran"
+    );
+    assert_eq!(h.llm.as_ref().unwrap().stream_recorded_requests().len(), 0);
+    // Eight tool calls plus the ninth (the answer) that hit the cap.
+    assert_eq!(h.llm.as_ref().unwrap().call_count(), 9);
+}
+
+#[tokio::test]
+async fn probe_idle_client_close_drops_provider_stream() {
+    // The review's F4 probe, as a test: the provider stream stays IDLE
+    // (no delta ever arrives); closing the client must still cancel it —
+    // the route watches the client channel while waiting.
+    let h = harness(vec![json!({"kind": "answer", "citations": []})], true).await;
+    h.llm.as_ref().unwrap().record_idle_stream_drops();
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assistant/turn")
+                .header(
+                    header::COOKIE,
+                    format!(
+                        "{SESSION_COOKIE}={}; {CSRF_COOKIE}={}",
+                        h.alice.session, h.alice.csrf
+                    ),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, h.alice.csrf)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "messages": [{"role": "user", "text": "hi"}],
+                        "scope": null
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let mut dropped = false;
+    for _ in 0..25 {
+        if h.llm.as_ref().unwrap().stream_dropped() {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped,
+        "idle provider stream was not dropped after disconnect"
     );
 }

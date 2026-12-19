@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tokenizers::Tokenizer;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::error::{LlmError, LlmResult};
-use crate::provider::LlmProvider;
+use crate::provider::{DeltaStream, LlmProvider};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId};
 
 const MAX_WAITERS: usize = 32;
@@ -216,8 +216,10 @@ impl AdmittedLlmProvider {
         Ok(())
     }
 
-    async fn acquire(&self) -> LlmResult<SemaphorePermit<'_>> {
-        if let Ok(permit) = self.in_flight.try_acquire() {
+    async fn acquire(&self) -> LlmResult<OwnedSemaphorePermit> {
+        // Owned permit: a streaming caller must be able to keep it alive
+        // with the stream it hands back (see `PermitHeldStream`).
+        if let Ok(permit) = self.in_flight.clone().try_acquire_owned() {
             return Ok(permit);
         }
         self.waiting
@@ -232,7 +234,8 @@ impl AdmittedLlmProvider {
         let started = Instant::now();
         let permit = self
             .in_flight
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| LlmError::AdmissionFull)?;
         drop(waiting);
@@ -247,8 +250,29 @@ impl AdmittedLlmProvider {
         &self,
         request: &ChatRequest,
         schema: Option<&serde_json::Value>,
-        mut action: F,
+        action: F,
     ) -> LlmResult<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = LlmResult<T>>,
+    {
+        match self.admit(request, schema, action).await {
+            // The permit lives until this scope ends — exactly where the
+            // old `drop(permit)` released it.
+            Ok((result, _permit)) => Ok(result),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Admission around `action` with the quota/ambiguous/retry-after rules,
+    /// returning the permit to the caller so a streaming caller can hold it
+    /// for the life of the stream.
+    async fn admit<T, F, Fut>(
+        &self,
+        request: &ChatRequest,
+        schema: Option<&serde_json::Value>,
+        mut action: F,
+    ) -> LlmResult<(T, OwnedSemaphorePermit)>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = LlmResult<T>>,
@@ -300,8 +324,49 @@ impl AdmittedLlmProvider {
             }
             other => other,
         };
-        drop(permit);
-        result
+        match result {
+            // The permit rides out with the value; on an error it drops here,
+            // exactly where the old `drop(permit)` released it.
+            Ok(value) => Ok((value, permit)),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The admission permit rides with the stream: released when the stream
+/// delivers its terminal item — or when the caller drops it. An alive,
+/// unfinished stream is really in flight; a finished or dropped one never
+/// holds admission open. After the terminal item the stream is fused: it
+/// keeps answering `None` without touching the inner stream.
+struct PermitHeldStream {
+    inner: DeltaStream,
+    permit: Option<OwnedSemaphorePermit>,
+    finished: bool,
+}
+
+impl futures_util::Stream for PermitHeldStream {
+    type Item = LlmResult<String>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.finished {
+            return std::task::Poll::Ready(None);
+        }
+        match self.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(item)) => std::task::Poll::Ready(Some(item)),
+            std::task::Poll::Ready(None) => {
+                // Terminal item delivered: admission is released here, not
+                // only at drop. An `Err` item passes through — the parser
+                // ends the stream after a terminal one, so its `None`
+                // releases the permit too.
+                self.finished = true;
+                drop(self.permit.take());
+                std::task::Poll::Ready(None)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 
@@ -339,6 +404,24 @@ impl LlmProvider for AdmittedLlmProvider {
     ) -> LlmResult<serde_json::Value> {
         self.complete_structured_raw_with_operation_id(request, schema, LlmOperationId::new())
             .await
+    }
+
+    async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+        // The same admission as `complete` — input limit, queue permit,
+        // ambiguous-delivery replay — and the permit lives WITH the stream:
+        // it is released when the stream finishes or is dropped, so one
+        // stream is really in flight at a time. Mid-stream errors belong to
+        // the stream itself and are not replayed.
+        let (result, permit) = self
+            .admit(&request, None, || {
+                self.inner.complete_stream(request.clone())
+            })
+            .await?;
+        Ok(Box::pin(PermitHeldStream {
+            inner: result,
+            permit: Some(permit),
+            finished: false,
+        }))
     }
 
     async fn complete_structured_raw_with_operation_id(
@@ -944,6 +1027,193 @@ mod tests {
                 Err(LlmError::InputLimit { .. })
             ),
             "one token below the counter's count the guard rejects"
+        );
+    }
+
+    /// Inner provider whose `complete_stream` yields scripted deltas; its
+    /// `complete` fails, so a wrapper that does not forward the stream gets
+    /// an error instead of deltas.
+    struct StreamProvider {
+        calls: AtomicUsize,
+        deltas: Mutex<Vec<Result<String, LlmError>>>,
+    }
+
+    #[async_trait]
+    impl LlmProvider for StreamProvider {
+        fn name(&self) -> &'static str {
+            "stream-provider"
+        }
+
+        fn model(&self) -> &str {
+            "sp-1"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            Err(LlmError::Serde("this fake only streams".into()))
+        }
+
+        async fn complete_stream(&self, _request: ChatRequest) -> LlmResult<DeltaStream> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let deltas = std::mem::take(&mut *self.deltas.lock().unwrap());
+            Ok(Box::pin(futures_util::stream::iter(deltas)))
+        }
+    }
+
+    fn streaming_inner(deltas: Vec<Result<String, LlmError>>) -> Arc<StreamProvider> {
+        Arc::new(StreamProvider {
+            calls: AtomicUsize::new(0),
+            deltas: Mutex::new(deltas),
+        })
+    }
+
+    #[tokio::test]
+    async fn complete_stream_is_admitted_and_forwarded_to_the_inner_provider() {
+        use futures_util::StreamExt;
+        let inner = streaming_inner(vec![Ok("a".into()), Ok("b".into())]);
+        let admitted =
+            AdmittedLlmProvider::new(inner.clone(), None, None).expect("admission builds");
+        let mut stream = admitted
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes through admission");
+        let mut texts = Vec::new();
+        while let Some(item) = stream.next().await {
+            texts.push(item.expect("ok"));
+        }
+        assert_eq!(texts, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    // ---- review round: the permit lives with the stream (F3) ----
+
+    /// The review's F3 probe, as a test: a second stream is NOT admitted
+    /// while the first stream is alive (the permit rides with the stream).
+    #[tokio::test]
+    async fn probe_second_stream_waits_for_first_stream_to_drop() {
+        let inner = streaming_inner(vec![Ok("a".into())]);
+        let admitted = AdmittedLlmProvider::new(inner, None, None).expect("admission builds");
+        let _first = admitted
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("first stream establishes");
+        let second = tokio::time::timeout(
+            Duration::from_millis(250),
+            admitted.complete_stream(ChatRequest::user_prompt("hi")),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "second stream was admitted while the first stream was alive"
+        );
+    }
+
+    /// The symmetric control: dropping the first stream releases admission,
+    /// and the second stream is admitted.
+    #[tokio::test]
+    async fn probe_second_stream_after_drop_is_admitted() {
+        let inner = streaming_inner(vec![Ok("a".into())]);
+        let admitted = AdmittedLlmProvider::new(inner, None, None).expect("admission builds");
+        let first = admitted
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("first stream establishes");
+        drop(first);
+        let second = tokio::time::timeout(
+            Duration::from_millis(250),
+            admitted.complete_stream(ChatRequest::user_prompt("hi")),
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "dropping the first stream did not release admission"
+        );
+    }
+
+    /// The review's round-2 probe, as a test: a stream drained to its
+    /// terminal item releases admission even while the caller keeps the
+    /// handle; the next stream is admitted.
+    #[tokio::test]
+    async fn probe_exhausted_stream_releases_permit_while_retained() {
+        use futures_util::StreamExt;
+        let inner = streaming_inner(vec![Ok("a".into())]);
+        let admitted = AdmittedLlmProvider::new(inner, None, None).expect("admission builds");
+        let mut first = admitted
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("first stream establishes");
+        assert_eq!(first.next().await.unwrap().unwrap(), "a");
+        assert!(first.next().await.is_none());
+        let second = tokio::time::timeout(
+            Duration::from_millis(100),
+            admitted.complete_stream(ChatRequest::user_prompt("hi")),
+        )
+        .await;
+        assert!(
+            second.is_ok(),
+            "an exhausted stream still holds the admission permit"
+        );
+    }
+
+    /// The fusion guard as a committed regression test: the inner stream is
+    /// NOT fused (after its `None` it would produce again); once the wrapper
+    /// delivers its terminal `None` it must keep answering `None` WITHOUT
+    /// polling the inner stream again — and the permit is released at that
+    /// terminal item.
+    #[tokio::test]
+    async fn a_finished_stream_answers_none_without_polling_the_inner_again() {
+        use futures_util::StreamExt;
+        let polls = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(Mutex::new(0u8));
+        // Non-fused inner: "first", then None, then "late" if polled again.
+        let inner = {
+            let polls = Arc::clone(&polls);
+            let state = Arc::clone(&state);
+            Box::pin(futures_util::stream::poll_fn(move |_cx| {
+                polls.fetch_add(1, Ordering::SeqCst);
+                let mut state = state.lock().unwrap();
+                match *state {
+                    0 => {
+                        *state = 1;
+                        std::task::Poll::Ready(Some(Ok("first".to_string())))
+                    }
+                    1 => {
+                        *state = 2;
+                        std::task::Poll::Ready(None)
+                    }
+                    _ => std::task::Poll::Ready(Some(Ok("late".to_string()))),
+                }
+            })) as DeltaStream
+        };
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = semaphore.clone().try_acquire_owned().expect("permit");
+        let mut stream = PermitHeldStream {
+            inner,
+            permit: Some(permit),
+            finished: false,
+        };
+        assert_eq!(stream.next().await.unwrap().unwrap(), "first");
+        assert!(stream.next().await.is_none(), "the terminal item");
+        assert_eq!(
+            semaphore.available_permits(),
+            1,
+            "the permit is released at the terminal item"
+        );
+        // Fused: further polls answer None without touching the inner
+        // stream, which would have produced "late" again.
+        assert!(stream.next().await.is_none());
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "the inner stream was polled after the stream ended"
         );
     }
 }
