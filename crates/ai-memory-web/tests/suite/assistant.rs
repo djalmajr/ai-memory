@@ -657,14 +657,17 @@ async fn a_tool_for_an_ungranted_project_never_reaches_the_model() {
     let sent = h.llm.as_ref().unwrap().everything_sent();
     assert!(!sent.contains(SECRET_MARKER), "the model saw the secret");
     // The refusal the model received is a real `status="not_permitted"` block
-    // in a recorded conversation message — the system prompt also mentions the
-    // word, so a bare `contains` on everything would pass without it.
+    // — status AND payload text — in a recorded conversation message: the
+    // system prompt also mentions the word, so a bare `contains` on
+    // everything would pass without it, and a suppressed payload would still
+    // leave the model without the "do not retry" instruction.
     let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
     assert!(
-        blocks
-            .iter()
-            .any(|block| block.contains(r#"status="not_permitted""#)),
-        "the refusal block never reached the model: {blocks:?}"
+        blocks.iter().any(|block| {
+            block.contains(r#"status="not_permitted""#)
+                && block.contains("Do not retry another way and never return its content")
+        }),
+        "the refusal (status and text) never reached the model: {blocks:?}"
     );
     assert_eq!(h.llm.as_ref().unwrap().call_count(), 2);
 }
@@ -1153,5 +1156,56 @@ async fn scopeless_search_with_a_half_given_target_is_not_global() {
         !outcome.text.contains("results for"),
         "global search ran: {}",
         outcome.text
+    );
+}
+
+#[tokio::test]
+async fn scopeless_search_with_blank_only_targets_stays_global() {
+    // A blank optional target counts as absent (the same `trim` rule the
+    // scope and the API's `trimmed_opt` apply): scopeless turns still reach
+    // the grant-filtered global search, while a VALID name paired with a
+    // blank one stays a half-given refusal.
+    let h = harness(
+        vec![
+            tool("search", json!({"query": "needle", "workspace": ""})),
+            tool("search", json!({"query": "needle", "project": "  "})),
+            tool(
+                "search",
+                json!({"query": "needle", "workspace": "", "project": ""}),
+            ),
+            tool(
+                "search",
+                json!({"query": "needle", "workspace": "default", "project": "  "}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let summaries: Vec<String> = parse_sse(&outcome.text)
+        .into_iter()
+        .filter(|(event, _)| *event == "step")
+        .filter_map(|(_, data)| data.map(|data| data["summary"].as_str().unwrap().to_owned()))
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            "1 results for \"needle\"".to_string(),
+            "1 results for \"needle\"".to_string(),
+            "1 results for \"needle\"".to_string(),
+            "search: workspace and project are required".to_string(),
+        ],
+        "{summaries:?}"
+    );
+    // The global hits stay grant-filtered: the ungranted project's needle
+    // page never reached the model.
+    assert!(
+        !h.llm
+            .as_ref()
+            .unwrap()
+            .everything_sent()
+            .contains(SECRET_MARKER)
     );
 }

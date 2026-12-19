@@ -655,8 +655,17 @@ async fn tool_search(
         return refusal("search", ToolRefusal::Failed, None);
     }
     // A scopeless turn with no arguments searches everything the person may
-    // read; a half-given target is still refused.
-    let explicit_target = args.workspace.as_deref().is_some() || args.project.as_deref().is_some();
+    // read; a half-given target is still refused. A blank value counts as
+    // absent — the same way `default_target` and the API's `trimmed_opt`
+    // treat it — so `workspace: ""` does not block the global search.
+    let explicit_target = args
+        .workspace
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || args
+            .project
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
     let scoped = match default_target(ctx, args.workspace.as_deref(), args.project.as_deref()) {
         Ok(target) => Some(target),
         Err(ToolRefusal::MissingScope) if ctx.scope.is_none() && !explicit_target => None,
