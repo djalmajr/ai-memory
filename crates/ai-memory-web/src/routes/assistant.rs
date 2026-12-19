@@ -506,31 +506,41 @@ async fn run_turn(
                     }
                 };
                 let mut text = String::new();
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(delta) if delta.is_empty() => {}
-                        Ok(delta) => {
-                            text.push_str(&delta);
-                            if tx.send(TurnEvent::Delta { text: delta }).await.is_err() {
-                                // The client is gone: returning drops the
-                                // stream, cancelling the provider call.
-                                return;
+                loop {
+                    // Watch the client channel WHILE waiting: an idle stream
+                    // (nothing in flight) must still be cancelled when the
+                    // client closes — returning drops the stream and ends the
+                    // provider call.
+                    tokio::select! {
+                        item = stream.next() => {
+                            let Some(item) = item else { break };
+                            match item {
+                                Ok(delta) if delta.is_empty() => {}
+                                Ok(delta) => {
+                                    text.push_str(&delta);
+                                    if tx.send(TurnEvent::Delta { text: delta }).await.is_err() {
+                                        // The client is gone: returning drops
+                                        // the stream, cancelling the call.
+                                        return;
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!(
+                                        error_class = %e.class(),
+                                        error_status = ?e.http_status(),
+                                        "assistant final-phase stream failed mid-stream"
+                                    );
+                                    let _ = tx
+                                        .send(error_event(
+                                            "provider_error",
+                                            "the language model could not complete the turn",
+                                        ))
+                                        .await;
+                                    return;
+                                }
                             }
                         }
-                        Err(e) => {
-                            tracing::warn!(
-                                error_class = %e.class(),
-                                error_status = ?e.http_status(),
-                                "assistant final-phase stream failed mid-stream"
-                            );
-                            let _ = tx
-                                .send(error_event(
-                                    "provider_error",
-                                    "the language model could not complete the turn",
-                                ))
-                                .await;
-                            return;
-                        }
+                        _ = tx.closed() => return,
                     }
                 }
                 let _ = tx.send(TurnEvent::Answer { text, citations }).await;

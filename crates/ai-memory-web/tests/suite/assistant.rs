@@ -57,6 +57,7 @@ struct FakeLlm {
     /// When set, `complete_stream` returns a drop-recording stream fed by a
     /// task that keeps it open until the consumer drops it.
     drop_mode: AtomicBool,
+    idle_drop: AtomicBool,
     dropped: Arc<AtomicBool>,
 }
 
@@ -69,6 +70,7 @@ impl FakeLlm {
             deltas: Mutex::new(Vec::new()),
             stream_requests: Arc::new(Mutex::new(Vec::new())),
             drop_mode: AtomicBool::new(false),
+            idle_drop: AtomicBool::new(false),
             dropped: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -100,6 +102,12 @@ impl FakeLlm {
     /// Serve drop-recording streams (the cancellation test).
     fn record_stream_drops(&self) {
         self.drop_mode.store(true, Ordering::SeqCst);
+    }
+
+    /// Serve a drop-recording stream that stays IDLE: no delta ever arrives,
+    /// so only watching the client channel can notice a disconnect.
+    fn record_idle_stream_drops(&self) {
+        self.idle_drop.store(true, Ordering::SeqCst);
     }
 
     fn stream_dropped(&self) -> bool {
@@ -191,18 +199,22 @@ impl LlmProvider for FakeLlm {
 
     async fn complete_stream(&self, request: ChatRequest) -> LlmResult<ai_memory_llm::DeltaStream> {
         self.stream_requests.lock().unwrap().push(request);
-        if self.drop_mode.load(Ordering::SeqCst) {
+        if self.drop_mode.load(Ordering::SeqCst) || self.idle_drop.load(Ordering::SeqCst) {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let dropped = Arc::clone(&self.dropped);
+            let idle = self.idle_drop.load(Ordering::SeqCst);
             tokio::spawn(async move {
-                // Keep the stream open until the consumer drops it: a
-                // consumer that ignores the disconnect never ends this task.
-                for delta in ["one", "two", "three"] {
-                    if tx.send(delta.to_string()).await.is_err() {
-                        return;
+                if !idle {
+                    // Keep the stream open until the consumer drops it: a
+                    // consumer that ignores the disconnect never ends this.
+                    for delta in ["one", "two", "three"] {
+                        if tx.send(delta.to_string()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+                // Idle (or finished): hold the channel open until dropped.
                 std::future::pending::<()>().await;
             });
             return Ok(Box::pin(DropRecordingStream { rx, dropped }));
@@ -1457,4 +1469,54 @@ async fn the_answer_phase_counts_toward_the_step_budget() {
     assert_eq!(h.llm.as_ref().unwrap().stream_recorded_requests().len(), 0);
     // Eight tool calls plus the ninth (the answer) that hit the cap.
     assert_eq!(h.llm.as_ref().unwrap().call_count(), 9);
+}
+
+#[tokio::test]
+async fn probe_idle_client_close_drops_provider_stream() {
+    // The review's F4 probe, as a test: the provider stream stays IDLE
+    // (no delta ever arrives); closing the client must still cancel it —
+    // the route watches the client channel while waiting.
+    let h = harness(vec![json!({"kind": "answer", "citations": []})], true).await;
+    h.llm.as_ref().unwrap().record_idle_stream_drops();
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assistant/turn")
+                .header(
+                    header::COOKIE,
+                    format!(
+                        "{SESSION_COOKIE}={}; {CSRF_COOKIE}={}",
+                        h.alice.session, h.alice.csrf
+                    ),
+                )
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(CSRF_HEADER, h.alice.csrf)
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "messages": [{"role": "user", "text": "hi"}],
+                        "scope": null
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(resp);
+    let mut dropped = false;
+    for _ in 0..25 {
+        if h.llm.as_ref().unwrap().stream_dropped() {
+            dropped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped,
+        "idle provider stream was not dropped after disconnect"
+    );
 }

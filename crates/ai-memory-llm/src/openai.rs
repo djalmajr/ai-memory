@@ -91,13 +91,17 @@ fn last_segment_is_version(url: &str) -> bool {
     })
 }
 
-/// One Chat Completions streaming chunk. Only `choices[0].delta.content` is
-/// read; `reasoning_content` and every other field are deliberately not
-/// deserialized — they are ignored.
+/// One Chat Completions streaming chunk. `choices[0].delta.content` and an
+/// in-band `error` are read; `reasoning_content` and every other field are
+/// deliberately not deserialized — they are ignored.
 #[derive(Deserialize)]
 struct StreamDeltaChunk {
     #[serde(default)]
     choices: Vec<StreamDeltaChoice>,
+    /// An in-band provider error (`{"error": {...}}`): compat endpoints send
+    /// these on a 200 stream, between deltas.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -112,88 +116,212 @@ struct StreamDelta {
     content: Option<String>,
 }
 
-/// Parse a Chat Completions SSE body into text deltas: `data: {...}` lines
-/// until `data: [DONE]`. Comment, `event:`, `id:` and `retry:` lines are
-/// ignored; a chunk without `delta.content` yields nothing. A transport
-/// error mid-body, a malformed chunk, or a body that ends without `[DONE]`
-/// surfaces as an `Err` item (the caller keeps the deltas already received).
-fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
-    use futures_util::{StreamExt, stream::unfold};
+/// One SSE event's accumulated fields: the `data:` lines (joined with `\n`
+/// per the SSE spec) and the `event:` name. `id:`/`retry:`/comments never
+/// reach here.
+#[derive(Default)]
+struct SseEvent {
+    data_lines: Vec<String>,
+    event_name: Option<String>,
+}
 
+/// What a closed SSE event asks the stream to do.
+enum SseDispatch {
+    /// `data: [DONE]` — the stream ends, cleanly.
+    Done,
+    Yield(String),
+    Fail(LlmError),
+    /// Nothing to deliver (no data, or a chunk without content).
+    Ignore,
+}
+
+fn dispatch_sse_event(event: SseEvent, status: u16) -> SseDispatch {
+    let joined = event.data_lines.join("\n");
+    if joined.trim().is_empty() && event.event_name.is_none() {
+        return SseDispatch::Ignore;
+    }
+    if joined.trim() == "[DONE]" {
+        return SseDispatch::Done;
+    }
+    // An `event: error` — or an error JSON in the data — is the provider
+    // reporting a failure in-band: map it like `complete` maps provider
+    // failures, and end the stream; later deltas must not be delivered.
+    if event.event_name.as_deref() == Some("error") {
+        return SseDispatch::Fail(LlmError::Provider {
+            status,
+            body: if joined.is_empty() {
+                "error event".to_string()
+            } else {
+                joined
+            },
+            retry_after: None,
+        });
+    }
+    match serde_json::from_str::<StreamDeltaChunk>(&joined) {
+        Ok(chunk) => {
+            if let Some(error) = chunk.error {
+                return SseDispatch::Fail(LlmError::Provider {
+                    status,
+                    body: error.to_string(),
+                    retry_after: None,
+                });
+            }
+            match chunk
+                .choices
+                .into_iter()
+                .next()
+                .and_then(|choice| choice.delta)
+                .and_then(|delta| delta.content)
+            {
+                Some(content) if !content.is_empty() => SseDispatch::Yield(content),
+                _ => SseDispatch::Ignore,
+            }
+        }
+        Err(error) => SseDispatch::Fail(LlmError::Serde(error.to_string())),
+    }
+}
+
+/// Pull the next complete line: it ends at `\n`, `\r\n` or a lone `\r` (a
+/// trailing `\r` at EOF counts). Lines may split across byte chunks — bytes
+/// are decoded only once a whole line is buffered, so multibyte UTF-8 cut
+/// between chunks stays intact. `Ok(None)` is a clean EOF; `Err` a transport
+/// failure.
+async fn next_sse_line<B, S>(
+    buf: &mut Vec<u8>,
+    chunks: &mut S,
+) -> Result<Option<Vec<u8>>, reqwest::Error>
+where
+    B: AsRef<[u8]>,
+    S: futures_util::Stream<Item = Result<B, reqwest::Error>> + Unpin,
+{
+    use futures_util::StreamExt;
+    loop {
+        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+            return Ok(Some(buf.drain(..=pos).collect()));
+        }
+        if let Some(pos) = buf.iter().position(|b| *b == b'\r')
+            && pos + 1 < buf.len()
+        {
+            let end = if buf[pos + 1] == b'\n' {
+                pos + 2
+            } else {
+                pos + 1
+            };
+            return Ok(Some(buf.drain(..end).collect()));
+        }
+        // A trailing `\r` at the buffer end: part of `\r\n` unless the
+        // stream ends, which `next_sse_line`'s EOF arm settles.
+        match chunks.next().await {
+            Some(Ok(chunk)) => buf.extend_from_slice(chunk.as_ref()),
+            Some(Err(error)) => return Err(error),
+            None => {
+                if buf.is_empty() {
+                    return Ok(None);
+                }
+                // A final line without its terminator (or a lone trailing
+                // `\r`) still counts as a line.
+                return Ok(Some(std::mem::take(buf)));
+            }
+        }
+    }
+}
+
+/// Parse a Chat Completions SSE body into text deltas, following the SSE
+/// framing: `data:` lines of one event are joined with `\n` and parsed on
+/// the blank line that closes it; `\n`, `\r\n` and a lone `\r` all end a
+/// line; comments (`:`), `id:`, `retry:` and unknown fields are ignored;
+/// `data:` without a space is accepted. The stream ends at `data: [DONE]`;
+/// an in-band error event (or `event: error`) ends it with a mapped error
+/// and nothing after; a body that ends without `[DONE]` is truncated. The
+/// caller keeps the deltas already received.
+fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
+    use futures_util::stream::unfold;
+
+    let status = response.status().as_u16();
     let chunks = response.bytes_stream();
     Box::pin(unfold(
-        (chunks, Vec::<u8>::new(), false, model),
-        |(mut chunks, mut buf, done, model)| async move {
+        (
+            chunks,
+            Vec::<u8>::new(),
+            SseEvent::default(),
+            false,
+            model,
+            status,
+        ),
+        |(mut chunks, mut buf, mut event, done, model, status)| async move {
             if done {
                 return None;
             }
             loop {
-                // One complete line per iteration; pull more bytes until one
-                // is available.
-                let raw = if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-                    Some(buf.drain(..=pos).collect::<Vec<u8>>())
-                } else {
-                    match chunks.next().await {
-                        Some(Ok(chunk)) => {
-                            buf.extend_from_slice(&chunk);
-                            continue;
-                        }
-                        Some(Err(error)) => {
-                            return Some((Err(LlmError::from(error)), (chunks, buf, true, model)));
-                        }
-                        None => {
-                            if buf.is_empty() {
-                                // Ended without `[DONE]`: truncated.
-                                return Some((
-                                    Err(LlmError::TruncatedResponse {
-                                        model: model.clone(),
-                                        completion_tokens: None,
-                                    }),
-                                    (chunks, buf, true, model),
-                                ));
+                let line = match next_sse_line(&mut buf, &mut chunks).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => {
+                        // EOF: a pending event (e.g. a final `[DONE]`
+                        // without its blank line) still dispatches; then
+                        // the stream is truncated — it never said [DONE].
+                        if !event.data_lines.is_empty() || event.event_name.is_some() {
+                            match dispatch_sse_event(std::mem::take(&mut event), status) {
+                                SseDispatch::Done => return None,
+                                SseDispatch::Yield(text) => {
+                                    return Some((
+                                        Ok(text),
+                                        (chunks, buf, event, done, model, status),
+                                    ));
+                                }
+                                SseDispatch::Fail(error) => {
+                                    return Some((
+                                        Err(error),
+                                        (chunks, buf, event, true, model, status),
+                                    ));
+                                }
+                                SseDispatch::Ignore => {}
                             }
-                            // A final line without its trailing newline still
-                            // counts; `[DONE]` in it ends the stream.
-                            Some(std::mem::take(&mut buf))
                         }
-                    }
-                };
-                let Some(raw) = raw else { continue };
-
-                let mut line = String::from_utf8_lossy(&raw).into_owned();
-                while line.ends_with('\n') || line.ends_with('\r') {
-                    line.pop();
-                }
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let payload = payload.strip_prefix(' ').unwrap_or(payload);
-                if payload == "[DONE]" {
-                    return None;
-                }
-                if payload.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<StreamDeltaChunk>(payload) {
-                    Ok(chunk) => {
-                        let content = chunk
-                            .choices
-                            .into_iter()
-                            .next()
-                            .and_then(|choice| choice.delta)
-                            .and_then(|delta| delta.content)
-                            .unwrap_or_default();
-                        if !content.is_empty() {
-                            return Some((Ok(content), (chunks, buf, done, model)));
-                        }
+                        return Some((
+                            Err(LlmError::TruncatedResponse {
+                                model: model.clone(),
+                                completion_tokens: None,
+                            }),
+                            (chunks, buf, event, true, model, status),
+                        ));
                     }
                     Err(error) => {
                         return Some((
-                            Err(LlmError::Serde(error.to_string())),
-                            (chunks, buf, true, model),
+                            Err(LlmError::from(error)),
+                            (chunks, buf, event, true, model, status),
                         ));
                     }
+                };
+                let mut text = String::from_utf8_lossy(&line).into_owned();
+                while text.ends_with('\n') || text.ends_with('\r') {
+                    text.pop();
                 }
+                if text.is_empty() {
+                    // A blank line closes the event.
+                    match dispatch_sse_event(std::mem::take(&mut event), status) {
+                        SseDispatch::Done => return None,
+                        SseDispatch::Yield(content) => {
+                            return Some((Ok(content), (chunks, buf, event, done, model, status)));
+                        }
+                        SseDispatch::Fail(error) => {
+                            return Some((Err(error), (chunks, buf, event, true, model, status)));
+                        }
+                        SseDispatch::Ignore => {}
+                    }
+                    continue;
+                }
+                if let Some(payload) = text.strip_prefix("data:") {
+                    // One optional leading space belongs to the framing.
+                    event
+                        .data_lines
+                        .push(payload.strip_prefix(' ').unwrap_or(payload).to_string());
+                    continue;
+                }
+                if let Some(name) = text.strip_prefix("event:") {
+                    event.event_name = Some(name.trim().to_string());
+                    continue;
+                }
+                // Comments, `id:`, `retry:` and unknown fields: ignored.
             }
         },
     ))

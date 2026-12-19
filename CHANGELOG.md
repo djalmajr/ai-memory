@@ -21,10 +21,13 @@ version in [`docs/changelog/`](docs/changelog/):
   streams `complete` as a single delta, and the openai-compat provider
   (production and devint) implements real SSE Chat Completions streaming
   (`stream: true` per call, deltas until `data: [DONE]`, `reasoning_content`
-  ignored). The admission, fallback (failover only before the first delta)
-  and health wrappers forward the stream. A mid-stream error ends the turn
-  with `error` and no `answer` (deltas already sent stay), and closing the
-  client cancels the provider call.
+  ignored; spec framing — multiline `data:` events, `\n`/`\r\n`/`\r` line
+  ends — and in-band error events end the stream with a mapped error. The
+  admission, fallback (failover only before the first delta) and health
+  wrappers forward the stream, and the admission permit lives with it, so
+  one stream is really in flight. A mid-stream error ends the turn with
+  `error` and no `answer` (deltas already sent stay), and closing the
+  client cancels the provider call even while it is idle.
 - Added the assistant query engine under `/api/v1`: `GET /assistant/status`
   reports whether the server's `QueryAnswer` LLM is configured
   (`{"available": …, "reason": "ok"|"not_configured"}`), and
