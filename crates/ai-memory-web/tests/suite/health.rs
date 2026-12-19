@@ -210,6 +210,7 @@ fn app(
             recall,
             runtime: None,
             health: health.map(Arc::new),
+            llm: None,
         },
     )
     .unwrap()

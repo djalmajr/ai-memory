@@ -1655,6 +1655,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     let llm_providers = consolidator_setup.llm_providers;
     let llm_configured = llm_providers.is_configured();
     let profile_llm = llm_providers.get(LlmWorkload::Profile).cloned();
+    // The assistant turn's model: the same `QueryAnswer` workload provider
+    // `memory_query(answer=true)` uses.
+    let assistant_llm = llm_providers.get(LlmWorkload::QueryAnswer).cloned();
     // Share the tool router's last-activity clock with the B3 dream scheduler so
     // it can tell an idle box from a busy one and cancel a run on the operator's
     // return.
@@ -2141,6 +2144,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                             data_dir: config.data_dir.clone(),
                         }),
                     })),
+                    llm: assistant_llm,
                 },
             )?;
             // HTML navigational 401/403 → builtin login / change-password.
@@ -9294,6 +9298,7 @@ mod tests {
                 recall: ai_memory_web::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -9399,6 +9404,7 @@ mod tests {
                 recall: ai_memory_web::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -9480,6 +9486,7 @@ mod tests {
                 recall: ai_memory_web::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -9578,6 +9585,7 @@ mod tests {
                 recall: ai_memory_web::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -9746,6 +9754,7 @@ mod tests {
                 recall: ai_memory_web::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();
@@ -9811,6 +9820,7 @@ mod tests {
                 recall: ai_memory_web::Recall::default(),
                 runtime: None,
                 health: None,
+                llm: None,
             },
         )
         .unwrap();

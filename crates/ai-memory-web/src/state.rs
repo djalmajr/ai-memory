@@ -33,6 +33,10 @@ pub struct WebState {
     /// The configured embedder and reranker, so project search runs the same
     /// hybrid ranker as `memory_query`. Empty on a zero-LLM server.
     pub recall: Recall,
+    /// The `QueryAnswer`-workload LLM provider, so the `/api/v1` assistant
+    /// turn runs the server's model. `None` on a zero-LLM server: the
+    /// assistant routes then report `not_configured` and refuse turns.
+    pub llm: Option<Arc<dyn ai_memory_llm::LlmProvider>>,
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
@@ -49,6 +53,7 @@ impl WebState {
             ingest_metrics: None,
             trusted_proxy_identity: false,
             recall: Recall::default(),
+            llm: None,
             health: None,
         }
     }
@@ -77,6 +82,13 @@ impl WebState {
     #[must_use]
     pub fn with_recall(mut self, recall: Recall) -> Self {
         self.recall = recall;
+        self
+    }
+
+    /// Attach the server's `QueryAnswer` provider for the assistant routes.
+    #[must_use]
+    pub fn with_llm(mut self, llm: Arc<dyn ai_memory_llm::LlmProvider>) -> Self {
+        self.llm = Some(llm);
         self
     }
 

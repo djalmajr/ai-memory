@@ -78,6 +78,7 @@ pub const OPENROUTER_X_TITLE: &str = "ai-memory";
 pub mod admission;
 pub mod anthropic;
 pub mod auth;
+pub mod citations;
 pub mod codex;
 pub mod copilot;
 pub mod cursor_agent;
@@ -117,6 +118,9 @@ pub use anthropic::AnthropicProvider;
 pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
     ProviderAuth, VertexAuth,
+};
+pub use citations::{
+    AnswerSources, AnswerSynthesis, QueryAnswer, retained_citations, validate_answer_citations,
 };
 pub use codex::CodexProvider;
 pub use copilot::{

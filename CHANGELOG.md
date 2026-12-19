@@ -12,6 +12,23 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added the assistant query engine under `/api/v1`: `GET /assistant/status`
+  reports whether the server's `QueryAnswer` LLM is configured
+  (`{"available": …, "reason": "ok"|"not_configured"}`), and
+  `POST /assistant/turn` runs one structured read-only turn over
+  Server-Sent Events (`step`, `answer`, `error`, `done`). The conversation
+  arrives whole from the calling tab (nothing is persisted engine-side); every
+  tool call (search, read page, briefing, sessions) runs under the requesting
+  session's grant through the same `/api/v1` read functions, a project the
+  person may not read returns "not permitted" without its content, tool
+  results reach the model inside an escaped third-party data block and scope
+  names enter the prompt only escaped inside the same fence, citations
+  are validated against the sources the turn actually read, and a turn is
+  capped at 8 tool steps / 240 s (budget errors carry a code and no partial
+  content). Without an LLM configured, `status` says `not_configured` and a
+  turn answers 503 JSON. Answer-citation validation lives in a shared
+  `ai-memory-llm` module (`citations`) used by the assistant and by
+  `memory_query`'s synthesis, which keeps its identical rule. (#46)
 - Added opt-in age retention for tool references on closed-session token calls, preserving calls and session usage totals.
 - Added `ai-memory backfill-session-summaries` and its admin endpoint to
   preview and repair ended sessions missing a summary, so observation
