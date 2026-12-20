@@ -30,8 +30,12 @@ use tower::ServiceExt;
 
 const ROOT_PASSWORD: &str = "root-password-12";
 const USER_PASSWORD: &str = "alice-password-12";
+const WRITER_PASSWORD: &str = "walt-password-12";
 const ROOT_BEARER: &str = "root-bearer";
 const TOPIC: &str = "notes/topic.md";
+/// The proposal playground: restricted, Alice reads it, Walt writes it.
+const DRAFTS: &str = "drafts";
+const DRAFTS_PAGE: &str = "notes/draft.md";
 const NEEDLE: &str = "The widget subsystem stores its needle in notes/topic.md.";
 const SECRET_MARKER: &str = "SECRET-MARKER-9f3a";
 
@@ -59,6 +63,11 @@ struct FakeLlm {
     drop_mode: AtomicBool,
     idle_drop: AtomicBool,
     dropped: Arc<AtomicBool>,
+    /// When set, the Nth structured call (1-based) pauses BEFORE answering:
+    /// the test writes a new page version in that window, then releases the
+    /// fake — the deterministic "the page moved between the read and the
+    /// proposal" interleaving.
+    barrier: Mutex<Option<(usize, tokio::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeLlm {
@@ -72,7 +81,13 @@ impl FakeLlm {
             drop_mode: AtomicBool::new(false),
             idle_drop: AtomicBool::new(false),
             dropped: Arc::new(AtomicBool::new(false)),
+            barrier: Mutex::new(None),
         })
+    }
+
+    /// Pause the Nth structured call (1-based) until `gate` fires.
+    fn pause_on_call(&self, call: usize, gate: tokio::sync::mpsc::Receiver<()>) {
+        *self.barrier.lock().unwrap() = Some((call, gate));
     }
 
     fn call_count(&self) -> usize {
@@ -194,6 +209,20 @@ impl LlmProvider for FakeLlm {
             )));
         }
         self.requests.lock().unwrap().push(request);
+        // Take the barrier out under the lock, then wait outside it: the
+        // future must stay Send.
+        let paused = {
+            let mut barrier = self.barrier.lock().unwrap();
+            // Only the matching call takes it: an earlier call must not
+            // consume (and drop) the gate.
+            match &mut *barrier {
+                Some((at, _)) if *at == call + 1 => barrier.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, mut gate)) = paused {
+            let _ = gate.recv().await;
+        }
         Ok(self.next_response())
     }
 
@@ -263,8 +292,11 @@ struct Harness {
     root: Session,
     alice: Session,
     alice_id: ai_memory_core::UserId,
+    /// The writer beside Alice: same `drafts` project, write grant only.
+    walt: Session,
     ws: WorkspaceId,
     scratch: ProjectId,
+    drafts: ProjectId,
 }
 
 async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
@@ -276,6 +308,7 @@ async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
 
     create_user(&store, "root", UserRole::Root, ROOT_PASSWORD).await;
     let alice_id = create_user(&store, "alice", UserRole::User, USER_PASSWORD).await;
+    let walt_id = create_user(&store, "walt", UserRole::User, WRITER_PASSWORD).await;
 
     let ws = store
         .writer
@@ -292,11 +325,23 @@ async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
         .get_or_create_project(ws, "secret", None)
         .await
         .unwrap();
+    let drafts = store
+        .writer
+        .get_or_create_project(ws, DRAFTS, None)
+        .await
+        .unwrap();
     // `secret` is restricted: only root, the creator, and matching grants are
     // admitted, and Alice holds none of them.
     store
         .writer
         .set_access_mode(secret, AccessMode::Restricted)
+        .await
+        .unwrap();
+    // `drafts` is the proposal playground: Alice reads it only, Walt writes
+    // it (a write grant admits the read gate too, as the probe answers it).
+    store
+        .writer
+        .set_access_mode(drafts, AccessMode::Restricted)
         .await
         .unwrap();
     // Alice may read `scratch` only; `secret` stays beyond her grant.
@@ -305,8 +350,19 @@ async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
         .grant_memory(alice_id, scratch, GrantLevel::Read, None)
         .await
         .unwrap();
+    store
+        .writer
+        .grant_memory(alice_id, drafts, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .grant_memory(walt_id, drafts, GrantLevel::Write, None)
+        .await
+        .unwrap();
 
     seed_page(&wiki, ws, scratch, TOPIC, NEEDLE).await;
+    seed_page(&wiki, ws, drafts, DRAFTS_PAGE, "first version").await;
     // The ungranted project holds the marker page, plus a "needle" page so a
     // leaky global search would show it.
     seed_page(
@@ -338,6 +394,7 @@ async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
     );
     let root = login(auth.clone(), "root", ROOT_PASSWORD).await;
     let alice = login(auth.clone(), "alice", USER_PASSWORD).await;
+    let walt = login(auth.clone(), "walt", WRITER_PASSWORD).await;
 
     let llm = with_llm.then(|| FakeLlm::new(responses));
     let router = mount_router(&store, &wiki, &auth, llm.clone());
@@ -352,8 +409,10 @@ async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
         root,
         alice,
         alice_id,
+        walt,
         ws,
         scratch,
+        drafts,
     }
 }
 
@@ -1519,4 +1578,578 @@ async fn probe_idle_client_close_drops_provider_stream() {
         dropped,
         "idle provider stream was not dropped after disconnect"
     );
+}
+
+// ---------------------------------------------------------------------------
+// E3b: page proposals — the turn suggests, the person confirms
+// ---------------------------------------------------------------------------
+
+/// The drafts page as it stands: version id + body. A proposal turn must
+/// leave both exactly this.
+async fn draft_page(h: &Harness) -> Option<(String, String)> {
+    let meta = h
+        .store
+        .reader
+        .page_meta("default", DRAFTS, DRAFTS_PAGE)
+        .await
+        .unwrap();
+    let meta = meta?;
+    let body = h
+        .wiki
+        .read_page(h.ws, h.drafts, &PagePath::new(DRAFTS_PAGE).unwrap())
+        .map(|page| page.body)
+        .unwrap_or_default();
+    Some((meta.id.to_string(), body))
+}
+
+/// The single `proposal` event's data, panicking when the turn emitted none.
+fn one_proposal(outcome: &Outcome) -> Value {
+    let events = parse_sse(&outcome.text);
+    let proposals: Vec<Value> = events
+        .iter()
+        .filter(|(event, _)| *event == "proposal")
+        .filter_map(|(_, data)| data.clone())
+        .collect();
+    assert_eq!(proposals.len(), 1, "exactly one proposal: {events:?}");
+    proposals.into_iter().next().unwrap()
+}
+
+fn assert_no_proposal(outcome: &Outcome) {
+    assert!(
+        !parse_sse(&outcome.text)
+            .iter()
+            .any(|(event, _)| event == "proposal"),
+        "a proposal was emitted: {}",
+        outcome.text
+    );
+}
+
+#[tokio::test]
+async fn writer_reads_then_proposes_a_write_and_nothing_changes() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_write_page",
+                json!({
+                    "path": DRAFTS_PAGE,
+                    "content": "a brand new body",
+                    "summary": "s".repeat(400),
+                }),
+            ),
+            answer("proposed", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    // Event order: step → proposal → … → answer → done; the proposal
+    // follows its own step, and the read step comes first.
+    let names: Vec<&str> = events.iter().map(|(event, _)| event.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["step", "step", "proposal", "answer", "done"],
+        "{names:?}"
+    );
+    assert_eq!(events[0].1.as_ref().unwrap()["tool"], "read_page");
+    assert_eq!(events[1].1.as_ref().unwrap()["tool"], "propose_write_page");
+    let proposal = &events[2].1.as_ref().unwrap();
+    assert_eq!(proposal["action"], "write_page");
+    assert_eq!(proposal["workspace"], "default");
+    assert_eq!(proposal["project"], DRAFTS);
+    assert_eq!(proposal["path"], DRAFTS_PAGE);
+    assert!(
+        !proposal["id"].as_str().unwrap().is_empty(),
+        "the proposal carries a fresh id"
+    );
+    assert_eq!(
+        proposal["summary"].as_str().unwrap().chars().count(),
+        300,
+        "the model's summary is cut at 300 characters"
+    );
+    // The body is exactly what the confirm route takes: the read version.
+    assert_eq!(proposal["body"]["expected_page_id"], before.0);
+    assert_eq!(proposal["body"]["content"], "a brand new body");
+    assert!(proposal["body"].get("create_only").is_none());
+    // The model was told the proposal went to the person; nothing changed.
+    assert!(
+        h.llm
+            .as_ref()
+            .unwrap()
+            .sent_messages()
+            .contains("sent to the person to confirm; nothing was changed"),
+        "the tool result never reached the model"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn a_proposed_create_carries_create_only_and_writes_nothing() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "path": "notes/brand-new.md",
+                    "content": "fresh page",
+                    "summary": "create it",
+                }),
+            ),
+            answer("proposed", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let proposal = one_proposal(&outcome);
+    assert_eq!(proposal["action"], "write_page");
+    assert_eq!(proposal["body"]["path"], "notes/brand-new.md");
+    assert_eq!(
+        proposal["body"]["create_only"], true,
+        "a new page is a create"
+    );
+    assert!(proposal["body"].get("expected_page_id").is_none());
+    // Nothing was created: the page still does not exist.
+    assert!(
+        h.store
+            .reader
+            .page_meta("default", DRAFTS, "notes/brand-new.md")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_proposed_patch_carries_the_requested_edits() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": DRAFTS_PAGE,
+                    "edits": [{"op": "append", "target": "end_of_page", "content": "more text"}],
+                    "summary": "append a note",
+                }),
+            ),
+            answer("proposed", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    let proposal = one_proposal(&outcome);
+    assert_eq!(proposal["action"], "patch_page");
+    assert_eq!(proposal["body"]["expected_page_id"], before.0);
+    assert_eq!(
+        proposal["body"]["edits"],
+        json!([{"op": "append", "target": "end_of_page", "content": "more text"}]),
+        "the body carries exactly the requested edit, in the route's format"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn a_proposed_delete_carries_the_read_version() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_delete_page",
+                json!({"path": DRAFTS_PAGE, "summary": "remove it"}),
+            ),
+            answer("proposed", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    let proposal = one_proposal(&outcome);
+    assert_eq!(proposal["action"], "delete_page");
+    assert_eq!(proposal["body"]["expected_page_id"], before.0);
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn a_write_proposal_without_a_prior_read_goes_back_to_the_model() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({"path": DRAFTS_PAGE, "content": "x", "summary": "s"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("read the page with read_page before proposing")),
+        "the read-first instruction never reached the model: {blocks:?}"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn a_page_that_moved_since_the_read_stops_the_proposal() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_write_page",
+                json!({"path": DRAFTS_PAGE, "content": "x", "summary": "s"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    // The fake pauses on the proposal call; the test writes a newer version
+    // in that window, then releases it — the read and the proposal never
+    // see the same version.
+    let (go_tx, go_rx) = tokio::sync::mpsc::channel::<()>(1);
+    h.llm.as_ref().unwrap().pause_on_call(2, go_rx);
+    let (outcome, ()) = tokio::join!(
+        turn(
+            &h,
+            Some(&h.walt),
+            Some(&h.walt.csrf),
+            turn_body(Some(("default", DRAFTS)))
+        ),
+        async {
+            for _ in 0..500 {
+                if h.llm.as_ref().unwrap().call_count() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                h.llm.as_ref().unwrap().call_count() >= 2,
+                "the fake never reached the barrier"
+            );
+            seed_page(&h.wiki, h.ws, h.drafts, DRAFTS_PAGE, "second version").await;
+            go_tx.try_send(()).expect("the barrier is waiting");
+        }
+    );
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("the page changed since it was read")),
+        "the stale-version refusal never reached the model: {blocks:?}"
+    );
+    // The only version that exists is the test's own; the turn wrote none.
+    let after = draft_page(&h).await.unwrap();
+    assert_eq!(after.1, "second version");
+}
+
+#[tokio::test]
+async fn a_reader_is_told_the_project_is_read_only() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({"path": DRAFTS_PAGE, "content": "x", "summary": "s"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks.iter().any(|block| {
+            block.contains(r#"status="read_only""#) && block.contains("may only read this project")
+        }),
+        "the read-only refusal never reached the model: {blocks:?}"
+    );
+    // The catalog never offered the tools to a reader.
+    let system = h.llm.as_ref().unwrap().recorded_requests()[0]
+        .system
+        .clone()
+        .unwrap_or_default();
+    assert!(!system.contains("propose_"), "a reader saw a propose tool");
+    assert!(system.contains("read-only"), "{system}");
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn a_scoped_writer_prompt_offers_the_three_proposal_tools() {
+    let h = harness(vec![answer("hi", vec![])], true).await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let system = h.llm.as_ref().unwrap().recorded_requests()[0]
+        .system
+        .clone()
+        .expect("the system prompt");
+    for tool in [
+        "propose_write_page",
+        "propose_patch_page",
+        "propose_delete_page",
+    ] {
+        assert!(system.contains(tool), "{tool} missing from the prompt");
+    }
+}
+
+#[tokio::test]
+async fn a_proposal_on_an_unreadable_project_answers_like_read_page() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "secret",
+                    "path": "notes/secret.md",
+                    "content": "x",
+                    "summary": "s",
+                }),
+            ),
+            tool(
+                "read_page",
+                json!({"workspace": "default", "project": "secret", "path": "notes/secret.md"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.walt), Some(&h.walt.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    let payload = |block: &str| block.split('>').nth(1).unwrap().trim().to_owned();
+    let propose_refusal = blocks
+        .iter()
+        .find(|block| block.contains(r#"tool="propose_write_page""#))
+        .expect("the proposal refusal");
+    let read_refusal = blocks
+        .iter()
+        .find(|block| block.contains(r#"tool="read_page""#))
+        .expect("the read_page refusal");
+    // Identical answers: same status, same payload — existence never leaks,
+    // and the proposal refusal is exactly `read_page`'s for the project.
+    assert!(propose_refusal.contains(r#"status="not_permitted""#));
+    assert_eq!(payload(propose_refusal), payload(read_refusal));
+    assert!(!outcome.text.contains(SECRET_MARKER));
+    assert!(
+        !h.llm
+            .as_ref()
+            .unwrap()
+            .everything_sent()
+            .contains(SECRET_MARKER),
+        "the model saw the secret"
+    );
+}
+
+#[tokio::test]
+async fn out_of_scope_and_slot_proposals_are_refused() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "scratch",
+                    "path": TOPIC,
+                    "content": "x",
+                    "summary": "s",
+                }),
+            ),
+            tool(
+                "propose_write_page",
+                json!({
+                    "path": "_slots/shared/current.md",
+                    "content": "x",
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains(r#"status="out_of_scope""#)),
+        "the out-of-scope refusal is missing: {blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("does not propose changes in slots")),
+        "the slot refusal is missing: {blocks:?}"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn replace_section_is_refused_as_a_proposed_edit() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": DRAFTS_PAGE,
+                    "edits": [{
+                        "op": "replace_section",
+                        "anchor": "Notes",
+                        "section_sha256": "abc",
+                        "content": "x",
+                    }],
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("replace_section is not supported")),
+        "the refusal is missing: {blocks:?}"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn the_fourth_proposal_in_a_turn_is_refused_by_the_limit() {
+    let propose = || {
+        tool(
+            "propose_write_page",
+            json!({"path": DRAFTS_PAGE, "content": "x", "summary": "s"}),
+        )
+    };
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            propose(),
+            propose(),
+            propose(),
+            propose(),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(event, _)| *event == "proposal")
+            .count(),
+        3,
+        "exactly three proposals went out"
+    );
+    // The propose steps count in the 8-step budget: the read plus four.
+    assert_eq!(
+        events.iter().filter(|(event, _)| *event == "step").count(),
+        5
+    );
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains(r#"status="limit""#)
+                && block.contains("at most 3 proposals per turn")),
+        "the limit refusal is missing: {blocks:?}"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
 }
