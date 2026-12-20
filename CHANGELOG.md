@@ -29,7 +29,7 @@ version in [`docs/changelog/`](docs/changelog/):
   session user, machine bearers are refused, non-GETs carry the session
   CSRF, an admission refusal answers 422 without echoing the rejected
   content, per-user slot placement applies to every mutation, and restore
-  plus pending-write approval stay root-only on `/admin`.
+  plus pending-write approval stay root-only on `/admin` (#49).
 - Added output streaming to the assistant turn: `POST /api/v1/assistant/turn`
   now emits the final answer as `delta` events (`{"text": …}`) before the
   `answer` event, which still carries the full text and the validated
