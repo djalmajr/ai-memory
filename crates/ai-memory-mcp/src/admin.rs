@@ -19380,6 +19380,280 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_user_recreated_username_does_not_inherit_handoff() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let old = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "client", None)
+            .await
+            .unwrap();
+        let old_session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: old_session,
+                workspace_id: ws,
+                project_id: project,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some("user:alice".into()),
+                occurred_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let bob_session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: bob_session,
+                workspace_id: ws,
+                project_id: project,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some("user:bob".into()),
+                occurred_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let handoff = |owner: &str, summary: &str| {
+            let owner = owner.to_string();
+            let summary = summary.to_string();
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .insert_handoff(ai_memory_core::NewHandoff {
+                        workspace_id: ws,
+                        project_id: project,
+                        from_session_id: None,
+                        from_agent: AgentKind::Codex,
+                        to_agent: None,
+                        cwd: None,
+                        summary,
+                        open_questions: Vec::new(),
+                        next_steps: Vec::new(),
+                        files_touched: Vec::new(),
+                        owner_user: Some(owner),
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let old_handoff = handoff("user:alice", "old baton").await;
+        let bob_handoff = handoff("user:bob", "bob baton").await;
+        assert!(store.writer.set_user_disabled(old, true).await.unwrap());
+        let response = delete_user(&router, "root-token", "alice").await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let new = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_ne!(new, old);
+        let alice_sessions = store
+            .reader
+            .sessions_for_scope(
+                ws,
+                project,
+                ai_memory_core::OwnerFilter::User("user:alice".into()),
+                true,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !alice_sessions
+                .iter()
+                .any(|session| session.session_id == old_session)
+        );
+        let all_sessions = store
+            .reader
+            .sessions_for_scope(ws, project, ai_memory_core::OwnerFilter::Any, true, 10, 0)
+            .await
+            .unwrap();
+        let old_session_row = all_sessions
+            .iter()
+            .find(|session| session.session_id == old_session)
+            .unwrap();
+        assert_eq!(
+            old_session_row.actor_user.as_deref(),
+            Some(format!("user-deleted:{}", old.0.as_simple()).as_str())
+        );
+        assert!(
+            all_sessions
+                .iter()
+                .any(|session| session.session_id == bob_session)
+        );
+
+        let inherited = store
+            .reader
+            .latest_open_handoff(
+                ws,
+                project,
+                None,
+                ai_memory_core::OwnerFilter::User("user:alice".into()),
+            )
+            .await
+            .unwrap();
+        assert!(inherited.is_none());
+        let claimed = store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: old_handoff,
+                workspace_id: ws,
+                project_id: project,
+                accepting_agent: AgentKind::Codex,
+                accepting_session: None,
+                accepting_user: Some("user:alice".into()),
+                owner_filter: ai_memory_core::OwnerFilter::User("user:alice".into()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap();
+        assert!(!claimed);
+
+        let bob = store
+            .reader
+            .latest_open_handoff(
+                ws,
+                project,
+                None,
+                ai_memory_core::OwnerFilter::User("user:bob".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob.map(|handoff| handoff.scope.id), Some(bob_handoff));
+        let tombstoned = store
+            .reader
+            .handoff_by_id(old_handoff)
+            .await
+            .unwrap()
+            .unwrap();
+        let marker = format!("user-deleted:{}", old.0.as_simple());
+        assert_eq!(
+            tombstoned.origin.owner_user.as_deref(),
+            Some(marker.as_str())
+        );
+        assert!(
+            store
+                .reader
+                .list_handoffs(ws, project, None, ai_memory_core::OwnerFilter::Any, 10,)
+                .await
+                .is_ok()
+        );
+
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (count, author): (i64, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT COUNT(*), MAX(author_id) FROM audit_log WHERE op = 'delete_user'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(author.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_user_trusted_proxy_root_writes_null_audit_author() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let mut state = admin_state_for_store(&tmp, &store, wiki);
+        state.trusted_proxy_identity = true;
+        let router = admin_router(state);
+        let root_actor = ActorContext {
+            issuer: Some("https://issuer.example".into()),
+            sub: Some("root-subject".into()),
+            ..ActorContext::default()
+        };
+        let auth_state = Arc::new(
+            crate::auth::AuthState::new(Some("root-token".into()))
+                .with_root_actor(root_actor)
+                .with_trusted_proxy_bearer("proxy-token")
+                .with_multiuser(
+                    ai_memory_store::TokenPepper::new("test-pepper-admin"),
+                    store.reader.clone(),
+                    store.writer.clone(),
+                ),
+        );
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            crate::human_auth::require_dual_auth,
+        ));
+        let alice = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(store.writer.set_user_disabled(alice, true).await.unwrap());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/admin/users/alice")
+                    .header("authorization", "Bearer proxy-token")
+                    .header("x-memory-actor-issuer", "https://issuer.example")
+                    .header("x-memory-actor-sub", "root-subject")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (count, author): (i64, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT COUNT(*), MAX(author_id) FROM audit_log WHERE op = 'delete_user'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(author.is_none());
+    }
+
+    #[tokio::test]
     async fn delete_user_invalidates_web_session_cookie() {
         let (_tmp, store, router) = user_admin_human_router_with_store("root-token");
         let (victim, session, csrf) =

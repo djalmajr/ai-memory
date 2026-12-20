@@ -266,7 +266,10 @@ version in [`docs/changelog/`](docs/changelog/):
   stays fatal for the runner, as today. (#45)
 - Fixed disabled-user deletion: `DELETE /admin/users/{username}` now removes a
   disabled user and their API credentials, web sessions and grants in one
-  transaction, preserves pages, versions and the private profile, and refuses
+  transaction, writes an audit row, and changes exact username-keyed owner values
+  to `user-deleted:<user id in simple hex>` so a reused name cannot inherit
+  handoffs, sessions, messages, proposals, runs, page access or profile
+  candidates. It preserves pages, versions and the private profile, and refuses
   active, missing, self and last-root deletions with the appropriate status.
 
 ### Security

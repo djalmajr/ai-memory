@@ -521,8 +521,13 @@ active root would leave no other active root. Success returns `deleted`,
 `profile_project`. API credentials, web sessions and project/workspace grants
 are removed in one transaction; pages, versions and the private
 `default/_profile.<user id>` project remain, with authorship set to null. The
-response names the retained profile as `workspace/project`, or `null` when it
-does not exist.
+deletion also writes one `delete_user` audit row with the operator, username,
+user id, removal counts and retained profile. Handoff, session, message,
+proposal, managed-run, page-access and profile-candidate owner values change
+from `user:<username>` to `user-deleted:<user id in simple hex>` in that same
+transaction. They never become `NULL` or pass to a new user who reuses the
+name. The response names the retained profile as `workspace/project`, or
+`null` when it does not exist.
 
 ### 5. Issue, rotate, or revoke a native API key
 
