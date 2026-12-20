@@ -8,7 +8,7 @@ use axum::{
     http::{Request, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ pub fn router(state: SelfServiceKeysState, auth: Arc<AuthState>) -> Router {
             "/management/v1/credentials",
             get(credentials).post(create_credential),
         )
+        .route("/management/v1/credentials/{id}", patch(update_credential))
         .route(
             "/management/v1/credentials/{id}/revoke",
             post(revoke_credential),
@@ -98,18 +99,24 @@ struct KeyBody {
     label: String,
 }
 
+pub(crate) fn validate_label(label: &str) -> Result<&str, String> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
+        Err(format!(
+            "label must be 1 to {MAX_LABEL_CHARS} characters after trimming"
+        ))
+    } else {
+        Ok(label)
+    }
+}
+
 async fn create_credential(
     State(state): State<Arc<SelfServiceKeysState>>,
     Extension(user): Extension<UserId>,
     Json(body): Json<KeyBody>,
 ) -> Result<Json<Value>, Response> {
-    let label = body.label.trim();
-    if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            &format!("label must be 1 to {MAX_LABEL_CHARS} characters after trimming"),
-        ));
-    }
+    let label =
+        validate_label(&body.label).map_err(|message| error(StatusCode::BAD_REQUEST, &message))?;
     let pepper = state
         .pepper
         .as_ref()
@@ -128,6 +135,32 @@ async fn create_credential(
         .await
         .map_err(store_error)?;
     Ok(Json(json!({"id": id, "token": token})))
+}
+
+async fn update_credential(
+    State(state): State<Arc<SelfServiceKeysState>>,
+    Extension(user): Extension<UserId>,
+    Path(id): Path<ApiCredentialId>,
+    Json(body): Json<KeyBody>,
+) -> Result<Json<Value>, Response> {
+    let label =
+        validate_label(&body.label).map_err(|message| error(StatusCode::BAD_REQUEST, &message))?;
+    let key = state
+        .reader
+        .find_api_credential(id)
+        .await
+        .map_err(store_error)?
+        .filter(|key| key.user_id == user && key.revoked_at.is_none())
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "credential not found"))?;
+    let updated = state
+        .writer
+        .update_api_credential_label(key.id, label.to_owned())
+        .await
+        .map_err(store_error)?;
+    if !updated {
+        return Err(error(StatusCode::NOT_FOUND, "credential not found"));
+    }
+    Ok(Json(json!({"id": key.id, "label": label})))
 }
 
 async fn revoke_credential(

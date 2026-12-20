@@ -881,6 +881,11 @@ pub(crate) enum WriteCmd {
         preview: Option<String>,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    UpdateApiCredentialLabel {
+        id: ApiCredentialId,
+        label: String,
+        reply: oneshot::Sender<StoreResult<bool>>,
+    },
     RevokeApiCredential {
         id: ApiCredentialId,
         reply: oneshot::Sender<StoreResult<bool>>,
@@ -3991,6 +3996,25 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Change a native API credential's label without changing its secret.
+    ///
+    /// # Errors
+    /// Writer closed / SQL.
+    pub async fn update_api_credential_label(
+        &self,
+        id: ApiCredentialId,
+        label: String,
+    ) -> StoreResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpdateApiCredentialLabel {
+            id,
+            label,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Revoke a native API credential. Idempotent.
     ///
     /// # Errors
@@ -5996,6 +6020,10 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     preview.as_deref(),
                 );
                 send_or_warn(reply, result, "rotate_api_credential");
+            }
+            WriteCmd::UpdateApiCredentialLabel { id, label, reply } => {
+                let result = api_credentials::update_api_credential_label(&conn, id, &label);
+                send_or_warn(reply, result, "update_api_credential_label");
             }
             WriteCmd::RevokeApiCredential { id, reply } => {
                 let result = api_credentials::revoke_api_credential(&conn, id);

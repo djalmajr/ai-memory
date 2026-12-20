@@ -189,6 +189,43 @@ async fn self_service_keys_refuse_foreign_ids_csrf_machine_and_pending_password_
         .0,
         StatusCode::FORBIDDEN
     );
+    let pending_token = ai_memory_store::generate_api_key().unwrap();
+    let pending_key = h
+        .store
+        .writer
+        .create_api_credential(
+            ai_memory_core::ApiCredentialId::new(),
+            pending.user,
+            "pending key".into(),
+            ai_memory_store::hash_token(&pending_token, &TokenPepper::new("test-pepper")),
+            Some(ai_memory_store::api_key_preview(&pending_token)),
+        )
+        .await
+        .unwrap();
+    let pending_path = format!("{KEYS}/{pending_key}");
+    assert_eq!(
+        call(
+            &h,
+            Some(&pending),
+            "PATCH",
+            &pending_path,
+            json!({"label":"changed"}),
+            true
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.store
+            .reader
+            .find_api_credential(pending_key)
+            .await
+            .unwrap()
+            .unwrap()
+            .label,
+        "pending key"
+    );
     let issued = call(
         &h,
         Some(&h.alice),
@@ -298,6 +335,147 @@ async fn issue(h: &Harness, who: &Browser, label: &str) -> (StatusCode, Value) {
     call(h, Some(who), "POST", KEYS, json!({ "label": label }), true).await
 }
 
+async fn update(
+    h: &Harness,
+    who: &Browser,
+    id: &str,
+    label: &str,
+    csrf: bool,
+) -> (StatusCode, Value) {
+    call(
+        h,
+        Some(who),
+        "PATCH",
+        &format!("{KEYS}/{id}"),
+        json!({"label": label}),
+        csrf,
+    )
+    .await
+}
+
+async fn credential(h: &Harness, id: &str) -> ai_memory_core::ApiCredential {
+    h.store
+        .reader
+        .find_api_credential(id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn self_service_keys_update_credential_changes_own_label_without_rotating_token() {
+    let h = harness().await;
+    let issued = issue(&h, &h.alice, "before").await;
+    assert_eq!(issued.0, StatusCode::OK);
+    let id = issued.1["id"].as_str().unwrap().to_string();
+    let token = issued.1["token"].as_str().unwrap().to_string();
+    let before = credential(&h, &id).await;
+
+    let (status, body) = update(&h, &h.alice, &id, "  after  ", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"id": id.clone(), "label": "after"}));
+    let after = credential(&h, &id).await;
+    let mut expected = before.clone();
+    expected.label = "after".into();
+    assert_eq!(after, expected);
+    let listed = h
+        .store
+        .reader
+        .list_api_credentials_for_user(h.alice.user)
+        .await
+        .unwrap();
+    assert_eq!(listed[0].label, "after");
+    let hash = ai_memory_store::hash_token(&token, &TokenPepper::new("test-pepper"));
+    assert!(
+        h.store
+            .reader
+            .find_active_user_by_token_hash(hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn self_service_keys_update_credential_refuses_foreign_revoked_unknown_csrf_and_machine() {
+    let h = harness().await;
+    let alice = issue(&h, &h.alice, "alice").await.1;
+    let bob = issue(&h, &h.bob, "bob").await.1;
+    let alice_id = alice["id"].as_str().unwrap();
+    let bob_id = bob["id"].as_str().unwrap();
+    let alice_token = alice["token"].as_str().unwrap();
+
+    let (status, body) = update(&h, &h.alice, bob_id, "stolen", true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": "credential not found"}));
+    assert_eq!(credential(&h, bob_id).await.label, "bob");
+
+    let unknown = ai_memory_core::ApiCredentialId::new().to_string();
+    let (status, body) = update(&h, &h.alice, &unknown, "unknown", true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": "credential not found"}));
+
+    assert_eq!(
+        update(&h, &h.alice, alice_id, "no-csrf", false).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(credential(&h, alice_id).await.label, "alice");
+
+    let response = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PATCH")
+                .uri(format!("{KEYS}/{alice_id}"))
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {alice_token}"))
+                .body(Body::from(json!({"label": "machine"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(credential(&h, alice_id).await.label, "alice");
+
+    let revoke = format!("{KEYS}/{alice_id}/revoke");
+    assert_eq!(
+        call(&h, Some(&h.alice), "POST", &revoke, json!({}), true)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, body) = update(&h, &h.alice, alice_id, "revoked", true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": "credential not found"}));
+    assert_eq!(credential(&h, alice_id).await.label, "alice");
+}
+
+#[tokio::test]
+async fn self_service_keys_update_credential_validates_trimmed_labels() {
+    let h = harness().await;
+    let issued = issue(&h, &h.alice, "before").await;
+    let id = issued.1["id"].as_str().unwrap().to_string();
+    for label in [
+        String::new(),
+        "  \t ".into(),
+        "x".repeat(129),
+        "é".repeat(129),
+    ] {
+        let (status, body) = update(&h, &h.alice, &id, &label, true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "label {label:?}");
+        assert_eq!(
+            body["error"].as_str().unwrap(),
+            "label must be 1 to 128 characters after trimming"
+        );
+        assert_eq!(credential(&h, &id).await.label, "before");
+    }
+    let (status, body) = update(&h, &h.alice, &id, &"é".repeat(128), true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["label"].as_str().unwrap().chars().count(), 128);
+    assert_eq!(credential(&h, &id).await.label, "é".repeat(128));
+}
+
 #[tokio::test]
 async fn self_service_keys_refuse_blank_and_overlong_labels() {
     let h = harness().await;
@@ -364,7 +542,7 @@ async fn self_service_keys_cap_active_keys_per_user() {
 async fn self_service_keys_refuse_a_disabled_user() {
     let h = harness().await;
     assert_eq!(issue(&h, &h.alice, "before").await.0, StatusCode::OK);
-    let id = active_keys(&h, h.alice.user).await[0].id;
+    let id = active_keys(&h, h.alice.user).await[0].id.to_string();
     h.store
         .writer
         .set_user_disabled(h.alice.user, true)
@@ -377,6 +555,11 @@ async fn self_service_keys_refuse_a_disabled_user() {
             .0,
         StatusCode::UNAUTHORIZED
     );
+    assert_eq!(
+        update(&h, &h.alice, &id, "after", true).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(credential(&h, &id).await.label, "before");
     assert_eq!(
         issue(&h, &h.alice, "after").await.0,
         StatusCode::UNAUTHORIZED

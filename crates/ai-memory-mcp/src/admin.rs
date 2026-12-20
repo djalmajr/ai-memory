@@ -863,6 +863,10 @@ pub fn admin_router_with_token_tool_retention(
             get(handle_list_api_credentials).post(handle_create_api_credential),
         )
         .route(
+            "/admin/api-credentials/{id}",
+            patch(handle_patch_api_credential),
+        )
+        .route(
             "/admin/api-credentials/{id}/rotate",
             post(handle_rotate_api_credential),
         )
@@ -9538,6 +9542,11 @@ struct CreateApiCredentialRequest {
     label: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct PatchApiCredentialRequest {
+    label: String,
+}
+
 #[derive(Debug, Serialize)]
 struct UserWithPasswordResponse {
     user: ai_memory_core::User,
@@ -9898,6 +9907,62 @@ async fn handle_rotate_api_credential(
             serde_json::to_value(ApiCredentialWithTokenResponse { credential, token })
                 .unwrap_or_default(),
         ),
+    ))
+}
+
+async fn handle_patch_api_credential(
+    State(state): State<Arc<AdminState>>,
+    axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    Json(req): Json<PatchApiCredentialRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    require_root(level)?;
+    let id: ai_memory_core::ApiCredentialId = id
+        .parse()
+        .map_err(|e: ai_memory_core::MemoryError| validation_error(e.to_string()))?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
+    let existing = state
+        .reader
+        .find_api_credential(id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no such credential" })),
+            )
+        })?;
+    if existing.revoked_at.is_some() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "credential is revoked" })),
+        ));
+    }
+    let updated = state
+        .writer
+        .update_api_credential_label(id, label.to_owned())
+        .await
+        .map_err(map_user_store_err)?;
+    if !updated {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "no such credential" })),
+        ));
+    }
+    let credential = state
+        .reader
+        .find_api_credential(id)
+        .await
+        .map_err(|e| internal_err(e.to_string()))?
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "no such credential" })),
+            )
+        })?;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({ "credential": credential })),
     ))
 }
 
@@ -18937,7 +19002,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_human_user_works_without_pepper_but_api_keys_return_503() {
+    async fn patch_api_credential_admin_renames_with_root_gate_and_state_checks() {
+        let (_tmp, _store, router) = user_admin_dual_auth_router_with_store("root-token");
+        for username in ["alice", "bob"] {
+            let response = post_create_human_user(
+                &router,
+                "root-token",
+                serde_json::json!({"username": username}),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let created_bob = admin_call(
+            &router,
+            "POST",
+            "/admin/api-credentials",
+            "root-token",
+            Some(serde_json::json!({"username": "bob", "label": "before"})),
+        )
+        .await;
+        assert_eq!(created_bob.0, StatusCode::OK);
+        let bob_id = created_bob.1["credential"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let bob_token = created_bob.1["token"].as_str().unwrap().to_string();
+        let created_alice = admin_call(
+            &router,
+            "POST",
+            "/admin/api-credentials",
+            "root-token",
+            Some(serde_json::json!({"username": "alice", "label": "alice-key"})),
+        )
+        .await;
+        assert_eq!(created_alice.0, StatusCode::OK);
+        let alice_token = created_alice.1["token"].as_str().unwrap();
+        let patch_uri = format!("/admin/api-credentials/{bob_id}");
+
+        let (status, patched) = admin_call(
+            &router,
+            "PATCH",
+            &patch_uri,
+            "root-token",
+            Some(serde_json::json!({"label": "  after  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut expected = created_bob.1["credential"].clone();
+        expected["label"] = "after".into();
+        assert_eq!(patched["credential"], expected);
+        assert!(patched["credential"].get("token").is_none());
+        assert_eq!(
+            user_token_admin_status(&router, &bob_token).await,
+            StatusCode::FORBIDDEN,
+            "the original token still authenticates after the rename"
+        );
+
+        let (status, _) = admin_call(
+            &router,
+            "PATCH",
+            &patch_uri,
+            alice_token,
+            Some(serde_json::json!({"label": "not-root"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        for label in [String::new(), "  ".into(), "x".repeat(129)] {
+            let (status, body) = admin_call(
+                &router,
+                "PATCH",
+                &patch_uri,
+                "root-token",
+                Some(serde_json::json!({"label": label})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(
+                body["error"].as_str().unwrap(),
+                "label must be 1 to 128 characters after trimming"
+            );
+        }
+
+        let unknown = ai_memory_core::ApiCredentialId::new().to_string();
+        let (status, body) = admin_call(
+            &router,
+            "PATCH",
+            &format!("/admin/api-credentials/{unknown}"),
+            "root-token",
+            Some(serde_json::json!({"label": "missing"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+
+        let revoke_uri = format!("{patch_uri}/revoke");
+        assert_eq!(
+            admin_call(&router, "POST", &revoke_uri, "root-token", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (status, body) = admin_call(
+            &router,
+            "PATCH",
+            &patch_uri,
+            "root-token",
+            Some(serde_json::json!({"label": "revoked"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body, serde_json::json!({"error": "credential is revoked"}));
+    }
+
+    #[tokio::test]
+    async fn patch_api_credential_admin_user_is_refused_without_existing_users() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let id = ai_memory_core::ApiCredentialId::new();
+        let (status, _) = admin_call(
+            &router,
+            "PATCH",
+            &format!("/admin/api-credentials/{id}"),
+            "db-user-token",
+            Some(serde_json::json!({"label": "not-root"})),
+        )
+        .await;
+        // With no users, the outer Admin capability keeps its historical
+        // bootstrap behavior. The inner UserManagement gate must still refuse.
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn create_human_user_works_without_pepper_but_api_credential_create_returns_503_and_patch_works()
+     {
         // Humans do not need a pepper. Native API keys still do.
         use ai_memory_core::ActorContext;
         let tmp = TempDir::new().unwrap();
@@ -18994,6 +19191,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(created.status(), StatusCode::OK);
+
+        let user = store
+            .reader
+            .find_user_by_username("alice".into())
+            .await
+            .unwrap()
+            .unwrap();
+        let credential_id = ai_memory_core::ApiCredentialId::new();
+        store
+            .writer
+            .create_api_credential(credential_id, user.id, "before".into(), [1u8; 32], None)
+            .await
+            .unwrap();
+        let patched = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/admin/api-credentials/{credential_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({"label": "after"})).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+        let body = to_bytes(patched.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["credential"]["label"], "after");
 
         let resp = router
             .oneshot(
