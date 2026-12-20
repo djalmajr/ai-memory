@@ -16,6 +16,8 @@ ai-memory-store.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
+schemars.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 serde-saphyr = { workspace = true, features = ["deserialize", "serialize"] }
 tempfile.workspace = true

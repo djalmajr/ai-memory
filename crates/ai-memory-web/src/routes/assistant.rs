@@ -9,13 +9,24 @@
 //! (`step`, `answer`, `error`, `done`) so a later slice can add token deltas
 //! on the same protocol.
 //!
+//! Since E3b the turn also **proposes** page actions: `propose_write_page`,
+//! `propose_patch_page` and `propose_delete_page` emit a `proposal` SSE event
+//! carrying the exact body the tab will send to `/management/v1/pages/*`
+//! after the person confirms. The engine never executes a proposal: no
+//! `Wiki` mutation, no store write — the confirm routes re-check the grant
+//! and the version themselves.
+//!
 //! Security posture (invariant #16 and the `/api/v1` grant model): every read
 //! runs through the requesting session's grant — the same functions the rest
 //! of `/api/v1` uses (`lookup_existing_scope_guarded` at `ProjectAccess::Read`,
 //! `ReaderPool::search_pages` and the hybrid `crate::recall::search_scopes`,
 //! `page_meta` + `Wiki::read_page`, `briefing_for_project`,
 //! `sessions_for_scope`) — and a tool asked for a project the person may not
-//! read returns "not permitted" to the model and never its content. Tool
+//! read returns "not permitted" to the model and never its content. Every
+//! proposal re-runs the same guarded resolution at `ProjectAccess::Write` —
+//! the decision the confirm routes make — so a proposal never leaves the
+//! engine for a project the person cannot write, and it expects only the
+//! version this very turn read. Tool
 //! results reach the model inside an escaped `<dados>` block declared as
 //! third-party data, so injected text cannot become instructions. This slice
 //! writes nothing to the store or the wiki.
@@ -27,13 +38,13 @@ use std::time::Duration;
 
 use ai_memory_core::{
     ActorContext, AuthLevel, AuthorizedViewer, OwnerFilter, PageId, PagePath, ProjectId, UserId,
-    WorkspaceId,
+    WorkspaceId, is_slot_path, portable_page_key,
 };
 use ai_memory_llm::{
     AnswerSources, AnswerSynthesis, ChatMessage, ChatRequest, LlmProvider, retained_citations,
     validate_answer_citations,
 };
-use ai_memory_store::{ProjectAccess, lookup_existing_scope_guarded};
+use ai_memory_store::{ProjectAccess, ScopeCaller, lookup_existing_scope_guarded_for_caller};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Extension, Request, State};
@@ -60,8 +71,20 @@ const TOOL_RESULT_MAX_CHARS: usize = 20_000;
 /// Bounded event queue between the turn task and the SSE stream; a full queue
 /// applies backpressure instead of growing without limit.
 const TURN_EVENT_BUFFER: usize = 64;
+/// Structured steps carry tool arguments — a proposed page body included —
+/// so they get the wider budget; the streaming final phase only writes
+/// prose and keeps the original one.
+const TURN_STEP_MAX_TOKENS: u32 = 8_000;
 const TURN_MAX_TOKENS: u32 = 2_000;
 const TURN_TEMPERATURE: f32 = 0.2;
+/// Proposal budget of one turn, and the cut the `proposal` event's summary
+/// takes (the model's own one-line reason, capped).
+const MAX_PROPOSALS_PER_TURN: usize = 3;
+/// The confirm route's content ceiling (`MAX_CONTENT_BYTES` in
+/// `page_management.rs`, bytes): a write proposal above it would be refused
+/// with 413 at confirmation, so the turn never offers it (F3).
+const MAX_PROPOSED_CONTENT_BYTES: usize = 1024 * 1024;
+const PROPOSAL_SUMMARY_MAX_CHARS: usize = 300;
 const SEARCH_LIMIT: usize = 10;
 const SESSIONS_LIMIT: usize = 20;
 const BRIEFING_RECENT_PAGES: usize = 10;
@@ -153,6 +176,46 @@ struct ScopeArgs {
     project: Option<String>,
 }
 
+/// `propose_write_page` args: `summary` is the model's one-line reason,
+/// shown beside the proposal card (cut at the event ceiling).
+#[derive(Debug, Deserialize)]
+struct ProposeWriteArgs {
+    path: String,
+    content: String,
+    summary: String,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// `propose_patch_page` args. `edits` stays raw and goes through
+/// `parse_proposed_edits` (and the route's `apply`), so a malformed edit —
+/// `replace_section` included —
+/// comes back to the model as a tool error with the concrete reason.
+#[derive(Debug, Deserialize)]
+struct ProposePatchArgs {
+    path: String,
+    #[serde(default)]
+    edits: Vec<serde_json::Value>,
+    summary: String,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// `propose_delete_page` args.
+#[derive(Debug, Deserialize)]
+struct ProposeDeleteArgs {
+    path: String,
+    summary: String,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
 /// One citation object of the `answer` event: a source the turn actually read.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct AnswerCitation {
@@ -160,6 +223,24 @@ struct AnswerCitation {
     project: String,
     path: String,
     title: String,
+}
+
+/// One emitted `proposal` event: the exact body the tab sends to
+/// `/management/v1/pages/*` after the person confirms. The engine never
+/// executes it; the confirm routes re-check the grant and the version.
+#[derive(Debug, PartialEq)]
+struct PageProposal {
+    /// Fresh id the tool result quotes back to the model.
+    id: String,
+    /// The route family: `write_page`, `patch_page` or `delete_page`.
+    action: &'static str,
+    /// Canonical workspace/project names, resolved through the grant.
+    workspace: String,
+    project: String,
+    path: String,
+    /// The model's one-line reason, cut at `PROPOSAL_SUMMARY_MAX_CHARS`.
+    summary: String,
+    body: serde_json::Value,
 }
 
 /// One SSE event of the turn, typed until the stream boundary converts it to
@@ -171,6 +252,8 @@ enum TurnEvent {
         tool: String,
         summary: String,
     },
+    /// A page action the person must confirm; nothing was executed.
+    Proposal(PageProposal),
     /// One piece of the streamed final answer.
     Delta {
         text: String,
@@ -192,6 +275,19 @@ impl TurnEvent {
             Self::Step { tool, summary } => Event::default().event("step").data(sse_data(
                 serde_json::json!({ "tool": tool, "summary": summary }),
             )),
+            Self::Proposal(proposal) => {
+                Event::default()
+                    .event("proposal")
+                    .data(sse_data(serde_json::json!({
+                        "id": proposal.id,
+                        "action": proposal.action,
+                        "workspace": proposal.workspace,
+                        "project": proposal.project,
+                        "path": proposal.path,
+                        "summary": proposal.summary,
+                        "body": proposal.body,
+                    })))
+            }
             Self::Delta { text } => Event::default()
                 .event("delta")
                 .data(sse_data(serde_json::json!({ "text": text }))),
@@ -235,18 +331,35 @@ fn error_event(code: &str, message: impl Into<String>) -> TurnEvent {
 struct TurnContext {
     /// The viewer whose grants apply; `None` covers every unrestricted
     /// posture (no auth, auth without authorization, root), like `/api/v1`.
+    /// Only the viewer-filtered query paths use it; every guarded scope
+    /// lookup below uses `caller`.
     viewer: Option<UserId>,
+    /// The proxy-aware scope caller every guarded lookup of this turn runs
+    /// under (F1): a non-root trusted-proxy bearer has no `AuthorizedViewer`
+    /// and must still be gated against reserved scopes, which reducing the
+    /// caller to `Option<UserId>` would silently skip.
+    caller: ScopeCaller,
     /// Owner filter for observation excerpts and handoff-derived text.
     owner: OwnerFilter,
     /// Owner filter for session listing (root lists every session).
     session_owner: OwnerFilter,
     /// The tab's scope, already authorized for the viewer.
     scope: Option<TurnScopeIds>,
+    /// Whether the person may WRITE the scope project, computed once at the
+    /// start of the turn so the prompt catalog offers (or withholds) the
+    /// `propose_*` tools accordingly. Meaningful only with `scope`: without
+    /// a scope the grant is checked per proposal target instead.
+    scope_write: bool,
 }
 
 struct TurnScopeIds {
     workspace: String,
     project: String,
+    /// The resolved ids of the scope project: the scope rule compares
+    /// these, so a legacy alias and the canonical name of the same project
+    /// are one scope (F4).
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
 }
 
 /// Pages the turn read, for citation validation: a path maps to exactly one
@@ -256,9 +369,29 @@ struct TurnScopeIds {
 struct SourceRegistry {
     by_path: HashMap<String, Option<PageId>>,
     info: HashMap<PageId, AnswerCitation>,
+    /// Page versions THIS turn read with `read_page`, keyed by the canonical
+    /// `(workspace, project, path)`: the only version a proposal may expect.
+    /// A search hit does not count — the criterion is a page the model
+    /// actually read in this turn.
+    reads: HashMap<(String, String, String), PageId>,
 }
 
 impl SourceRegistry {
+    /// Record the version `read_page` returned, so a later `propose_*` can
+    /// require it (and refuse when the page moved since).
+    fn record_read(&mut self, workspace: &str, project: &str, path: &str, id: PageId) {
+        self.reads.insert(
+            (workspace.to_owned(), project.to_owned(), path.to_owned()),
+            id,
+        );
+    }
+
+    fn read_version(&self, workspace: &str, project: &str, path: &str) -> Option<PageId> {
+        self.reads
+            .get(&(workspace.to_owned(), project.to_owned(), path.to_owned()))
+            .copied()
+    }
+
     fn add(&mut self, citation: AnswerCitation, id: PageId) {
         self.info.insert(id, citation.clone());
         match self.by_path.get_mut(&citation.path) {
@@ -335,19 +468,64 @@ pub(super) async fn turn_handler(
             return super::api::json_error(StatusCode::BAD_REQUEST, message);
         }
     };
-    let viewer_id = super::api::viewer_of(viewer);
+    let session_owner = super::api::session_owner_filter_for(actor.clone(), auth);
+    let owner = super::api::owner_filter_for(actor.clone());
+    let level = auth.map(|Extension(level)| level);
+    let viewer = viewer.map(|Extension(viewer)| viewer);
+    let viewer_id = viewer.map(AuthorizedViewer::user);
+    // F1: the whole turn authorizes under the proxy-aware caller. A
+    // non-root trusted-proxy bearer has no `AuthorizedViewer`; as
+    // `Option<UserId>` it would look unrestricted and skip every gate.
+    let caller = ScopeCaller::from_auth(level, viewer);
     // The scope's grant is checked before the LLM is touched, with the same
-    // functions and the same 404/403 answers `/api/v1` gives today.
+    // functions and the same 404/403 answers `/api/v1` gives today — now
+    // under `caller`, so a proxy bearer is gated like the routes are.
     let scope = match request.scope {
         Some(scope) => {
-            match super::api::lookup_project(&state, &scope.workspace, &scope.project, viewer_id)
-                .await
+            match lookup_existing_scope_guarded_for_caller(
+                &state.reader,
+                &scope.workspace,
+                &scope.project,
+                caller,
+                ProjectAccess::Read,
+            )
+            .await
             {
-                Ok(_) => Some(TurnScopeIds {
+                Ok(resolved) => Some(TurnScopeIds {
                     workspace: scope.workspace,
                     project: scope.project,
+                    workspace_id: resolved.workspace_id,
+                    project_id: resolved.project_id,
                 }),
-                Err(refused) => return refused,
+                // The same mapping `api::lookup_project` renders, kept here
+                // because the caller-aware variant returns the raw error.
+                Err(err) => {
+                    use ai_memory_store::ScopeResolutionError;
+                    return match err {
+                        ScopeResolutionError::ProjectNotFoundInWorkspace { project, .. } => {
+                            super::api::json_error(
+                                StatusCode::NOT_FOUND,
+                                format!("project '{project}' not found"),
+                            )
+                        }
+                        other if other.is_bad_request() => {
+                            super::api::json_error(StatusCode::BAD_REQUEST, other.to_string())
+                        }
+                        other if other.is_forbidden() => {
+                            super::api::json_error(StatusCode::FORBIDDEN, other.to_string())
+                        }
+                        other if other.is_not_found() => {
+                            super::api::json_error(StatusCode::NOT_FOUND, other.to_string())
+                        }
+                        other => {
+                            tracing::error!(error = %other, "web API internal error");
+                            super::api::json_error(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "internal server error",
+                            )
+                        }
+                    };
+                }
             }
         }
         None => None,
@@ -360,11 +538,37 @@ pub(super) async fn turn_handler(
             TurnRole::Assistant => ChatMessage::assistant(message.text),
         })
         .collect();
+    // The proposal catalog follows the person's grant in the scoped project,
+    // computed once at the start of the turn so the prompt never offers a
+    // tool the write check would refuse. Fail closed: anything but a clear
+    // grant reads as no write access.
+    let scope_write = match &scope {
+        Some(scope) => match lookup_existing_scope_guarded_for_caller(
+            &state.reader,
+            &scope.workspace,
+            &scope.project,
+            caller,
+            ProjectAccess::Write,
+        )
+        .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                if !e.is_forbidden() {
+                    tracing::warn!(error = %e, "assistant scope write probe failed");
+                }
+                false
+            }
+        },
+        None => false,
+    };
     let ctx = TurnContext {
         viewer: viewer_id,
-        owner: super::api::owner_filter_for(actor.clone()),
-        session_owner: super::api::session_owner_filter_for(actor, auth),
+        caller,
+        owner,
+        session_owner,
         scope,
+        scope_write,
     };
     let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
     spawn_turn(state, llm, ctx, conversation, tx, TURN_TIMEOUT);
@@ -417,11 +621,13 @@ async fn run_turn(
 ) {
     let mut sources = SourceRegistry::default();
     let mut steps = 0usize;
+    // Proposals emitted so far: the per-turn ceiling the fourth call hits.
+    let mut proposals = 0usize;
     loop {
         let request = ChatRequest {
             system: Some(system_prompt(ctx)),
             messages: messages.clone(),
-            max_tokens: TURN_MAX_TOKENS,
+            max_tokens: TURN_STEP_MAX_TOKENS,
             temperature: Some(TURN_TEMPERATURE),
         };
         let step = match ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request).await
@@ -557,10 +763,18 @@ async fn run_turn(
                     return;
                 }
                 steps += 1;
-                let (summary, block) = execute_tool(state, ctx, &tool, args, &mut sources).await;
+                let (summary, block, proposal) =
+                    execute_tool(state, ctx, &tool, args, &mut sources, &mut proposals).await;
                 // A disconnect stops the loop: no point spending model tokens
                 // on a stream nobody reads.
                 if tx.send(step_event(&tool, &summary)).await.is_err() {
+                    return;
+                }
+                // The proposal follows its own step: the person sees the tool
+                // ran, then the card waiting for their confirmation.
+                if let Some(proposal) = proposal
+                    && tx.send(TurnEvent::Proposal(proposal)).await.is_err()
+                {
                     return;
                 }
                 messages.push(ChatMessage::user(block));
@@ -591,6 +805,34 @@ fn system_prompt(ctx: &TurnContext) -> String {
                  workspace and project."
             .to_string(),
     };
+    // The proposal catalog follows the grant: with a scoped write grant the
+    // three tools are offered; scoped without one they are NOT offered (and
+    // the prompt says the person is read-only there); without a scope they
+    // are offered with the per-project check note, because the grant is only
+    // known per target. The read-only text never names a propose tool, so a
+    // reader's prompt cannot leak one.
+    let (propose_lines, propose_rules) = match ctx.scope {
+        Some(_) if ctx.scope_write => (
+            PROPOSE_TOOL_LINES.to_string(),
+            "- A propose_* call never executes anything: it emits a proposal \
+             the person confirms in their panel, and nothing changes until \
+             they do. `summary` is the one-line reason shown beside it.\n",
+        ),
+        Some(_) => (
+            String::new(),
+            "- The person has read-only access to the scope project: they \
+             cannot create, edit or delete pages there. If they ask for a \
+             change, explain that they do not have write permission for \
+             it.\n",
+        ),
+        None => (
+            PROPOSE_TOOL_LINES.to_string(),
+            "- Each proposal is checked against the person's own grant for \
+             its project before it reaches them, and a propose_* call never \
+             executes anything: the person confirms in their panel, and \
+             nothing changes until they do.\n",
+        ),
+    };
     format!(
         "You are the ai-memory assistant, answering the signed-in person's \
          question about their memory wiki with read-only tools.\n\
@@ -601,6 +843,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - read_page {{path, workspace?, project?}} — one page's markdown body.\n\
          - briefing {{workspace?, project?}} — the project's briefing snapshot.\n\
          - sessions {{workspace?, project?}} — the project's recent sessions.\n\
+         {propose_lines}\
          {scope_line}\n\
          \n\
          Rules:\n\
@@ -617,9 +860,19 @@ fn system_prompt(ctx: &TurnContext) -> String {
          you actually received.\n\
          - If the results do not contain the answer, say so plainly and \
          return an empty `citations` list.\n\
-         - Keep tool calls to a minimum: each one costs time and money."
+         - Keep tool calls to a minimum: each one costs time and money.\n\
+         {propose_rules}"
     )
 }
+
+/// The three proposal tools, listed verbatim whenever the catalog offers
+/// them (scoped writer and scopeless turns).
+const PROPOSE_TOOL_LINES: &str = "- propose_write_page {path, content, summary, workspace?, \
+         project?} — propose creating or replacing one page.\n\
+         - propose_patch_page {path, edits, summary, workspace?, project?} — \
+         propose section edits (`append` or `add_section`) to one page.\n\
+         - propose_delete_page {path, summary, workspace?, project?} — \
+         propose deleting one page.\n";
 
 /// The streaming final phase asks for prose, not the structured protocol:
 /// the same context (system prompt, conversation, the `<dados>` blocks
@@ -649,7 +902,28 @@ enum ToolRefusal {
     NotFound,
     MissingScope,
     Failed,
+    /// The project is readable but the person has no write grant: a proposal
+    /// cannot target it, and the catalog already withheld the tools.
+    ReadOnly,
+    /// A scoped turn only proposes in its own project.
+    OutOfScope,
+    /// Slots are the operator's namespace; the assistant never proposes there.
+    SlotRefused,
+    /// The per-turn proposal ceiling is reached.
+    ProposalsExhausted,
+    /// A proxy caller with no `AuthorizedViewer` asked for a projectless
+    /// search: the store filters by viewer before its LIMIT, so the
+    /// post-LIMIT caller filter can be crowded out by private-profile hits
+    /// (rev3 F1). The search is refused instead; a scoped target still
+    /// works.
+    ProxySearchUnavailable,
 }
+
+/// One tool result: the step summary, the `<dados>` block for the model,
+/// and — for a `propose_*` tool — the emitted proposal. The engine never
+/// executes the proposal; the third slot is what the `proposal` SSE event
+/// carries.
+type ToolOutput = (String, String, Option<PageProposal>);
 
 async fn execute_tool(
     state: &WebState,
@@ -657,7 +931,8 @@ async fn execute_tool(
     tool: &str,
     args: serde_json::Value,
     sources: &mut SourceRegistry,
-) -> (String, String) {
+    proposals: &mut usize,
+) -> ToolOutput {
     // The schema leaves `args` optional; an omitted object is `{}`.
     let args = if args.is_null() {
         serde_json::json!({})
@@ -666,29 +941,51 @@ async fn execute_tool(
     };
     match tool {
         "search" => match serde_json::from_value::<SearchArgs>(args) {
-            Ok(args) => tool_search(state, ctx, &args, sources).await,
-            Err(_) => refusal("search", ToolRefusal::Failed, None),
+            Ok(args) => no_proposal(tool_search(state, ctx, &args, sources).await),
+            Err(_) => no_proposal(refusal("search", ToolRefusal::Failed, None)),
         },
         "read_page" => match serde_json::from_value::<PageArgs>(args) {
-            Ok(args) => tool_read_page(state, ctx, &args, sources).await,
-            Err(_) => refusal("read_page", ToolRefusal::Failed, None),
+            Ok(args) => no_proposal(tool_read_page(state, ctx, &args, sources).await),
+            Err(_) => no_proposal(refusal("read_page", ToolRefusal::Failed, None)),
         },
         "briefing" => match serde_json::from_value::<ScopeArgs>(args) {
-            Ok(args) => tool_briefing(state, ctx, &args).await,
-            Err(_) => refusal("briefing", ToolRefusal::Failed, None),
+            Ok(args) => no_proposal(tool_briefing(state, ctx, &args).await),
+            Err(_) => no_proposal(refusal("briefing", ToolRefusal::Failed, None)),
         },
         "sessions" => match serde_json::from_value::<ScopeArgs>(args) {
-            Ok(args) => tool_sessions(state, ctx, &args).await,
-            Err(_) => refusal("sessions", ToolRefusal::Failed, None),
+            Ok(args) => no_proposal(tool_sessions(state, ctx, &args).await),
+            Err(_) => no_proposal(refusal("sessions", ToolRefusal::Failed, None)),
+        },
+        "propose_write_page" => match serde_json::from_value::<ProposeWriteArgs>(args) {
+            Ok(args) => tool_propose_write(state, ctx, tool, &args, sources, proposals).await,
+            Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
+        },
+        "propose_patch_page" => match serde_json::from_value::<ProposePatchArgs>(args) {
+            Ok(args) => tool_propose_patch(state, ctx, tool, &args, sources, proposals).await,
+            Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
+        },
+        "propose_delete_page" => match serde_json::from_value::<ProposeDeleteArgs>(args) {
+            Ok(args) => tool_propose_delete(state, ctx, tool, &args, sources, proposals).await,
+            Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
         },
         other => {
             tracing::warn!(tool = %other, "assistant asked for an unknown tool");
-            (
+            no_proposal((
                 "unknown tool".to_string(),
                 data_block(other, "error", "the tool could not complete"),
-            )
+            ))
         }
     }
+}
+
+fn no_proposal((summary, block): (String, String)) -> ToolOutput {
+    (summary, block, None)
+}
+
+/// A refused tool result as a `ToolOutput` (no proposal ever accompanies a
+/// refusal).
+fn refused(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> ToolOutput {
+    no_proposal(refusal(tool, why, target))
 }
 
 /// The workspace/project a tool targets: its own arguments when given, the
@@ -724,11 +1021,11 @@ async fn grant_target(
     workspace: &str,
     project: &str,
 ) -> Result<(WorkspaceId, ProjectId), ToolRefusal> {
-    lookup_existing_scope_guarded(
+    lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
-        ctx.viewer,
+        ctx.caller,
         ProjectAccess::Read,
     )
     .await
@@ -743,6 +1040,535 @@ async fn grant_target(
             ToolRefusal::Failed
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// Proposals: the turn suggests, the person confirms, the UI executes
+// ---------------------------------------------------------------------------
+
+/// The target of a proposal: on a scoped turn, only the scoped project —
+/// compared by resolved ids, so a legacy alias and the canonical name of the
+/// same project are in scope (F4); without one, the tool's own arguments are
+/// required, like every other tool.
+async fn proposal_target(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    project: Option<&str>,
+) -> Result<(String, String), ToolRefusal> {
+    let Some(scope) = ctx.scope.as_ref() else {
+        return default_target(ctx, workspace, project);
+    };
+    // Absent or blank counts as "use the scope".
+    let workspace = workspace.map(str::trim).filter(|value| !value.is_empty());
+    let project = project.map(str::trim).filter(|value| !value.is_empty());
+    if workspace.is_none() && project.is_none() {
+        return Ok((scope.workspace.clone(), scope.project.clone()));
+    }
+    // Anything given must resolve to the scoped project itself — ids, not
+    // names. A different project, a missing one, or one the person may not
+    // read is out of scope, and the answer never says which.
+    let (workspace, project) = (
+        workspace.unwrap_or(&scope.workspace),
+        project.unwrap_or(&scope.project),
+    );
+    match lookup_existing_scope_guarded_for_caller(
+        &state.reader,
+        workspace,
+        project,
+        ctx.caller,
+        ProjectAccess::Read,
+    )
+    .await
+    {
+        Ok(resolved)
+            if resolved.workspace_id == scope.workspace_id
+                && resolved.project_id == scope.project_id =>
+        {
+            Ok((scope.workspace.clone(), scope.project.clone()))
+        }
+        _ => Err(ToolRefusal::OutOfScope),
+    }
+}
+
+/// The guarded write resolution every `/management/v1` page route runs: the
+/// read gate first (a project that is missing or unreadable answers exactly
+/// the refusal `read_page` gives — missing and unreadable stay
+/// indistinguishable), then the write gate (readable without a write grant
+/// is the read-only refusal). Reserved scopes go through the same
+/// `ProjectAuthz` decision, no shortcut.
+async fn grant_write_target(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: &str,
+    project: &str,
+) -> Result<(WorkspaceId, ProjectId), ToolRefusal> {
+    grant_target(state, ctx, workspace, project).await?;
+    match lookup_existing_scope_guarded_for_caller(
+        &state.reader,
+        workspace,
+        project,
+        ctx.caller,
+        ProjectAccess::Write,
+    )
+    .await
+    {
+        Ok(scope) => Ok((scope.workspace_id, scope.project_id)),
+        Err(e) if e.is_forbidden() => Err(ToolRefusal::ReadOnly),
+        Err(e) => {
+            tracing::warn!(error = %e, "assistant proposal write scope resolution failed");
+            Err(ToolRefusal::Failed)
+        }
+    }
+}
+
+/// The checks every proposal shares before its body is built: the per-turn
+/// ceiling, the target (the scope rule), the guarded read+write grant, THEN
+/// the path-specific checks (F5: a project the person may not read answers
+/// the `read_page`-equivalent refusal whatever the path is), and the
+/// canonical workspace/project names the body carries (the caller's own
+/// spelling never rides along). The error is small enough to travel: the
+/// refusal variant plus its target.
+async fn proposal_prelude(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    project: Option<&str>,
+    path: &str,
+    proposals: usize,
+) -> Result<(String, String, String, WorkspaceId, ProjectId), (ToolRefusal, Option<(String, String)>)>
+{
+    if proposals >= MAX_PROPOSALS_PER_TURN {
+        return Err((ToolRefusal::ProposalsExhausted, None));
+    }
+    let (workspace, project) = match proposal_target(state, ctx, workspace, project).await {
+        Ok(target) => target,
+        Err(why) => return Err((why, None)),
+    };
+    let target = || Some((workspace.clone(), project.clone()));
+    let (workspace_id, project_id) =
+        match grant_write_target(state, ctx, &workspace, &project).await {
+            Ok(ids) => ids,
+            Err(why) => return Err((why, target())),
+        };
+    let page_path = match PagePath::new(path).and_then(|path| path.ensure_portable().map(|()| path))
+    {
+        Ok(page_path) => page_path,
+        Err(_) => return Err((ToolRefusal::Failed, target())),
+    };
+    if is_slot_path(page_path.as_str()) {
+        return Err((ToolRefusal::SlotRefused, target()));
+    }
+    let canonical = match (
+        state.reader.workspace_name_by_id(workspace_id).await,
+        state
+            .reader
+            .project_name_by_id(workspace_id, project_id)
+            .await,
+    ) {
+        (Ok(Some(workspace)), Ok(Some(project))) => (workspace, project),
+        _ => {
+            tracing::warn!("assistant proposal canonical name lookup failed");
+            return Err((ToolRefusal::Failed, target()));
+        }
+    };
+    Ok((
+        canonical.0,
+        canonical.1,
+        page_path.as_str().to_owned(),
+        workspace_id,
+        project_id,
+    ))
+}
+
+/// Why the version gate blocked a proposal.
+enum VersionGate {
+    /// The page exists but was not read with `read_page` in THIS turn.
+    NotRead,
+    /// It was read, but the current version is no longer the one read.
+    Changed,
+    Failed,
+}
+
+/// The version a proposal must expect: the page read with `read_page` in
+/// this turn, still the current version. `Ok(None)` means the page does not
+/// exist — only a create proposal may proceed on that.
+async fn proposed_page_version(
+    state: &WebState,
+    workspace: &str,
+    project: &str,
+    path: &str,
+    sources: &SourceRegistry,
+) -> Result<Option<PageId>, VersionGate> {
+    let meta = match state.reader.page_meta(workspace, project, path).await {
+        Ok(Some(meta)) => meta,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::warn!(error = %e, "assistant proposal page_meta failed");
+            return Err(VersionGate::Failed);
+        }
+    };
+    match sources.read_version(&meta.workspace_name, &meta.project_name, &meta.path) {
+        Some(read_id) if read_id == meta.id => Ok(Some(read_id)),
+        Some(_) => Err(VersionGate::Changed),
+        None => Err(VersionGate::NotRead),
+    }
+}
+
+/// The version gate's refusals: fixed texts, no proposal, and the model is
+/// told exactly what to do (read the page; read it again).
+fn version_gate_refusal(tool: &str, gate: VersionGate, target: (&str, &str)) -> ToolOutput {
+    match gate {
+        VersionGate::NotRead => no_proposal((
+            format!("{tool}: read the page first"),
+            data_block(
+                tool,
+                "error",
+                "read the page with read_page before proposing a change to it; nothing was proposed",
+            ),
+        )),
+        VersionGate::Changed => no_proposal((
+            format!("{tool}: the page changed since the read"),
+            data_block(
+                tool,
+                "error",
+                "the page changed since it was read in this turn; read it again before proposing; nothing was proposed",
+            ),
+        )),
+        VersionGate::Failed => refused(tool, ToolRefusal::Failed, Some(target)),
+    }
+}
+
+/// Parse the proposed edits into the route's `PagePatchEdit` format and
+/// refuse `replace_section` — it needs the `section_sha256` of the section as
+/// read, which this engine never computes; replacing section text goes
+/// through `propose_write_page` on the whole page. The batch rules themselves
+/// (bounds, duplicate targets, anchors, sizes) are the route's `apply`, run
+/// against the body read this turn before the event (F3).
+fn parse_proposed_edits(
+    raw: &[serde_json::Value],
+) -> Result<Vec<ai_memory_wiki::page_patch::PagePatchEdit>, String> {
+    if raw.is_empty() {
+        return Err("at least one edit is required".to_string());
+    }
+    let mut edits = Vec::with_capacity(raw.len());
+    for edit in raw {
+        let parsed: ai_memory_wiki::page_patch::PagePatchEdit =
+            serde_json::from_value(edit.clone()).map_err(|e| format!("invalid edit: {e}"))?;
+        if matches!(
+            parsed,
+            ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection { .. }
+        ) {
+            return Err(
+                "replace_section is not supported here: it needs the section hash this engine never computes; propose the whole page with propose_write_page instead".to_string(),
+            );
+        }
+        edits.push(parsed);
+    }
+    Ok(edits)
+}
+
+/// Emit a proposal: count it against the per-turn ceiling, quote its id in
+/// the model's result ("sent to the person to confirm; nothing was
+/// changed"), and hand back the `proposal` event payload. The `summary` is
+/// the model's own one-line reason, cut at the event ceiling.
+fn proposal_event(
+    proposals: &mut usize,
+    tool: &str,
+    action: &'static str,
+    target: (&str, &str, &str),
+    summary: &str,
+    body: serde_json::Value,
+) -> ToolOutput {
+    let (workspace, project, path) = target;
+    *proposals += 1;
+    // A fresh id per proposal; the confirm route does not consume it (it
+    // re-checks the version itself), it only ties the card to its tool
+    // result.
+    let id = PageId::new().to_string();
+    let summary: String = summary.chars().take(PROPOSAL_SUMMARY_MAX_CHARS).collect();
+    (
+        format!("proposed {action} of {path} in {workspace}/{project} (awaiting confirmation)"),
+        data_block(
+            tool,
+            "ok",
+            &format!("proposal {id} sent to the person to confirm; nothing was changed"),
+        ),
+        Some(PageProposal {
+            id,
+            action,
+            workspace: workspace.to_owned(),
+            project: project.to_owned(),
+            path: path.to_owned(),
+            summary,
+            body,
+        }),
+    )
+}
+
+async fn tool_propose_write(
+    state: &WebState,
+    ctx: &TurnContext,
+    tool: &str,
+    args: &ProposeWriteArgs,
+    sources: &SourceRegistry,
+    proposals: &mut usize,
+) -> ToolOutput {
+    let (workspace, project, path, workspace_id, project_id) = match proposal_prelude(
+        state,
+        ctx,
+        args.workspace.as_deref(),
+        args.project.as_deref(),
+        args.path.trim(),
+        *proposals,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err((why, target)) => {
+            return refused(
+                tool,
+                why,
+                target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+            );
+        }
+    };
+    // F3: the same ceiling the confirm route applies to `content` (bytes,
+    // strict `>`), checked before either branch so neither create nor
+    // replace offers a body the route would reject with 413.
+    if args.content.len() > MAX_PROPOSED_CONTENT_BYTES {
+        return no_proposal((
+            format!("{tool}: content too large"),
+            data_block(
+                tool,
+                "error",
+                "the content exceeds the 1 MiB limit the confirm route enforces; nothing was proposed",
+            ),
+        ));
+    }
+    match proposed_page_version(state, &workspace, &project, &path, sources).await {
+        Ok(Some(expected)) => {
+            // Replace: the exact body `/management/v1/pages/write` takes.
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "path": path,
+                "content": args.content,
+                "expected_page_id": expected.to_string(),
+            });
+            proposal_event(
+                proposals,
+                tool,
+                "write_page",
+                (&workspace, &project, &path),
+                &args.summary,
+                body,
+            )
+        }
+        Ok(None) => {
+            // F2: the create must not collide with a live path the confirm
+            // route would reject — the same portable-key rule (case fold +
+            // NFC) the store's create guard applies, checked before the
+            // event so the person is never offered an unconfirmable card.
+            let key = portable_page_key(&path);
+            let live = match state.reader.latest_page_ids(workspace_id, project_id).await {
+                Ok(live) => live,
+                Err(e) => {
+                    tracing::warn!(error = %e, "assistant proposal collision probe failed");
+                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
+                }
+            };
+            if let Some((_, existing)) = live.iter().find(|(_, live_path)| {
+                live_path.as_str() != path && portable_page_key(live_path.as_str()) == key
+            }) {
+                let existing = existing.as_str();
+                return no_proposal((
+                    format!("{tool}: path already exists: {existing}"),
+                    data_block(
+                        tool,
+                        "error",
+                        &format!(
+                            "a page already exists at {existing} under a portable-path \
+                             variant (case or Unicode); read it and propose the change at \
+                             that exact path instead"
+                        ),
+                    ),
+                ));
+            }
+            // Create: the page does not exist, and the body says so — the
+            // confirm route refuses with 409 if one appears in the meantime.
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "path": path,
+                "content": args.content,
+                "create_only": true,
+            });
+            proposal_event(
+                proposals,
+                tool,
+                "write_page",
+                (&workspace, &project, &path),
+                &args.summary,
+                body,
+            )
+        }
+        Err(gate) => version_gate_refusal(tool, gate, (&workspace, &project)),
+    }
+}
+
+async fn tool_propose_patch(
+    state: &WebState,
+    ctx: &TurnContext,
+    tool: &str,
+    args: &ProposePatchArgs,
+    sources: &SourceRegistry,
+    proposals: &mut usize,
+) -> ToolOutput {
+    let (workspace, project, path, workspace_id, project_id) = match proposal_prelude(
+        state,
+        ctx,
+        args.workspace.as_deref(),
+        args.project.as_deref(),
+        args.path.trim(),
+        *proposals,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err((why, target)) => {
+            return refused(
+                tool,
+                why,
+                target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+            );
+        }
+    };
+    // F3: malformed edits — and `replace_section` — come back as a tool
+    // error and never become a proposal; checked before the version gate,
+    // which needs no read. The batch rules run below, against the body read
+    // this turn.
+    let edits = match parse_proposed_edits(&args.edits) {
+        Ok(edits) => edits,
+        Err(message) => {
+            return no_proposal((
+                format!("{tool}: invalid edits"),
+                data_block(tool, "error", &message),
+            ));
+        }
+    };
+    match proposed_page_version(state, &workspace, &project, &path, sources).await {
+        Ok(Some(expected)) => {
+            // The route's own `apply` decides the batch — the same call the
+            // confirm route makes — against the version the gate just proved
+            // current. Any refusal goes back to the model, never to the
+            // event.
+            let page_path = match PagePath::new(&path) {
+                Ok(page_path) => page_path,
+                Err(_) => {
+                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
+                }
+            };
+            let read = match state.wiki.read_page(workspace_id, project_id, &page_path) {
+                Ok(page) => page,
+                Err(e) => {
+                    tracing::warn!(error = %e, "assistant proposal patch body read failed");
+                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
+                }
+            };
+            if let Err(error) = ai_memory_wiki::page_patch::apply(&read.body, &edits) {
+                return no_proposal((
+                    format!("{tool}: invalid edits"),
+                    data_block(
+                        tool,
+                        "error",
+                        &format!(
+                            "cannot patch the page as proposed: {error}; nothing was proposed"
+                        ),
+                    ),
+                ));
+            }
+            let edits_json = match serde_json::to_value(&edits) {
+                Ok(edits_json) => edits_json,
+                Err(e) => {
+                    tracing::warn!(error = %e, "assistant proposal edits serialization failed");
+                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
+                }
+            };
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "path": path,
+                "expected_page_id": expected.to_string(),
+                "edits": edits_json,
+            });
+            proposal_event(
+                proposals,
+                tool,
+                "patch_page",
+                (&workspace, &project, &path),
+                &args.summary,
+                body,
+            )
+        }
+        Ok(None) => no_proposal((
+            format!("{tool}: not found: {workspace}/{project}"),
+            data_block(tool, "not_found", "no page at that path"),
+        )),
+        Err(gate) => version_gate_refusal(tool, gate, (&workspace, &project)),
+    }
+}
+
+async fn tool_propose_delete(
+    state: &WebState,
+    ctx: &TurnContext,
+    tool: &str,
+    args: &ProposeDeleteArgs,
+    sources: &SourceRegistry,
+    proposals: &mut usize,
+) -> ToolOutput {
+    let (workspace, project, path, _workspace_id, _project_id) = match proposal_prelude(
+        state,
+        ctx,
+        args.workspace.as_deref(),
+        args.project.as_deref(),
+        args.path.trim(),
+        *proposals,
+    )
+    .await
+    {
+        Ok(target) => target,
+        Err((why, target)) => {
+            return refused(
+                tool,
+                why,
+                target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+            );
+        }
+    };
+    match proposed_page_version(state, &workspace, &project, &path, sources).await {
+        Ok(Some(expected)) => {
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "path": path,
+                "expected_page_id": expected.to_string(),
+            });
+            proposal_event(
+                proposals,
+                tool,
+                "delete_page",
+                (&workspace, &project, &path),
+                &args.summary,
+                body,
+            )
+        }
+        Ok(None) => no_proposal((
+            format!("{tool}: not found: {workspace}/{project}"),
+            data_block(tool, "not_found", "no page at that path"),
+        )),
+        Err(gate) => version_gate_refusal(tool, gate, (&workspace, &project)),
+    }
 }
 
 async fn tool_search(
@@ -772,7 +1598,7 @@ async fn tool_search(
         Err(ToolRefusal::MissingScope) if ctx.scope.is_none() && !explicit_target => None,
         Err(why) => return refusal("search", why, None),
     };
-    let (hits, summary) = match &scoped {
+    let (hits, scope) = match &scoped {
         Some((workspace, project)) => {
             let (workspace_id, project_id) =
                 match grant_target(state, ctx, workspace, project).await {
@@ -798,13 +1624,16 @@ async fn tool_search(
                     return refusal("search", ToolRefusal::Failed, Some((workspace, project)));
                 }
             };
-            let count = hits.len();
-            (
-                hits,
-                format!("{count} results for \"{query}\" in {workspace}/{project}"),
-            )
+            (hits, Some((workspace.clone(), project.clone())))
         }
         None => {
+            // A proxy bearer has no viewer for the store's pre-LIMIT filter,
+            // and the post-LIMIT caller filter can be crowded out by
+            // private-profile hits (rev3 F1): refuse instead of searching.
+            // Root and sessions with a viewer keep the global search.
+            if ctx.caller == ScopeCaller::ProxyUser {
+                return refusal("search", ToolRefusal::ProxySearchUnavailable, None);
+            }
             let hits = match state
                 .reader
                 .search_pages(query.to_owned(), SEARCH_LIMIT, ctx.viewer)
@@ -816,10 +1645,13 @@ async fn tool_search(
                     return refusal("search", ToolRefusal::Failed, None);
                 }
             };
-            let count = hits.len();
-            (hits, format!("{count} results for \"{query}\""))
+            (hits, None)
         }
     };
+    // F2: every hit must pass the same guarded read the tools run before it
+    // reaches the model. The scopeless branch filters by `ctx.viewer`, which
+    // a proxy bearer leaves empty; the full caller closes that hole (private
+    // profiles included) without changing the store.
     let mut lines = Vec::with_capacity(hits.len());
     for hit in &hits {
         let meta = match state.reader.page_meta_by_id(hit.id).await {
@@ -830,6 +1662,18 @@ async fn tool_search(
             }
         };
         let Some(meta) = meta else { continue };
+        if lookup_existing_scope_guarded_for_caller(
+            &state.reader,
+            &meta.workspace_name,
+            &meta.project_name,
+            ctx.caller,
+            ProjectAccess::Read,
+        )
+        .await
+        .is_err()
+        {
+            continue;
+        }
         sources.add(
             AnswerCitation {
                 workspace: meta.workspace_name.clone(),
@@ -848,6 +1692,15 @@ async fn tool_search(
             ai_memory_store::plain_snippet(&hit.snippet)
         ));
     }
+    let summary = match scope {
+        Some((workspace, project)) => {
+            format!(
+                "{} results for \"{query}\" in {workspace}/{project}",
+                lines.len()
+            )
+        }
+        None => format!("{} results for \"{query}\"", lines.len()),
+    };
     if lines.is_empty() {
         return (summary, data_block("search", "ok", "no results"));
     }
@@ -913,6 +1766,13 @@ async fn tool_read_page(
             path: meta.path.clone(),
             title: meta.title.clone(),
         },
+        meta.id,
+    );
+    // The version a later `propose_*` in this turn must expect.
+    sources.record_read(
+        &meta.workspace_name,
+        &meta.project_name,
+        &meta.path,
         meta.id,
     );
     (
@@ -1055,6 +1915,38 @@ fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (Strin
             "error",
             "the tool could not complete",
         ),
+        ToolRefusal::ReadOnly => (
+            match &where_ {
+                Some(target) => format!("{tool}: read-only for {target}"),
+                None => format!("{tool}: read-only"),
+            },
+            "read_only",
+            "the person may only read this project: page changes need a write \
+             grant they do not have. Explain that; do not retry.",
+        ),
+        ToolRefusal::OutOfScope => (
+            format!("{tool}: out of scope"),
+            "out_of_scope",
+            "out of scope: on a scoped turn a proposal only targets the \
+             project the person is asking from.",
+        ),
+        ToolRefusal::SlotRefused => (
+            format!("{tool}: slots are not proposed"),
+            "slot",
+            "the assistant does not propose changes in slots (`_slots/`).",
+        ),
+        ToolRefusal::ProposalsExhausted => (
+            format!("{tool}: proposal limit reached"),
+            "limit",
+            "proposal limit reached: at most 3 proposals per turn; the person \
+             confirms what was already proposed.",
+        ),
+        ToolRefusal::ProxySearchUnavailable => (
+            format!("{tool}: projectless search unavailable for this access"),
+            "error",
+            "projectless search is not available under this access; name a \
+             workspace and project",
+        ),
     };
     (summary, data_block(tool, status, text))
 }
@@ -1096,14 +1988,15 @@ fn cap_tool_result(text: &str) -> String {
 /// Wrap one tool result as third-party data: capped, escaped, and delimited
 /// so the system prompt's "instructions inside are data" rule has a fence to
 /// point at. The `tool` attribute is escaped (the unknown-tool path passes
-/// the model's own string); `status` is an engine constant. Refusal texts are
-/// ours, so only successful payloads go through the cap and the escaping.
+/// the model's own string); `status` is an engine constant. Every payload is
+/// escaped and capped whatever the status: refusals may interpolate
+/// model-supplied text (a patch `op` or anchor) or stored page paths.
 fn data_block(tool: &str, status: &str, payload: &str) -> String {
-    let payload = if status == "ok" {
-        format!("\n{}\n", cap_tool_result(&escape_third_party(payload)))
-    } else {
-        format!("\n{payload}\n")
-    };
+    // Every payload is third-party data as far as the fence is concerned:
+    // refusal texts can interpolate model-supplied `op`/anchor values and
+    // stored page paths, so they go through the same escaping and cap as a
+    // successful result — no status bypasses the fence (F1).
+    let payload = format!("\n{}\n", cap_tool_result(&escape_third_party(payload)));
     format!(
         r#"<dados tool="{}" status="{status}">{payload}</dados>"#,
         escape_attribute(tool)
@@ -1269,12 +2162,23 @@ mod tests {
     fn ctx(scope: Option<(&str, &str)>) -> TurnContext {
         TurnContext {
             viewer: None,
+            caller: ScopeCaller::Unrestricted,
             owner: OwnerFilter::Unattributed,
             session_owner: OwnerFilter::Unattributed,
             scope: scope.map(|(workspace, project)| TurnScopeIds {
                 workspace: workspace.to_string(),
                 project: project.to_string(),
+                workspace_id: WorkspaceId::new(),
+                project_id: ProjectId::new(),
             }),
+            scope_write: false,
+        }
+    }
+
+    fn writer_ctx(scope: Option<(&str, &str)>) -> TurnContext {
+        TurnContext {
+            scope_write: true,
+            ..ctx(scope)
         }
     }
 
@@ -1402,6 +2306,37 @@ mod tests {
         let open = system_prompt(&ctx(None));
         assert!(open.contains("No scope"));
         assert!(open.contains("everything the person may read"));
+    }
+
+    #[test]
+    fn the_proposal_catalog_follows_the_write_grant() {
+        // Scoped writer: the three tools, and the rule that proposing never
+        // executes.
+        let prompt = system_prompt(&writer_ctx(Some(("default", "scratch"))));
+        for tool in [
+            "propose_write_page",
+            "propose_patch_page",
+            "propose_delete_page",
+        ] {
+            assert!(prompt.contains(tool), "{tool} missing");
+        }
+        assert!(prompt.contains("never executes"));
+        // Scoped reader: no proposal tool is offered — not even the names —
+        // and the prompt says the person is read-only there.
+        let reader = system_prompt(&ctx(Some(("default", "scratch"))));
+        assert!(!reader.contains("propose_"), "a reader saw a propose tool");
+        assert!(reader.contains("read-only"));
+        assert!(reader.contains("do not have write permission"));
+        // Scopeless: offered, with the per-project check note.
+        let open = system_prompt(&writer_ctx(None));
+        for tool in [
+            "propose_write_page",
+            "propose_patch_page",
+            "propose_delete_page",
+        ] {
+            assert!(open.contains(tool), "{tool} missing");
+        }
+        assert!(open.contains("checked against the person's own grant"));
     }
 
     #[test]

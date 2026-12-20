@@ -19,7 +19,6 @@ pub mod launch_scope;
 pub mod messages;
 pub mod metrics;
 pub mod page_management;
-mod page_patch;
 pub mod self_service_keys;
 mod server;
 pub mod session_management;
@@ -29,6 +28,9 @@ pub use admin::{
     AdminState, BootstrapGate, ScopeInvalidation, ScopeInvalidator, admin_router,
     admin_router_with_decay_breadth, admin_router_with_sweep_tuning,
 };
+/// The section-patch engine moved to `ai-memory-wiki`; re-exported so the
+/// management surface and its tests keep the same path.
+pub use ai_memory_wiki::page_patch;
 pub use human_auth::{
     HumanAuthRuntime, expire_legacy_cookie_mw, internal_auth_router, public_auth_router,
     require_dual_auth, session_auth_router,

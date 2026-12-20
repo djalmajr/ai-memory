@@ -12,6 +12,31 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added page-action proposals to the assistant turn: `POST
+  /api/v1/assistant/turn` now offers `propose_write_page`,
+  `propose_patch_page` and `propose_delete_page` and emits a `proposal`
+  SSE event (`{"id", "action", "workspace", "project", "path", "summary",
+  "body"}`) carrying the exact body the UI sends to
+  `/management/v1/pages/{write,patch,delete}` after the person confirms —
+  the turn itself executes nothing and writes nothing. Every proposal
+  re-runs the guarded `ProjectAccess::Write` resolution (a project the
+  person cannot read answers exactly the read refusal, readable-without-
+  write answers read-only, a scoped turn proposes only in its own project,
+  `_slots/` is refused), requires the page to have been read with
+  `read_page` in the same turn and to still be at that version
+  (`expected_page_id`; a create carries `create_only`), keeps patches to
+  `append`/`add_section` (`replace_section` is refused — the section hash
+  is never computed here), lists the tools in the system prompt only where
+  the person can write (scoped reader: not offered and told read-only;
+  scopeless: offered with the per-project check note), and caps the turn
+  at 3 proposals; structured steps raise to 8000 max tokens to carry a
+  page body while the streaming final phase is unchanged. Every guarded
+  lookup of the turn runs under the proxy-aware scope caller, a create
+  proposal refuses a portable-path collision (case or Unicode) naming the
+  existing page, proposed patches run the confirmation route's own batch
+  validation against the version read, scope membership compares resolved
+  ids (legacy alias and canonical name are one scope), and the grant
+  refusal comes before any path-specific check (#50).
 - Added browser-session page management under `/management/v1`, the surface
   the ai-memory-ui assistant confirms actions through:
   `GET /management/v1/access?workspace=&project=` probes what the logged-in

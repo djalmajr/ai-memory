@@ -2069,7 +2069,7 @@ struct PatchPageArgs {
     /// fails if another writer changed or deleted the page.
     expected_page_id: String,
     /// Anchored edits, all resolved against the same captured base body.
-    edits: Vec<crate::page_patch::PagePatchEdit>,
+    edits: Vec<ai_memory_wiki::page_patch::PagePatchEdit>,
     /// Project containing the existing page. Session-aware clients may omit it
     /// for the current project. Static MCP clients must pass it together with
     /// `workspace` for every project-scoped call; partial explicit scope fails
@@ -6520,7 +6520,7 @@ impl AiMemoryServer {
                     McpError::internal_error(error.to_string(), None)
                 }
             })?;
-        let body = crate::page_patch::apply(&page.body, &args.edits)
+        let body = ai_memory_wiki::page_patch::apply(&page.body, &args.edits)
             .map_err(|error| page_patch_error(&path, error))?;
         let tier_name = page
             .frontmatter
@@ -6872,7 +6872,8 @@ impl AiMemoryServer {
                 // frontmatter title was never filled otherwise read back
                 // titleless despite a proper `# Heading` (#599).
                 let title = ai_memory_wiki::derive_title(&md.frontmatter, &md.body, &page_path);
-                let (sections, sections_truncated) = crate::page_patch::section_hashes(&md.body);
+                let (sections, sections_truncated) =
+                    ai_memory_wiki::page_patch::section_hashes(&md.body);
                 let total_chars = md.body.chars().count();
                 let truncated = total_chars > max_chars;
                 let body = cap_text_with_marker(&md.body, max_chars, "body");
@@ -6905,7 +6906,7 @@ impl AiMemoryServer {
                             .map(str::to_string)
                             .or(Some(stored.title));
                         let (sections, sections_truncated) =
-                            crate::page_patch::section_hashes(&stored.body);
+                            ai_memory_wiki::page_patch::section_hashes(&stored.body);
                         let total_chars = stored.body.chars().count();
                         let truncated = total_chars > max_chars;
                         let body = cap_text_with_marker(&stored.body, max_chars, "body");
@@ -10037,8 +10038,8 @@ fn precondition_failed(
     )
 }
 
-fn page_patch_error(path: &PagePath, error: crate::page_patch::PatchError) -> McpError {
-    use crate::page_patch::PatchError;
+fn page_patch_error(path: &PagePath, error: ai_memory_wiki::page_patch::PatchError) -> McpError {
+    use ai_memory_wiki::page_patch::PatchError;
     let (reason, anchor) = match &error {
         PatchError::AnchorNotFound(anchor) => ("anchor_not_found", Some(anchor.as_str())),
         PatchError::AmbiguousAnchor(anchor) => ("ambiguous_anchor", Some(anchor.as_str())),
@@ -22914,7 +22915,7 @@ mod tests {
                 Parameters(PatchPageArgs {
                     path: "notes/crlf.md".into(),
                     expected_page_id: page_id,
-                    edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+                    edits: vec![ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection {
                         anchor: "Log".into(),
                         section_sha256,
                         content: "new".into(),
@@ -23003,7 +23004,7 @@ mod tests {
         let patch = |page_id: String, section_sha256: String, content: &str| PatchPageArgs {
             path: "notes/status.md".into(),
             expected_page_id: page_id,
-            edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+            edits: vec![ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection {
                 anchor: "Log".into(),
                 section_sha256,
                 content: content.into(),
@@ -23126,7 +23127,7 @@ mod tests {
                 Parameters(PatchPageArgs {
                     path: "notes/unterminated.md".into(),
                     expected_page_id: page_id,
-                    edits: vec![crate::page_patch::PagePatchEdit::ReplaceSection {
+                    edits: vec![ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection {
                         anchor: "Log".into(),
                         section_sha256,
                         content: "new".into(),
@@ -23175,7 +23176,7 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
-        let hash = crate::page_patch::section_hashes(nested_body)
+        let hash = ai_memory_wiki::page_patch::section_hashes(nested_body)
             .0
             .into_iter()
             .find(|section| section.anchor == "Log")
@@ -23187,13 +23188,13 @@ mod tests {
                     path: "notes/nested-unterminated.md".into(),
                     expected_page_id: nested_id.clone(),
                     edits: vec![
-                        crate::page_patch::PagePatchEdit::ReplaceSection {
+                        ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection {
                             anchor: "Log".into(),
                             section_sha256: hash,
                             content: "new".into(),
                         },
-                        crate::page_patch::PagePatchEdit::Append {
-                            target: crate::page_patch::AppendTarget::Section,
+                        ai_memory_wiki::page_patch::PagePatchEdit::Append {
+                            target: ai_memory_wiki::page_patch::AppendTarget::Section,
                             anchor: Some("Parent".into()),
                             content: "parent".into(),
                         },
@@ -23295,13 +23296,13 @@ mod tests {
                     path: "notes/plan.md".into(),
                     expected_page_id: page_id.clone(),
                     edits: vec![
-                        crate::page_patch::PagePatchEdit::ReplaceSection {
+                        ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection {
                             anchor: "One".into(),
                             section_sha256,
                             content: "new".into(),
                         },
-                        crate::page_patch::PagePatchEdit::Append {
-                            target: crate::page_patch::AppendTarget::Section,
+                        ai_memory_wiki::page_patch::PagePatchEdit::Append {
+                            target: ai_memory_wiki::page_patch::AppendTarget::Section,
                             anchor: Some("Child".into()),
                             content: "lost".into(),
                         },
@@ -23379,8 +23380,8 @@ mod tests {
         let args = |content: &str| PatchPageArgs {
             path: "notes/shared.md".into(),
             expected_page_id: page_id.clone(),
-            edits: vec![crate::page_patch::PagePatchEdit::Append {
-                target: crate::page_patch::AppendTarget::EndOfPage,
+            edits: vec![ai_memory_wiki::page_patch::PagePatchEdit::Append {
+                target: ai_memory_wiki::page_patch::AppendTarget::EndOfPage,
                 anchor: None,
                 content: content.into(),
             }],
