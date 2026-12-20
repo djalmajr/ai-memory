@@ -513,6 +513,17 @@ Pass `--yes` to skip the prompt (CI / scripts). Re-enable with
 `ai-memory user enable alice`. The last enabled root with a password
 cannot be disabled or demoted.
 
+To remove a disabled user and their data, call `DELETE /admin/users/{username}`
+with the same root capability. The route answers 404 for an unknown user,
+409 when the user is active or is the caller, and 409 when deleting the last
+active root would leave no other active root. Success returns `deleted`,
+`credentials_removed`, `sessions_removed`, `grants_removed` and
+`profile_project`. API credentials, web sessions and project/workspace grants
+are removed in one transaction; pages, versions and the private
+`default/_profile.<user id>` project remain, with authorship set to null. The
+response names the retained profile as `workspace/project`, or `null` when it
+does not exist.
+
 ### 5. Issue, rotate, or revoke a native API key
 
 Machine clients use `aim_` credentials, not passwords:

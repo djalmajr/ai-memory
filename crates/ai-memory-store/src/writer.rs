@@ -829,6 +829,11 @@ pub(crate) enum WriteCmd {
         disabled: bool,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
+    DeleteUser {
+        user_id: UserId,
+        operator: Option<UserId>,
+        reply: oneshot::Sender<StoreResult<Option<users::DeleteUserOutcome>>>,
+    },
     PatchUser {
         user_id: UserId,
         name: Option<Option<String>>,
@@ -3803,6 +3808,26 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
+    /// Remove a disabled human identity and its owned credentials, sessions
+    /// and grants. The private profile project is preserved.
+    ///
+    /// # Errors
+    /// Invalid state, writer closed, SQL. `Ok(None)` means not found.
+    pub async fn delete_user(
+        &self,
+        user_id: UserId,
+        operator: Option<UserId>,
+    ) -> StoreResult<Option<users::DeleteUserOutcome>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::DeleteUser {
+            user_id,
+            operator,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
     /// Patch name/email/role. `Some(None)` clears an optional field.
     ///
     /// # Errors
@@ -5907,6 +5932,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = users::set_user_disabled(&mut conn, user_id, disabled);
                 send_or_warn(reply, result, "set_user_disabled");
+            }
+            WriteCmd::DeleteUser {
+                user_id,
+                operator,
+                reply,
+            } => {
+                let result = users::delete_user(&mut conn, user_id, operator);
+                send_or_warn(reply, result, "delete_user");
             }
             WriteCmd::PatchUser {
                 user_id,

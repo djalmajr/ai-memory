@@ -62,6 +62,21 @@ pub struct LoginUser {
     pub password_hash: Option<String>,
 }
 
+/// The observable result of removing a disabled human identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteUserOutcome {
+    /// Username that was removed.
+    pub username: String,
+    /// API credentials removed with the user.
+    pub credentials_removed: i64,
+    /// Web sessions removed with the user.
+    pub sessions_removed: i64,
+    /// Project and workspace grants removed with the user.
+    pub grants_removed: i64,
+    /// The private profile project, when one exists, as `workspace/project`.
+    pub profile_project: Option<String>,
+}
+
 /// Insert a human identity. `password_hash` is already Argon2id PHC (or
 /// `None` for API-only brownfield-style rows). No API credential is created.
 ///
@@ -346,6 +361,115 @@ pub fn set_user_disabled(
     }
     tx.commit()?;
     Ok(rows > 0)
+}
+
+/// Remove a disabled human identity and everything owned by it.
+///
+/// The transaction checks the disabled state, self-deletion and the active
+/// root invariant before writing. Foreign-key cascades are used when the
+/// connection has them enabled; the fallback also cleans up every reference
+/// explicitly so a connection with foreign keys disabled cannot leave orphans.
+///
+/// # Errors
+/// Invalid state / SQL. `Ok(None)` means the user was not found.
+pub fn delete_user(
+    conn: &mut Connection,
+    user_id: UserId,
+    operator: Option<UserId>,
+) -> StoreResult<Option<DeleteUserOutcome>> {
+    let tx = conn.transaction()?;
+    let Some(user) = find_user_by_id(&tx, user_id)? else {
+        return Ok(None);
+    };
+    if operator == Some(user_id) {
+        return Err(StoreError::InvalidState("cannot delete yourself".into()));
+    }
+    if user.disabled_at.is_none() {
+        return Err(StoreError::InvalidState(
+            "user must be disabled before deletion".into(),
+        ));
+    }
+    if user.role == UserRole::Root {
+        let other_active_roots: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users \
+             WHERE role = 'root' AND disabled_at IS NULL AND id != ?1",
+            params![user_id.as_bytes()],
+            |row| row.get(0),
+        )?;
+        if other_active_roots == 0 {
+            return Err(StoreError::InvalidState(
+                "cannot demote or disable the last recoverable root".into(),
+            ));
+        }
+    }
+
+    let profile_name = ai_memory_core::profile::user_profile_project(user_id);
+    let profile_project: Option<String> = tx
+        .query_row(
+            "SELECT w.name || '/' || p.name \
+             FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
+             WHERE w.name = 'default' AND p.name = ?1",
+            params![profile_name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (credentials_removed, sessions_removed, grants_removed): (i64, i64, i64) = tx.query_row(
+        "SELECT \
+           (SELECT COUNT(*) FROM api_credentials WHERE user_id = ?1), \
+           (SELECT COUNT(*) FROM web_sessions WHERE user_id = ?1), \
+           (SELECT COUNT(*) FROM project_grants WHERE user_id = ?1) + \
+           (SELECT COUNT(*) FROM workspace_grants WHERE user_id = ?1)",
+        params![user_id.as_bytes()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    let foreign_keys: i64 = tx.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if foreign_keys == 0 {
+        delete_user_rows_without_foreign_keys(&tx, user_id)?;
+    }
+    tx.execute(
+        "DELETE FROM users WHERE id = ?1",
+        params![user_id.as_bytes()],
+    )?;
+    tx.commit()?;
+    Ok(Some(DeleteUserOutcome {
+        username: user.username,
+        credentials_removed,
+        sessions_removed,
+        grants_removed,
+        profile_project,
+    }))
+}
+
+/// Explicit cleanup for connections opened with `PRAGMA foreign_keys=OFF`.
+fn delete_user_rows_without_foreign_keys(conn: &Connection, user_id: UserId) -> StoreResult<()> {
+    let id = user_id.as_bytes();
+    conn.execute(
+        "DELETE FROM api_credentials WHERE user_id = ?1",
+        params![id],
+    )?;
+    conn.execute("DELETE FROM web_sessions WHERE user_id = ?1", params![id])?;
+    conn.execute("DELETE FROM project_grants WHERE user_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM workspace_grants WHERE user_id = ?1",
+        params![id],
+    )?;
+    for (table, column) in [
+        ("pages", "author_id"),
+        ("audit_log", "author_id"),
+        ("page_feedback", "author_id"),
+        ("auto_improve_proposals", "decided_by_author_id"),
+        ("auto_improve_proposal_events", "author_id"),
+        ("projects", "created_by"),
+        ("project_grants", "granted_by"),
+        ("workspace_grants", "granted_by"),
+    ] {
+        conn.execute(
+            &format!("UPDATE {table} SET {column} = NULL WHERE {column} = ?1"),
+            params![id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Patch name/email/role with a last-root recheck.
@@ -964,6 +1088,159 @@ mod tests {
         crate::migrations::run_to(&mut conn, 54)
             .expect("V52 must guard only references affected by its users-table rebuild");
         assert_eq!(schema_version(&conn), 54);
+    }
+
+    #[test]
+    fn delete_user_cleans_up_with_and_without_foreign_keys() {
+        for foreign_keys in [true, false] {
+            let mut conn = fresh_conn();
+            conn.pragma_update(
+                None,
+                "foreign_keys",
+                if foreign_keys { "ON" } else { "OFF" },
+            )
+            .unwrap();
+            let mut alice = sample("alice");
+            alice.validate().unwrap();
+            let alice_id =
+                insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+            web_sessions::insert_web_session(&conn, alice_id, &[1u8; 32], &[2u8; 32]).unwrap();
+            assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+            for n in 0u8..2 {
+                api_credentials::insert_api_credential(
+                    &conn,
+                    ai_memory_core::ApiCredentialId::new(),
+                    alice_id,
+                    "key",
+                    &[n; 32],
+                    None,
+                )
+                .unwrap();
+            }
+
+            let ws = ai_memory_core::WorkspaceId::new();
+            let project = ai_memory_core::ProjectId::new();
+            let profile = ai_memory_core::ProjectId::new();
+            conn.execute(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'default', 1)",
+                params![ws.as_bytes()],
+            )
+            .unwrap();
+            for (project_id, name) in [(project, "client"), (profile, "profile")] {
+                let name = if name == "profile" {
+                    ai_memory_core::profile::user_profile_project(alice_id)
+                } else {
+                    name.to_string()
+                };
+                conn.execute(
+                    "INSERT INTO projects (id, workspace_id, name, created_at) \
+                     VALUES (?1, ?2, ?3, 1)",
+                    params![project_id.as_bytes(), ws.as_bytes(), name],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO project_grants \
+                 (workspace_id, project_id, user_id, level, granted_at) \
+                 VALUES (?1, ?2, ?3, 'write', 1)",
+                params![ws.as_bytes(), project.as_bytes(), alice_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_grants \
+                 (workspace_id, user_id, level, granted_at) VALUES (?1, ?2, 'read', 1)",
+                params![ws.as_bytes(), alice_id.as_bytes()],
+            )
+            .unwrap();
+            for (page_id, latest, body) in [([3u8; 16], 0, "old body"), ([4u8; 16], 1, "new body")]
+            {
+                conn.execute(
+                    "INSERT INTO pages \
+                     (id, workspace_id, project_id, path, title, tier, body, body_sha256, \
+                      frontmatter_json, is_latest, pinned, created_at, updated_at, author_id) \
+                     VALUES (?1, ?2, ?3, 'notes/a.md', 'title', 'semantic', ?4, ?5, '{}', ?6, 0, 1, 1, ?7)",
+                    params![
+                        page_id.as_slice(),
+                        ws.as_bytes(),
+                        project.as_bytes(),
+                        body,
+                        [5u8; 32].as_slice(),
+                        latest,
+                        alice_id.as_bytes()
+                    ],
+                )
+                .unwrap();
+            }
+
+            let outcome = delete_user(&mut conn, alice_id, None).unwrap().unwrap();
+            assert_eq!(outcome.credentials_removed, 2);
+            assert_eq!(outcome.sessions_removed, 1);
+            assert_eq!(outcome.grants_removed, 2);
+            assert_eq!(
+                outcome.profile_project,
+                Some(format!(
+                    "default/{}",
+                    ai_memory_core::profile::user_profile_project(alice_id)
+                ))
+            );
+            assert!(find_user_by_id(&conn, alice_id).unwrap().is_none());
+            let (credentials, sessions, grants): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT \
+                       (SELECT COUNT(*) FROM api_credentials WHERE user_id = ?1), \
+                       (SELECT COUNT(*) FROM web_sessions WHERE user_id = ?1), \
+                       (SELECT COUNT(*) FROM project_grants WHERE user_id = ?1) + \
+                       (SELECT COUNT(*) FROM workspace_grants WHERE user_id = ?1)",
+                    params![alice_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((credentials, sessions, grants), (0, 0, 0));
+            let (pages, null_authors, profile_rows): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT \
+                       (SELECT COUNT(*) FROM pages WHERE project_id = ?1), \
+                       (SELECT COUNT(*) FROM pages WHERE project_id = ?1 AND author_id IS NULL), \
+                       (SELECT COUNT(*) FROM projects WHERE id = ?2)",
+                    params![project.as_bytes(), profile.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((pages, null_authors, profile_rows), (2, 2, 1));
+            let body: String = conn
+                .query_row(
+                    "SELECT body FROM pages WHERE id = ?1",
+                    params![[4u8; 16].as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(body, "new body");
+            assert_foreign_keys_clean(&conn);
+        }
+    }
+
+    #[test]
+    fn delete_user_refuses_active_self_and_last_root() {
+        let mut conn = fresh_conn();
+        let mut alice = sample("alice");
+        alice.validate().unwrap();
+        let alice_id =
+            insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+        let err = delete_user(&mut conn, alice_id, None).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::InvalidState(m) if m == "user must be disabled before deletion")
+        );
+        assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+        let err = delete_user(&mut conn, alice_id, Some(alice_id)).unwrap_err();
+        assert!(matches!(&err, StoreError::InvalidState(m) if m == "cannot delete yourself"));
+
+        let mut root = sample("root");
+        root.validate().unwrap();
+        let root_id = insert_human_user(&conn, &root, UserRole::Root, None, false).unwrap();
+        assert!(set_user_disabled(&mut conn, root_id, true).unwrap());
+        let err = delete_user(&mut conn, root_id, None).unwrap_err();
+        assert!(matches!(&err, StoreError::InvalidState(m) if m.contains("last recoverable root")));
+        assert!(find_user_by_id(&conn, root_id).unwrap().is_some());
     }
 
     #[test]
