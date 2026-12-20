@@ -12,6 +12,17 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added admin operation proposals to the assistant turn: `propose_operation`
+  offers `commit`, `reorg`, `lint`, `embed`, `forget_sweep`, `compact`,
+  `approve_pending` and `reject_pending` only after the same per-turn admin
+  capability decision as `/admin`. Typed operation params reject unknown or
+  wrongly typed fields, scope and pending-write targets are resolved through
+  the guarded reader, and the emitted operation proposals carry the exact
+  contract bodies and previews without executing anything or changing the
+  store, wiki or git. Non-admin calls are refused before scope lookups, and
+  page and operation proposals share the existing per-turn proposal ceiling; a scoped
+  turn refuses `embed` with `all_projects: true` through the out-of-scope
+  refusal.
 - Added page-action proposals to the assistant turn: `POST
   /api/v1/assistant/turn` now offers `propose_write_page`,
   `propose_patch_page` and `propose_delete_page` and emits a `proposal`

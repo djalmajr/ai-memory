@@ -18,7 +18,10 @@ use ai_memory_llm::{ChatRequest, ChatResponse, LlmProvider, LlmResult};
 use ai_memory_mcp::auth::AuthState;
 use ai_memory_mcp::human_auth::{CSRF_COOKIE, CSRF_HEADER, LoginLimiter, SESSION_COOKIE};
 use ai_memory_mcp::{HumanAuthRuntime, public_auth_router, require_dual_auth};
-use ai_memory_store::{AccessMode, GrantLevel, Store};
+use ai_memory_store::{
+    AccessMode, AutoImproveProposalOperation, AutoImproveProposalStatus, GrantLevel,
+    NewAutoImproveProposal, RejectAutoImproveProposal, StageAutoImproveRun, Store,
+};
 use ai_memory_web::{Recall, WebMountSpec, split_web_routers};
 use ai_memory_wiki::{Wiki, WritePageRequest};
 use axum::Router;
@@ -428,6 +431,16 @@ fn mount_router(
     auth: &Arc<AuthState>,
     llm: Option<Arc<FakeLlm>>,
 ) -> Router {
+    mount_router_with_proxy_identity(store, wiki, auth, llm, false)
+}
+
+fn mount_router_with_proxy_identity(
+    store: &Store,
+    wiki: &Wiki,
+    auth: &Arc<AuthState>,
+    llm: Option<Arc<FakeLlm>>,
+    trusted_proxy_identity: bool,
+) -> Router {
     let spec = WebMountSpec {
         enable_api: true,
         web_ui_dir: None,
@@ -435,7 +448,7 @@ fn mount_router(
         web_slug: "/web",
         base_href: "/web/",
         base_path: "",
-        trusted_proxy_identity: false,
+        trusted_proxy_identity,
         recall: Recall::default(),
         runtime: None,
         health: None,
@@ -446,6 +459,73 @@ fn mount_router(
         auth.clone(),
         require_dual_auth,
     ))
+}
+
+async fn proxy_only_turn(
+    trusted_proxy_identity: bool,
+    bearer: &str,
+    actor: Option<&str>,
+) -> (Outcome, Arc<FakeLlm>) {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let auth = Arc::new(
+        AuthState::new(Some(ROOT_BEARER.into()))
+            .with_root_actor(ActorContext {
+                user: Some("root".into()),
+                ..ActorContext::default()
+            })
+            .with_trusted_proxy_bearer(PROXY_BEARER),
+    );
+    let fake = FakeLlm::new(vec![
+        operation_tool("lint", json!({})),
+        answer("done", vec![]),
+    ]);
+    let router = mount_router_with_proxy_identity(
+        &store,
+        &wiki,
+        &auth,
+        Some(Arc::clone(&fake)),
+        trusted_proxy_identity,
+    );
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/api/v1/assistant/turn")
+        .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(actor) = actor {
+        builder = builder.header("x-memory-actor-user", actor);
+    }
+    let resp = router
+        .clone()
+        .oneshot(
+            builder
+                .body(turn_body(Some(("default", "scratch"))))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let outcome = Outcome {
+        status,
+        text: String::from_utf8(bytes.to_vec()).unwrap(),
+        content_type: None,
+        cache_control: None,
+    };
+    (outcome, fake)
 }
 
 async fn create_user(
@@ -3434,4 +3514,889 @@ async fn a_proxy_scopeless_search_is_refused() {
             "a private-profile page leaked"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// E3b1: admin operation proposals
+// ---------------------------------------------------------------------------
+
+fn operation_tool(operation: &str, params: Value) -> Value {
+    tool(
+        "propose_operation",
+        json!({"operation": operation, "params": params, "summary": "operation"}),
+    )
+}
+
+fn operation_proposals(outcome: &Outcome) -> Vec<Value> {
+    parse_sse(&outcome.text)
+        .into_iter()
+        .filter(|(event, _)| event == "proposal")
+        .filter_map(|(_, data)| data)
+        .filter(|data| data["action"] == "operation")
+        .collect()
+}
+
+fn operation_blocks(fake: &FakeLlm) -> Vec<String> {
+    fake.recorded_requests()
+        .last()
+        .expect("a structured request")
+        .messages
+        .iter()
+        .filter(|message| message.content.contains("tool=\"propose_operation\""))
+        .map(|message| message.content.clone())
+        .collect()
+}
+
+fn last_operation_blocks(h: &Harness) -> Vec<String> {
+    operation_blocks(h.llm.as_ref().expect("the fake LLM"))
+}
+
+async fn stage_pending(
+    h: &Harness,
+    project: ProjectId,
+    path: &str,
+) -> ai_memory_core::AutoImproveProposalId {
+    let staged = h
+        .store
+        .writer
+        .stage_auto_improve_run(StageAutoImproveRun {
+            workspace_id: h.ws,
+            project_id: project,
+            session_id: None,
+            provider: Some("test".into()),
+            model: Some("model".into()),
+            summary: Some("summary".into()),
+            warnings_json: json!([]),
+            rejected_candidates_json: json!([]),
+            config_json: json!({"mode": "stage"}),
+            proposal_actor: ActorContext {
+                agent: Some("auto_improve".into()),
+                ..ActorContext::default()
+            },
+            proposals: vec![NewAutoImproveProposal {
+                operation: AutoImproveProposalOperation::Create,
+                target_path: PagePath::new(path).unwrap(),
+                kind: "note".into(),
+                title: path.into(),
+                confidence: 0.9,
+                rationale: "test pending write".into(),
+                evidence_json: json!([{"source": "test"}]),
+                body_markdown: format!("# {path}\n\nproposed body"),
+                artifact_sha256: None,
+                edit_mode: None,
+                patch_json: None,
+                expected_base_body_sha256: None,
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(staged.proposal_ids.len(), 1);
+    staged.proposal_ids[0]
+}
+
+#[tokio::test]
+async fn operation_catalog_is_filtered_by_admin() {
+    let h = harness(vec![answer("done", vec![])], true).await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let system = h.llm.as_ref().unwrap().recorded_requests()[0]
+        .system
+        .clone()
+        .unwrap_or_default();
+    assert!(system.contains("propose_operation"), "{system}");
+    for value in [
+        "commit",
+        "reorg",
+        "lint",
+        "embed",
+        "forget_sweep",
+        "compact",
+        "approve_pending",
+        "reject_pending",
+        "message",
+        "no_llm",
+        "reembed",
+        "all_projects",
+        "reason",
+    ] {
+        assert!(system.contains(value), "missing {value} in {system}");
+    }
+
+    let h = harness(vec![answer("done", vec![])], true).await;
+    let outcome = turn(
+        &h,
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let system = h.llm.as_ref().unwrap().recorded_requests()[0]
+        .system
+        .clone()
+        .unwrap_or_default();
+    assert!(!system.contains("propose_operation"), "{system}");
+    assert!(system.contains("Server administration operations require an administrator"));
+    assert!(system.contains("only an administrator can run server operations"));
+}
+
+#[tokio::test]
+async fn operation_catalog_is_available_without_distinct_operators() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+    let auth = Arc::new(AuthState::new(None));
+    let fake = FakeLlm::new(vec![answer("done", vec![])]);
+    let router = mount_router(&store, &wiki, &auth, Some(Arc::clone(&fake)));
+    let outcome = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        None,
+        None,
+        None,
+        turn_body(None),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let requests = fake.recorded_requests();
+    let system = requests[0].system.clone().unwrap_or_default();
+    assert!(system.contains("propose_operation"), "{system}");
+}
+
+#[tokio::test]
+async fn operation_proposals_match_the_contract_for_every_operation() {
+    let h = harness(
+        vec![
+            operation_tool("commit", json!({"message": "  commit message  "})),
+            operation_tool("reorg", json!({})),
+            operation_tool("lint", json!({"no_llm": true})),
+            answer("first", vec![]),
+            operation_tool("embed", json!({"reembed": true, "all_projects": false})),
+            operation_tool("forget_sweep", json!({})),
+            operation_tool("compact", json!({})),
+            answer("second", vec![]),
+            operation_tool("approve_pending", json!({"id": "PLACEHOLDER"})),
+            operation_tool(
+                "reject_pending",
+                json!({"id": "PLACEHOLDER", "reason": "because"}),
+            ),
+            answer("third", vec![]),
+        ],
+        true,
+    )
+    .await;
+    // Replace the placeholders with real staged ids before the fake is used.
+    let approve = stage_pending(&h, h.scratch, "notes/pending-approve.md").await;
+    let reject = stage_pending(&h, h.scratch, "notes/pending-reject.md").await;
+    {
+        let fake = h.llm.as_ref().unwrap();
+        let mut responses = fake.responses.lock().unwrap();
+        for response in responses.iter_mut() {
+            if response["tool"] == "propose_operation" {
+                let operation = response["args"]["operation"].as_str().unwrap();
+                if operation == "approve_pending" {
+                    response["args"]["params"]["id"] = json!(approve.to_string());
+                } else if operation == "reject_pending" {
+                    response["args"]["params"]["id"] = json!(reject.to_string());
+                }
+            }
+        }
+    }
+    let first = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    let second = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    let third = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_eq!(third.status, StatusCode::OK, "{}", third.text);
+    let mut proposals = operation_proposals(&first);
+    proposals.extend(operation_proposals(&second));
+    proposals.extend(operation_proposals(&third));
+    assert_eq!(proposals.len(), 8, "{proposals:?}");
+    let get = |name: &str| {
+        proposals
+            .iter()
+            .find(|proposal| proposal["operation"] == name)
+            .unwrap_or_else(|| panic!("missing {name}: {proposals:?}"))
+    };
+    assert_eq!(get("commit")["target"], json!({}));
+    assert_eq!(get("commit")["body"], json!({"message": "commit message"}));
+    assert_eq!(get("commit")["preview"], false);
+    assert_eq!(get("reorg")["target"], json!({}));
+    assert_eq!(get("reorg")["body"], json!({"dry_run": false}));
+    assert_eq!(get("reorg")["preview"], true);
+    assert_eq!(
+        get("lint")["body"],
+        json!({"workspace": "default", "project": "scratch", "dry_run": false, "no_llm": true})
+    );
+    assert_eq!(get("lint")["preview"], true);
+    assert_eq!(
+        get("embed")["body"],
+        json!({"workspace": "default", "project": "scratch", "reembed": true, "dry_run": false, "all_projects": false})
+    );
+    assert_eq!(get("embed")["preview"], true);
+    assert_eq!(
+        get("forget_sweep")["body"],
+        json!({"workspace": "default", "project": "scratch", "dry_run": false})
+    );
+    assert_eq!(get("forget_sweep")["preview"], true);
+    assert_eq!(get("compact")["target"], json!({}));
+    assert_eq!(
+        get("compact")["body"],
+        json!({"confirm": true, "background": true})
+    );
+    assert_eq!(get("compact")["preview"], false);
+    assert_eq!(
+        get("approve_pending")["target"],
+        json!({"workspace": "default", "project": "scratch", "path": "notes/pending-approve.md"})
+    );
+    assert_eq!(
+        get("approve_pending")["body"],
+        json!({"workspace": "default", "project": "scratch", "id": approve.to_string()})
+    );
+    assert_eq!(get("approve_pending")["preview"], false);
+    assert_eq!(
+        get("reject_pending")["target"],
+        json!({"workspace": "default", "project": "scratch", "path": "notes/pending-reject.md"})
+    );
+    assert_eq!(
+        get("reject_pending")["body"],
+        json!({"workspace": "default", "project": "scratch", "id": reject.to_string(), "reason": "because"})
+    );
+    assert_eq!(get("reject_pending")["preview"], false);
+}
+
+#[tokio::test]
+async fn operation_validation_rejects_unknown_and_malformed_calls() {
+    let h = harness(
+        vec![
+            operation_tool("not_an_operation", json!({})),
+            operation_tool("commit", json!({"message": "x", "extra": true})),
+            operation_tool("commit", json!({"message": 7})),
+            operation_tool("commit", json!({"message": "   "})),
+            operation_tool("commit", json!({"message": "x".repeat(201)})),
+            operation_tool(
+                "reject_pending",
+                json!({"id": ai_memory_core::AutoImproveProposalId::new().to_string(), "reason": "r".repeat(501)}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = last_operation_blocks(&h);
+    assert_eq!(blocks.len(), 6, "{blocks:?}");
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("unknown operation"))
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|block| block.contains("invalid params"))
+            .count(),
+        2,
+        "{blocks:?}"
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|block| block.contains("message must be non-empty and at most 200 characters"))
+            .count(),
+        2,
+        "{blocks:?}"
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("reason must be at most 500 characters"))
+    );
+}
+
+#[tokio::test]
+async fn operation_missing_scope_and_out_of_scope_are_refused() {
+    let h = harness(
+        vec![operation_tool("lint", json!({})), answer("done", vec![])],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.root), Some(&h.root.csrf), turn_body(None)).await;
+    assert_no_proposal(&outcome);
+    assert!(
+        last_operation_blocks(&h)
+            .iter()
+            .any(|block| block.contains("workspace and project are required"))
+    );
+
+    let h = harness(
+        vec![
+            operation_tool("lint", json!({"workspace": "default", "project": "drafts"})),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_no_proposal(&outcome);
+    assert!(
+        last_operation_blocks(&h)
+            .iter()
+            .any(|block| block.contains("out of scope"))
+    );
+}
+
+#[tokio::test]
+async fn non_admin_operation_refusal_precedes_scope_lookup() {
+    let h = harness(
+        vec![
+            operation_tool(
+                "lint",
+                json!({"workspace": "default", "project": "scratch"}),
+            ),
+            operation_tool(
+                "lint",
+                json!({"workspace": "default", "project": "missing"}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = last_operation_blocks(&h);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    for block in blocks {
+        assert!(block.contains("status=\"not_permitted\""), "{block}");
+        assert!(
+            block.contains("only an administrator can run server operations"),
+            "{block}"
+        );
+        assert!(!block.contains("no such project"), "{block}");
+    }
+}
+
+#[tokio::test]
+async fn pending_write_refusals_are_uniform() {
+    let h = harness(vec![answer("done", vec![])], true).await;
+    let foreign = stage_pending(&h, h.drafts, "notes/foreign.md").await;
+    let resolved = stage_pending(&h, h.scratch, "notes/resolved.md").await;
+    h.store
+        .writer
+        .reject_auto_improve_proposal(RejectAutoImproveProposal {
+            workspace_id: h.ws,
+            project_id: h.scratch,
+            proposal_id: resolved,
+            reason: "already decided".into(),
+            actor: ActorContext::anonymous(),
+            author_id: None,
+        })
+        .await
+        .unwrap();
+    let unknown = ai_memory_core::AutoImproveProposalId::new();
+    let fake = FakeLlm::new(vec![
+        operation_tool("approve_pending", json!({"id": "not-a-uuid"})),
+        operation_tool("approve_pending", json!({"id": unknown.to_string()})),
+        operation_tool("approve_pending", json!({"id": foreign.to_string()})),
+        operation_tool("approve_pending", json!({"id": resolved.to_string()})),
+        answer("done", vec![]),
+    ]);
+    let router = mount_router(&h.store, &h.wiki, &h.auth, Some(Arc::clone(&fake)));
+    let outcome = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert!(operation_proposals(&outcome).is_empty());
+    // The router has its own fake; use its recorded requests for the assertions.
+    let requests = fake.recorded_requests();
+    let blocks: Vec<String> = requests
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .filter(|message| message.content.contains("tool=\"propose_operation\""))
+        .map(|message| message.content.clone())
+        .collect();
+    assert_eq!(blocks.len(), 4, "{blocks:?}");
+    for block in blocks {
+        assert!(block.contains("no such pending write"), "{block}");
+        assert!(block.contains("status=\"not_found\""), "{block}");
+    }
+}
+
+#[tokio::test]
+async fn page_and_operation_proposals_share_the_turn_limit() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({"path": "notes/op-one.md", "content": "one", "summary": "one"}),
+            ),
+            tool(
+                "propose_write_page",
+                json!({"path": "notes/op-two.md", "content": "two", "summary": "two"}),
+            ),
+            operation_tool("commit", json!({"message": "one"})),
+            operation_tool("reorg", json!({})),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let events = parse_sse(&outcome.text);
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(event, _)| event == "proposal")
+            .count(),
+        3,
+        "{events:?}"
+    );
+    assert_eq!(operation_proposals(&outcome).len(), 1);
+    let blocks = last_operation_blocks(&h);
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("proposal limit reached"))
+            && blocks
+                .iter()
+                .any(|block| block.contains("at most 3 proposals per turn")),
+        "{blocks:?}"
+    );
+    for path in ["notes/op-one.md", "notes/op-two.md"] {
+        assert!(
+            h.store
+                .reader
+                .page_meta("default", "scratch", path)
+                .await
+                .unwrap()
+                .is_none(),
+            "the page proposal created {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn operation_turn_does_not_execute_commit_sweep_or_pending_approval() {
+    let h = harness(
+        vec![
+            operation_tool("commit", json!({"message": "must not commit"})),
+            operation_tool("forget_sweep", json!({})),
+            operation_tool("approve_pending", json!({"id": "PLACEHOLDER"})),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let pending = stage_pending(&h, h.scratch, "notes/pending-exec.md").await;
+    {
+        let fake = h.llm.as_ref().unwrap();
+        let mut responses = fake.responses.lock().unwrap();
+        for response in responses.iter_mut() {
+            if response["tool"] == "propose_operation"
+                && response["args"]["operation"] == "approve_pending"
+            {
+                response["args"]["params"]["id"] = json!(pending.to_string());
+            }
+        }
+    }
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/keep.md", "before").await;
+    let path = PagePath::new("notes/keep.md").unwrap();
+    let before = h
+        .store
+        .reader
+        .page_meta("default", "scratch", "notes/keep.md")
+        .await
+        .unwrap()
+        .expect("the seeded page");
+    let before_body = h.wiki.read_page(h.ws, h.scratch, &path).unwrap().body;
+    let commits_before = h.wiki.git().commit_count();
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert_eq!(operation_proposals(&outcome).len(), 3, "{}", outcome.text);
+    let after = h
+        .store
+        .reader
+        .page_meta("default", "scratch", "notes/keep.md")
+        .await
+        .unwrap()
+        .expect("the page still exists");
+    assert_eq!(after.id, before.id);
+    assert_eq!(
+        h.wiki.read_page(h.ws, h.scratch, &path).unwrap().body,
+        before_body
+    );
+    assert_eq!(h.wiki.git().commit_count(), commits_before);
+    assert!(
+        h.store
+            .reader
+            .page_meta("default", "scratch", "notes/pending-exec.md")
+            .await
+            .unwrap()
+            .is_none(),
+        "the pending approval was executed"
+    );
+    let detail = h
+        .store
+        .reader
+        .auto_improve_proposal_detail(h.ws, h.scratch, pending)
+        .await
+        .unwrap()
+        .expect("the pending row still exists");
+    assert_eq!(detail.summary.status, AutoImproveProposalStatus::Pending);
+}
+
+#[tokio::test]
+async fn proxy_only_deployment_non_root_is_not_admin() {
+    let (outcome, fake) = proxy_only_turn(true, PROXY_BEARER, Some("ci-bot")).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let requests = fake.recorded_requests();
+    let system = requests[0].system.clone().unwrap_or_default();
+    assert!(!system.contains("propose_operation"), "{system}");
+    assert_no_proposal(&outcome);
+    let blocks = operation_blocks(&fake);
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert!(
+        blocks[0].contains("status=\"not_permitted\""),
+        "{}",
+        blocks[0]
+    );
+    assert!(
+        blocks[0].contains("only an administrator can run server operations"),
+        "{}",
+        blocks[0]
+    );
+}
+
+#[tokio::test]
+async fn proxy_only_deployment_root_control_is_admin() {
+    let (outcome, fake) = proxy_only_turn(true, ROOT_BEARER, None).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let requests = fake.recorded_requests();
+    let system = requests[0].system.clone().unwrap_or_default();
+    assert!(system.contains("propose_operation"), "{system}");
+    assert_eq!(operation_proposals(&outcome).len(), 1, "{}", outcome.text);
+}
+
+#[tokio::test]
+async fn no_proxy_no_users_proxy_bearer_is_admin_control() {
+    let (outcome, fake) = proxy_only_turn(false, PROXY_BEARER, Some("ci-bot")).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let requests = fake.recorded_requests();
+    let system = requests[0].system.clone().unwrap_or_default();
+    assert!(system.contains("propose_operation"), "{system}");
+    assert_eq!(operation_proposals(&outcome).len(), 1, "{}", outcome.text);
+}
+
+#[tokio::test]
+async fn multibyte_limits_count_characters() {
+    let two_byte = |n: usize| "é".repeat(n);
+    let h = harness(
+        vec![
+            operation_tool("commit", json!({"message": two_byte(150)})),
+            operation_tool("commit", json!({"message": two_byte(200)})),
+            operation_tool("commit", json!({"message": two_byte(201)})),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let proposals = operation_proposals(&outcome);
+    assert_eq!(proposals.len(), 2, "{}", outcome.text);
+    assert_eq!(proposals[0]["body"]["message"], two_byte(150));
+    assert_eq!(proposals[1]["body"]["message"], two_byte(200));
+
+    let h = harness(vec![answer("done", vec![])], true).await;
+    let reject = stage_pending(&h, h.scratch, "notes/r.md").await;
+    let fake = FakeLlm::new(vec![
+        operation_tool(
+            "reject_pending",
+            json!({"id": reject.to_string(), "reason": two_byte(500)}),
+        ),
+        operation_tool(
+            "reject_pending",
+            json!({"id": reject.to_string(), "reason": two_byte(501)}),
+        ),
+        answer("done", vec![]),
+    ]);
+    let router = mount_router(&h.store, &h.wiki, &h.auth, Some(Arc::clone(&fake)));
+    let outcome = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let proposals = operation_proposals(&outcome);
+    assert_eq!(proposals.len(), 1, "{}", outcome.text);
+    assert_eq!(proposals[0]["body"]["reason"], two_byte(500));
+    assert!(
+        operation_blocks(&fake)
+            .iter()
+            .any(|block| block.contains("reason must be at most 500 characters"))
+    );
+}
+
+#[tokio::test]
+async fn reject_pending_refusals_are_uniform() {
+    let h = harness(vec![answer("done", vec![])], true).await;
+    let foreign = stage_pending(&h, h.drafts, "notes/foreign.md").await;
+    let resolved = stage_pending(&h, h.scratch, "notes/resolved.md").await;
+    h.store
+        .writer
+        .reject_auto_improve_proposal(RejectAutoImproveProposal {
+            workspace_id: h.ws,
+            project_id: h.scratch,
+            proposal_id: resolved,
+            reason: "already decided".into(),
+            actor: ActorContext::anonymous(),
+            author_id: None,
+        })
+        .await
+        .unwrap();
+    let live = stage_pending(&h, h.scratch, "notes/live.md").await;
+    let unknown = ai_memory_core::AutoImproveProposalId::new();
+    let fake = FakeLlm::new(vec![
+        operation_tool("reject_pending", json!({"id": "not-a-uuid"})),
+        operation_tool("reject_pending", json!({"id": unknown.to_string()})),
+        operation_tool("reject_pending", json!({"id": foreign.to_string()})),
+        operation_tool("reject_pending", json!({"id": resolved.to_string()})),
+        operation_tool("reject_pending", json!({"id": live.to_string()})),
+        answer("done", vec![]),
+    ]);
+    let router = mount_router(&h.store, &h.wiki, &h.auth, Some(Arc::clone(&fake)));
+    let outcome = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let blocks = operation_blocks(&fake);
+    assert_eq!(blocks.len(), 5, "{blocks:?}");
+    for block in &blocks[..4] {
+        assert!(block.contains("no such pending write"), "{block}");
+        assert!(block.contains("status=\"not_found\""), "{block}");
+    }
+    let proposals = operation_proposals(&outcome);
+    assert_eq!(proposals.len(), 1, "{}", outcome.text);
+    assert_eq!(proposals[0]["body"]["id"], live.to_string());
+    assert_eq!(proposals[0]["target"]["path"], "notes/live.md");
+}
+
+#[tokio::test]
+async fn deny_unknown_fields_and_types_on_every_operation() {
+    let id = ai_memory_core::AutoImproveProposalId::new().to_string();
+    let h = harness(
+        vec![
+            operation_tool("reorg", json!({"x": 1})),
+            operation_tool("compact", json!({"x": 1})),
+            operation_tool("lint", json!({"bogus": 1})),
+            operation_tool("lint", json!({"no_llm": "yes"})),
+            operation_tool("embed", json!({"bogus": 1})),
+            operation_tool("embed", json!({"reembed": 1})),
+            operation_tool("forget_sweep", json!({"bogus": 1})),
+            answer("one", vec![]),
+            operation_tool("commit", json!({"message": "x", "extra": 1})),
+            operation_tool("commit", json!({"message": 7})),
+            operation_tool("approve_pending", json!({"id": id, "extra": 1})),
+            operation_tool("approve_pending", json!({"id": 5})),
+            operation_tool("reject_pending", json!({"id": id, "extra": 1})),
+            operation_tool("reject_pending", json!({"id": id, "reason": 5})),
+            answer("two", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let first = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.text);
+    assert_no_proposal(&first);
+    let blocks = last_operation_blocks(&h);
+    assert_eq!(blocks.len(), 7, "{blocks:?}");
+    for block in blocks {
+        assert!(block.contains("invalid params"), "{block}");
+    }
+
+    let second = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{}", second.text);
+    assert_no_proposal(&second);
+    let blocks = last_operation_blocks(&h);
+    assert_eq!(blocks.len(), 6, "{blocks:?}");
+    for block in blocks {
+        assert!(block.contains("invalid params"), "{block}");
+    }
+}
+
+#[tokio::test]
+async fn operation_summary_is_cut_at_300_characters() {
+    let h = harness(
+        vec![
+            tool(
+                "propose_operation",
+                json!({"operation": "commit", "params": {"message": "m"}, "summary": "s".repeat(400)}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let proposals = operation_proposals(&outcome);
+    assert_eq!(proposals.len(), 1, "{}", outcome.text);
+    assert_eq!(proposals[0]["summary"].as_str().unwrap(), "s".repeat(300));
+}
+
+#[tokio::test]
+async fn scoped_turn_refuses_embed_all_projects() {
+    let h = harness(
+        vec![
+            operation_tool("embed", json!({"all_projects": true})),
+            operation_tool("lint", json!({"workspace": "default", "project": "drafts"})),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        turn_body(Some(("default", "scratch"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert_no_proposal(&outcome);
+    let blocks = last_operation_blocks(&h);
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[0], blocks[1], "{blocks:?}");
+    assert!(
+        blocks[0].contains("status=\"out_of_scope\""),
+        "{}",
+        blocks[0]
+    );
+    assert!(blocks[0].contains("out of scope"), "{}", blocks[0]);
+}
+
+#[tokio::test]
+async fn unscoped_turn_allows_embed_all_projects_with_explicit_target() {
+    let h = harness(
+        vec![
+            operation_tool(
+                "embed",
+                json!({"workspace": "default", "project": "scratch", "all_projects": true}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.root), Some(&h.root.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let proposals = operation_proposals(&outcome);
+    assert_eq!(proposals.len(), 1, "{}", outcome.text);
+    assert_eq!(
+        proposals[0]["target"],
+        json!({"workspace": "default", "project": "scratch"})
+    );
+    assert_eq!(
+        proposals[0]["body"],
+        json!({"workspace": "default", "project": "scratch", "reembed": false, "dry_run": false, "all_projects": true})
+    );
 }
