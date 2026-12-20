@@ -37,14 +37,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ai_memory_core::{
-    ActorContext, AuthLevel, AuthorizedViewer, OwnerFilter, PageId, PagePath, ProjectId, UserId,
-    WorkspaceId, is_slot_path, portable_page_key,
+    ActorContext, AuthLevel, AuthorizedViewer, AutoImproveProposalId, Capability, OwnerFilter,
+    PageId, PagePath, ProjectId, UserId, WorkspaceId, is_slot_path, portable_page_key,
 };
 use ai_memory_llm::{
     AnswerSources, AnswerSynthesis, ChatMessage, ChatRequest, LlmProvider, retained_citations,
     validate_answer_citations,
 };
-use ai_memory_store::{ProjectAccess, ScopeCaller, lookup_existing_scope_guarded_for_caller};
+use ai_memory_store::{
+    AutoImproveProposalStatus, ProjectAccess, ScopeCaller, lookup_existing_scope_guarded_for_caller,
+};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Extension, Request, State};
@@ -216,6 +218,80 @@ struct ProposeDeleteArgs {
     project: Option<String>,
 }
 
+/// `propose_operation` args. `params` is decoded again for the selected
+/// operation below, with `deny_unknown_fields` on each operation's own shape.
+#[derive(Debug, Deserialize)]
+struct ProposeOperationArgs {
+    operation: String,
+    params: serde_json::Value,
+    summary: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CommitOperationParams {
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyOperationParams {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LintOperationParams {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    no_llm: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmbedOperationParams {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    reembed: bool,
+    #[serde(default)]
+    all_projects: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetSweepOperationParams {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingOperationParams {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RejectPendingOperationParams {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    id: String,
+    #[serde(default)]
+    reason: String,
+}
+
 /// One citation object of the `answer` event: a source the turn actually read.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct AnswerCitation {
@@ -243,6 +319,24 @@ struct PageProposal {
     body: serde_json::Value,
 }
 
+/// An operation proposal has a different wire shape from a page proposal:
+/// the target is nested and the operation name and preview are explicit.
+#[derive(Debug, PartialEq)]
+struct OperationProposal {
+    id: String,
+    operation: &'static str,
+    summary: String,
+    target: serde_json::Value,
+    body: serde_json::Value,
+    preview: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Proposal {
+    Page(PageProposal),
+    Operation(OperationProposal),
+}
+
 /// One SSE event of the turn, typed until the stream boundary converts it to
 /// the wire `Event` (which keeps its payload private, so the tests assert
 /// these).
@@ -253,7 +347,7 @@ enum TurnEvent {
         summary: String,
     },
     /// A page action the person must confirm; nothing was executed.
-    Proposal(PageProposal),
+    Proposal(Proposal),
     /// One piece of the streamed final answer.
     Delta {
         text: String,
@@ -276,9 +370,8 @@ impl TurnEvent {
                 serde_json::json!({ "tool": tool, "summary": summary }),
             )),
             Self::Proposal(proposal) => {
-                Event::default()
-                    .event("proposal")
-                    .data(sse_data(serde_json::json!({
+                let data = match proposal {
+                    Proposal::Page(proposal) => serde_json::json!({
                         "id": proposal.id,
                         "action": proposal.action,
                         "workspace": proposal.workspace,
@@ -286,7 +379,18 @@ impl TurnEvent {
                         "path": proposal.path,
                         "summary": proposal.summary,
                         "body": proposal.body,
-                    })))
+                    }),
+                    Proposal::Operation(proposal) => serde_json::json!({
+                        "id": proposal.id,
+                        "action": "operation",
+                        "operation": proposal.operation,
+                        "summary": proposal.summary,
+                        "target": proposal.target,
+                        "body": proposal.body,
+                        "preview": proposal.preview,
+                    }),
+                };
+                Event::default().event("proposal").data(sse_data(data))
             }
             Self::Delta { text } => Event::default()
                 .event("delta")
@@ -350,6 +454,10 @@ struct TurnContext {
     /// `propose_*` tools accordingly. Meaningful only with `scope`: without
     /// a scope the grant is checked per proposal target instead.
     scope_write: bool,
+    /// The same admin capability decision as the `/admin` gate, computed
+    /// once for this turn. Operation proposals use it without a second
+    /// authorization table.
+    admin: bool,
 }
 
 struct TurnScopeIds {
@@ -473,6 +581,27 @@ pub(super) async fn turn_handler(
     let level = auth.map(|Extension(level)| level);
     let viewer = viewer.map(|Extension(viewer)| viewer);
     let viewer_id = viewer.map(AuthorizedViewer::user);
+    // Keep this decision identical to `require_root_for_multiuser_admin`:
+    // operator distinction is read per turn, then the capability is checked
+    // with the resulting boolean. Fail closed if that distinction cannot be
+    // determined rather than accidentally offering server operations.
+    let admin = match state
+        .reader
+        .distinguishes_operators(state.trusted_proxy_identity)
+        .await
+    {
+        Ok(distinguishes) => level
+            .unwrap_or(AuthLevel::Anonymous)
+            .authorize(Capability::Admin, distinguishes)
+            .is_ok(),
+        Err(error) => {
+            tracing::error!(%error, "assistant admin authorization could not determine operators");
+            return super::api::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "admin authorization unavailable: could not verify user configuration",
+            );
+        }
+    };
     // F1: the whole turn authorizes under the proxy-aware caller. A
     // non-root trusted-proxy bearer has no `AuthorizedViewer`; as
     // `Option<UserId>` it would look unrestricted and skip every gate.
@@ -569,6 +698,7 @@ pub(super) async fn turn_handler(
         session_owner,
         scope,
         scope_write,
+        admin,
     };
     let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
     spawn_turn(state, llm, ctx, conversation, tx, TURN_TIMEOUT);
@@ -833,6 +963,21 @@ fn system_prompt(ctx: &TurnContext) -> String {
              nothing changes until they do.\n",
         ),
     };
+    let (operation_lines, operation_rules) = if ctx.admin {
+        (
+            OPERATION_TOOL_LINE.to_string(),
+            "- A propose_operation call never executes anything: it emits a proposal \
+             the person confirms in their panel, and nothing changes until they do.\n"
+                .to_string(),
+        )
+    } else {
+        (
+            String::new(),
+            "- Server administration operations require an administrator. If the person \
+             asks for one, explain that only an administrator can run server operations.\n"
+                .to_string(),
+        )
+    };
     format!(
         "You are the ai-memory assistant, answering the signed-in person's \
          question about their memory wiki with read-only tools.\n\
@@ -844,6 +989,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - briefing {{workspace?, project?}} — the project's briefing snapshot.\n\
          - sessions {{workspace?, project?}} — the project's recent sessions.\n\
          {propose_lines}\
+         {operation_lines}\
          {scope_line}\n\
          \n\
          Rules:\n\
@@ -861,7 +1007,8 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - If the results do not contain the answer, say so plainly and \
          return an empty `citations` list.\n\
          - Keep tool calls to a minimum: each one costs time and money.\n\
-         {propose_rules}"
+         {propose_rules}\
+         {operation_rules}"
     )
 }
 
@@ -873,6 +1020,15 @@ const PROPOSE_TOOL_LINES: &str = "- propose_write_page {path, content, summary, 
          propose section edits (`append` or `add_section`) to one page.\n\
          - propose_delete_page {path, summary, workspace?, project?} — \
          propose deleting one page.\n";
+
+/// The single operation tool and every operation/params shape the contract
+/// permits. It is listed only when the turn's admin capability passed.
+const OPERATION_TOOL_LINE: &str = "- propose_operation {operation, params, summary} — operations and params: \
+         commit {message}, reorg {}, lint {workspace?, project?, no_llm?}, \
+         embed {workspace?, project?, reembed?, all_projects?}, \
+         forget_sweep {workspace?, project?}, compact {}, \
+         approve_pending {workspace?, project?, id}, \
+         reject_pending {workspace?, project?, id, reason?}.\n";
 
 /// The streaming final phase asks for prose, not the structured protocol:
 /// the same context (system prompt, conversation, the `<dados>` blocks
@@ -923,7 +1079,7 @@ enum ToolRefusal {
 /// and — for a `propose_*` tool — the emitted proposal. The engine never
 /// executes the proposal; the third slot is what the `proposal` SSE event
 /// carries.
-type ToolOutput = (String, String, Option<PageProposal>);
+type ToolOutput = (String, String, Option<Proposal>);
 
 async fn execute_tool(
     state: &WebState,
@@ -968,6 +1124,7 @@ async fn execute_tool(
             Ok(args) => tool_propose_delete(state, ctx, tool, &args, sources, proposals).await,
             Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
         },
+        "propose_operation" => tool_propose_operation(state, ctx, tool, args, proposals).await,
         other => {
             tracing::warn!(tool = %other, "assistant asked for an unknown tool");
             no_proposal((
@@ -1294,7 +1451,7 @@ fn proposal_event(
             "ok",
             &format!("proposal {id} sent to the person to confirm; nothing was changed"),
         ),
-        Some(PageProposal {
+        Some(Proposal::Page(PageProposal {
             id,
             action,
             workspace: workspace.to_owned(),
@@ -1302,7 +1459,7 @@ fn proposal_event(
             path: path.to_owned(),
             summary,
             body,
-        }),
+        })),
     )
 }
 
@@ -1568,6 +1725,428 @@ async fn tool_propose_delete(
             data_block(tool, "not_found", "no page at that path"),
         )),
         Err(gate) => version_gate_refusal(tool, gate, (&workspace, &project)),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdminOperation {
+    Commit,
+    Reorg,
+    Lint,
+    Embed,
+    ForgetSweep,
+    Compact,
+    ApprovePending,
+    RejectPending,
+}
+
+impl AdminOperation {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "commit" => Some(Self::Commit),
+            "reorg" => Some(Self::Reorg),
+            "lint" => Some(Self::Lint),
+            "embed" => Some(Self::Embed),
+            "forget_sweep" => Some(Self::ForgetSweep),
+            "compact" => Some(Self::Compact),
+            "approve_pending" => Some(Self::ApprovePending),
+            "reject_pending" => Some(Self::RejectPending),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Commit => "commit",
+            Self::Reorg => "reorg",
+            Self::Lint => "lint",
+            Self::Embed => "embed",
+            Self::ForgetSweep => "forget_sweep",
+            Self::Compact => "compact",
+            Self::ApprovePending => "approve_pending",
+            Self::RejectPending => "reject_pending",
+        }
+    }
+}
+
+/// Resolve an operation's scope with the page proposal's scope rule, then
+/// return canonical names and ids for the body and pending-write lookup.
+async fn operation_scope_target(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    project: Option<&str>,
+) -> Result<(String, String, WorkspaceId, ProjectId), (ToolRefusal, Option<(String, String)>)> {
+    let (workspace, project) = match proposal_target(state, ctx, workspace, project).await {
+        Ok(target) => target,
+        Err(why) => return Err((why, None)),
+    };
+    let target = || Some((workspace.clone(), project.clone()));
+    let (workspace_id, project_id) = match grant_target(state, ctx, &workspace, &project).await {
+        Ok(ids) => ids,
+        Err(why) => return Err((why, target())),
+    };
+    let canonical = match (
+        state.reader.workspace_name_by_id(workspace_id).await,
+        state
+            .reader
+            .project_name_by_id(workspace_id, project_id)
+            .await,
+    ) {
+        (Ok(Some(workspace)), Ok(Some(project))) => (workspace, project),
+        _ => {
+            tracing::warn!("assistant operation canonical name lookup failed");
+            return Err((ToolRefusal::Failed, target()));
+        }
+    };
+    Ok((canonical.0, canonical.1, workspace_id, project_id))
+}
+
+fn operation_validation_refusal(tool: &str, message: &str) -> ToolOutput {
+    no_proposal((
+        format!("{tool}: {message}"),
+        data_block(tool, "error", message),
+    ))
+}
+
+fn no_pending_write(tool: &str) -> ToolOutput {
+    no_proposal((
+        format!("{tool}: no such pending write"),
+        data_block(tool, "not_found", "no such pending write"),
+    ))
+}
+
+fn operation_proposal_event(
+    proposals: &mut usize,
+    tool: &str,
+    operation: AdminOperation,
+    summary: &str,
+    target: serde_json::Value,
+    body: serde_json::Value,
+    preview: bool,
+) -> ToolOutput {
+    *proposals += 1;
+    let id = PageId::new().to_string();
+    let summary: String = summary.chars().take(PROPOSAL_SUMMARY_MAX_CHARS).collect();
+    (
+        format!(
+            "proposed {} operation (awaiting confirmation)",
+            operation.name()
+        ),
+        data_block(
+            tool,
+            "ok",
+            &format!("proposal {id} sent to the person to confirm; nothing was changed"),
+        ),
+        Some(Proposal::Operation(OperationProposal {
+            id,
+            operation: operation.name(),
+            summary,
+            target,
+            body,
+            preview,
+        })),
+    )
+}
+
+async fn tool_propose_operation(
+    state: &WebState,
+    ctx: &TurnContext,
+    tool: &str,
+    args: serde_json::Value,
+    proposals: &mut usize,
+) -> ToolOutput {
+    // This check deliberately precedes argument parsing and every scope or
+    // pending-write lookup. A non-admin gets the same answer for an existing
+    // and a nonexistent project, and no existence information is returned.
+    if !ctx.admin {
+        return no_proposal((
+            format!("{tool}: not permitted"),
+            data_block(
+                tool,
+                "not_permitted",
+                "only an administrator can run server operations",
+            ),
+        ));
+    }
+    let args = match serde_json::from_value::<ProposeOperationArgs>(args) {
+        Ok(args) => args,
+        Err(_) => return operation_validation_refusal(tool, "invalid operation arguments"),
+    };
+    let operation = match AdminOperation::parse(&args.operation) {
+        Some(operation) => operation,
+        None => return operation_validation_refusal(tool, "unknown operation"),
+    };
+    if *proposals >= MAX_PROPOSALS_PER_TURN {
+        return refused(tool, ToolRefusal::ProposalsExhausted, None);
+    }
+    let params = args.params;
+    let summary = args.summary;
+    match operation {
+        AdminOperation::Commit => {
+            let params = match serde_json::from_value::<CommitOperationParams>(params) {
+                Ok(params) => params,
+                Err(_) => return operation_validation_refusal(tool, "invalid params"),
+            };
+            let message = params.message.trim();
+            if message.is_empty() || message.chars().count() > 200 {
+                return operation_validation_refusal(
+                    tool,
+                    "message must be non-empty and at most 200 characters",
+                );
+            }
+            operation_proposal_event(
+                proposals,
+                tool,
+                operation,
+                &summary,
+                serde_json::json!({}),
+                serde_json::json!({"message": message}),
+                false,
+            )
+        }
+        AdminOperation::Reorg => {
+            if serde_json::from_value::<EmptyOperationParams>(params).is_err() {
+                return operation_validation_refusal(tool, "invalid params");
+            }
+            operation_proposal_event(
+                proposals,
+                tool,
+                operation,
+                &summary,
+                serde_json::json!({}),
+                serde_json::json!({"dry_run": false}),
+                true,
+            )
+        }
+        AdminOperation::Lint => {
+            let params = match serde_json::from_value::<LintOperationParams>(params) {
+                Ok(params) => params,
+                Err(_) => return operation_validation_refusal(tool, "invalid params"),
+            };
+            let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
+                state,
+                ctx,
+                params.workspace.as_deref(),
+                params.project.as_deref(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err((why, target)) => {
+                    return refused(
+                        tool,
+                        why,
+                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+                    );
+                }
+            };
+            let target = serde_json::json!({
+                "workspace": workspace.clone(),
+                "project": project.clone(),
+            });
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "dry_run": false,
+                "no_llm": params.no_llm,
+            });
+            operation_proposal_event(proposals, tool, operation, &summary, target, body, true)
+        }
+        AdminOperation::Embed => {
+            let params = match serde_json::from_value::<EmbedOperationParams>(params) {
+                Ok(params) => params,
+                Err(_) => return operation_validation_refusal(tool, "invalid params"),
+            };
+            let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
+                state,
+                ctx,
+                params.workspace.as_deref(),
+                params.project.as_deref(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err((why, target)) => {
+                    return refused(
+                        tool,
+                        why,
+                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+                    );
+                }
+            };
+            let target = serde_json::json!({
+                "workspace": workspace.clone(),
+                "project": project.clone(),
+            });
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "reembed": params.reembed,
+                "dry_run": false,
+                "all_projects": params.all_projects,
+            });
+            operation_proposal_event(proposals, tool, operation, &summary, target, body, true)
+        }
+        AdminOperation::ForgetSweep => {
+            let params = match serde_json::from_value::<ForgetSweepOperationParams>(params) {
+                Ok(params) => params,
+                Err(_) => return operation_validation_refusal(tool, "invalid params"),
+            };
+            let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
+                state,
+                ctx,
+                params.workspace.as_deref(),
+                params.project.as_deref(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err((why, target)) => {
+                    return refused(
+                        tool,
+                        why,
+                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+                    );
+                }
+            };
+            let target = serde_json::json!({
+                "workspace": workspace.clone(),
+                "project": project.clone(),
+            });
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "dry_run": false,
+            });
+            operation_proposal_event(proposals, tool, operation, &summary, target, body, true)
+        }
+        AdminOperation::Compact => {
+            if serde_json::from_value::<EmptyOperationParams>(params).is_err() {
+                return operation_validation_refusal(tool, "invalid params");
+            }
+            operation_proposal_event(
+                proposals,
+                tool,
+                operation,
+                &summary,
+                serde_json::json!({}),
+                serde_json::json!({"confirm": true, "background": true}),
+                false,
+            )
+        }
+        AdminOperation::ApprovePending => {
+            let params = match serde_json::from_value::<PendingOperationParams>(params) {
+                Ok(params) => params,
+                Err(_) => return operation_validation_refusal(tool, "invalid params"),
+            };
+            let (workspace, project, workspace_id, project_id) = match operation_scope_target(
+                state,
+                ctx,
+                params.workspace.as_deref(),
+                params.project.as_deref(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err((why, target)) => {
+                    return refused(
+                        tool,
+                        why,
+                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+                    );
+                }
+            };
+            let id = match params.id.parse::<AutoImproveProposalId>() {
+                Ok(id) => id,
+                Err(_) => return no_pending_write(tool),
+            };
+            let detail = match state
+                .reader
+                .auto_improve_proposal_detail_with_owner(workspace_id, project_id, id)
+                .await
+            {
+                Ok(Some(detail)) => detail,
+                Ok(None) => return no_pending_write(tool),
+                Err(error) => {
+                    tracing::warn!(%error, "assistant pending-write detail lookup failed");
+                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
+                }
+            };
+            if detail.detail.summary.status != AutoImproveProposalStatus::Pending {
+                return no_pending_write(tool);
+            }
+            let path = detail.detail.summary.target_path.as_str().to_owned();
+            let target = serde_json::json!({
+                "workspace": workspace.clone(),
+                "project": project.clone(),
+                "path": path,
+            });
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "id": id.to_string(),
+            });
+            operation_proposal_event(proposals, tool, operation, &summary, target, body, false)
+        }
+        AdminOperation::RejectPending => {
+            let params = match serde_json::from_value::<RejectPendingOperationParams>(params) {
+                Ok(params) => params,
+                Err(_) => return operation_validation_refusal(tool, "invalid params"),
+            };
+            let (workspace, project, workspace_id, project_id) = match operation_scope_target(
+                state,
+                ctx,
+                params.workspace.as_deref(),
+                params.project.as_deref(),
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err((why, target)) => {
+                    return refused(
+                        tool,
+                        why,
+                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+                    );
+                }
+            };
+            if params.reason.chars().count() > 500 {
+                return operation_validation_refusal(tool, "reason must be at most 500 characters");
+            }
+            let id = match params.id.parse::<AutoImproveProposalId>() {
+                Ok(id) => id,
+                Err(_) => return no_pending_write(tool),
+            };
+            let detail = match state
+                .reader
+                .auto_improve_proposal_detail_with_owner(workspace_id, project_id, id)
+                .await
+            {
+                Ok(Some(detail)) => detail,
+                Ok(None) => return no_pending_write(tool),
+                Err(error) => {
+                    tracing::warn!(%error, "assistant pending-write detail lookup failed");
+                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
+                }
+            };
+            if detail.detail.summary.status != AutoImproveProposalStatus::Pending {
+                return no_pending_write(tool);
+            }
+            let path = detail.detail.summary.target_path.as_str().to_owned();
+            let target = serde_json::json!({
+                "workspace": workspace.clone(),
+                "project": project.clone(),
+                "path": path,
+            });
+            let body = serde_json::json!({
+                "workspace": workspace,
+                "project": project,
+                "id": id.to_string(),
+                "reason": params.reason,
+            });
+            operation_proposal_event(proposals, tool, operation, &summary, target, body, false)
+        }
     }
 }
 
@@ -2172,6 +2751,7 @@ mod tests {
                 project_id: ProjectId::new(),
             }),
             scope_write: false,
+            admin: false,
         }
     }
 
