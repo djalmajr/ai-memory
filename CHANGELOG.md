@@ -36,7 +36,7 @@ version in [`docs/changelog/`](docs/changelog/):
   existing page, proposed patches run the confirmation route's own batch
   validation against the version read, scope membership compares resolved
   ids (legacy alias and canonical name are one scope), and the grant
-  refusal comes before any path-specific check.
+  refusal comes before any path-specific check (#50).
 - Added browser-session page management under `/management/v1`, the surface
   the ai-memory-ui assistant confirms actions through:
   `GET /management/v1/access?workspace=&project=` probes what the logged-in
