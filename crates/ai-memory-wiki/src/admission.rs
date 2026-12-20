@@ -803,10 +803,24 @@ impl AdmissionChain {
                 let body_txt = response_text_limited(resp).await;
                 tracing::warn!(webhook = %hook.name, status = %status, body = %body_txt, "admission notify error response");
                 if matches!(hook.failure_policy, FailurePolicy::Reject) {
-                    return Err(WikiError::Io(std::io::Error::other(format!(
-                        "admission webhook {} status {}: {}",
-                        hook.name, status, body_txt
-                    ))));
+                    // The same typed failure `run` carries, so a caller
+                    // classifies a notify refusal (delete, purge observers)
+                    // exactly like a write refusal instead of reading a
+                    // message prefix. The `WikiError::Io` shape, the message
+                    // and the policy result are unchanged for every caller.
+                    let unavailable = status.is_server_error()
+                        || matches!(
+                            status,
+                            reqwest::StatusCode::REQUEST_TIMEOUT
+                                | reqwest::StatusCode::TOO_MANY_REQUESTS
+                        );
+                    return Err(AdmissionFailure::into_error(
+                        unavailable,
+                        format!(
+                            "admission webhook {} status {}: {}",
+                            hook.name, status, body_txt
+                        ),
+                    ));
                 }
             }
             Err(e) => {
@@ -817,10 +831,10 @@ impl AdmissionChain {
                     "admission notify request failed",
                 );
                 if matches!(hook.failure_policy, FailurePolicy::Reject) {
-                    return Err(WikiError::Io(std::io::Error::other(format!(
-                        "admission webhook {} request failed: {detail}",
-                        hook.name
-                    ))));
+                    return Err(AdmissionFailure::into_error(
+                        true,
+                        format!("admission webhook {} request failed: {detail}", hook.name),
+                    ));
                 }
             }
         }

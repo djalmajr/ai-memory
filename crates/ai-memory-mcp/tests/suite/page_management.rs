@@ -9,12 +9,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use ai_memory_core::{NewUser, ProjectId, UserId, UserRole, WorkspaceId};
+use ai_memory_core::{ActorContext, AuthLevel, NewUser, ProjectId, UserId, UserRole, WorkspaceId};
 use ai_memory_mcp::{
     HumanAuthRuntime,
     auth::AuthState,
     human_auth::LoginLimiter,
     page_management::{PageManagementState, router},
+    server::{SlotDecision, place_slot_decision},
 };
 use ai_memory_store::{AccessMode, GrantLevel, Store, hash_session_secret};
 use ai_memory_wiki::{AdmissionChain, AdmissionOp, FailurePolicy, WebhookConfig, Wiki};
@@ -1243,4 +1244,352 @@ async fn admin_writes_another_operators_slot_as_given() {
             .abs_path(h.ws, h.secret, &page_path(foreign))
             .exists()
     );
+}
+
+// ---------------------------------------------------------------------
+// admission on delete (the notify path), slot coverage for patch/delete,
+// and the admin-lookup failure rule
+// ---------------------------------------------------------------------
+
+/// A `reject`-policy webhook for the delete tests: it refuses any DELETE op
+/// whose page path carries `DELETE-REFUSE` (echoing the payload — the leak
+/// shape the route must not forward) and answers 500 for `DELETE-UNAVAILABLE`.
+/// Writes pass, so the pages can be created through the same chain.
+async fn delete_guard() -> std::net::SocketAddr {
+    let app = Router::new().route(
+        "/guard",
+        post(|body: String| async move {
+            if body.contains("DELETE-REFUSE") && body.contains("delete") {
+                (
+                    StatusCode::FORBIDDEN,
+                    format!("refused with webhook text: {body}"),
+                )
+            } else if body.contains("DELETE-UNAVAILABLE") && body.contains("delete") {
+                (StatusCode::INTERNAL_SERVER_ERROR, "unavailable".to_string())
+            } else {
+                (StatusCode::NO_CONTENT, String::new())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+fn chain_with_delete(addr: std::net::SocketAddr) -> AdmissionChain {
+    AdmissionChain::new(vec![WebhookConfig {
+        name: "delete-guard".into(),
+        url: format!("http://{addr}/guard"),
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Reject,
+        events: vec![AdmissionOp::WritePage, AdmissionOp::Delete],
+        blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn delete_admission_refusal_is_422_and_unavailable_is_500() {
+    for (marker, expected) in [
+        ("DELETE-REFUSE", StatusCode::UNPROCESSABLE_ENTITY),
+        ("DELETE-UNAVAILABLE", StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
+        let addr = delete_guard().await;
+        let h = harness_with_chain(Some(chain_with_delete(addr)), false).await;
+        let path = format!("notes/{marker}.md");
+        let created = call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", &path, "# Created\n"),
+            true,
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK, "create: {created:?}");
+        let current = latest(&h, h.secret, &path).await.unwrap();
+        let (status, _, text) = call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            DELETE_URI,
+            json!({
+                "workspace": "default", "project": "secret", "path": path,
+                "expected_page_id": current.to_string()
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(status, expected, "marker {marker}: {text}");
+        assert!(
+            !text.contains(marker) && !text.contains("webhook text"),
+            "the response carries neither the marker nor the webhook's text: {text}"
+        );
+        // The page survives either way: a refusal writes nothing, and an
+        // unavailable webhook never decided.
+        assert!(h.wiki.abs_path(h.ws, h.secret, &page_path(&path)).exists());
+        assert_eq!(latest(&h, h.secret, &path).await, Some(current));
+    }
+}
+
+#[tokio::test]
+async fn patch_admission_unavailable_is_a_generic_500() {
+    let (addr, _calls) = secret_guard().await;
+    let h = harness_with_chain(
+        Some(
+            AdmissionChain::new(vec![WebhookConfig {
+                name: "guard".into(),
+                url: format!("http://{addr}/guard"),
+                timeout_ms: 2_000,
+                failure_policy: FailurePolicy::Reject,
+                events: vec![AdmissionOp::WritePage],
+                blocking: true,
+                projects: Vec::new(),
+                headers: Vec::new(),
+            }])
+            .unwrap(),
+        ),
+        false,
+    )
+    .await;
+    let path = "notes/patchdown.md";
+    let clean = "# P\n\n## A\n\nClean.\n";
+    assert_eq!(
+        call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", path, clean),
+            true,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let current = latest(&h, h.secret, path).await.unwrap();
+    let (status, out, text) = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        PATCH_URI,
+        json!({
+            "workspace": "default", "project": "secret", "path": path,
+            "expected_page_id": current.to_string(),
+            "edits": [{
+                "op": "replace_section", "anchor": "A",
+                "section_sha256": section_sha(clean, "A"),
+                "content": format!("Down {UNAVAILABLE_PROBE}"),
+            }],
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "an unavailable webhook is not a refusal: {text}"
+    );
+    assert_eq!(out["error"], "internal_error");
+    assert!(!text.contains(UNAVAILABLE_PROBE));
+    let md = h.wiki.read_page(h.ws, h.secret, &page_path(path)).unwrap();
+    assert!(md.body.contains("Clean."));
+    assert_eq!(latest(&h, h.secret, path).await.unwrap(), current);
+}
+
+#[tokio::test]
+async fn generic_slot_patch_and_delete_stay_in_the_writers_namespace() {
+    let h = slot_harness().await;
+    let generic = "_slots/current-focus.md";
+    let placed = "_slots/u-writer/current-focus.md";
+    // Root curates the shared slot first: the writer's generic calls must
+    // never touch it.
+    assert_eq!(
+        call(
+            &h,
+            Some(&h.root),
+            "POST",
+            WRITE_URI,
+            json!({"workspace": "default", "project": "secret", "path": generic,
+                   "content": "# Shared\n\nRoot's.\n", "create_only": true}),
+            true,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // The writer's generic write lands in the personal slot.
+    assert_eq!(
+        call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", generic, "# Focus\n\n## A\n\nMine.\n"),
+            true,
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // A generic patch edits the personal page, not the shared one.
+    let current = latest(&h, h.secret, placed).await.unwrap();
+    let (status, _, _) = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        PATCH_URI,
+        json!({
+            "workspace": "default", "project": "secret", "path": generic,
+            "expected_page_id": current.to_string(),
+            "edits": [{"op": "append", "target": "end_of_page", "content": "Patched"}]
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let patched = h
+        .wiki
+        .read_page(h.ws, h.secret, &page_path(placed))
+        .unwrap();
+    assert!(patched.body.contains("Patched"));
+    let shared = h
+        .wiki
+        .read_page(h.ws, h.secret, &page_path(generic))
+        .unwrap();
+    assert!(shared.body.contains("Root's."));
+    // A generic delete removes the personal page, not the shared one.
+    let current = latest(&h, h.secret, placed).await.unwrap();
+    let (status, out, _) = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        DELETE_URI,
+        json!({"workspace": "default", "project": "secret", "path": generic,
+               "expected_page_id": current.to_string()}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(out, json!({"deleted": true}));
+    assert!(!h.wiki.abs_path(h.ws, h.secret, &page_path(placed)).exists());
+    assert!(latest(&h, h.secret, placed).await.is_none());
+    let shared = h
+        .wiki
+        .read_page(h.ws, h.secret, &page_path(generic))
+        .unwrap();
+    assert!(
+        shared.body.contains("Root's."),
+        "the shared slot must survive"
+    );
+}
+
+#[tokio::test]
+async fn slot_admin_store_failure_reads_as_not_admin() {
+    let h = slot_harness().await;
+    // A closed reader pool: the admin resolution's store lookup fails. The
+    // pre-extraction rule (`require_admin_capability(...).await.is_ok()`)
+    // read that as "not admin", and the shared decision must keep doing so
+    // for the MCP and the web routes alike.
+    h.store.reader.close();
+    let root_actor = ActorContext {
+        user: Some("root".into()),
+        ..ActorContext::default()
+    };
+    let foreign = page_path("_slots/u-reader/current-focus.md");
+    assert!(
+        matches!(
+            place_slot_decision(
+                &h.store.reader,
+                true,
+                false,
+                &root_actor,
+                Some(AuthLevel::Root),
+                &foreign,
+            )
+            .await,
+            SlotDecision::Foreign
+        ),
+        "a failed admin lookup must not grant the admin override"
+    );
+    let generic = page_path("_slots/current-focus.md");
+    match place_slot_decision(
+        &h.store.reader,
+        true,
+        false,
+        &root_actor,
+        Some(AuthLevel::Root),
+        &generic,
+    )
+    .await
+    {
+        SlotDecision::Personal(personal) => assert_eq!(personal, "_slots/u-root/current-focus.md"),
+        other => panic!("a failed admin lookup must follow the non-admin rule, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn admission_network_and_timeout_failures_are_generic_500() {
+    // A closed loopback port: the request never lands (network failure).
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    };
+    // A server that outlives the hook's 200 ms budget (timeout).
+    let slow_app = Router::new().route(
+        "/guard",
+        post(|| async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            StatusCode::NO_CONTENT
+        }),
+    );
+    let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(slow_listener, slow_app).await.unwrap();
+    });
+    for (name, url) in [
+        ("closed-port", format!("http://{closed}/guard")),
+        ("slow-hook", format!("http://{slow_addr}/guard")),
+    ] {
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: name.into(),
+            url,
+            timeout_ms: 200,
+            failure_policy: FailurePolicy::Reject,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        let h = harness_with_chain(Some(chain), false).await;
+        let (status, out, text) = call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", "notes/netfail.md", "# Net\n\nx\n"),
+            true,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{name}: an unreachable or timed-out webhook is unavailability, not a refusal: {text}"
+        );
+        assert_eq!(out["error"], "internal_error");
+        assert!(
+            !h.wiki
+                .abs_path(h.ws, h.secret, &page_path("notes/netfail.md"))
+                .exists()
+        );
+    }
 }

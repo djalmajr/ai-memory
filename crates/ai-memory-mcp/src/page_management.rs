@@ -272,27 +272,19 @@ async fn place_slot(
     )
     .await
     {
-        Ok(SlotDecision::AsGiven(path)) => Ok(path),
-        Ok(SlotDecision::Personal(personal)) => PagePath::new(personal).map_err(|_| {
+        SlotDecision::AsGiven(path) => Ok(path),
+        SlotDecision::Personal(personal) => PagePath::new(personal).map_err(|_| {
             json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal_error",
                 "operation failed",
             )
         }),
-        Ok(SlotDecision::Foreign) => Err(json_error(
+        SlotDecision::Foreign => Err(json_error(
             StatusCode::FORBIDDEN,
             "no_write_access",
             "that path belongs to another operator's slot namespace",
         )),
-        Err(e) => {
-            tracing::warn!(error = %e, "slot placement lookup failed");
-            Err(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "operation failed",
-            ))
-        }
     }
 }
 

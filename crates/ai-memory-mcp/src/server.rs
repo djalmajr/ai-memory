@@ -4758,11 +4758,11 @@ impl AiMemoryServer {
         )
         .await
         {
-            Ok(SlotDecision::AsGiven(path)) => Ok(path),
-            Ok(SlotDecision::Personal(personal)) => PagePath::new(personal).map_err(|e| {
+            SlotDecision::AsGiven(path) => Ok(path),
+            SlotDecision::Personal(personal) => PagePath::new(personal).map_err(|e| {
                 McpError::internal_error(format!("invalid personal slot path: {e}"), None)
             }),
-            Ok(SlotDecision::Foreign) => Err(McpError::invalid_request(
+            SlotDecision::Foreign => Err(McpError::invalid_request(
                 format!(
                     "path '{}' belongs to another operator's slot namespace; \
                      {op} your own slot instead",
@@ -4770,7 +4770,6 @@ impl AiMemoryServer {
                 ),
                 None,
             )),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
         }
     }
 
@@ -9935,6 +9934,7 @@ pub(crate) fn page_precondition(
 /// The slot-placement outcome, free of any transport: the shared rule the
 /// MCP write tools and the `/management/v1` page routes must answer
 /// identically for the same operator and the same string.
+#[derive(Debug)]
 pub(crate) enum SlotDecision {
     /// Write the path unchanged (not a slot, feature off, the writer's own
     /// namespace, or an admin curating any namespace).
@@ -9963,46 +9963,50 @@ pub(crate) async fn place_slot_decision(
     actor: &ai_memory_core::ActorContext,
     level: Option<ai_memory_core::AuthLevel>,
     path: &PagePath,
-) -> Result<SlotDecision, ai_memory_store::StoreError> {
+) -> SlotDecision {
     if !per_user_slots {
-        return Ok(SlotDecision::AsGiven(path.clone()));
+        return SlotDecision::AsGiven(path.clone());
     }
     // Paired with `slot_visibility_for` — see there.
     match ai_memory_core::slot_placement(path.as_str(), actor.identity_key().as_ref()) {
-        ai_memory_core::SlotPlacement::AsGiven => Ok(SlotDecision::AsGiven(path.clone())),
+        ai_memory_core::SlotPlacement::AsGiven => SlotDecision::AsGiven(path.clone()),
         ai_memory_core::SlotPlacement::Personal(personal) => {
-            if slot_admin(reader, trusted_proxy_identity, level).await? {
-                Ok(SlotDecision::AsGiven(path.clone()))
+            if slot_admin(reader, trusted_proxy_identity, level).await {
+                SlotDecision::AsGiven(path.clone())
             } else {
-                Ok(SlotDecision::Personal(personal))
+                SlotDecision::Personal(personal)
             }
         }
         ai_memory_core::SlotPlacement::ForeignNamespace => {
-            if slot_admin(reader, trusted_proxy_identity, level).await? {
-                Ok(SlotDecision::AsGiven(path.clone()))
+            if slot_admin(reader, trusted_proxy_identity, level).await {
+                SlotDecision::AsGiven(path.clone())
             } else {
-                Ok(SlotDecision::Foreign)
+                SlotDecision::Foreign
             }
         }
     }
 }
 
 /// The admin rung of [`place_slot_decision`]: the same resolution
-/// `require_admin_capability` runs, without the transport's error shape.
+/// `require_admin_capability` runs, without the transport's error shape. A
+/// failed store lookup reads as "not admin", exactly as the pre-extraction
+/// `require_admin_capability(...).await.is_ok()` did: the caller follows the
+/// non-admin rule (personal redirect or foreign refusal), never a
+/// store-shaped error.
 async fn slot_admin(
     reader: &ai_memory_store::ReaderPool,
     trusted_proxy_identity: bool,
     level: Option<ai_memory_core::AuthLevel>,
-) -> Result<bool, ai_memory_store::StoreError> {
+) -> bool {
     let Some(level) = level else {
-        return Ok(true);
+        return true;
     };
-    let distinguishes = reader
-        .distinguishes_operators(trusted_proxy_identity)
-        .await?;
-    Ok(level
+    let Ok(distinguishes) = reader.distinguishes_operators(trusted_proxy_identity).await else {
+        return false;
+    };
+    level
         .authorize(ai_memory_core::Capability::Admin, distinguishes)
-        .is_ok())
+        .is_ok()
 }
 
 /// The error for a conditional write or delete whose precondition no longer
