@@ -54,7 +54,9 @@ pub fn router(state: SessionManagementState, auth: Arc<AuthState>) -> Router {
         .layer(middleware::from_fn(no_store))
 }
 
-async fn no_store(req: Request<axum::body::Body>, next: Next) -> Response {
+/// Adds `private, no-store` to every response. Shared with the page
+/// management routes so browser JSON responses are never cached.
+pub(crate) async fn no_store(req: Request<axum::body::Body>, next: Next) -> Response {
     let mut response = next.run(req).await;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -63,7 +65,9 @@ async fn no_store(req: Request<axum::body::Body>, next: Next) -> Response {
     response
 }
 
-async fn ready(
+/// Refuses a session that has not completed its mandatory password change.
+/// Shared with the page management routes.
+pub(crate) async fn ready(
     Extension(live): Extension<ai_memory_store::LiveWebSession>,
     req: Request<axum::body::Body>,
     next: Next,

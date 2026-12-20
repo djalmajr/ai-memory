@@ -12,6 +12,24 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added browser-session page management under `/management/v1`, the surface
+  the ai-memory-ui assistant confirms actions through:
+  `GET /management/v1/access?workspace=&project=` probes what the logged-in
+  person may do in a project (`{"read": …, "write": …, "admin": …}` — the
+  read/write pair is the same guarded `ProjectAccess` grant decision the MCP
+  tools run, `admin` derives from `Capability::Admin` at the session level as
+  `/auth/me` does, and a project that is missing or unreadable answers the
+  same 404 body so existence never leaks), and `POST
+  /management/v1/pages/write`, `/pages/patch` and `/pages/delete` create,
+  section-patch and delete pages with the session person's own write grant
+  through `Wiki::write_page`/`delete_page_if_latest`. Every mutation demands
+  exactly one precondition (`create_only` or `expected_page_id`; delete
+  requires the latter) and re-checks it under the page lock, a version
+  conflict answers 409 writing nothing, the version is attributed to the
+  session user, machine bearers are refused, non-GETs carry the session
+  CSRF, an admission refusal answers 422 without echoing the rejected
+  content, per-user slot placement applies to every mutation, and restore
+  plus pending-write approval stay root-only on `/admin` (#49).
 - Added output streaming to the assistant turn: `POST /api/v1/assistant/turn`
   now emits the final answer as `delta` events (`{"text": …}`) before the
   `answer` event, which still carries the full text and the validated
