@@ -3181,6 +3181,87 @@ async fn api_proxy_scoped_listings_filter_private_repositories() {
     assert!(!body.contains("profile/private.md"), "{body}");
 }
 
+#[tokio::test]
+async fn api_proxy_inbound_links_from_a_private_profile_are_filtered() {
+    let h = proxy_search_fixture("APIINBOUND52").await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let profile_id = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, &profile, None)
+        .await
+        .unwrap();
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/target.md", "shared target").await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        profile_id,
+        "profile/backlinker.md",
+        "private note",
+    )
+    .await;
+    let linker = ai_memory_core::NewPage {
+        workspace_id: h.ws,
+        project_id: profile_id,
+        path: PagePath::new("profile/backlinker.md").unwrap(),
+        title: "backlinker".into(),
+        body: "private note".into(),
+        tier: Tier::Semantic,
+        frontmatter_json: serde_json::json!({"kind": "fact"}),
+        pinned: false,
+        links: vec![ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some("scratch".into()),
+            path: PagePath::new("notes/target.md").unwrap(),
+            relation: None,
+        }],
+        author_id: None,
+        expires_at: None,
+        entities: Vec::new(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    h.store.writer.upsert_page(linker).await.unwrap();
+
+    // Control: root sees the inbound edge, so the fixture really links.
+    let root = call(
+        &h.router,
+        "GET",
+        "/api/v1/workspaces/default/projects/scratch/pages/notes/target.md",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert!(
+        root.text.contains("profile/backlinker.md"),
+        "fixture does not link: {}",
+        root.text
+    );
+
+    let (status, body) = search_as_proxy(
+        &h,
+        "/api/v1/workspaces/default/projects/scratch/pages/notes/target.md",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains(&profile),
+        "backlink leaked the private profile: {body}"
+    );
+    assert!(!body.contains("profile/backlinker.md"), "{body}");
+
+    let (status, body) =
+        search_as_proxy(&h, "/api/v1/graph?workspace=default&project=scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        !body.contains(&profile),
+        "graph edge leaked the private profile: {body}"
+    );
+    assert!(!body.contains("profile/backlinker.md"), "{body}");
+}
+
 async fn proxy_search_fixture(marker: &str) -> Harness {
     let h = harness(vec![], true).await;
     let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
