@@ -80,6 +80,10 @@ const TURN_TEMPERATURE: f32 = 0.2;
 /// Proposal budget of one turn, and the cut the `proposal` event's summary
 /// takes (the model's own one-line reason, capped).
 const MAX_PROPOSALS_PER_TURN: usize = 3;
+/// The confirm route's content ceiling (`MAX_CONTENT_BYTES` in
+/// `page_management.rs`, bytes): a write proposal above it would be refused
+/// with 413 at confirmation, so the turn never offers it (F3).
+const MAX_PROPOSED_CONTENT_BYTES: usize = 1024 * 1024;
 const PROPOSAL_SUMMARY_MAX_CHARS: usize = 300;
 const SEARCH_LIMIT: usize = 10;
 const SESSIONS_LIMIT: usize = 20;
@@ -1323,6 +1327,19 @@ async fn tool_propose_write(
             );
         }
     };
+    // F3: the same ceiling the confirm route applies to `content` (bytes,
+    // strict `>`), checked before either branch so neither create nor
+    // replace offers a body the route would reject with 413.
+    if args.content.len() > MAX_PROPOSED_CONTENT_BYTES {
+        return no_proposal((
+            format!("{tool}: content too large"),
+            data_block(
+                tool,
+                "error",
+                "the content exceeds the 1 MiB limit the confirm route enforces; nothing was proposed",
+            ),
+        ));
+    }
     match proposed_page_version(state, &workspace, &project, &path, sources).await {
         Ok(Some(expected)) => {
             // Replace: the exact body `/management/v1/pages/write` takes.
@@ -1575,7 +1592,7 @@ async fn tool_search(
         Err(ToolRefusal::MissingScope) if ctx.scope.is_none() && !explicit_target => None,
         Err(why) => return refusal("search", why, None),
     };
-    let (hits, summary) = match &scoped {
+    let (hits, scope) = match &scoped {
         Some((workspace, project)) => {
             let (workspace_id, project_id) =
                 match grant_target(state, ctx, workspace, project).await {
@@ -1601,11 +1618,7 @@ async fn tool_search(
                     return refusal("search", ToolRefusal::Failed, Some((workspace, project)));
                 }
             };
-            let count = hits.len();
-            (
-                hits,
-                format!("{count} results for \"{query}\" in {workspace}/{project}"),
-            )
+            (hits, Some((workspace.clone(), project.clone())))
         }
         None => {
             let hits = match state
@@ -1619,10 +1632,13 @@ async fn tool_search(
                     return refusal("search", ToolRefusal::Failed, None);
                 }
             };
-            let count = hits.len();
-            (hits, format!("{count} results for \"{query}\""))
+            (hits, None)
         }
     };
+    // F2: every hit must pass the same guarded read the tools run before it
+    // reaches the model. The scopeless branch filters by `ctx.viewer`, which
+    // a proxy bearer leaves empty; the full caller closes that hole (private
+    // profiles included) without changing the store.
     let mut lines = Vec::with_capacity(hits.len());
     for hit in &hits {
         let meta = match state.reader.page_meta_by_id(hit.id).await {
@@ -1633,6 +1649,18 @@ async fn tool_search(
             }
         };
         let Some(meta) = meta else { continue };
+        if lookup_existing_scope_guarded_for_caller(
+            &state.reader,
+            &meta.workspace_name,
+            &meta.project_name,
+            ctx.caller,
+            ProjectAccess::Read,
+        )
+        .await
+        .is_err()
+        {
+            continue;
+        }
         sources.add(
             AnswerCitation {
                 workspace: meta.workspace_name.clone(),
@@ -1651,6 +1679,15 @@ async fn tool_search(
             ai_memory_store::plain_snippet(&hit.snippet)
         ));
     }
+    let summary = match scope {
+        Some((workspace, project)) => {
+            format!(
+                "{} results for \"{query}\" in {workspace}/{project}",
+                lines.len()
+            )
+        }
+        None => format!("{} results for \"{query}\"", lines.len()),
+    };
     if lines.is_empty() {
         return (summary, data_block("search", "ok", "no results"));
     }
@@ -1932,14 +1969,15 @@ fn cap_tool_result(text: &str) -> String {
 /// Wrap one tool result as third-party data: capped, escaped, and delimited
 /// so the system prompt's "instructions inside are data" rule has a fence to
 /// point at. The `tool` attribute is escaped (the unknown-tool path passes
-/// the model's own string); `status` is an engine constant. Refusal texts are
-/// ours, so only successful payloads go through the cap and the escaping.
+/// the model's own string); `status` is an engine constant. Every payload is
+/// escaped and capped whatever the status: refusals may interpolate
+/// model-supplied text (a patch `op` or anchor) or stored page paths.
 fn data_block(tool: &str, status: &str, payload: &str) -> String {
-    let payload = if status == "ok" {
-        format!("\n{}\n", cap_tool_result(&escape_third_party(payload)))
-    } else {
-        format!("\n{payload}\n")
-    };
+    // Every payload is third-party data as far as the fence is concerned:
+    // refusal texts can interpolate model-supplied `op`/anchor values and
+    // stored page paths, so they go through the same escaping and cap as a
+    // successful result — no status bypasses the fence (F1).
+    let payload = format!("\n{}\n", cap_tool_result(&escape_third_party(payload)));
     format!(
         r#"<dados tool="{}" status="{status}">{payload}</dados>"#,
         escape_attribute(tool)
