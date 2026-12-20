@@ -16,6 +16,7 @@ mod ledger;
 mod markdown;
 pub mod migrations;
 mod okf_index;
+pub mod page_patch;
 mod watcher;
 mod wiki;
 

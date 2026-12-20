@@ -32,6 +32,9 @@ const ROOT_PASSWORD: &str = "root-password-12";
 const USER_PASSWORD: &str = "alice-password-12";
 const WRITER_PASSWORD: &str = "walt-password-12";
 const ROOT_BEARER: &str = "root-bearer";
+/// The trusted-proxy bearer the deployment's identity proxy presents; the
+/// actor headers carry the asserted identity (F1).
+const PROXY_BEARER: &str = "proxy-bearer";
 const TOPIC: &str = "notes/topic.md";
 /// The proposal playground: restricted, Alice reads it, Walt writes it.
 const DRAFTS: &str = "drafts";
@@ -380,6 +383,7 @@ async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
                 user: Some("root".into()),
                 ..ActorContext::default()
             })
+            .with_trusted_proxy_bearer(PROXY_BEARER)
             .with_human(HumanAuthRuntime {
                 reader: store.reader.clone(),
                 writer: store.writer.clone(),
@@ -605,6 +609,46 @@ async fn turn(h: &Harness, session: Option<&Session>, csrf: Option<&str>, body: 
         body,
     )
     .await
+}
+
+/// A turn as a trusted-proxy bearer: no session and no `AuthorizedViewer` —
+/// the deployment's identity proxy asserts the actor headers (F1). The
+/// caller is `ScopeCaller::ProxyUser`, never the unrestricted posture a bare
+/// `Option<UserId>` would produce.
+async fn turn_as_proxy(h: &Harness, body: Body) -> Outcome {
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assistant/turn")
+                .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                .header("x-memory-actor-user", "ci-bot")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .map(|v| v.to_str().unwrap().to_owned());
+    let cache_control = resp
+        .headers()
+        .get(header::CACHE_CONTROL)
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Outcome {
+        status,
+        text: String::from_utf8(bytes.to_vec()).unwrap(),
+        content_type,
+        cache_control,
+    }
 }
 
 /// Parse an SSE body into `(event, data)` pairs; `data` is the parsed JSON
@@ -2152,4 +2196,558 @@ async fn the_fourth_proposal_in_a_turn_is_refused_by_the_limit() {
         "the limit refusal is missing: {blocks:?}"
     );
     assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+// ---------------------------------------------------------------------------
+// Review round F1–F6: proxy caller, collisions, route-identical patch
+// validation, scope aliases, refusal order, and the wire contracts
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_trusted_proxy_caller_cannot_propose_in_the_reserved_global_scope() {
+    // F1: a non-root trusted-proxy bearer has no `AuthorizedViewer`; as
+    // `Option<UserId>` it looked unrestricted and the reserved `_global`
+    // write gate was skipped. As `ScopeCaller::ProxyUser` it is refused.
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "_global",
+                    "path": "notes/proxy.md",
+                    "content": "c",
+                    "summary": "s",
+                }),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    h.store
+        .writer
+        .get_or_create_project(h.ws, "_global", None)
+        .await
+        .unwrap();
+    let outcome = turn_as_proxy(&h, turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks.iter().any(|block| {
+            block.contains(r#"status="read_only""#) || block.contains(r#"status="not_permitted""#)
+        }),
+        "the refusal never reached the model: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_caller_still_proposes_in_an_ordinary_project() {
+    // F1 control: the proxy keeps documented ordinary-project access —
+    // `ProjectPrincipal::proxy_user` only gates reserved scopes.
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "scratch",
+                    "path": "notes/proxy-note.md",
+                    "content": "c",
+                    "summary": "s",
+                }),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn_as_proxy(&h, turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let proposal = one_proposal(&outcome);
+    assert_eq!(proposal["action"], "write_page");
+    assert_eq!(proposal["body"]["create_only"], true);
+    assert_eq!(proposal["body"]["project"], "scratch");
+}
+
+#[tokio::test]
+async fn a_case_variant_create_is_refused_naming_the_existing_page() {
+    // F2: `notes/DRAFT.md` shares a portable key with the live
+    // `notes/draft.md`; the confirm route would reject the create, so the
+    // turn must not offer it.
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({"path": "notes/DRAFT.md", "content": "x", "summary": "s"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("a page already exists at notes/draft.md")),
+        "the collision refusal never named the existing path: {blocks:?}"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn an_nfd_variant_create_is_refused() {
+    // F2: the same rule through Unicode normalization — NFC page, NFD
+    // proposal.
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "path": "concepts/cafe\u{0301}.md",
+                    "content": "x",
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.drafts,
+        "concepts/caf\u{00e9}.md",
+        "cafe content",
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("a page already exists at concepts/caf\u{00e9}.md")),
+        "the NFD collision refusal never named the existing path: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_thirty_three_edit_batch_is_refused_before_the_event() {
+    // F3: the route's `apply` bounds the batch (MAX_EDITS = 32); the
+    // proposal must not go out for a batch the confirmation route rejects.
+    let edits: Vec<Value> = (0..33)
+        .map(|index| json!({"op": "append", "target": "end_of_page", "content": format!("line {index}")}))
+        .collect();
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_patch_page",
+                json!({"path": DRAFTS_PAGE, "edits": edits, "summary": "s"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let before = draft_page(&h).await.expect("the seeded draft");
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks.iter().any(|block| block.contains("too many edits")),
+        "the route's batch bound never reached the model: {blocks:?}"
+    );
+    assert_eq!(draft_page(&h).await, Some(before), "the page moved");
+}
+
+#[tokio::test]
+async fn two_end_of_page_appends_are_refused_as_a_duplicate_target() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": DRAFTS_PAGE,
+                    "edits": [
+                        {"op": "append", "target": "end_of_page", "content": "one"},
+                        {"op": "append", "target": "end_of_page", "content": "two"},
+                    ],
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("more than one edit targets anchor: end_of_page")),
+        "the duplicate-target refusal never reached the model: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_anchor_is_refused_by_the_route_engine_rules() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": DRAFTS_PAGE,
+                    "edits": [{
+                        "op": "append",
+                        "target": "section",
+                        "anchor": "## Nope",
+                        "content": "x",
+                    }],
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("anchor not found")),
+        "the anchor refusal never reached the model: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_alias_and_the_canonical_name_are_one_scope() {
+    // F4: the scope rule compares resolved ids. The project "api" is
+    // promoted to canonical "acme-api" with "api" kept as its legacy name;
+    // the model naming either resolves to the same scope, while a genuinely
+    // different project stays refused.
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "acme-api",
+                    "path": "notes/x.md",
+                    "content": "c",
+                    "summary": "s",
+                }),
+            ),
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "scratch",
+                    "path": TOPIC,
+                    "content": "c",
+                    "summary": "s",
+                }),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    // "api" exists first; the identity resolution stamps it with the
+    // repository identity and promotes "acme-api" as its canonical name,
+    // keeping "api" as the legacy name — the same state an existing
+    // install reaches when its remote-derived name is canonicalised.
+    h.store
+        .writer
+        .get_or_create_project(h.ws, "api", None)
+        .await
+        .unwrap();
+    let identity = ai_memory_core::repository_identity::RepositoryIdentity {
+        identity: "github.com/acme/api".to_string(),
+        source: ai_memory_core::repository_identity::IdentitySource::GitRemote,
+    };
+    h.store
+        .writer
+        .resolve_project_by_identity(
+            h.ws,
+            identity,
+            ai_memory_core::repository_identity::IdentityStyle::Path,
+            "api",
+            Some("https://github.com/acme/api".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let outcome = turn(
+        &h,
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        turn_body(Some(("default", "api"))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let proposals: Vec<&Value> = events
+        .iter()
+        .filter(|(event, _)| *event == "proposal")
+        .filter_map(|(_, data)| data.as_ref())
+        .collect();
+    assert_eq!(
+        proposals.len(),
+        1,
+        "the alias target is in scope; the other project is not: {events:?}"
+    );
+    assert_eq!(proposals[0]["body"]["path"], "notes/x.md");
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains(r#"status="out_of_scope""#)),
+        "the different project must stay refused: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_target_answers_like_read_page_whatever_the_path() {
+    // F5: for a project the person may not read, the refusal is always the
+    // `read_page`-equivalent one — `_slots/…`, `..`, and the plain path all
+    // answer it, because the guarded target check runs first.
+    let h = harness(
+        vec![
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "secret",
+                    "path": "_slots/shared/current.md",
+                    "content": "x",
+                    "summary": "s",
+                }),
+            ),
+            tool(
+                "propose_write_page",
+                json!({
+                    "workspace": "default",
+                    "project": "secret",
+                    "path": "../secret.md",
+                    "content": "x",
+                    "summary": "s",
+                }),
+            ),
+            tool(
+                "read_page",
+                json!({"workspace": "default", "project": "secret", "path": "notes/secret.md"}),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert_no_proposal(&outcome);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    let payload = |block: &str| block.split('>').nth(1).unwrap().trim().to_owned();
+    let read_refusal = blocks
+        .iter()
+        .find(|block| block.contains(r#"tool="read_page""#))
+        .expect("the read_page refusal");
+    // Tool blocks repeat across the recorded requests (the conversation
+    // grows); both proposal paths answer the same refusal, so compare the
+    // first of each tool and rule out any path-specific status.
+    let propose_refusal = blocks
+        .iter()
+        .find(|block| block.contains(r#"tool="propose_write_page""#))
+        .expect("the proposal refusals");
+    assert!(
+        propose_refusal.contains(r#"status="not_permitted""#),
+        "a path-specific refusal leaked instead of the grant refusal: {propose_refusal}"
+    );
+    assert_eq!(payload(propose_refusal), payload(read_refusal));
+    assert!(
+        !blocks.iter().any(|block| {
+            block.contains(r#"tool="propose_write_page""#)
+                && (block.contains(r#"status="slot""#) || block.contains(r#"status="error""#))
+        }),
+        "a slot/path refusal leaked for the unreadable project: {blocks:?}"
+    );
+    assert!(!outcome.text.contains(SECRET_MARKER));
+}
+
+#[tokio::test]
+async fn the_structured_step_budget_is_8000_and_the_final_phase_keeps_2000() {
+    // F6: the budgets are part of the contract — structured steps carry a
+    // proposed page body, the streaming final phase only prose. Asserted on
+    // the ChatRequest the fake received.
+    let h = harness(vec![answer("hi", vec![])], true).await;
+    h.llm.as_ref().unwrap().set_deltas(vec!["x".to_string()]);
+    let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let structured = h.llm.as_ref().unwrap().recorded_requests();
+    assert!(!structured.is_empty());
+    assert!(
+        structured.iter().all(|request| request.max_tokens == 8000),
+        "structured steps ask 8000 tokens"
+    );
+    let stream = h.llm.as_ref().unwrap().stream_recorded_requests();
+    assert_eq!(stream.len(), 1);
+    assert_eq!(
+        stream[0].max_tokens, 2000,
+        "the final phase keeps its budget"
+    );
+}
+
+#[tokio::test]
+async fn a_hostile_proposal_travels_as_one_sse_event_with_valid_json() {
+    // F6: quotes, newlines, `</dados>`, `\r` and tabs in the proposed
+    // content must arrive as a single SSE event whose data is one valid
+    // JSON line, and `body.content` must equal what was sent.
+    let hostile = "line1\nline2 \"quoted\" </dados> <script>&</script>\r\n\ttab\\slash";
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_write_page",
+                json!({"path": DRAFTS_PAGE, "content": hostile, "summary": "s"}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    // One event block, on one line, no raw CR inside it.
+    let blocks: Vec<&str> = outcome
+        .text
+        .split("\n\n")
+        .filter(|block| block.contains("event: proposal"))
+        .collect();
+    assert_eq!(
+        blocks.len(),
+        1,
+        "the proposal is one SSE event: {}",
+        outcome.text
+    );
+    assert!(!blocks[0].contains('\r'), "a raw CR broke the event frame");
+    let proposal = one_proposal(&outcome);
+    assert_eq!(
+        proposal["body"]["content"], hostile,
+        "the content round-trips"
+    );
+    // The page is untouched by the proposal.
+    assert!(draft_page(&h).await.is_some());
+}
+
+#[tokio::test]
+async fn add_section_and_section_append_become_proposals_with_the_requested_edits() {
+    // F6: the two non-EOF patch forms go out exactly as asked.
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": "notes/guide.md"})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": "notes/guide.md",
+                    "edits": [
+                        {"op": "add_section", "anchor": "## Alpha", "content": "new body"},
+                        {"op": "append", "target": "section", "anchor": "Notes", "content": "more"},
+                    ],
+                    "summary": "extend the guide",
+                }),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.drafts,
+        "notes/guide.md",
+        "# Guide\n\n## Notes\n\ncontent\n",
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let proposal = one_proposal(&outcome);
+    assert_eq!(proposal["action"], "patch_page");
+    assert_eq!(
+        proposal["body"]["edits"],
+        json!([
+            {"op": "add_section", "anchor": "## Alpha", "content": "new body"},
+            {"op": "append", "target": "section", "anchor": "Notes", "content": "more"},
+        ]),
+        "the edits go out exactly as the model asked"
+    );
+    // The guide is untouched by the proposal.
+    assert!(
+        h.store
+            .reader
+            .page_meta("default", DRAFTS, "notes/guide.md")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

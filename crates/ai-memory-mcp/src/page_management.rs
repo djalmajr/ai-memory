@@ -37,9 +37,9 @@ use serde_json::{Value, json};
 
 use crate::auth::AuthState;
 use crate::human_auth::require_session;
-use crate::page_patch::{PagePatchEdit, apply};
 use crate::server::{SlotDecision, page_precondition};
 use crate::session_management::{no_store, ready};
+use ai_memory_wiki::page_patch::{PagePatchEdit, apply};
 
 /// The MCP body ceiling (`BATCH_WRITE_MAX_BODY_BYTES` in `server.rs`): a web
 /// write above it is refused before anything is read or written.

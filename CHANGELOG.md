@@ -30,7 +30,13 @@ version in [`docs/changelog/`](docs/changelog/):
   the person can write (scoped reader: not offered and told read-only;
   scopeless: offered with the per-project check note), and caps the turn
   at 3 proposals; structured steps raise to 8000 max tokens to carry a
-  page body while the streaming final phase is unchanged.
+  page body while the streaming final phase is unchanged. Every guarded
+  lookup of the turn runs under the proxy-aware scope caller, a create
+  proposal refuses a portable-path collision (case or Unicode) naming the
+  existing page, proposed patches run the confirmation route's own batch
+  validation against the version read, scope membership compares resolved
+  ids (legacy alias and canonical name are one scope), and the grant
+  refusal comes before any path-specific check.
 - Added browser-session page management under `/management/v1`, the surface
   the ai-memory-ui assistant confirms actions through:
   `GET /management/v1/access?workspace=&project=` probes what the logged-in

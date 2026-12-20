@@ -1,3 +1,10 @@
+//! Section-level page patching: the `memory_patch_page` edit language
+//! (`append`, `add_section`, `replace_section` with a section `sha256`),
+//! shared by the MCP tools and the web management routes so every door
+//! applies the exact same all-or-nothing batch semantics. Lives in the wiki
+//! crate because it decides how a page body changes before any door writes
+//! it.
+
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
@@ -5,78 +12,124 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub(crate) const MAX_EDITS: usize = 32;
-pub(crate) const MAX_EDIT_CHARS: usize = 64 * 1024;
-pub(crate) const MAX_CHANGED_CHARS: usize = 256 * 1024;
-pub(crate) const MAX_SECTION_HASHES: usize = 100;
+/// Maximum edits in one batch.
+pub const MAX_EDITS: usize = 32;
+/// Maximum characters of a single edit's content.
+pub const MAX_EDIT_CHARS: usize = 64 * 1024;
+/// Maximum combined characters across the whole batch.
+pub const MAX_CHANGED_CHARS: usize = 256 * 1024;
+/// Maximum section hashes reported per page; above it the listing is
+/// truncated (the flag in [`section_hashes`]).
+pub const MAX_SECTION_HASHES: usize = 100;
 
+/// One section's identity: heading anchor, ATX level and the sha256 of the
+/// whole section (heading included), the precondition `replace_section` carries.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
-pub(crate) struct SectionHash {
+pub struct SectionHash {
+    /// The heading anchor (the heading text, trimmed).
     pub anchor: String,
+    /// The heading's ATX level.
     pub level: u8,
+    /// Hex sha256 of the whole section as captured.
     pub sha256: String,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+/// Where an `append` lands.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum AppendTarget {
+pub enum AppendTarget {
+    /// Into the named section, after its content.
     Section,
+    /// At the end of the page as read.
     EndOfPage,
 }
 
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+/// One edit of a patch batch, in the JSON wire format the tools and routes
+/// accept (field `op`).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
-pub(crate) enum PagePatchEdit {
+pub enum PagePatchEdit {
+    /// Append content into an existing section or at the end of the page.
     Append {
+        /// Where the content lands: a named section or the end of the page.
         target: AppendTarget,
-        #[serde(default)]
+        /// The section anchor; required for `target: section`, refused for
+        /// `target: end_of_page`. Omitted from the wire when absent, the
+        /// shape every consumer already reads.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<String>,
+        /// The content to append.
         content: String,
     },
+    /// Create a new level 2-6 section (heading plus content) when the anchor
+    /// does not exist yet.
     AddSection {
+        /// The new heading text.
         anchor: String,
+        /// The section body under the new heading.
         content: String,
     },
+    /// Replace an existing section, guarded by the `section_sha256` the caller
+    /// read.
     ReplaceSection {
+        /// The target section anchor.
         anchor: String,
+        /// The sha256 of the section as read (from [`section_hashes`]).
         section_sha256: String,
+        /// The replacement content (heading excluded).
         content: String,
     },
 }
 
+/// Why a batch was refused; nothing is written on any of these.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub(crate) enum PatchError {
+pub enum PatchError {
     #[error("at least one edit is required")]
+    /// The batch had no edits.
     Empty,
     #[error("too many edits (maximum {MAX_EDITS})")]
+    /// The batch exceeded [`MAX_EDITS`].
     TooMany,
     #[error("edit content is too large")]
+    /// One edit's content exceeded [`MAX_EDIT_CHARS`].
     ContentTooLarge,
     #[error("combined edit content is too large")]
+    /// The combined batch exceeded [`MAX_CHANGED_CHARS`].
     BatchTooLarge,
     #[error("append target section requires an anchor")]
+    /// An `append` with `target: section` had no anchor.
     MissingAnchor,
     #[error("append target end_of_page cannot have an anchor")]
+    /// An `append` with `target: end_of_page` carried an anchor.
     UnexpectedAnchor,
     #[error("anchor not found: {0}")]
+    /// The anchor matches no section.
     AnchorNotFound(String),
     #[error("anchor is ambiguous: {0}")]
+    /// The anchor matches more than one section.
     AmbiguousAnchor(String),
     #[error("more than one edit targets anchor: {0}")]
+    /// More than one edit targets the same anchor.
     DuplicateTarget(String),
     #[error("add_section anchor must be one ATX level 2-6 heading")]
+    /// An `add_section` anchor is not a single level 2-6 heading.
     InvalidNewHeading,
     #[error("heading already exists: {0}")]
+    /// An `add_section` anchor already names a section.
     HeadingExists(String),
     #[error(
         "replace_section cannot target the level 1 title, whose section is the whole page: {0}"
     )]
+    /// A `replace_section` targeted the level 1 title.
     TitleSection(String),
     #[error("replace_section content must not repeat the section heading: {0}")]
+    /// A `replace_section` content repeated its own heading.
     SectionContentRepeatsHeading(String),
     #[error("section precondition failed: {0}")]
+    /// The `section_sha256` no longer matches the section.
     SectionPreconditionFailed(String),
     #[error("edits overlap")]
+    /// Two edits cover overlapping text.
     Overlapping,
 }
 
@@ -113,7 +166,10 @@ struct Change {
     heading: Option<usize>,
 }
 
-pub(crate) fn section_hashes(body: &str) -> (Vec<SectionHash>, bool) {
+/// The page's sections with their `sha256` (the `replace_section`
+/// precondition), capped at [`MAX_SECTION_HASHES`]; the flag says the page
+/// has more sections than the listing shows.
+pub fn section_hashes(body: &str) -> (Vec<SectionHash>, bool) {
     let sections = parse_sections(body);
     let truncated = sections.len() > MAX_SECTION_HASHES;
     let hashes = sections
@@ -128,7 +184,10 @@ pub(crate) fn section_hashes(body: &str) -> (Vec<SectionHash>, bool) {
     (hashes, truncated)
 }
 
-pub(crate) fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, PatchError> {
+/// Apply the whole batch to `body`, or refuse it: every edit resolves
+/// against the captured body, and any [`PatchError`] leaves the caller's text
+/// untouched.
+pub fn apply(body: &str, edits: &[PagePatchEdit]) -> Result<String, PatchError> {
     validate_bounds(edits)?;
     // #2290: the boundaries the append and add-section builders insert follow
     // the page's dominant line ending, so a CRLF page stays CRLF instead of
