@@ -3022,6 +3022,165 @@ async fn web_proxy_global_search_is_refused_before_private_profile_reads() {
     );
 }
 
+#[tokio::test]
+async fn api_proxy_global_search_is_refused_before_private_profile_reads() {
+    let h = proxy_search_fixture("APIWEBPROXY52").await;
+    let (status, body) = search_as_proxy(&h, "/api/v1/search?q=apiwebproxy52").await;
+    assert!(
+        !body.contains("APIWEBPROXY52"),
+        "the API proxy global search leaked the private profile: {body}"
+    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("projectless search is not available under this access"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn api_proxy_scoped_search_checks_the_callers_private_profile() {
+    let h = proxy_search_fixture("APISCOPE52").await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let uri = format!("/api/v1/search?q=apiscore52&workspace=default&project={profile}");
+    let (status, body) = search_as_proxy(&h, &uri).await;
+    assert!(!body.contains("APISCOPE52"), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = search_as_proxy(
+        &h,
+        "/api/v1/search?q=webproxyreadable52&workspace=default&project=scratch",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("notes/readable.md"), "{body}");
+
+    let (status, body) = search_as_proxy(
+        &h,
+        &format!("/api/v1/search?q=apiscore52&scope=default/{profile}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(!body.contains("APISCOPE52"), "{body}");
+
+    let (status, body) = search_as_proxy(
+        &h,
+        "/api/v1/search?q=webproxyreadable52&scope=default/scratch",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("notes/readable.md"), "{body}");
+}
+
+#[tokio::test]
+async fn api_proxy_global_listings_are_refused_without_leaking() {
+    let h = proxy_search_fixture("APILISTINGS52").await;
+    for uri in [
+        "/api/v1/workspaces",
+        "/api/v1/projects",
+        "/api/v1/graph",
+        "/api/v1/workspaces/default/overview",
+    ] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(!body.contains("APILISTINGS52"), "{uri}: {body}");
+        assert!(!body.contains("profile/private.md"), "{uri}: {body}");
+        assert!(body.contains("error"), "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn api_proxy_scoped_reads_refuse_the_private_profile() {
+    let h = proxy_search_fixture("APISCOPEDREAD52").await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let session = ai_memory_core::SessionId::new();
+    for suffix in [
+        "graph".to_string(),
+        "pages".to_string(),
+        "pages/profile/private.md".to_string(),
+        "recent".to_string(),
+        "briefing".to_string(),
+        "overview".to_string(),
+        "handoffs".to_string(),
+        "sessions".to_string(),
+        format!("sessions/{session}/observations"),
+        "history/profile/private.md".to_string(),
+    ] {
+        let uri = format!("/api/v1/workspaces/default/projects/{profile}/{suffix}");
+        let (status, body) = search_as_proxy(&h, &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(!body.contains("APISCOPEDREAD52"), "{uri}: {body}");
+        assert!(!body.contains("profile/private.md"), "{uri}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn api_proxy_root_control_keeps_global_search() {
+    let h = proxy_search_fixture("APIROOT52").await;
+    let outcome = call(
+        &h.router,
+        "GET",
+        "/api/v1/search?q=apiroot52",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert!(outcome.text.contains("APIROOT52"), "{}", outcome.text);
+}
+
+#[tokio::test]
+async fn api_proxy_scoped_listings_filter_private_repositories() {
+    let h = proxy_search_fixture("APILISTFILTER52").await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let linked = ai_memory_core::NewPage {
+        workspace_id: h.ws,
+        project_id: h.scratch,
+        path: PagePath::new("notes/linked.md").unwrap(),
+        title: "linked".into(),
+        body: "linked page".into(),
+        tier: Tier::Semantic,
+        frontmatter_json: serde_json::json!({"kind": "fact"}),
+        pinned: false,
+        links: vec![ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some(profile.clone()),
+            path: PagePath::new("profile/private.md").unwrap(),
+            relation: None,
+        }],
+        author_id: None,
+        expires_at: None,
+        entities: Vec::new(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/linked.md", "linked page").await;
+    h.store.writer.upsert_page(linked).await.unwrap();
+
+    let (status, body) =
+        search_as_proxy(&h, "/api/v1/graph?workspace=default&project=scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+
+    let (status, body) = search_as_proxy(&h, "/api/v1/projects?workspace=default").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("scratch"), "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("APILISTFILTER52"), "{body}");
+
+    let (status, body) = search_as_proxy(
+        &h,
+        "/api/v1/workspaces/default/projects/scratch/pages/notes/linked.md",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+}
+
 async fn proxy_search_fixture(marker: &str) -> Harness {
     let h = harness(vec![], true).await;
     let profile = ai_memory_core::profile::user_profile_project(h.alice_id);

@@ -30,6 +30,34 @@ pub(crate) fn private_page(body: String) -> Response {
         .into_response()
 }
 
+/// Derive the authorization caller from the same HTTP extensions on the HTML
+/// and JSON search surfaces.
+pub(crate) fn scope_caller_from_extensions(
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+) -> ai_memory_store::ScopeCaller {
+    ai_memory_store::ScopeCaller::from_auth(
+        auth.map(|axum::Extension(level)| level),
+        viewer.map(|axum::Extension(viewer)| viewer),
+    )
+}
+
+/// The projectless search refusal shared by the HTML and JSON routes.
+pub(crate) fn proxy_search_unavailable() -> ai_memory_store::ScopeResolutionError {
+    ai_memory_store::ScopeResolutionError::Forbidden(
+        "projectless search is not available under this access; name a workspace and project"
+            .to_owned(),
+    )
+}
+
+/// The projectless listing refusal shared by the JSON read routes.
+pub(crate) fn proxy_read_unavailable() -> ai_memory_store::ScopeResolutionError {
+    ai_memory_store::ScopeResolutionError::Forbidden(
+        "projectless read is not available under this access; name a workspace and project"
+            .to_owned(),
+    )
+}
+
 mod agents;
 mod api;
 mod assistant;

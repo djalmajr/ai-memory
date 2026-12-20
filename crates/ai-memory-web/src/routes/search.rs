@@ -81,20 +81,6 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
     value.map(str::trim).filter(|v| !v.is_empty())
 }
 
-/// A proxy caller has no database viewer for the store's cross-project
-/// filters. Refuse the projectless read instead of passing `None` through as
-/// an unrestricted viewer; a named project still goes through its caller-aware
-/// grant check below.
-const PROXY_SEARCH_UNAVAILABLE: &str =
-    "projectless search is not available under this access; name a workspace and project";
-
-fn proxy_search_unavailable(i18n: &ai_memory_core::i18n::Localizer) -> Response {
-    super::page::localized_refusal_response(
-        i18n,
-        &ai_memory_store::ScopeResolutionError::Forbidden(PROXY_SEARCH_UNAVAILABLE.to_owned()),
-    )
-}
-
 /// Handler for `GET /search?q=…`.
 ///
 /// A project search resolves the scope through the guarded, no-create
@@ -118,10 +104,7 @@ pub(crate) async fn handler(
         .explain
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
-    let caller = ScopeCaller::from_auth(
-        auth.map(|axum::Extension(level)| level),
-        viewer.map(|axum::Extension(viewer)| viewer),
-    );
+    let caller = super::scope_caller_from_extensions(auth, viewer);
     let viewer = caller.user_id();
     let mut scope = match non_empty(params.scope.as_deref()) {
         Some(value) => match value.split_once('/') {
@@ -283,7 +266,10 @@ pub(crate) async fn handler(
         }
         None if !query.is_empty() => {
             if caller == ScopeCaller::ProxyUser {
-                return proxy_search_unavailable(&i18n);
+                return super::page::localized_refusal_response(
+                    &i18n,
+                    &super::proxy_search_unavailable(),
+                );
             }
             let limit = params
                 .limit
@@ -327,7 +313,10 @@ pub(crate) async fn handler(
         }
         None => {
             if caller == ScopeCaller::ProxyUser {
-                return proxy_search_unavailable(&i18n);
+                return super::page::localized_refusal_response(
+                    &i18n,
+                    &super::proxy_search_unavailable(),
+                );
             }
             let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
                 Ok(recent) => recent,
