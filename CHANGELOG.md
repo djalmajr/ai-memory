@@ -23,6 +23,7 @@ version in [`docs/changelog/`](docs/changelog/):
   page and operation proposals share the existing per-turn proposal ceiling; a scoped
   turn refuses `embed` with `all_projects: true` through the out-of-scope
   refusal.
+- Added API credential label updates through `PATCH /management/v1/credentials/{id}` for the owner and `PATCH /admin/api-credentials/{id}` for root administrators. The label is trimmed and validated like key creation, ownership and revocation are checked without disclosing foreign keys, and the token, hash, preview and lifecycle timestamps remain unchanged.
 - Added page-action proposals to the assistant turn: `POST
   /api/v1/assistant/turn` now offers `propose_write_page`,
   `propose_patch_page` and `propose_delete_page` and emits a `proposal`

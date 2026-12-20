@@ -119,6 +119,22 @@ pub fn rotate_api_credential(
     Ok(rows > 0)
 }
 
+/// Change a credential's label without touching its authentication or lifecycle fields.
+///
+/// # Errors
+/// SQL failures.
+pub fn update_api_credential_label(
+    conn: &Connection,
+    id: ApiCredentialId,
+    label: &str,
+) -> StoreResult<bool> {
+    let rows = conn.execute(
+        "UPDATE api_credentials SET label = ?1 WHERE id = ?2",
+        params![label, id.as_bytes()],
+    )?;
+    Ok(rows > 0)
+}
+
 /// Revoke. Idempotent.
 ///
 /// # Errors
@@ -801,6 +817,52 @@ mod tests {
                 .is_none()
         );
         assert!(token_hash_exists(&conn, &hash).unwrap());
+    }
+
+    #[test]
+    fn api_credentials_label_update_preserves_secret_and_metadata() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        crate::migrations::run(&mut conn).unwrap();
+        let mut nu = NewUser {
+            username: "label-owner".into(),
+            name: None,
+            email: None,
+        };
+        nu.validate().unwrap();
+        let user_id =
+            users::insert_human_user(&conn, &nu, UserRole::User, Some("phc"), false).unwrap();
+        let pepper = TokenPepper::new("test-pepper-1234567890abcdef");
+        let secret = generate_api_key().unwrap();
+        let hash = hash_token(&secret, &pepper);
+        let cred_id = ApiCredentialId::new();
+        insert_api_credential(&conn, cred_id, user_id, "before", &hash, Some("…key")).unwrap();
+        conn.execute(
+            "UPDATE api_credentials SET last_used_at = 123, expires_at = 456 WHERE id = ?1",
+            params![cred_id.as_bytes()],
+        )
+        .unwrap();
+        let before = find_api_credential(&conn, cred_id).unwrap().unwrap();
+        let stored_hash: Vec<u8> = conn
+            .query_row(
+                "SELECT token_hash FROM api_credentials WHERE id = ?1",
+                params![cred_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert!(update_api_credential_label(&conn, cred_id, "after").unwrap());
+        let after = find_api_credential(&conn, cred_id).unwrap().unwrap();
+        let mut expected = before;
+        expected.label = "after".into();
+        assert_eq!(after, expected);
+        assert_eq!(stored_hash, hash.to_vec());
+        assert!(
+            find_active_user_by_token_hash(&conn, &hash, 0)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!update_api_credential_label(&conn, ApiCredentialId::new(), "missing").unwrap());
     }
 
     #[test]

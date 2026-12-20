@@ -3,7 +3,8 @@
 Inicie o servidor HTTP com `--enable-self-service-keys`
 (`AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true`). Fica desativado por padrão e requer
 `--transport http`. Sessões humanas ativas no navegador podem fazer GET ou POST em
-`/management/v1/credentials` e POST em `/management/v1/credentials/{id}/revoke`.
+`/management/v1/credentials`, POST em `/management/v1/credentials/{id}/revoke` e
+PATCH em `/management/v1/credentials/{id}`.
 Bearers de máquina e sessões com troca de senha obrigatória não podem usar essas rotas;
 mutações exigem o par cookie/cabeçalho de CSRF existente.
 
@@ -14,8 +15,12 @@ manter no máximo 20 chaves ativas; a 21ª é recusada com 409 até que alguma s
 revogada. Configure `[auth] token_pepper` como nos comandos existentes de
 administração de chaves nativas. A revogação responde 404 para credenciais de outro usuário,
 um ID desconhecido ou uma chave já revogada, nunca confirmando que a
-chave de outra pessoa existe. A listagem retorna metadados e prévias, nunca o conteúdo
-do token. As respostas utilizam `Cache-Control: private, no-store`.
+chave de outra pessoa existe. Use PATCH em `/management/v1/credentials/{id}` com um corpo `label`
+para renomear sua própria chave ativa; a resposta contém o id e o label aparado,
+e o token, o hash, a prévia e os timestamps de ciclo de vida permanecem inalterados.
+IDs de outro usuário, desconhecidos ou revogados respondem o mesmo 404. A listagem
+retorna metadados e prévias, nunca o conteúdo do token. As respostas utilizam
+`Cache-Control: private, no-store`.
 
 Use a chave como credencial Authorization: Bearer para `/mcp` e hooks de
 ciclo de vida. Ela permanece no nível de Usuário mesmo se o proprietário for Admin. Uma redefinição

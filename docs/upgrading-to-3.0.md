@@ -90,7 +90,9 @@ user it belongs to, which `ai-memory user list --json` prints.
 | `user revive alice` | `api-key rotate <id>`: it reactivates the key with a new secret. The old secret cannot be restored. |
 
 Over HTTP, create people with `POST /admin/human-users` and keys with
-`POST /admin/api-credentials`.
+`POST /admin/api-credentials`. Root administrators can rename a key with
+`PATCH /admin/api-credentials/{id}` and a `{"label":"..."}` body; unknown ids return 404,
+revoked keys return 409, and the operation needs no pepper and does not change the token or hash.
 
 Migration V79 drops the `users.token_hash` and `users.token_expired_at`
 columns, which nothing used once the commands were gone. User records from

@@ -3,7 +3,8 @@
 Start the HTTP server with `--enable-self-service-keys`
 (`AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true`). It is off by default and requires
 `--transport http`. Existing human browser sessions may GET or POST
-`/management/v1/credentials` and POST `/management/v1/credentials/{id}/revoke`.
+`/management/v1/credentials`, POST `/management/v1/credentials/{id}/revoke`,
+and PATCH `/management/v1/credentials/{id}`.
 Machine bearers and password-change-required sessions cannot use these routes;
 mutations require the existing CSRF cookie/header pair.
 
@@ -14,8 +15,11 @@ hold at most 20 active keys; the 21st is refused with 409 until one is
 revoked. Configure `[auth] token_pepper` as for the existing native-key
 administration commands. Revocation answers 404 for another user's credential
 id, an unknown id, or a key that is already revoked, so it never confirms that
-someone else's key exists. Listing returns metadata and previews, never token
-material. Responses use `Cache-Control: private, no-store`.
+someone else's key exists. PATCH `/management/v1/credentials/{id}` with a `label` body
+to rename your own active key; the response contains the id and trimmed label,
+and the token, hash, preview and lifecycle timestamps stay unchanged. Foreign,
+unknown and revoked ids answer the same 404. Listing returns metadata and
+previews, never token material. Responses use `Cache-Control: private, no-store`.
 
 Use the key as an Authorization: Bearer credential for `/mcp` and lifecycle
 hooks. It remains User-level even when its owner is an Admin. A password reset
