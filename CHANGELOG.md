@@ -271,6 +271,8 @@ version in [`docs/changelog/`](docs/changelog/):
   handoffs, sessions, messages, proposals, runs, page access or profile
   candidates. It preserves pages, versions and the private profile, and refuses
   active, missing, self and last-root deletions with the appropriate status.
+  Open sessions are ended by the normal idle auto-end without an owner; the
+  exact deletion marker is recognized instead of being rejected as malformed.
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to

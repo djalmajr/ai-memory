@@ -372,7 +372,7 @@ pub(crate) fn deleted_identity_storage_key(user_id: UserId) -> String {
 }
 
 /// Whether a stored owner value is the marker left by user deletion.
-pub(crate) fn is_deleted_identity_storage_key(value: &str) -> bool {
+pub fn is_deleted_identity_storage_key(value: &str) -> bool {
     value
         .strip_prefix("user-deleted:")
         .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))

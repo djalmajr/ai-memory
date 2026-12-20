@@ -6589,22 +6589,26 @@ async fn process_authorized(
 }
 
 /// Parse the persisted owner without turning corrupt owned data into shared
-/// data. Only SQL NULL has the intentional legacy/shared meaning.
+/// data. SQL NULL has the intentional legacy/shared meaning. The exact
+/// deleted-user marker also means anonymous: the user no longer exists, but
+/// the session still belongs to the normal idle-end lifecycle. Other malformed
+/// values fail closed rather than becoming shared data.
 fn parse_session_owner(owner: Option<String>) -> anyhow::Result<Option<IdentityKey>> {
-    owner
-        .map(|owner| {
-            IdentityKey::from_storage_key(&owner)
-                .ok_or_else(|| anyhow::anyhow!("malformed stored session owner identity"))
-        })
-        .transpose()
+    match owner {
+        None => Ok(None),
+        Some(owner) if ai_memory_store::is_deleted_identity_storage_key(&owner) => Ok(None),
+        Some(owner) => IdentityKey::from_storage_key(&owner)
+            .map(Some)
+            .ok_or_else(|| anyhow::anyhow!("malformed stored session owner identity")),
+    }
 }
 
 /// The session's persisted owner as both its parsed identity and the actor
 /// context every write on the session's behalf is attributed to — the
 /// `SessionEnd` path and the idle auto-end tick share this one parse so the
-/// two cannot drift. Only SQL NULL has the intentional legacy/shared meaning
-/// (and maps to the default shared actor); a malformed owned key fails
-/// closed rather than silently rebucketing the session's context to shared.
+/// two cannot drift. SQL NULL and the exact deleted-user marker map to the
+/// default shared actor; a malformed owned key fails closed rather than
+/// silently rebucketing the session's context to shared.
 pub(crate) fn stored_session_identity(
     stored_owner: Option<String>,
 ) -> anyhow::Result<(Option<IdentityKey>, ai_memory_core::ActorContext)> {

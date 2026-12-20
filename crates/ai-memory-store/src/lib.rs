@@ -151,7 +151,10 @@ pub use session_consolidation::{
     SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, TRANSPORT_RECOVERY_MAX_ATTEMPTS,
     TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR, enqueue_in_tx,
 };
-pub use users::{LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_token};
+pub use users::{
+    LoginUser, TOKEN_HASH_LEN, TOKEN_RAW_LEN, TokenPepper, hash_token,
+    is_deleted_identity_storage_key,
+};
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,

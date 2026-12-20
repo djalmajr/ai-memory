@@ -31,7 +31,7 @@ use tower::ServiceExt;
 use crate::idle_end::{IDLE_END_BATCH, IdleEndTickInput, run_idle_end_tick};
 use crate::router::{
     CwdProbes, DEFAULT_HOOK_INGEST_MAX_IN_FLIGHT, HookState, IngestGates, IngestRateLimiter,
-    ProjectCacheStore, SessionAgents, SubagentSessionSet, hook_router,
+    ProjectCacheStore, SessionAgents, SubagentSessionSet, hook_router, stored_session_identity,
 };
 
 const WORKSPACE: &str = "default";
@@ -1155,4 +1155,226 @@ async fn idle_tick_late_real_session_end_with_new_work_reends_with_handoff() {
     // No second idle-end audit row: the hook's re-end carries its own audit
     // op, and the tick's single end stands unchallenged.
     assert_eq!(idle_end_audit(&store).await.len(), 1);
+}
+
+#[test]
+fn deleted_owner_marker_is_anonymous_but_malformed_markers_fail_closed() {
+    let marker = "user-deleted:0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        stored_session_identity(Some(marker.into())).unwrap(),
+        (None, ActorContext::default())
+    );
+
+    for malformed in [
+        "user-deleted:abc".to_string(),
+        "user-deletedX:0123456789abcdef0123456789abcdef".to_string(),
+        "user-deleted:0123456789abcdef0123456789abcdeg".to_string(),
+    ] {
+        assert!(
+            stored_session_identity(Some(malformed.clone())).is_err(),
+            "malformed owner marker must fail closed: {malformed}"
+        );
+    }
+
+    let (live_owner, live_actor) = stored_session_identity(Some(owner("alice"))).unwrap();
+    assert_eq!(live_owner, Some(IdentityKey::User("alice".into())));
+    assert_eq!(live_actor.user.as_deref(), Some("alice"));
+}
+
+#[tokio::test]
+async fn idle_tick_ends_deleted_users_open_session_with_anonymous_owner() {
+    use ai_memory_core::{NewUser, UserRole};
+
+    let (_tmp, store, wiki, state) = harness().await;
+    let ws = state.workspace_id;
+    let proj = state.project_id;
+    let now = now_us();
+    let alice = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let _bob = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "bob".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let sid_alice = begin(&store, ws, proj, now - 4 * HOUR_US, Some(owner("alice"))).await;
+    observe(
+        &state,
+        sid_alice,
+        ObservationKind::UserPrompt,
+        now - 4 * HOUR_US,
+        "alice work",
+    )
+    .await;
+    let sid_bob = begin(&store, ws, proj, now - 3 * HOUR_US, Some(owner("bob"))).await;
+    observe(
+        &state,
+        sid_bob,
+        ObservationKind::UserPrompt,
+        now - 3 * HOUR_US,
+        "bob work",
+    )
+    .await;
+
+    store.writer.set_user_disabled(alice, true).await.unwrap();
+    store
+        .writer
+        .delete_user(alice, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_owner = store
+        .reader
+        .session_actor_user(sid_alice)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        alice_owner.starts_with("user-deleted:"),
+        "deletion must leave the tombstone owner marker: {alice_owner}"
+    );
+
+    let sessions = store
+        .reader
+        .idle_open_sessions(now - 2 * HOUR_US, IDLE_END_BATCH)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 2);
+    let outcome = run_idle_end_tick(&IdleEndTickInput {
+        writer: &store.writer,
+        reader: &store.reader,
+        wiki: &state.wiki,
+        sessions,
+        now_us: jiff::Timestamp::now().as_microsecond(),
+        consolidate_on_session_end: true,
+        has_consolidator: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            outcome.ended,
+            outcome.lifecycle_only,
+            outcome.skipped,
+            outcome.pages_written
+        ),
+        (2, 0, 0, 2)
+    );
+    assert!(matches!(
+        disposition(&store, ws, proj, sid_alice).await,
+        SessionEndDisposition::AlreadyEnded
+    ));
+    assert!(matches!(
+        disposition(&store, ws, proj, sid_bob).await,
+        SessionEndDisposition::AlreadyEnded
+    ));
+
+    let alice_page = wiki
+        .read_page(ws, proj, &PagePath::new(page_path(sid_alice)).unwrap())
+        .unwrap();
+    assert!(alice_page.frontmatter.get("last_modified_by").is_none());
+    let bob_page = wiki
+        .read_page(ws, proj, &PagePath::new(page_path(sid_bob)).unwrap())
+        .unwrap();
+    assert_eq!(bob_page.frontmatter["last_modified_by"]["username"], "bob");
+}
+
+#[tokio::test]
+async fn idle_tick_lifecycle_only_ends_deleted_users_session() {
+    use ai_memory_core::{NewUser, UserRole};
+
+    let (_tmp, store, _wiki, state) = harness().await;
+    let ws = state.workspace_id;
+    let proj = state.project_id;
+    let now = now_us();
+    let alice = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let sid = begin(&store, ws, proj, now - 4 * HOUR_US, Some(owner("alice"))).await;
+    observe(
+        &state,
+        sid,
+        ObservationKind::Stop,
+        now - 4 * HOUR_US,
+        "done",
+    )
+    .await;
+    store.writer.set_user_disabled(alice, true).await.unwrap();
+    store
+        .writer
+        .delete_user(alice, None)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let sessions = store
+        .reader
+        .idle_open_sessions(now - 2 * HOUR_US, IDLE_END_BATCH)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 1);
+    let outcome = run_idle_end_tick(&IdleEndTickInput {
+        writer: &store.writer,
+        reader: &store.reader,
+        wiki: &state.wiki,
+        sessions,
+        now_us: jiff::Timestamp::now().as_microsecond(),
+        consolidate_on_session_end: true,
+        has_consolidator: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            outcome.ended,
+            outcome.lifecycle_only,
+            outcome.skipped,
+            outcome.pages_written
+        ),
+        (0, 1, 0, 0)
+    );
+    assert!(matches!(
+        disposition(&store, ws, proj, sid).await,
+        SessionEndDisposition::AlreadyEnded
+    ));
+    assert!(
+        store
+            .reader
+            .latest_page_id_by_ids(ws, proj, page_path(sid))
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

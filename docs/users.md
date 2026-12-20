@@ -529,6 +529,13 @@ transaction. They never become `NULL` or pass to a new user who reuses the
 name. The response names the retained profile as `workspace/project`, or
 `null` when it does not exist.
 
+Open sessions keep the deletion marker instead of being ended by `delete_user`.
+The idle auto-end treats that exact marker as an anonymous owner and ends the
+session like any other idle session; substantive sessions still get the usual
+session page without the deleted user's attribution, while lifecycle-only
+sessions end without one. A later user never inherits the session, and
+malformed marker-like values remain invalid.
+
 ### 5. Issue, rotate, or revoke a native API key
 
 Machine clients use `aim_` credentials, not passwords:
