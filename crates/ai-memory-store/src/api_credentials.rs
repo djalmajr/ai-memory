@@ -129,7 +129,7 @@ pub fn update_api_credential_label(
     label: &str,
 ) -> StoreResult<bool> {
     let rows = conn.execute(
-        "UPDATE api_credentials SET label = ?1 WHERE id = ?2",
+        "UPDATE api_credentials SET label = ?1 WHERE id = ?2 AND revoked_at IS NULL",
         params![label, id.as_bytes()],
     )?;
     Ok(rows > 0)
@@ -832,37 +832,103 @@ mod tests {
         nu.validate().unwrap();
         let user_id =
             users::insert_human_user(&conn, &nu, UserRole::User, Some("phc"), false).unwrap();
+        let mut other_nu = NewUser {
+            username: "label-other".into(),
+            name: None,
+            email: None,
+        };
+        other_nu.validate().unwrap();
+        let other_user_id =
+            users::insert_human_user(&conn, &other_nu, UserRole::User, Some("phc"), false).unwrap();
         let pepper = TokenPepper::new("test-pepper-1234567890abcdef");
-        let secret = generate_api_key().unwrap();
-        let hash = hash_token(&secret, &pepper);
+        let hash = hash_token(&generate_api_key().unwrap(), &pepper);
+        let sibling_hash = hash_token(&generate_api_key().unwrap(), &pepper);
+        let foreign_hash = hash_token(&generate_api_key().unwrap(), &pepper);
+        let revoked_hash = hash_token(&generate_api_key().unwrap(), &pepper);
         let cred_id = ApiCredentialId::new();
-        insert_api_credential(&conn, cred_id, user_id, "before", &hash, Some("…key")).unwrap();
-        conn.execute(
-            "UPDATE api_credentials SET last_used_at = 123, expires_at = 456 WHERE id = ?1",
-            params![cred_id.as_bytes()],
+        let sibling_id = ApiCredentialId::new();
+        let foreign_id = ApiCredentialId::new();
+        let revoked_id = ApiCredentialId::new();
+        insert_api_credential(&conn, cred_id, user_id, "before", &hash, Some("…target")).unwrap();
+        insert_api_credential(
+            &conn,
+            sibling_id,
+            user_id,
+            "sibling",
+            &sibling_hash,
+            Some("…sibling"),
         )
         .unwrap();
-        let before = find_api_credential(&conn, cred_id).unwrap().unwrap();
-        let stored_hash: Vec<u8> = conn
-            .query_row(
-                "SELECT token_hash FROM api_credentials WHERE id = ?1",
-                params![cred_id.as_bytes()],
-                |row| row.get(0),
+        insert_api_credential(
+            &conn,
+            foreign_id,
+            other_user_id,
+            "foreign",
+            &foreign_hash,
+            Some("…foreign"),
+        )
+        .unwrap();
+        insert_api_credential(
+            &conn,
+            revoked_id,
+            user_id,
+            "revoked",
+            &revoked_hash,
+            Some("…revoked"),
+        )
+        .unwrap();
+        for id in [cred_id, sibling_id, foreign_id, revoked_id] {
+            conn.execute(
+                "UPDATE api_credentials SET last_used_at = 123, expires_at = 456 WHERE id = ?1",
+                params![id.as_bytes()],
             )
             .unwrap();
+        }
+        assert!(revoke_api_credential(&conn, revoked_id).unwrap());
+
+        let snapshot = |conn: &Connection| {
+            let mut rows = list_api_credentials(conn)
+                .unwrap()
+                .into_iter()
+                .map(|credential| {
+                    let hash: Vec<u8> = conn
+                        .query_row(
+                            "SELECT token_hash FROM api_credentials WHERE id = ?1",
+                            params![credential.id.as_bytes()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    (credential, hash)
+                })
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|(credential, _)| credential.id.to_string());
+            rows
+        };
+        let before = snapshot(&conn);
 
         assert!(update_api_credential_label(&conn, cred_id, "after").unwrap());
-        let after = find_api_credential(&conn, cred_id).unwrap().unwrap();
         let mut expected = before;
-        expected.label = "after".into();
-        assert_eq!(after, expected);
-        assert_eq!(stored_hash, hash.to_vec());
+        for (credential, _) in &mut expected {
+            if credential.id == cred_id {
+                credential.label = "after".into();
+            }
+        }
+        assert_eq!(snapshot(&conn), expected);
         assert!(
             find_active_user_by_token_hash(&conn, &hash, 0)
                 .unwrap()
                 .is_some()
         );
         assert!(!update_api_credential_label(&conn, ApiCredentialId::new(), "missing").unwrap());
+
+        let revoked = find_api_credential(&conn, revoked_id).unwrap().unwrap();
+        assert!(revoked.revoked_at.is_some());
+        assert!(!update_api_credential_label(&conn, revoked_id, "revived").unwrap());
+        assert_eq!(
+            find_api_credential(&conn, revoked_id).unwrap().unwrap(),
+            revoked
+        );
+        assert_eq!(snapshot(&conn), expected);
     }
 
     #[test]
