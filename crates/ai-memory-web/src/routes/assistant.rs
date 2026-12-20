@@ -911,6 +911,12 @@ enum ToolRefusal {
     SlotRefused,
     /// The per-turn proposal ceiling is reached.
     ProposalsExhausted,
+    /// A proxy caller with no `AuthorizedViewer` asked for a projectless
+    /// search: the store filters by viewer before its LIMIT, so the
+    /// post-LIMIT caller filter can be crowded out by private-profile hits
+    /// (rev3 F1). The search is refused instead; a scoped target still
+    /// works.
+    ProxySearchUnavailable,
 }
 
 /// One tool result: the step summary, the `<dados>` block for the model,
@@ -1621,6 +1627,13 @@ async fn tool_search(
             (hits, Some((workspace.clone(), project.clone())))
         }
         None => {
+            // A proxy bearer has no viewer for the store's pre-LIMIT filter,
+            // and the post-LIMIT caller filter can be crowded out by
+            // private-profile hits (rev3 F1): refuse instead of searching.
+            // Root and sessions with a viewer keep the global search.
+            if ctx.caller == ScopeCaller::ProxyUser {
+                return refusal("search", ToolRefusal::ProxySearchUnavailable, None);
+            }
             let hits = match state
                 .reader
                 .search_pages(query.to_owned(), SEARCH_LIMIT, ctx.viewer)
@@ -1927,6 +1940,12 @@ fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (Strin
             "limit",
             "proposal limit reached: at most 3 proposals per turn; the person \
              confirms what was already proposed.",
+        ),
+        ToolRefusal::ProxySearchUnavailable => (
+            format!("{tool}: projectless search unavailable for this access"),
+            "error",
+            "projectless search is not available under this access; name a \
+             workspace and project",
         ),
     };
     (summary, data_block(tool, status, text))

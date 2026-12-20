@@ -2831,14 +2831,17 @@ async fn hostile_patch_errors_arrive_escaped() {
 
 #[tokio::test]
 async fn a_proxy_global_search_stays_out_of_private_profiles() {
-    // F2: a trusted-proxy bearer has no `AuthorizedViewer`; the scopeless
-    // search must still keep out what the caller may not read — Alice's
-    // private profile included — while ordinary hits stay findable.
+    // F2 (round 3 shape): a trusted-proxy bearer has no `AuthorizedViewer`;
+    // the scopeless search is refused outright — Alice's private profile can
+    // never reach it — while the scoped search keeps ordinary hits findable.
     let marker = "PRIVATEPROFILEMARKER-7d2e";
     let h = harness(
         vec![
             tool("search", json!({"query": "privateprofilemarker"})),
-            tool("search", json!({"query": "needle"})),
+            tool(
+                "search",
+                json!({"workspace": "default", "project": "scratch", "query": "needle"}),
+            ),
             answer("done", vec![]),
         ],
         true,
@@ -2873,12 +2876,13 @@ async fn a_proxy_global_search_stays_out_of_private_profiles() {
     assert_eq!(
         summaries,
         vec![
-            "0 results for \"privateprofilemarker\"".to_string(),
-            // `scratch` (open) and `secret` (an ordinary restricted project
-            // the proxy reads by design) both hold a "needle" page.
-            "2 results for \"needle\"".to_string()
+            // Round 3: the scopeless search is refused before the store's
+            // LIMIT — the private-profile window is never contested.
+            "search: projectless search unavailable for this access".to_string(),
+            // The scoped search reaches `scratch` (open) normally.
+            "1 results for \"needle\" in default/scratch".to_string()
         ],
-        "the private-profile hit is filtered; the ordinary hits stay: {summaries:?}"
+        "the scopeless search is refused; the scoped hits stay: {summaries:?}"
     );
     assert!(
         !outcome.text.contains(marker),
@@ -2958,6 +2962,97 @@ async fn oversized_write_content_is_refused_before_the_event() {
                 .unwrap()
                 .is_none(),
             "{path} was written"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Review round 3: the proxy's projectless search is refused before the limit
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_proxy_scopeless_search_is_refused() {
+    // rev3 F1: a proxy bearer has no viewer for the store's pre-LIMIT
+    // filter, and the post-LIMIT caller filter can be crowded out by
+    // private-profile hits. The refusal comes first, so the window is never
+    // contested. The probe's shape: private-profile hits on the same term as
+    // one readable hit; the scoped search still works.
+    let h = harness(
+        vec![
+            tool("search", json!({"query": "crowdoutmarker"})),
+            tool(
+                "search",
+                json!({"workspace": "default", "project": "scratch", "query": "crowdoutmarker"}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let profile_id = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, &profile, None)
+        .await
+        .unwrap();
+    for index in 0..5 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            profile_id,
+            &format!("notes/private-{index}.md"),
+            &format!("secret crowdoutmarker {index}"),
+        )
+        .await;
+    }
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "notes/readable.md",
+        "crowdoutmarker readable hit",
+    )
+    .await;
+    let outcome = turn_as_proxy(&h, turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks.iter().any(|block| {
+            block.contains("projectless search is not available under this access")
+        }),
+        "the refusal never reached the model: {blocks:?}"
+    );
+    assert!(
+        !blocks
+            .iter()
+            .any(|block| block.contains("0 results for \"crowdoutmarker\"")),
+        "the crowd-out \"0 results\" came back instead of the refusal: {blocks:?}"
+    );
+    // The scoped search is untouched: the proxy still finds the readable hit.
+    let events = parse_sse(&outcome.text);
+    let summaries: Vec<String> = events
+        .iter()
+        .filter(|(event, _)| *event == "step")
+        .filter_map(|(_, data)| {
+            data.as_ref()
+                .map(|data| data["summary"].as_str().unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        summaries,
+        vec![
+            "search: projectless search unavailable for this access".to_string(),
+            "1 results for \"crowdoutmarker\" in default/scratch".to_string()
+        ],
+        "{summaries:?}"
+    );
+    // No private-profile page reached the model through either call.
+    let sent = h.llm.as_ref().unwrap().everything_sent();
+    for index in 0..5 {
+        assert!(
+            !sent.contains(&format!("notes/private-{index}.md")),
+            "a private-profile page leaked"
         );
     }
 }
