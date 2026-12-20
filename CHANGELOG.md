@@ -153,6 +153,7 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed scoped assistant turns to refuse `embed` proposals with `all_projects: true` using the existing out-of-scope refusal. Unscoped turns with an explicit workspace and project still emit the proposal.
 - Fixed projectless reads by a non-root trusted-proxy caller without an `AuthorizedViewer` on the built-in `/search` and `/api/v1` surfaces: projectless searches and global JSON listings no longer leak other operators' repositories, named scopes use caller-aware read grants, and related-page/graph results are filtered per endpoint. Root and database viewers keep their existing behavior. (#52)
 - Fixed `ai-memory restore` refusing the boot-time pre-migration backup
   package: the package tars the whole data dir, so its archive also carries

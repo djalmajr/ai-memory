@@ -1958,6 +1958,9 @@ async fn tool_propose_operation(
                 Ok(params) => params,
                 Err(_) => return operation_validation_refusal(tool, "invalid params"),
             };
+            if params.all_projects && ctx.scope.is_some() {
+                return refused(tool, ToolRefusal::OutOfScope, None);
+            }
             let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
                 state,
                 ctx,
