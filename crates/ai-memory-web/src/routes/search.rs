@@ -21,7 +21,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ai_memory_core::Tier;
-use ai_memory_store::{PAGE_KINDS, PageFilter, SearchExplain, StreamTimings};
+use ai_memory_store::{
+    PAGE_KINDS, PageFilter, ProjectAccess, ScopeCaller, SearchExplain, StreamTimings,
+    lookup_existing_scope_guarded_for_caller,
+};
 use askama::Template;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -85,11 +88,14 @@ fn non_empty(value: Option<&str>) -> Option<&str> {
 /// ranking runs, so the trace cannot describe it. A cross-project search
 /// covers only readable repositories — see
 /// `ReaderPool::search_pages_with_meta`. No viewer (no database users, or
-/// root) reads everything, as before.
+/// root) reads everything, as before. A non-root trusted-proxy caller without
+/// a database viewer is refused for projectless reads instead; named projects
+/// use the same caller-aware grant check as the assistant turn.
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
     Query(params): Query<SearchParams>,
 ) -> Response {
@@ -98,7 +104,8 @@ pub(crate) async fn handler(
         .explain
         .as_deref()
         .is_some_and(|v| matches!(v, "1" | "true" | "on" | "yes"));
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let viewer = caller.user_id();
     let mut scope = match non_empty(params.scope.as_deref()) {
         Some(value) => match value.split_once('/') {
             Some((workspace, project)) if !workspace.is_empty() && !project.is_empty() => {
@@ -163,7 +170,14 @@ pub(crate) async fn handler(
     let mut streams_active: Vec<&'static str> = Vec::new();
     match &mut scope {
         Some((workspace, project)) => {
-            let resolved = match super::resolve_read_scope(&state, viewer, workspace, project).await
+            let resolved = match lookup_existing_scope_guarded_for_caller(
+                &state.reader,
+                workspace,
+                project,
+                caller,
+                ProjectAccess::Read,
+            )
+            .await
             {
                 Ok(resolved) => resolved,
                 Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
@@ -251,6 +265,12 @@ pub(crate) async fn handler(
             }
         }
         None if !query.is_empty() => {
+            if caller == ScopeCaller::ProxyUser {
+                return super::page::localized_refusal_response(
+                    &i18n,
+                    &super::proxy_search_unavailable(),
+                );
+            }
             let limit = params
                 .limit
                 .unwrap_or(GLOBAL_DEFAULT_LIMIT)
@@ -292,6 +312,12 @@ pub(crate) async fn handler(
             }
         }
         None => {
+            if caller == ScopeCaller::ProxyUser {
+                return super::page::localized_refusal_response(
+                    &i18n,
+                    &super::proxy_search_unavailable(),
+                );
+            }
             let recent = match state.reader.recent_pages_global(RECENT_LIMIT, viewer).await {
                 Ok(recent) => recent,
                 Err(error) => return internal(error),
@@ -314,9 +340,16 @@ pub(crate) async fn handler(
     let (workspace, project) = scope.unwrap_or_default();
     // Only readable projects, like the home page's cards, so the selector
     // never names a repository the viewer cannot open.
-    let summaries = match state.reader.list_projects_with_stats(viewer).await {
-        Ok(summaries) => summaries,
-        Err(error) => return internal(error),
+    let summaries = if caller == ScopeCaller::ProxyUser {
+        // There is no database viewer whose grant filter can make this list
+        // caller-safe. Keep a named-project search usable without exposing
+        // other operators' repository names in its selector.
+        Vec::new()
+    } else {
+        match state.reader.list_projects_with_stats(viewer).await {
+            Ok(summaries) => summaries,
+            Err(error) => return internal(error),
+        }
     };
     // The reader returns projects newest first, which interleaves
     // workspaces; group and order by name instead.

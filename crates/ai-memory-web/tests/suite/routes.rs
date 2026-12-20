@@ -3505,6 +3505,20 @@ async fn actor_scoped_api_responses_are_never_reused_across_credentials() {
         .unwrap();
 
     let app = api_router(store.reader.clone(), wiki.clone());
+    let viewer = store
+        .writer
+        .create_human_user(
+            ai_memory_core::NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            ai_memory_core::UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
     // `/search` is listed for both of its registrations: the owner filter
     // reaches the hybrid ranker from either verb, so both bodies are
     // actor-scoped.
@@ -3543,7 +3557,8 @@ async fn actor_scoped_api_responses_are_never_reused_across_credentials() {
                 user: Some("alice".into()),
                 ..ai_memory_core::ActorContext::default()
             })
-            .extension(ai_memory_core::AuthLevel::User);
+            .extension(ai_memory_core::AuthLevel::User)
+            .extension(ai_memory_core::AuthorizedViewer(viewer));
         let req = match body {
             Some(json) => {
                 builder = builder.header(header::CONTENT_TYPE, "application/json");
@@ -3602,6 +3617,20 @@ async fn viewer_filtered_api_reads_are_never_served_from_cache() {
     .unwrap();
 
     let app = api_router(store.reader.clone(), wiki.clone());
+    let viewer = store
+        .writer
+        .create_human_user(
+            ai_memory_core::NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            ai_memory_core::UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
 
     // The list, graph and recent reads must forbid the browser cache entirely.
     for uri in [
@@ -3619,6 +3648,7 @@ async fn viewer_filtered_api_reads_are_never_served_from_cache() {
                 ..ai_memory_core::ActorContext::default()
             })
             .extension(ai_memory_core::AuthLevel::User)
+            .extension(ai_memory_core::AuthorizedViewer(viewer))
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -3642,6 +3672,7 @@ async fn viewer_filtered_api_reads_are_never_served_from_cache() {
             ..ai_memory_core::ActorContext::default()
         })
         .extension(ai_memory_core::AuthLevel::User)
+        .extension(ai_memory_core::AuthorizedViewer(viewer))
         .body(Body::empty())
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
