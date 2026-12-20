@@ -441,7 +441,7 @@ fn mount_router(
         health: None,
         llm: llm.map(|llm| llm as Arc<dyn LlmProvider>),
     };
-    let split = split_web_routers(false, store.reader.clone(), wiki.clone(), spec).unwrap();
+    let split = split_web_routers(true, store.reader.clone(), wiki.clone(), spec).unwrap();
     split.protected.layer(axum::middleware::from_fn_with_state(
         auth.clone(),
         require_dual_auth,
@@ -649,6 +649,30 @@ async fn turn_as_proxy(h: &Harness, body: Body) -> Outcome {
         content_type,
         cache_control,
     }
+}
+
+/// A GET as the trusted-proxy bearer, with the actor header the identity
+/// proxy injects and, intentionally, no `AuthorizedViewer` extension.
+async fn search_as_proxy(h: &Harness, uri: &str) -> (StatusCode, String) {
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                .header("x-memory-actor-user", "ci-bot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 /// Parse an SSE body into `(event, data)` pairs; `data` is the parsed JSON
@@ -2964,6 +2988,121 @@ async fn oversized_write_content_is_refused_before_the_event() {
             "{path} was written"
         );
     }
+}
+
+#[tokio::test]
+async fn web_proxy_global_search_is_refused_before_private_profile_reads() {
+    let marker = "WEBPROXYPRIVATE-52";
+    let h = harness(vec![], true).await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let profile_id = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, &profile, None)
+        .await
+        .unwrap();
+    seed_page(
+        &h.wiki,
+        h.ws,
+        profile_id,
+        "profile/private.md",
+        &format!("secret {marker} material"),
+    )
+    .await;
+
+    let (status, body) = search_as_proxy(&h, "/web/search?q=webproxyprivate").await;
+    assert!(
+        !body.contains(marker),
+        "the proxy global search leaked the private profile: {body}"
+    );
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("projectless search is not available under this access"),
+        "{body}"
+    );
+}
+
+async fn proxy_search_fixture(marker: &str) -> Harness {
+    let h = harness(vec![], true).await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let profile_id = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, &profile, None)
+        .await
+        .unwrap();
+    seed_page(
+        &h.wiki,
+        h.ws,
+        profile_id,
+        "profile/private.md",
+        &format!("secret {marker} material"),
+    )
+    .await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "notes/readable.md",
+        "webproxyreadable52 readable hit",
+    )
+    .await;
+    h
+}
+
+#[tokio::test]
+async fn web_proxy_scoped_search_checks_the_callers_private_profile() {
+    let h = proxy_search_fixture("WEBPROXYSCOPED52").await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let uri = format!("/web/search?q=webproxyscoped52&scope=default/{profile}");
+    let (status, body) = search_as_proxy(&h, &uri).await;
+    assert!(!body.contains("WEBPROXYSCOPED52"), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The caller-aware check still admits an ordinary readable project.
+    let (status, body) =
+        search_as_proxy(&h, "/web/search?q=webproxyreadable52&scope=default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("notes/readable.md"), "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_recent_search_is_refused_without_leaking_pages() {
+    let h = proxy_search_fixture("WEBPROXYRECENT52").await;
+    let (status, body) = search_as_proxy(&h, "/web/search").await;
+    assert!(!body.contains("WEBPROXYRECENT52"), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_project_selector_does_not_list_private_repositories() {
+    let h = proxy_search_fixture("WEBPROXYPROJECTS52").await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let (status, body) = search_as_proxy(&h, "/web/search?scope=default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&format!("default/{profile}")), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+    assert!(!body.contains("WEBPROXYPROJECTS52"), "{body}");
+    assert!(body.contains("notes/readable.md"), "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_root_control_keeps_global_search() {
+    let h = proxy_search_fixture("WEBPROXYROOT52").await;
+    let outcome = call(
+        &h.router,
+        "GET",
+        "/web/search?q=webproxyroot52",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert!(outcome.text.contains("WEBPROXYROOT52"), "{}", outcome.text);
 }
 
 // ---------------------------------------------------------------------------

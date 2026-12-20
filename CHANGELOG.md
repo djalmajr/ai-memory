@@ -144,6 +144,7 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed the built-in `/search` route admitting a non-root trusted-proxy caller without an `AuthorizedViewer` to projectless search, recent pages and project listings: projectless reads now answer the localized 403, named projects use the caller-aware read grant, and root and database viewers keep their existing behavior. (#52)
 - Fixed `ai-memory restore` refusing the boot-time pre-migration backup
   package: the package tars the whole data dir, so its archive also carries
   the `pre-migration-backup.json` receipt at the root, the server's `logs/`
