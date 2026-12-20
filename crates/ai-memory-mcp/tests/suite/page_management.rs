@@ -1593,3 +1593,98 @@ async fn admission_network_and_timeout_failures_are_generic_500() {
         );
     }
 }
+
+#[tokio::test]
+async fn delete_admission_transport_and_status_failures_are_generic_500() {
+    // A closed loopback port: the request never lands (network failure).
+    let closed = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        addr
+    };
+    // A server outliving the hook's timeout budget, plus the two statuses
+    // the chain must treat as unavailability rather than a refusal.
+    let app = Router::new()
+        .route(
+            "/slow",
+            post(|| async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/408",
+            post(|| async move { (StatusCode::REQUEST_TIMEOUT, "slow down".to_string()) }),
+        )
+        .route(
+            "/429",
+            post(|| async move { (StatusCode::TOO_MANY_REQUESTS, "slow down".to_string()) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    for (name, url, timeout_ms) in [
+        ("closed-port", format!("http://{closed}/guard"), 2_000),
+        ("timeout", format!("http://{addr}/slow"), 200),
+        ("408", format!("http://{addr}/408"), 2_000),
+        ("429", format!("http://{addr}/429"), 2_000),
+    ] {
+        // Subscribed to Delete only: the page is created untouched, and the
+        // delete is where the transport/status failure lands.
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: name.into(),
+            url,
+            timeout_ms,
+            failure_policy: FailurePolicy::Reject,
+            events: vec![AdmissionOp::Delete],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        let h = harness_with_chain(Some(chain), false).await;
+        let path = "notes/transport.md";
+        let created = call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", path, "# Keep\n\nStays.\n"),
+            true,
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK, "{name}: create {created:?}");
+        let current = latest(&h, h.secret, path).await.unwrap();
+        let (status, out, text) = call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            DELETE_URI,
+            json!({
+                "workspace": "default", "project": "secret", "path": path,
+                "expected_page_id": current.to_string()
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{name}: an unreachable, timed-out or 408/429 webhook is unavailability, not a refusal: {text}"
+        );
+        assert_eq!(out["error"], "internal_error", "{name}: {text}");
+        assert!(
+            !text.contains("slow down"),
+            "{name}: the response carries no webhook text: {text}"
+        );
+        // The page and its version survive: nothing was decided.
+        assert!(
+            h.wiki.abs_path(h.ws, h.secret, &page_path(path)).exists(),
+            "{name}"
+        );
+        assert_eq!(latest(&h, h.secret, path).await, Some(current), "{name}");
+    }
+}
