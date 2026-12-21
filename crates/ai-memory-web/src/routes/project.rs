@@ -404,7 +404,9 @@ async fn mailbox(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let batch_len = batch.len();
-            let next_after = batch.last().map(|entry| entry.message.id);
+            let next_after = batch
+                .last()
+                .map(|entry| (entry.message.created_at.as_microsecond(), entry.message.id));
             for entry in batch {
                 let readable = match &entry.sender {
                     Some((workspace, project)) => {

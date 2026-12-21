@@ -662,7 +662,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 116);
+        assert_eq!(version, 117);
         run(&mut conn).unwrap();
     }
 
@@ -1101,7 +1101,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 116);
+        assert_eq!(version, 117);
     }
 
     #[test]

@@ -447,7 +447,9 @@ async fn proxy_message_page(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let batch_len = batch.len();
-        let next_after = batch.last().map(|message| message.id);
+        let next_after = batch
+            .last()
+            .map(|message| (message.created_at.as_microsecond(), message.id));
         for message in batch {
             if proxy_message_visible(&message, visible) {
                 found.push(message);
@@ -492,7 +494,9 @@ async fn proxy_message_count(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let batch_len = batch.len();
-        let next_after = batch.last().map(|message| message.id);
+        let next_after = batch
+            .last()
+            .map(|message| (message.created_at.as_microsecond(), message.id));
         total += batch
             .iter()
             .filter(|message| proxy_message_visible(message, visible))
