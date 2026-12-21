@@ -12,10 +12,13 @@ use ai_memory_llm::Embedder;
 use ai_memory_store::{
     ApproveAutoImproveProposal, ApproveAutoImproveProposalResult, AutoImproveProposalDetail,
     ConditionalBatchUpsert, ConditionalUpsert, FailAutoImproveProposal, MergeProjectPage,
-    MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, PurgeSessionSummary, ReaderPool,
-    ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
+    MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, ProjectPrincipal,
+    PurgeSessionSummary, ReaderPool, ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
 };
 use tokio::sync::RwLock;
+
+/// `None` is Internal; `Some` carries the caller principal and operator mode.
+type WriteAuthority = Option<(ProjectPrincipal, bool)>;
 
 use crate::admission::{AdmissionChain, AdmissionContext, AdmissionOp, is_admission_unavailable};
 use crate::confinement::{
@@ -169,6 +172,7 @@ enum PageStoreRemoval {
     Delete {
         author_id: Option<UserId>,
         expected_latest_id: Option<PageId>,
+        authority: WriteAuthority,
     },
     Decay {
         expected_latest_id: PageId,
@@ -1825,6 +1829,27 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<ai_memory_core::UserId>,
     ) -> WikiResult<bool> {
+        self.delete_page_with_authority(
+            workspace_id,
+            project_id,
+            path,
+            admission_ctx,
+            author_id,
+            None,
+        )
+        .await
+    }
+
+    /// Delete a page with the authority re-evaluated by the writer transaction.
+    pub async fn delete_page_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+        admission_ctx: Option<AdmissionContext>,
+        author_id: Option<ai_memory_core::UserId>,
+        authority: WriteAuthority,
+    ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.read().await;
         // Same-path writers hold this from file rename through upsert; without
@@ -1841,6 +1866,7 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: None,
+                authority,
             },
         )
         .await
@@ -1866,6 +1892,31 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<UserId>,
     ) -> WikiResult<bool> {
+        self.delete_page_if_latest_with_authority(
+            workspace_id,
+            project_id,
+            path,
+            expected_latest_id,
+            admission_ctx,
+            author_id,
+            None,
+        )
+        .await
+    }
+
+    /// Conditional delete with the final authority checked in the delete
+    /// transaction. A refusal restores the quarantined file.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_page_if_latest_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+        expected_latest_id: PageId,
+        admission_ctx: Option<AdmissionContext>,
+        author_id: Option<UserId>,
+        authority: WriteAuthority,
+    ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
         self.ensure_project_workspace(workspace_id, project_id)
@@ -1887,6 +1938,7 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: Some(expected_latest_id),
+                authority,
             },
         )
         .await
@@ -2062,24 +2114,33 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: Some(expected),
+                authority,
             } => {
                 self.writer
-                    .delete_page_if_latest(
+                    .delete_page_if_latest_with_authority(
                         workspace_id,
                         project_id,
                         path.clone(),
                         expected,
                         author_id,
+                        authority,
                     )
                     .await
             }
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: None,
+                authority,
             } => {
                 // A hand-edited file can exist before the watcher indexes it.
                 self.writer
-                    .delete_page(workspace_id, project_id, path.clone(), author_id)
+                    .delete_page_with_authority(
+                        workspace_id,
+                        project_id,
+                        path.clone(),
+                        author_id,
+                        authority,
+                    )
                     .await
                     .map(|deleted| deleted || quarantined.is_some())
             }
@@ -3500,7 +3561,16 @@ impl Wiki {
     /// Returns [`WikiError`] for any filesystem, parsing, or store
     /// error.
     pub async fn apply_batch(&self, requests: Vec<WritePageRequest>) -> WikiResult<Vec<PageId>> {
-        match self.apply_batch_inner(requests, None).await? {
+        self.apply_batch_with_authority(requests, None).await
+    }
+
+    /// Apply an unconditional batch with an explicit transaction authority.
+    pub async fn apply_batch_with_authority(
+        &self,
+        requests: Vec<WritePageRequest>,
+        authority: WriteAuthority,
+    ) -> WikiResult<Vec<PageId>> {
+        match self.apply_batch_inner(requests, None, authority).await? {
             ConditionalBatchWrite::Written(ids) => Ok(ids),
             ConditionalBatchWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page batch reported a precondition mismatch",
@@ -3517,14 +3587,26 @@ impl Wiki {
         &self,
         requests: Vec<(WritePageRequest, PagePrecondition)>,
     ) -> WikiResult<ConditionalBatchWrite> {
+        self.apply_batch_if_with_authority(requests, None).await
+    }
+
+    /// Conditional batch write with the authority checked for every page in
+    /// the writer transaction before any file or row is committed.
+    pub async fn apply_batch_if_with_authority(
+        &self,
+        requests: Vec<(WritePageRequest, PagePrecondition)>,
+        authority: WriteAuthority,
+    ) -> WikiResult<ConditionalBatchWrite> {
         let (requests, preconditions): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        self.apply_batch_inner(requests, Some(preconditions)).await
+        self.apply_batch_inner(requests, Some(preconditions), authority)
+            .await
     }
 
     async fn apply_batch_inner(
         &self,
         requests: Vec<WritePageRequest>,
         preconditions: Option<Vec<PagePrecondition>>,
+        authority: WriteAuthority,
     ) -> WikiResult<ConditionalBatchWrite> {
         if requests.is_empty() {
             return Ok(ConditionalBatchWrite::Written(Vec::new()));
@@ -3717,11 +3799,13 @@ impl Wiki {
                         .into_iter()
                         .zip(preconditions.iter().copied())
                         .collect();
-                    self.writer.upsert_pages_batch_if(pages).await
+                    self.writer
+                        .upsert_pages_batch_if_with_authority(pages, authority.clone())
+                        .await
                 }
                 None => self
                     .writer
-                    .upsert_pages_batch(pages)
+                    .upsert_pages_batch_with_authority(pages, authority.clone())
                     .await
                     .map(ConditionalBatchUpsert::Upserted),
             };
@@ -3828,7 +3912,16 @@ impl Wiki {
     /// # Errors
     /// Returns [`WikiError`] for any filesystem, parsing, or store error.
     pub async fn write_page(&self, req: WritePageRequest) -> WikiResult<PageId> {
-        match self.write_page_inner(req, None, None).await? {
+        self.write_page_with_authority(req, None).await
+    }
+
+    /// Write a page with the authority re-evaluated in the writer transaction.
+    pub async fn write_page_with_authority(
+        &self,
+        req: WritePageRequest,
+        authority: WriteAuthority,
+    ) -> WikiResult<PageId> {
+        match self.write_page_inner(req, None, None, authority).await? {
             ConditionalWrite::Written(id) => Ok(id),
             ConditionalWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page write reported a precondition mismatch",
@@ -3853,7 +3946,20 @@ impl Wiki {
         req: WritePageRequest,
         precondition: PagePrecondition,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None).await
+        self.write_page_if_with_authority(req, precondition, None)
+            .await
+    }
+
+    /// Conditional page write with the final authority checked in the same
+    /// transaction as the version precondition.
+    pub async fn write_page_if_with_authority(
+        &self,
+        req: WritePageRequest,
+        precondition: PagePrecondition,
+        authority: WriteAuthority,
+    ) -> WikiResult<ConditionalWrite> {
+        self.write_page_inner(req, Some(precondition), None, authority)
+            .await
     }
 
     /// Write a rule-based summary and attach it to the selected ended session.
@@ -3874,7 +3980,7 @@ impl Wiki {
         // waits for this task, and cancellation never starts further pages.
         let wiki = self.clone();
         tokio::spawn(async move {
-            wiki.write_page_inner(req, Some(precondition), Some(candidate))
+            wiki.write_page_inner(req, Some(precondition), Some(candidate), None)
                 .await
         })
         .await
@@ -3886,6 +3992,7 @@ impl Wiki {
         req: WritePageRequest,
         precondition: Option<PagePrecondition>,
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
+        authority: WriteAuthority,
     ) -> WikiResult<ConditionalWrite> {
         self.confined_page_path(
             req.workspace_id,
@@ -4053,10 +4160,14 @@ impl Wiki {
                 }
                 (None, None) => self
                     .writer
-                    .upsert_page(page)
+                    .upsert_page_with_authority(page, authority.clone())
                     .await
                     .map(ConditionalUpsert::Upserted),
-                (None, Some(precondition)) => self.writer.upsert_page_if(page, precondition).await,
+                (None, Some(precondition)) => {
+                    self.writer
+                        .upsert_page_if_with_authority(page, precondition, authority.clone())
+                        .await
+                }
             };
             match written {
                 Ok(ConditionalUpsert::Upserted(id)) => {

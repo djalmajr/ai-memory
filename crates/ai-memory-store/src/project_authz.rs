@@ -44,7 +44,7 @@
 use ai_memory_core::{AuthzError, ProjectId, UserId, WorkspaceId};
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 
 /// Denial message surfaced when a `restricted` project refuses a caller.
 pub const RESTRICTED_PROJECT_FORBIDDEN: &str =
@@ -124,6 +124,13 @@ pub enum ProjectAccess {
     /// A write (write page, consolidate, handoff, message, delete).
     Write,
 }
+
+/// Authority attached to a page mutation all the way to the writer transaction.
+///
+/// `None` is the explicit `Internal` case for server-side writes. `Some` carries
+/// the request principal and whether this deployment distinguishes operators;
+/// a person is never silently converted to `Internal`.
+pub type WriteAuthority = Option<(ProjectPrincipal, bool)>;
 
 /// The authenticated caller identity reduced to what scope authorization needs.
 ///
@@ -339,6 +346,33 @@ impl ProjectAuthz {
                     Err(AuthzError::Forbidden(RESTRICTED_PROJECT_FORBIDDEN))
                 }
             }
+        }
+    }
+}
+
+/// Evaluate the final write authority on the writer's own connection.
+///
+/// This is deliberately called with a [`rusqlite::Transaction`] by page
+/// mutations. `Internal` never invents a grant; `Principal` resolves the
+/// current project and workspace grants from that same transaction.
+pub(crate) fn authorize_page_write(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    authority: &WriteAuthority,
+) -> StoreResult<()> {
+    match authority {
+        None => Ok(()),
+        Some((principal, distinguishes_operators)) => {
+            let authz = resolve_project_authz(
+                conn,
+                workspace_id,
+                project_id,
+                principal,
+                *distinguishes_operators,
+            )?;
+            authorize_project(&authz, ProjectAccess::Write)
+                .map_err(|failure| StoreError::Forbidden(failure.message()))
         }
     }
 }

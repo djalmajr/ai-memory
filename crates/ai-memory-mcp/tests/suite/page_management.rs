@@ -1688,3 +1688,219 @@ async fn delete_admission_transport_and_status_failures_are_generic_500() {
         assert_eq!(latest(&h, h.secret, path).await, Some(current), "{name}");
     }
 }
+
+/// A webhook that pauses after the admission precheck until the test revokes
+/// the caller's grant. The two barriers make the race deterministic without a
+/// sleep.
+async fn race_guard() -> (
+    std::net::SocketAddr,
+    Arc<tokio::sync::Barrier>,
+    Arc<tokio::sync::Barrier>,
+) {
+    let entered = Arc::new(tokio::sync::Barrier::new(2));
+    let release = Arc::new(tokio::sync::Barrier::new(2));
+    let app = Router::new().route(
+        "/guard",
+        post({
+            let entered = entered.clone();
+            let release = release.clone();
+            move |headers: axum::http::HeaderMap, body: String| {
+                let entered = entered.clone();
+                let release = release.clone();
+                let pause = body.contains("PAUSE")
+                    || headers
+                        .get("x-memory-op")
+                        .and_then(|value| value.to_str().ok())
+                        == Some("delete");
+                async move {
+                    if pause {
+                        entered.wait().await;
+                        release.wait().await;
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    (addr, entered, release)
+}
+
+#[tokio::test]
+async fn management_write_rechecks_revoked_grant_and_restores_disk() {
+    let (addr, entered, release) = race_guard().await;
+    let chain = AdmissionChain::new(vec![WebhookConfig {
+        name: "race".into(),
+        url: format!("http://{addr}/guard"),
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Reject,
+        events: vec![AdmissionOp::WritePage],
+        blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap();
+    let h = harness_with_chain(Some(chain), false).await;
+    let path = "notes/race.md";
+    let race = async {
+        entered.wait().await;
+        assert!(
+            h.store
+                .writer
+                .revoke_memory(h.writer.user, h.secret, None)
+                .await
+                .unwrap()
+        );
+        // Downgrade to read instead of leaving no grant: a final check that
+        // accidentally asks for Read would admit this write.
+        h.store
+            .writer
+            .grant_memory(h.writer.user, h.secret, GrantLevel::Read, None)
+            .await
+            .unwrap();
+        release.wait().await;
+    };
+    let (result, _) = tokio::join!(
+        call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            WRITE_URI,
+            write_body(&h, "secret", path, "# PAUSE\n"),
+            true,
+        ),
+        race
+    );
+    assert_eq!(result.0, StatusCode::FORBIDDEN, "{result:?}");
+    assert_eq!(result.1["error"], "no_write_access");
+    assert!(!h.wiki.abs_path(h.ws, h.secret, &page_path(path)).exists());
+    assert!(latest(&h, h.secret, path).await.is_none());
+}
+
+#[tokio::test]
+async fn management_patch_rechecks_revoked_grant_and_restores_page() {
+    let (addr, entered, release) = race_guard().await;
+    let chain = AdmissionChain::new(vec![WebhookConfig {
+        name: "race".into(),
+        url: format!("http://{addr}/guard"),
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Reject,
+        events: vec![AdmissionOp::WritePage, AdmissionOp::Delete],
+        blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap();
+    let h = harness_with_chain(Some(chain), false).await;
+    let path = "notes/race-patch.md";
+    let created = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        WRITE_URI,
+        write_body(&h, "secret", path, "# Seed\n\nOriginal.\n"),
+        true,
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::OK, "{created:?}");
+    let current = latest(&h, h.secret, path).await.unwrap();
+    let before = h.wiki.read_page(h.ws, h.secret, &page_path(path)).unwrap();
+    let race = async {
+        entered.wait().await;
+        assert!(
+            h.store
+                .writer
+                .revoke_memory(h.writer.user, h.secret, None)
+                .await
+                .unwrap()
+        );
+        release.wait().await;
+    };
+    let (result, _) = tokio::join!(
+        call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            PATCH_URI,
+            json!({
+                "workspace": "default", "project": "secret", "path": path,
+                "expected_page_id": current.to_string(),
+                "edits": [{"op": "append", "target": "end_of_page", "content": "PAUSE"}]
+            }),
+            true,
+        ),
+        race
+    );
+    assert_eq!(result.0, StatusCode::FORBIDDEN, "{result:?}");
+    assert_eq!(result.1["error"], "no_write_access");
+    let after = h.wiki.read_page(h.ws, h.secret, &page_path(path)).unwrap();
+    assert_eq!(after.body, before.body);
+    assert_eq!(after.frontmatter, before.frontmatter);
+    assert_eq!(latest(&h, h.secret, path).await, Some(current));
+}
+
+#[tokio::test]
+async fn management_delete_rechecks_revoked_grant_and_restores_file() {
+    let (addr, entered, release) = race_guard().await;
+    let chain = AdmissionChain::new(vec![WebhookConfig {
+        name: "race".into(),
+        url: format!("http://{addr}/guard"),
+        timeout_ms: 2_000,
+        failure_policy: FailurePolicy::Reject,
+        events: vec![AdmissionOp::WritePage, AdmissionOp::Delete],
+        blocking: true,
+        projects: Vec::new(),
+        headers: Vec::new(),
+    }])
+    .unwrap();
+    let h = harness_with_chain(Some(chain), false).await;
+    let path = "notes/race-delete.md";
+    let created = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        WRITE_URI,
+        write_body(&h, "secret", path, "# Seed\n\nOriginal.\n"),
+        true,
+    )
+    .await;
+    assert_eq!(created.0, StatusCode::OK, "{created:?}");
+    let current = latest(&h, h.secret, path).await.unwrap();
+    let before = std::fs::read(h.wiki.abs_path(h.ws, h.secret, &page_path(path))).unwrap();
+    let race = async {
+        entered.wait().await;
+        assert!(
+            h.store
+                .writer
+                .revoke_memory(h.writer.user, h.secret, None)
+                .await
+                .unwrap()
+        );
+        release.wait().await;
+    };
+    let (result, _) = tokio::join!(
+        call(
+            &h,
+            Some(&h.writer),
+            "POST",
+            DELETE_URI,
+            json!({
+                "workspace": "default", "project": "secret", "path": path,
+                "expected_page_id": current.to_string()
+            }),
+            true,
+        ),
+        race
+    );
+    assert_eq!(result.0, StatusCode::FORBIDDEN, "{result:?}");
+    assert_eq!(result.1["error"], "no_write_access");
+    assert_eq!(
+        std::fs::read(h.wiki.abs_path(h.ws, h.secret, &page_path(path))).unwrap(),
+        before
+    );
+    assert_eq!(latest(&h, h.secret, path).await, Some(current));
+}

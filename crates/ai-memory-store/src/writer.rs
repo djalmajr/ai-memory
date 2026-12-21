@@ -202,6 +202,7 @@ pub(crate) enum WriteCmd {
     },
     UpsertPage {
         page: NewPage,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
     UpsertPageFromDisk {
@@ -211,6 +212,7 @@ pub(crate) enum WriteCmd {
     UpsertPageIf {
         page: NewPage,
         precondition: ops::PagePrecondition,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
     },
     /// Atomically write or attach a summary and stamp its ended session.
@@ -221,10 +223,12 @@ pub(crate) enum WriteCmd {
     },
     UpsertPageBatch {
         pages: Vec<NewPage>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<Vec<PageId>>>,
     },
     UpsertPageBatchIf {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<ops::ConditionalBatchUpsert>>,
     },
     DeletePage {
@@ -234,6 +238,7 @@ pub(crate) enum WriteCmd {
         /// Authenticated operator recorded in the `audit_log` row (NULL when
         /// single-user / unauthenticated).
         author_id: Option<ai_memory_core::UserId>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     DeletePageIfLatest {
@@ -242,6 +247,7 @@ pub(crate) enum WriteCmd {
         path: PagePath,
         expected_latest_id: PageId,
         author_id: Option<ai_memory_core::UserId>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     BeginSession {
@@ -3462,9 +3468,22 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] if the actor has shut down,
     /// or propagates the SQL error from [`ops::upsert_pages_batch`].
     pub async fn upsert_pages_batch(&self, pages: Vec<NewPage>) -> StoreResult<Vec<PageId>> {
+        self.upsert_pages_batch_with_authority(pages, None).await
+    }
+
+    /// Upsert a batch with an explicit authority checked in its transaction.
+    pub async fn upsert_pages_batch_with_authority(
+        &self,
+        pages: Vec<NewPage>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<Vec<PageId>> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPageBatch { pages, reply: tx })
-            .await?;
+        self.send(WriteCmd::UpsertPageBatch {
+            pages,
+            authority,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3474,9 +3493,22 @@ impl WriterHandle {
         &self,
         pages: Vec<(NewPage, ops::PagePrecondition)>,
     ) -> StoreResult<ops::ConditionalBatchUpsert> {
+        self.upsert_pages_batch_if_with_authority(pages, None).await
+    }
+
+    /// Conditional batch upsert with an explicit transaction authority.
+    pub async fn upsert_pages_batch_if_with_authority(
+        &self,
+        pages: Vec<(NewPage, ops::PagePrecondition)>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<ops::ConditionalBatchUpsert> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPageBatchIf { pages, reply: tx })
-            .await?;
+        self.send(WriteCmd::UpsertPageBatchIf {
+            pages,
+            authority,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3487,8 +3519,22 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
     /// propagates the SQL error from [`ops::upsert_page`].
     pub async fn upsert_page(&self, page: NewPage) -> StoreResult<PageId> {
+        self.upsert_page_with_authority(page, None).await
+    }
+
+    /// Upsert a page with an explicit authority checked in its transaction.
+    pub async fn upsert_page_with_authority(
+        &self,
+        page: NewPage,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<PageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPage { page, reply: tx }).await?;
+        self.send(WriteCmd::UpsertPage {
+            page,
+            authority,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -3517,10 +3563,22 @@ impl WriterHandle {
         page: NewPage,
         precondition: ops::PagePrecondition,
     ) -> StoreResult<ops::ConditionalUpsert> {
+        self.upsert_page_if_with_authority(page, precondition, None)
+            .await
+    }
+
+    /// Conditional page upsert with an explicit transaction authority.
+    pub async fn upsert_page_if_with_authority(
+        &self,
+        page: NewPage,
+        precondition: ops::PagePrecondition,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<ops::ConditionalUpsert> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPageIf {
             page,
             precondition,
+            authority,
             reply: tx,
         })
         .await?;
@@ -3564,12 +3622,26 @@ impl WriterHandle {
         path: PagePath,
         author_id: Option<ai_memory_core::UserId>,
     ) -> StoreResult<bool> {
+        self.delete_page_with_authority(workspace_id, project_id, path, author_id, None)
+            .await
+    }
+
+    /// Delete a page with an explicit authority checked in its transaction.
+    pub async fn delete_page_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: PagePath,
+        author_id: Option<ai_memory_core::UserId>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::DeletePage {
             workspace_id,
             project_id,
             path,
             author_id,
+            authority,
             reply: tx,
         })
         .await?;
@@ -3591,6 +3663,27 @@ impl WriterHandle {
         expected_latest_id: PageId,
         author_id: Option<ai_memory_core::UserId>,
     ) -> StoreResult<bool> {
+        self.delete_page_if_latest_with_authority(
+            workspace_id,
+            project_id,
+            path,
+            expected_latest_id,
+            author_id,
+            None,
+        )
+        .await
+    }
+
+    /// Conditional delete with an explicit transaction authority.
+    pub async fn delete_page_if_latest_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: PagePath,
+        expected_latest_id: PageId,
+        author_id: Option<ai_memory_core::UserId>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::DeletePageIfLatest {
             workspace_id,
@@ -3598,6 +3691,7 @@ impl WriterHandle {
             path,
             expected_latest_id,
             author_id,
+            authority,
             reply: tx,
         })
         .await?;
@@ -4913,8 +5007,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     ops::clear_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
                 send_or_warn(reply, result, "clear_consolidation_chunks");
             }
-            WriteCmd::UpsertPage { page, reply } => {
-                let result = ops::upsert_page(&mut conn, &page);
+            WriteCmd::UpsertPage {
+                page,
+                authority,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    ops::upsert_page(&mut conn, &page)
+                } else {
+                    ops::upsert_page_with_authority(&mut conn, &page, &authority)
+                };
                 send_or_warn(reply, result, "upsert_page");
             }
             WriteCmd::UpsertPageFromDisk { page, reply } => {
@@ -4924,9 +5026,14 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::UpsertPageIf {
                 page,
                 precondition,
+                authority,
                 reply,
             } => {
-                let result = ops::upsert_page_if(&mut conn, &page, precondition);
+                let result = if authority.is_none() {
+                    ops::upsert_page_if(&mut conn, &page, precondition)
+                } else {
+                    ops::upsert_page_if_with_authority(&mut conn, &page, precondition, &authority)
+                };
                 send_or_warn(reply, result, "upsert_page_if");
             }
             WriteCmd::BackfillSessionSummary {
@@ -4942,10 +5049,21 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 project_id,
                 path,
                 author_id,
+                authority,
                 reply,
             } => {
-                let result =
-                    ops::delete_page(&mut conn, workspace_id, project_id, &path, author_id);
+                let result = if authority.is_none() {
+                    ops::delete_page(&mut conn, workspace_id, project_id, &path, author_id)
+                } else {
+                    ops::delete_page_with_authority(
+                        &mut conn,
+                        workspace_id,
+                        project_id,
+                        &path,
+                        author_id,
+                        &authority,
+                    )
+                };
                 send_or_warn(reply, result, "delete_page");
             }
             WriteCmd::DeletePageIfLatest {
@@ -4954,24 +5072,53 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 path,
                 expected_latest_id,
                 author_id,
+                authority,
                 reply,
             } => {
-                let result = ops::delete_page_if_latest(
-                    &mut conn,
-                    workspace_id,
-                    project_id,
-                    &path,
-                    expected_latest_id,
-                    author_id,
-                );
+                let result = if authority.is_none() {
+                    ops::delete_page_if_latest(
+                        &mut conn,
+                        workspace_id,
+                        project_id,
+                        &path,
+                        expected_latest_id,
+                        author_id,
+                    )
+                } else {
+                    ops::delete_page_if_latest_with_authority(
+                        &mut conn,
+                        workspace_id,
+                        project_id,
+                        &path,
+                        expected_latest_id,
+                        author_id,
+                        &authority,
+                    )
+                };
                 send_or_warn(reply, result, "delete_page_if_latest");
             }
-            WriteCmd::UpsertPageBatch { pages, reply } => {
-                let result = ops::upsert_pages_batch(&mut conn, &pages);
+            WriteCmd::UpsertPageBatch {
+                pages,
+                authority,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    ops::upsert_pages_batch(&mut conn, &pages)
+                } else {
+                    ops::upsert_pages_batch_with_authority(&mut conn, &pages, &authority)
+                };
                 send_or_warn(reply, result, "upsert_pages_batch");
             }
-            WriteCmd::UpsertPageBatchIf { pages, reply } => {
-                let result = ops::upsert_pages_batch_if(&mut conn, &pages);
+            WriteCmd::UpsertPageBatchIf {
+                pages,
+                authority,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    ops::upsert_pages_batch_if(&mut conn, &pages)
+                } else {
+                    ops::upsert_pages_batch_if_with_authority(&mut conn, &pages, &authority)
+                };
                 send_or_warn(reply, result, "upsert_pages_batch_if");
             }
             WriteCmd::BeginSession { session, reply } => {
