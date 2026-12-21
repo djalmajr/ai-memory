@@ -2443,37 +2443,6 @@ impl AiMemoryServer {
         ai_memory_store::ScopeCaller::from_auth(level, viewer)
     }
 
-    /// Build the authority that travels with a page mutation to the writer
-    /// transaction. The optional viewer marker is not enough: the database
-    /// user id is also carried for attributions made while authorization was
-    /// disabled.
-    fn write_authority_from_parts(
-        parts: &axum::http::request::Parts,
-        author_id: Option<ai_memory_core::UserId>,
-    ) -> Option<(ai_memory_store::ProjectPrincipal, bool)> {
-        let level = parts
-            .extensions
-            .get::<ai_memory_core::AuthLevel>()
-            .copied()
-            .unwrap_or(ai_memory_core::AuthLevel::Anonymous);
-        let viewer = parts
-            .extensions
-            .get::<ai_memory_core::AuthorizedViewer>()
-            .copied();
-        let principal = match level {
-            ai_memory_core::AuthLevel::Root => ai_memory_store::ProjectPrincipal::root(),
-            ai_memory_core::AuthLevel::User => match viewer
-                .map(ai_memory_core::AuthorizedViewer::user)
-                .or(author_id)
-            {
-                Some(user_id) => ai_memory_store::ProjectPrincipal::user(user_id),
-                None => ai_memory_store::ProjectPrincipal::proxy_user(),
-            },
-            ai_memory_core::AuthLevel::Anonymous => ai_memory_store::ProjectPrincipal::anonymous(),
-        };
-        Some((principal, level == ai_memory_core::AuthLevel::User))
-    }
-
     /// The user whose grants apply to this request, if any do.
     ///
     /// Deliberately reads [`ai_memory_core::AuthorizedViewer`] rather than the
@@ -2506,30 +2475,22 @@ impl AiMemoryServer {
         }
     }
 
-    /// Preserve the MCP refusal shape when the transaction-time grant check
-    /// wins a race. Re-resolving by the already-resolved ids produces the same
-    /// scope error as the original preflight without using names as authority.
+    /// Map the transaction's typed refusal without authorizing the scope a
+    /// second time. A later grant change must not turn a refusal into an
+    /// internal error.
     async fn wiki_write_error(
         &self,
         error: ai_memory_wiki::WikiError,
-        scope: ai_memory_store::ResolvedScope,
-        caller: ai_memory_store::ScopeCaller,
+        _scope: ai_memory_store::ResolvedScope,
+        _caller: ai_memory_store::ScopeCaller,
     ) -> McpError {
-        if matches!(
-            &error,
-            ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::Forbidden(_))
-        ) && let Err(refusal) = ai_memory_store::authorize_scope_for_caller(
-            &self.reader,
-            Some(&self.writer),
-            scope,
-            caller,
-            ai_memory_store::ProjectAccess::Write,
-        )
-        .await
-        {
-            return Self::scope_error(refusal);
+        match error {
+            ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::PageWriteForbidden {
+                message,
+                ..
+            }) => Self::scope_error(ai_memory_store::ScopeResolutionError::Forbidden(message)),
+            error => McpError::internal_error(error.to_string(), None),
         }
-        McpError::internal_error(error.to_string(), None)
     }
 
     /// Construct a server backed by the given reader/writer + 3-tuple
@@ -6081,7 +6042,7 @@ impl AiMemoryServer {
         // extension, not raw client-controlled actor headers.
         let actor = crate::actor::actor_from_parts(&parts);
         let author_id = crate::actor::author_id_from_parts(&parts);
-        let write_authority = Self::write_authority_from_parts(&parts, author_id);
+        let write_authority = Self::caller_from_parts(Some(&parts)).write_authority();
         let mut body = args.body;
         let mut title = args.title;
         if let Some(session_id) = session_id.filter(|_| session_page) {
@@ -6181,7 +6142,7 @@ impl AiMemoryServer {
         };
         let written = match precondition {
             None => wiki
-                .write_page_with_authority(request, write_authority.clone())
+                .write_page_with_authority(request, write_authority)
                 .await
                 .map(ai_memory_wiki::ConditionalWrite::Written),
             Some(precondition) => {
@@ -6311,7 +6272,7 @@ impl AiMemoryServer {
 
         let actor = crate::actor::actor_from_parts(&parts);
         let author_id = crate::actor::author_id_from_parts(&parts);
-        let write_authority = Self::write_authority_from_parts(&parts, author_id);
+        let write_authority = Self::caller_from_parts(Some(&parts)).write_authority();
         let skip_webhooks = crate::actor::skip_webhooks_from_parts(&parts);
         let mut total_body_bytes = 0usize;
         let mut paths = HashSet::with_capacity(args.pages.len());
@@ -6629,7 +6590,7 @@ impl AiMemoryServer {
             .unwrap_or(false);
         let actor = crate::actor::actor_from_parts(&parts);
         let author_id = crate::actor::author_id_from_parts(&parts);
-        let write_authority = Self::write_authority_from_parts(&parts, author_id);
+        let write_authority = Self::caller_from_parts(Some(&parts)).write_authority();
         let skip_webhooks = crate::actor::skip_webhooks_from_parts(&parts);
         let admission_ctx = if actor.has_any() || !skip_webhooks.is_empty() {
             Some(ai_memory_wiki::AdmissionContext {
@@ -7574,7 +7535,7 @@ impl AiMemoryServer {
             checkpoint_or_mcp(wiki, format!("pre-memory_delete_page: {}", path.as_str()))?;
 
         let author_id = crate::actor::author_id_from_parts(&parts);
-        let write_authority = Self::write_authority_from_parts(&parts, author_id);
+        let write_authority = Self::caller_from_parts(Some(&parts)).write_authority();
         match expected {
             None => {
                 let result = wiki
@@ -31307,8 +31268,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_write_rechecks_revoked_grant_without_writing() {
-            let (_tmp, store, server, ws, proj, user, wiki, entered, release) =
-                race_fixture().await;
+            let (tmp, store, server, ws, proj, user, wiki, entered, release) = race_fixture().await;
             let path = "notes/mcp-race-write.md";
             let race = revoke_during_admission(&store, user, proj, &entered, &release, true);
             let write_args = || WritePageArgs {
@@ -31356,6 +31316,71 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
+            let workspace_manifest = tmp
+                .path()
+                .join("wiki")
+                .join(ws.to_string())
+                .join("_meta.md");
+            let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
+            assert!(
+                !workspace_manifest.exists(),
+                "a refused write left the workspace manifest"
+            );
+            assert!(
+                !project_manifest.exists(),
+                "a refused write left the project manifest"
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_unconditional_write_rechecks_revoked_grant_without_writing() {
+            let (_tmp, store, server, ws, proj, user, wiki, entered, release) =
+                race_fixture().await;
+            let path = "notes/mcp-race-unconditional-write.md";
+            let current = seed_race_page(&store, &server, ws, proj, user, path).await;
+            let before =
+                std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap();
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, true);
+            let write_args = || WritePageArgs {
+                metadata: Default::default(),
+                path: path.into(),
+                body: "# PAUSE overwrite\n".into(),
+                title: None,
+                tier: None,
+                tags: vec![],
+                pinned: false,
+                project: None,
+                project_id: Some(proj.to_string()),
+                workspace: Some("default".into()),
+                scope: None,
+                expires_at: None,
+                session_id: None,
+                create_only: false,
+                expected_page_id: None,
+            };
+            let (result, _) = tokio::join!(
+                server.memory_write_page(Parameters(write_args()), OptionalParts(race_parts(user))),
+                race
+            );
+            let race_error = result.unwrap_err();
+            let control = server
+                .memory_write_page(Parameters(write_args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            assert_eq!(
+                std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap(),
+                before
+            );
+            assert_eq!(
+                store
+                    .reader
+                    .latest_page_id_by_ids(ws, proj, path.to_string())
+                    .await
+                    .unwrap(),
+                Some(current)
+            );
         }
 
         #[tokio::test]
@@ -31368,28 +31393,29 @@ mod tests {
                 .read_page(ws, proj, &PagePath::new(path).unwrap())
                 .unwrap();
             let race = revoke_during_admission(&store, user, proj, &entered, &release, true);
+            let patch_args = || PatchPageArgs {
+                path: path.into(),
+                expected_page_id: current.to_string(),
+                edits: vec![ai_memory_wiki::page_patch::PagePatchEdit::Append {
+                    target: ai_memory_wiki::page_patch::AppendTarget::EndOfPage,
+                    anchor: None,
+                    content: "PAUSE".into(),
+                }],
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+                scope: None,
+            };
             let (result, _) = tokio::join!(
-                server.memory_patch_page(
-                    Parameters(PatchPageArgs {
-                        path: path.into(),
-                        expected_page_id: current.to_string(),
-                        edits: vec![ai_memory_wiki::page_patch::PagePatchEdit::Append {
-                            target: ai_memory_wiki::page_patch::AppendTarget::EndOfPage,
-                            anchor: None,
-                            content: "PAUSE".into(),
-                        }],
-                        project: Some("scratch".into()),
-                        workspace: Some("default".into()),
-                        scope: None,
-                    }),
-                    OptionalParts(race_parts(user)),
-                ),
+                server.memory_patch_page(Parameters(patch_args()), OptionalParts(race_parts(user))),
                 race
             );
-            assert!(
-                result.is_err(),
-                "the revoked patch must be refused: {result:?}"
-            );
+            let race_error = result.unwrap_err();
+            let control = server
+                .memory_patch_page(Parameters(patch_args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
             let after = wiki
                 .read_page(ws, proj, &PagePath::new(path).unwrap())
                 .unwrap();
@@ -31414,23 +31440,67 @@ mod tests {
             let before =
                 std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap();
             let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let delete_args = || DeletePageArgs {
+                path: path.into(),
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+                scope: None,
+                expected_page_id: Some(current.to_string()),
+            };
             let (result, _) = tokio::join!(
-                server.memory_delete_page(
-                    Parameters(DeletePageArgs {
-                        path: path.into(),
-                        project: Some("scratch".into()),
-                        workspace: Some("default".into()),
-                        scope: None,
-                        expected_page_id: Some(current.to_string()),
-                    }),
-                    OptionalParts(race_parts(user)),
-                ),
+                server
+                    .memory_delete_page(Parameters(delete_args()), OptionalParts(race_parts(user))),
                 race
             );
-            assert!(
-                result.is_err(),
-                "the revoked delete must be refused: {result:?}"
+            let race_error = result.unwrap_err();
+            let control = server
+                .memory_delete_page(Parameters(delete_args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            assert_eq!(
+                std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap(),
+                before
             );
+            assert_eq!(
+                store
+                    .reader
+                    .latest_page_id_by_ids(ws, proj, path.to_string())
+                    .await
+                    .unwrap(),
+                Some(current)
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_unconditional_delete_rechecks_revoked_grant_and_restores_file() {
+            let (_tmp, store, server, ws, proj, user, wiki, entered, release) =
+                race_fixture().await;
+            let path = "notes/mcp-race-unconditional-delete.md";
+            let current = seed_race_page(&store, &server, ws, proj, user, path).await;
+            let before =
+                std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap();
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let delete_args = || DeletePageArgs {
+                path: path.into(),
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+                scope: None,
+                expected_page_id: None,
+            };
+            let (result, _) = tokio::join!(
+                server
+                    .memory_delete_page(Parameters(delete_args()), OptionalParts(race_parts(user))),
+                race
+            );
+            let race_error = result.unwrap_err();
+            let control = server
+                .memory_delete_page(Parameters(delete_args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
             assert_eq!(
                 std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap(),
                 before
@@ -31447,8 +31517,7 @@ mod tests {
 
         #[tokio::test]
         async fn mcp_batch_rechecks_revoked_grant_and_writes_nothing() {
-            let (_tmp, store, server, ws, proj, user, wiki, entered, release) =
-                race_fixture().await;
+            let (tmp, store, server, ws, proj, user, wiki, entered, release) = race_fixture().await;
             let race = revoke_during_admission(&store, user, proj, &entered, &release, true);
             let entry = |path: &str, body: &str| BatchWritePageEntry {
                 metadata: Default::default(),
@@ -31462,25 +31531,29 @@ mod tests {
                 expected_page_id: None,
                 create_only: true,
             };
+            let batch_args = || BatchWritePagesArgs {
+                workspace: "default".into(),
+                project: Some("scratch".into()),
+                project_id: None,
+                pages: vec![
+                    entry("notes/mcp-batch-a.md", "# PAUSE\n"),
+                    entry("notes/mcp-batch-b.md", "# Second\n"),
+                ],
+            };
             let (result, _) = tokio::join!(
                 server.memory_write_pages_batch(
-                    Parameters(BatchWritePagesArgs {
-                        workspace: "default".into(),
-                        project: Some("scratch".into()),
-                        project_id: None,
-                        pages: vec![
-                            entry("notes/mcp-batch-a.md", "# PAUSE\n"),
-                            entry("notes/mcp-batch-b.md", "# Second\n"),
-                        ],
-                    }),
-                    OptionalParts(race_parts(user)),
+                    Parameters(batch_args()),
+                    OptionalParts(race_parts(user))
                 ),
                 race
             );
-            assert!(
-                result.is_err(),
-                "the revoked batch must be refused: {result:?}"
-            );
+            let race_error = result.unwrap_err();
+            let control = server
+                .memory_write_pages_batch(Parameters(batch_args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
             for path in ["notes/mcp-batch-a.md", "notes/mcp-batch-b.md"] {
                 assert!(
                     !wiki
@@ -31496,6 +31569,20 @@ mod tests {
                         .is_none()
                 );
             }
+            let workspace_manifest = tmp
+                .path()
+                .join("wiki")
+                .join(ws.to_string())
+                .join("_meta.md");
+            let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
+            assert!(
+                !workspace_manifest.exists(),
+                "a refused batch left the workspace manifest"
+            );
+            assert!(
+                !project_manifest.exists(),
+                "a refused batch left the project manifest"
+            );
         }
 
         #[tokio::test]
@@ -31537,6 +31624,53 @@ mod tests {
                     .abs_path(ws, proj, &PagePath::new(path).unwrap())
                     .exists()
             );
+        }
+
+        #[tokio::test]
+        async fn proxy_root_and_anonymous_callers_still_write_a_restricted_project() {
+            let (_tmp, store, server, ws, proj, user, wiki, _entered, _release) =
+                race_fixture().await;
+            assert!(store.writer.revoke_memory(user, proj, None).await.unwrap());
+            let mut proxy = test_parts_default();
+            proxy.extensions.insert(AuthLevel::User);
+            // A bare database id is attribution, not proof of an authorized
+            // viewer. The preflight and the final check must both treat this
+            // request as a trusted-proxy caller.
+            proxy.extensions.insert(user);
+            let mut root = test_parts_default();
+            root.extensions.insert(AuthLevel::Root);
+            let mut anonymous = test_parts_default();
+            anonymous.extensions.insert(AuthLevel::Anonymous);
+            for (label, parts) in [("proxy", proxy), ("root", root), ("anonymous", anonymous)] {
+                let path = format!("notes/policy-{label}.md");
+                server
+                    .memory_write_page(
+                        Parameters(WritePageArgs {
+                            metadata: Default::default(),
+                            path: path.clone(),
+                            body: "# Policy control\n".into(),
+                            title: None,
+                            tier: None,
+                            tags: vec![],
+                            pinned: false,
+                            project: None,
+                            project_id: Some(proj.to_string()),
+                            workspace: Some("default".into()),
+                            scope: None,
+                            expires_at: None,
+                            session_id: None,
+                            create_only: true,
+                            expected_page_id: None,
+                        }),
+                        OptionalParts(parts),
+                    )
+                    .await
+                    .unwrap_or_else(|error| panic!("{label} control was refused: {error:?}"));
+                assert!(
+                    wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())
+                        .exists()
+                );
+            }
         }
 
         #[tokio::test]

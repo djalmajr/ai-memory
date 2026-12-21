@@ -12,13 +12,13 @@ use ai_memory_llm::Embedder;
 use ai_memory_store::{
     ApproveAutoImproveProposal, ApproveAutoImproveProposalResult, AutoImproveProposalDetail,
     ConditionalBatchUpsert, ConditionalUpsert, FailAutoImproveProposal, MergeProjectPage,
-    MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, ProjectPrincipal,
-    PurgeSessionSummary, ReaderPool, ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
+    MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, PurgeSessionSummary, ReaderPool,
+    ScopeCaller, ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
 };
 use tokio::sync::RwLock;
 
 /// `None` is Internal; `Some` carries the caller principal and operator mode.
-type WriteAuthority = Option<(ProjectPrincipal, bool)>;
+type WriteAuthority = Option<ScopeCaller>;
 
 use crate::admission::{AdmissionChain, AdmissionContext, AdmissionOp, is_admission_unavailable};
 use crate::confinement::{
@@ -1856,20 +1856,23 @@ impl Wiki {
         // it a delete could land between the two (invariant #16).
         let _page_guard = self.lock_page(workspace_id, project_id, path).await;
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
-        self.ensure_project_workspace(workspace_id, project_id)
+        self.ensure_project_scope_rows(workspace_id, project_id)
             .await?;
-        self.remove_page_locked(
-            workspace_id,
-            project_id,
-            path,
-            admission_ctx,
-            PageStoreRemoval::Delete {
-                author_id,
-                expected_latest_id: None,
-                authority,
-            },
-        )
-        .await
+        let deleted = self
+            .remove_page_locked(
+                workspace_id,
+                project_id,
+                path,
+                admission_ctx,
+                PageStoreRemoval::Delete {
+                    author_id,
+                    expected_latest_id: None,
+                    authority,
+                },
+            )
+            .await?;
+        self.ensure_scope_manifests(workspace_id, project_id).await;
+        Ok(deleted)
     }
 
     /// Delete a page only when `expected_latest_id` is still its latest
@@ -1919,7 +1922,7 @@ impl Wiki {
     ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
-        self.ensure_project_workspace(workspace_id, project_id)
+        self.ensure_project_scope_rows(workspace_id, project_id)
             .await?;
         let reader = self.store_reader.as_ref().ok_or_else(|| {
             ai_memory_wiki_error("conditional page delete requires a store reader")
@@ -1930,18 +1933,21 @@ impl Wiki {
         if current != Some(expected_latest_id) {
             return Ok(false);
         }
-        self.remove_page_locked(
-            workspace_id,
-            project_id,
-            path,
-            admission_ctx,
-            PageStoreRemoval::Delete {
-                author_id,
-                expected_latest_id: Some(expected_latest_id),
-                authority,
-            },
-        )
-        .await
+        let deleted = self
+            .remove_page_locked(
+                workspace_id,
+                project_id,
+                path,
+                admission_ctx,
+                PageStoreRemoval::Delete {
+                    author_id,
+                    expected_latest_id: Some(expected_latest_id),
+                    authority,
+                },
+            )
+            .await?;
+        self.ensure_scope_manifests(workspace_id, project_id).await;
+        Ok(deleted)
     }
 
     /// Remove the authoritative file and tombstone the expected latest page.
@@ -3561,16 +3567,7 @@ impl Wiki {
     /// Returns [`WikiError`] for any filesystem, parsing, or store
     /// error.
     pub async fn apply_batch(&self, requests: Vec<WritePageRequest>) -> WikiResult<Vec<PageId>> {
-        self.apply_batch_with_authority(requests, None).await
-    }
-
-    /// Apply an unconditional batch with an explicit transaction authority.
-    pub async fn apply_batch_with_authority(
-        &self,
-        requests: Vec<WritePageRequest>,
-        authority: WriteAuthority,
-    ) -> WikiResult<Vec<PageId>> {
-        match self.apply_batch_inner(requests, None, authority).await? {
+        match self.apply_batch_inner(requests, None, None).await? {
             ConditionalBatchWrite::Written(ids) => Ok(ids),
             ConditionalBatchWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page batch reported a precondition mismatch",
@@ -3687,6 +3684,13 @@ impl Wiki {
             staged.push((req_with_title, emitted, abs, resolved_ctx));
         }
 
+        let mut manifest_scopes = Vec::new();
+        for (req, _, _, _) in &staged {
+            let scope = (req.workspace_id, req.project_id);
+            if !manifest_scopes.contains(&scope) {
+                manifest_scopes.push(scope);
+            }
+        }
         let (ids, dispatches) = {
             let _guard = self.mutation_lock.read().await;
             for (req, _, _, _) in &staged {
@@ -3728,7 +3732,7 @@ impl Wiki {
                 Option<AdmissionContext>,
             )> = Vec::with_capacity(staged.len());
             for (req, emitted, _abs, ctx) in staged {
-                self.ensure_project_workspace(req.workspace_id, req.project_id)
+                self.ensure_project_scope_rows(req.workspace_id, req.project_id)
                     .await?;
                 let abs = self.confined_page_path(
                     req.workspace_id,
@@ -3800,12 +3804,12 @@ impl Wiki {
                         .zip(preconditions.iter().copied())
                         .collect();
                     self.writer
-                        .upsert_pages_batch_if_with_authority(pages, authority.clone())
+                        .upsert_pages_batch_if_with_authority(pages, authority)
                         .await
                 }
                 None => self
                     .writer
-                    .upsert_pages_batch_with_authority(pages, authority.clone())
+                    .upsert_pages_batch_with_authority(pages, authority)
                     .await
                     .map(ConditionalBatchUpsert::Upserted),
             };
@@ -3827,6 +3831,9 @@ impl Wiki {
 
             (ids, dispatches)
         };
+        for (workspace_id, project_id) in manifest_scopes {
+            self.ensure_scope_manifests(workspace_id, project_id).await;
+        }
 
         // Embed each applied version like `write_page` does, after the
         // guards are released. Unlike `write_page`, a store error while
@@ -4121,7 +4128,7 @@ impl Wiki {
             let _page_guard = self.lock_page(workspace_id, project_id, &path).await;
             self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
             if !is_backfill {
-                self.ensure_project_workspace(workspace_id, project_id)
+                self.ensure_project_scope_rows(workspace_id, project_id)
                     .await?;
             }
             if let (Some(precondition), Some(reader)) = (precondition, &self.store_reader) {
@@ -4160,12 +4167,12 @@ impl Wiki {
                 }
                 (None, None) => self
                     .writer
-                    .upsert_page_with_authority(page, authority.clone())
+                    .upsert_page_with_authority(page, authority)
                     .await
                     .map(ConditionalUpsert::Upserted),
                 (None, Some(precondition)) => {
                     self.writer
-                        .upsert_page_if_with_authority(page, precondition, authority.clone())
+                        .upsert_page_if_with_authority(page, precondition, authority)
                         .await
                 }
             };
@@ -4190,6 +4197,12 @@ impl Wiki {
                 }
             }
         };
+        if !is_backfill {
+            // Scope rows are needed before the transaction; derived manifests
+            // are written only after the page commit. A late authorization
+            // refusal therefore leaves no manifest behind.
+            self.ensure_scope_manifests(workspace_id, project_id).await;
+        }
         // Embed if configured. We do this on the caller's task so the
         // tool reply still happens "indexes commit in the same
         // transaction" (basic-memory #763 lesson): no fire-and-forget

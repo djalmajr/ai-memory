@@ -148,6 +148,9 @@ fn wiki_error(e: &WikiError) -> Response {
     if matches!(
         e,
         WikiError::Store(ai_memory_store::StoreError::Forbidden(_))
+    ) || matches!(
+        e,
+        WikiError::Store(ai_memory_store::StoreError::PageWriteForbidden { .. })
     ) {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -187,21 +190,9 @@ fn viewer_id(viewer: Option<Extension<AuthorizedViewer>>) -> Option<UserId> {
 fn request_write_authority(
     level: AuthLevel,
     viewer: Option<&Extension<AuthorizedViewer>>,
-    author: UserId,
-) -> Option<(ai_memory_store::ProjectPrincipal, bool)> {
-    let principal = match level {
-        AuthLevel::Root => ai_memory_store::ProjectPrincipal::root(),
-        AuthLevel::User => match viewer
-            .map(|extension| extension.0)
-            .map(|v| v.user())
-            .or(Some(author))
-        {
-            Some(user_id) => ai_memory_store::ProjectPrincipal::user(user_id),
-            None => ai_memory_store::ProjectPrincipal::proxy_user(),
-        },
-        AuthLevel::Anonymous => ai_memory_store::ProjectPrincipal::anonymous(),
-    };
-    Some((principal, level == AuthLevel::User))
+) -> Option<ai_memory_store::ScopeCaller> {
+    ai_memory_store::ScopeCaller::from_auth(Some(level), viewer.map(|extension| extension.0))
+        .write_authority()
 }
 
 /// Resolve `workspace`/`project` for a mutation: readable first (404 when it
@@ -477,7 +468,7 @@ async fn write(
         evidence: Vec::new(),
         trust_class: Some(TrustClass::OperatorAuthored),
     };
-    let write_authority = request_write_authority(level, viewer.as_ref(), author);
+    let write_authority = request_write_authority(level, viewer.as_ref());
     match state
         .wiki
         .write_page_if_with_authority(request, precondition, write_authority)
@@ -626,7 +617,7 @@ async fn patch(
         // as `memory_patch_page` does.
         trust_class: None,
     };
-    let write_authority = request_write_authority(level, viewer.as_ref(), author);
+    let write_authority = request_write_authority(level, viewer.as_ref());
     match state
         .wiki
         .write_page_if_with_authority(
@@ -736,7 +727,7 @@ async fn delete(
         op: AdmissionOp::Delete,
         ..AdmissionContext::default()
     });
-    let write_authority = request_write_authority(level, viewer.as_ref(), author);
+    let write_authority = request_write_authority(level, viewer.as_ref());
     match state
         .wiki
         .delete_page_if_latest_with_authority(

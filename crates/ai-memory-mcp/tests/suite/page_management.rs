@@ -1777,6 +1777,36 @@ async fn management_write_rechecks_revoked_grant_and_restores_disk() {
     );
     assert_eq!(result.0, StatusCode::FORBIDDEN, "{result:?}");
     assert_eq!(result.1["error"], "no_write_access");
+    assert_eq!(
+        result.1["message"],
+        "you may read this project but not write to it"
+    );
+    let control = call(
+        &h,
+        Some(&h.reader),
+        "POST",
+        WRITE_URI,
+        write_body(&h, "secret", path, "# PAUSE\n"),
+        true,
+    )
+    .await;
+    assert_eq!(control.0, result.0);
+    assert_eq!(control.1, result.1);
+    let workspace_manifest = h
+        ._tmp
+        .path()
+        .join("wiki")
+        .join(h.ws.to_string())
+        .join("_meta.md");
+    let project_manifest = h.wiki.project_root(h.ws, h.secret).join("_meta.md");
+    assert!(
+        !workspace_manifest.exists(),
+        "a refused write left the workspace manifest"
+    );
+    assert!(
+        !project_manifest.exists(),
+        "a refused write left the project manifest"
+    );
     assert!(!h.wiki.abs_path(h.ws, h.secret, &page_path(path)).exists());
     assert!(latest(&h, h.secret, path).await.is_none());
 }
@@ -1837,6 +1867,25 @@ async fn management_patch_rechecks_revoked_grant_and_restores_page() {
     );
     assert_eq!(result.0, StatusCode::FORBIDDEN, "{result:?}");
     assert_eq!(result.1["error"], "no_write_access");
+    assert_eq!(
+        result.1["message"],
+        "you may read this project but not write to it"
+    );
+    let control = call(
+        &h,
+        Some(&h.reader),
+        "POST",
+        PATCH_URI,
+        json!({
+            "workspace": "default", "project": "secret", "path": path,
+            "expected_page_id": current.to_string(),
+            "edits": [{"op": "append", "target": "end_of_page", "content": "PAUSE"}]
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(control.0, result.0);
+    assert_eq!(control.1, result.1);
     let after = h.wiki.read_page(h.ws, h.secret, &page_path(path)).unwrap();
     assert_eq!(after.body, before.body);
     assert_eq!(after.frontmatter, before.frontmatter);
@@ -1898,6 +1947,24 @@ async fn management_delete_rechecks_revoked_grant_and_restores_file() {
     );
     assert_eq!(result.0, StatusCode::FORBIDDEN, "{result:?}");
     assert_eq!(result.1["error"], "no_write_access");
+    assert_eq!(
+        result.1["message"],
+        "you may read this project but not write to it"
+    );
+    let control = call(
+        &h,
+        Some(&h.reader),
+        "POST",
+        DELETE_URI,
+        json!({
+            "workspace": "default", "project": "secret", "path": path,
+            "expected_page_id": current.to_string()
+        }),
+        true,
+    )
+    .await;
+    assert_eq!(control.0, result.0);
+    assert_eq!(control.1, result.1);
     assert_eq!(
         std::fs::read(h.wiki.abs_path(h.ws, h.secret, &page_path(path))).unwrap(),
         before

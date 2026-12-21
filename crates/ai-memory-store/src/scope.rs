@@ -466,7 +466,11 @@ async fn decide_scope(
     )))
 }
 
-fn refusal_message(project: &str, held: Option<GrantLevel>, need: ProjectAccess) -> String {
+pub(crate) fn refusal_message(
+    project: &str,
+    held: Option<GrantLevel>,
+    need: ProjectAccess,
+) -> String {
     let need = match need {
         ProjectAccess::Read => "read",
         ProjectAccess::Write => "write",

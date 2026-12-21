@@ -128,9 +128,9 @@ pub enum ProjectAccess {
 /// Authority attached to a page mutation all the way to the writer transaction.
 ///
 /// `None` is the explicit `Internal` case for server-side writes. `Some` carries
-/// the request principal and whether this deployment distinguishes operators;
-/// a person is never silently converted to `Internal`.
-pub type WriteAuthority = Option<(ProjectPrincipal, bool)>;
+/// the same `ScopeCaller` used by the scope preflight; a person is never
+/// silently converted to `Internal`, and no positional boolean is needed.
+pub type WriteAuthority = Option<ScopeCaller>;
 
 /// The authenticated caller identity reduced to what scope authorization needs.
 ///
@@ -177,6 +177,14 @@ impl ScopeCaller {
             Self::User(id) => Some(id),
             Self::Unrestricted | Self::ProxyUser => None,
         }
+    }
+
+    /// Wrap this caller in the optional authority carried by a page mutation.
+    /// `None` remains the explicit Internal case; a request never becomes
+    /// Internal accidentally, and there is no positional boolean to invert.
+    #[must_use]
+    pub const fn write_authority(self) -> Option<Self> {
+        Some(self)
     }
 }
 
@@ -363,16 +371,39 @@ pub(crate) fn authorize_page_write(
 ) -> StoreResult<()> {
     match authority {
         None => Ok(()),
-        Some((principal, distinguishes_operators)) => {
+        Some(caller) => {
+            let (principal, distinguishes_operators) = match *caller {
+                ScopeCaller::Unrestricted => (ProjectPrincipal::anonymous(), false),
+                ScopeCaller::User(user_id) => (ProjectPrincipal::user(user_id), true),
+                ScopeCaller::ProxyUser => (ProjectPrincipal::proxy_user(), true),
+            };
             let authz = resolve_project_authz(
                 conn,
                 workspace_id,
                 project_id,
-                principal,
-                *distinguishes_operators,
+                &principal,
+                distinguishes_operators,
             )?;
-            authorize_project(&authz, ProjectAccess::Write)
-                .map_err(|failure| StoreError::Forbidden(failure.message()))
+            match authorize_project(&authz, ProjectAccess::Write) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let project_name: String = conn.query_row(
+                        "SELECT name FROM projects WHERE id = ?1",
+                        params![project_id.as_bytes()],
+                        |row| row.get(0),
+                    )?;
+                    let message = crate::scope::refusal_message(
+                        &project_name,
+                        authz.grant,
+                        ProjectAccess::Write,
+                    );
+                    Err(StoreError::PageWriteForbidden {
+                        workspace_id,
+                        project_id,
+                        message,
+                    })
+                }
+            }
         }
     }
 }
