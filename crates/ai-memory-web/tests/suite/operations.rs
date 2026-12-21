@@ -1973,7 +1973,10 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
 
 use std::sync::Arc;
 
-struct AbortServer(tokio::task::JoinHandle<()>);
+struct AbortServer(
+    tokio::task::JoinHandle<()>,
+    Arc<std::sync::Mutex<Vec<String>>>,
+);
 
 impl Drop for AbortServer {
     fn drop(&mut self) {
@@ -1995,6 +1998,8 @@ async fn web_race_fixture() -> (
     let entered = Arc::new(tokio::sync::Barrier::new(2));
     let release = Arc::new(tokio::sync::Barrier::new(2));
     let pause_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let server_events = events.clone();
     let guard = axum::Router::new().route(
         "/guard",
         axum::routing::post({
@@ -2004,13 +2009,15 @@ async fn web_race_fixture() -> (
                 let entered = entered.clone();
                 let release = release.clone();
                 let pause_once = pause_once.clone();
+                let events = events.clone();
                 let operation = headers
                     .get("x-memory-op")
                     .and_then(|value| value.to_str().ok());
-                let pause = matches!(
-                    operation,
-                    Some("message_send") | Some("message_pop") | Some("message_cancel")
-                ) && pause_once.swap(false, std::sync::atomic::Ordering::SeqCst);
+                if let Some(operation) = operation {
+                    events.lock().unwrap().push(operation.to_owned());
+                }
+                let pause = operation == Some("message_send")
+                    && pause_once.swap(false, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     if pause {
                         entered.wait().await;
@@ -2079,7 +2086,7 @@ async fn web_race_fixture() -> (
         user,
         entered,
         release,
-        AbortServer(server),
+        AbortServer(server, server_events),
     )
 }
 
@@ -2101,6 +2108,73 @@ async fn revoke_web_grant(
     tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
         .await
         .expect("web release barrier");
+}
+
+async fn revoke_web_grant_pair(
+    store: &Store,
+    user: ai_memory_core::UserId,
+    source: ai_memory_core::ProjectId,
+    recipient: ai_memory_core::ProjectId,
+    entered: &tokio::sync::Barrier,
+    release: &tokio::sync::Barrier,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.wait())
+        .await
+        .expect("web admission barrier");
+    assert!(
+        store
+            .writer
+            .revoke_memory(user, source, None)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .writer
+            .revoke_memory(user, recipient, None)
+            .await
+            .unwrap()
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+        .await
+        .expect("web release barrier");
+}
+
+async fn seed_web_recipient(
+    store: &Store,
+    ws: ai_memory_core::WorkspaceId,
+    user: ai_memory_core::UserId,
+) -> ai_memory_core::ProjectId {
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .set_access_mode(recipient, ai_memory_store::AccessMode::Restricted)
+        .await
+        .unwrap();
+    store
+        .writer
+        .grant_memory(user, recipient, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .begin_session(NewSession {
+            id: SessionId::new(),
+            workspace_id: ws,
+            project_id: recipient,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            occurred_at: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    recipient
 }
 
 async fn seed_web_message(
@@ -2137,11 +2211,18 @@ async fn seed_web_message(
     id
 }
 
-fn web_send_request(user: ai_memory_core::UserId) -> Request<Body> {
+fn web_send_request_between(
+    user: ai_memory_core::UserId,
+    from_project: &str,
+    to_project: &str,
+) -> Request<Body> {
+    let mut payload = body();
+    payload["from_project"] = json!(from_project);
+    payload["to_project"] = json!(to_project);
     send()
         .extension(AuthLevel::User)
         .extension(AuthorizedViewer(user))
-        .body(Body::from(body().to_string()))
+        .body(Body::from(payload.to_string()))
         .unwrap()
 }
 
@@ -2161,21 +2242,65 @@ fn web_edit_request(id: &str, action: &str, user: ai_memory_core::UserId) -> Req
 
 #[tokio::test]
 async fn web_send_rechecks_revoked_grant_without_creating() {
-    let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
-    let race = revoke_web_grant(&store, user, project, &entered, &release);
-    let (response, _) = tokio::join!(app.clone().oneshot(web_send_request(user)), race);
+    let (_tmp, store, app, ws, _project, user, entered, release, _server) =
+        web_race_fixture().await;
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let race = revoke_web_grant(&store, user, recipient, &entered, &release);
+    let request = || web_send_request_between(user, "app", "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
     let body = text(response).await;
     assert_eq!(
         store
             .reader
-            .pending_message_count(ws, project)
+            .pending_message_count(ws, recipient)
             .await
             .unwrap(),
         0
     );
-    let control = app.clone().oneshot(web_send_request(user)).await.unwrap();
+    let control = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(control.status(), status);
+    assert_eq!(text(control).await, body);
+    store
+        .writer
+        .grant_memory(user, recipient, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, recipient)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn web_send_rechecks_revoked_source_grant_with_distinct_projects() {
+    let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let race = revoke_web_grant(&store, user, project, &entered, &release);
+    let request = || web_send_request_between(user, "app", "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
+    let response = response.unwrap();
+    let status = response.status();
+    let body = text(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, recipient)
+            .await
+            .unwrap(),
+        0
+    );
+    let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
     assert_eq!(text(control).await, body);
     store
@@ -2184,17 +2309,59 @@ async fn web_send_rechecks_revoked_grant_without_creating() {
         .await
         .unwrap();
     assert_eq!(
-        app.clone()
-            .oneshot(web_send_request(user))
-            .await
-            .unwrap()
-            .status(),
+        app.clone().oneshot(request()).await.unwrap().status(),
         StatusCode::CREATED
     );
     assert_eq!(
         store
             .reader
-            .pending_message_count(ws, project)
+            .pending_message_count(ws, recipient)
+            .await
+            .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn web_send_rechecks_both_revoked_scopes_with_source_refusal() {
+    let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let race = revoke_web_grant_pair(&store, user, project, recipient, &entered, &release);
+    let request = || web_send_request_between(user, "app", "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
+    let response = response.unwrap();
+    let status = response.status();
+    let body = text(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, recipient)
+            .await
+            .unwrap(),
+        0
+    );
+    let control = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(control.status(), status);
+    assert_eq!(text(control).await, body);
+    store
+        .writer
+        .grant_memory(user, project, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .grant_memory(user, recipient, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, recipient)
             .await
             .unwrap(),
         1
@@ -2205,6 +2372,9 @@ async fn web_send_rechecks_revoked_grant_without_creating() {
 async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
     let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
     let id = seed_web_message(&store, ws, project, false).await;
+    store
+        .writer
+        .set_message_edit_race(entered.clone(), release.clone());
     let race = revoke_web_grant(&store, user, project, &entered, &release);
     let (response, _) = tokio::join!(
         app.clone()
@@ -2249,6 +2419,16 @@ async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
             .await
             .unwrap(),
         0
+    );
+    let noop = app
+        .clone()
+        .oneshot(web_edit_request(&id.to_string(), "edit", user))
+        .await
+        .unwrap();
+    assert_eq!(noop.status(), StatusCode::CONFLICT);
+    assert!(
+        _server.1.lock().unwrap().is_empty(),
+        "begin-edit must not run admission or observer hooks"
     );
 }
 
@@ -2307,6 +2487,9 @@ async fn web_save_edit_rechecks_revoked_grant_without_editing() {
 async fn web_release_edit_rechecks_revoked_grant_without_releasing() {
     let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
     let id = seed_web_message(&store, ws, project, true).await;
+    store
+        .writer
+        .set_message_edit_race(entered.clone(), release.clone());
     let race = revoke_web_grant(&store, user, project, &entered, &release);
     let (response, _) = tokio::join!(
         app.clone()
@@ -2350,5 +2533,14 @@ async fn web_release_edit_rechecks_revoked_grant_without_releasing() {
             .await
             .unwrap(),
         1
+    );
+    let noop = app
+        .oneshot(web_edit_request(&id.to_string(), "release", user))
+        .await
+        .unwrap();
+    assert_eq!(noop.status(), StatusCode::CONFLICT);
+    assert!(
+        _server.1.lock().unwrap().is_empty(),
+        "release-edit must not run admission or observer hooks"
     );
 }

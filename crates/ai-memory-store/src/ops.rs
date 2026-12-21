@@ -5989,12 +5989,31 @@ pub(crate) fn insert_manual_handoff_with_authority(
     h: &NewHandoff,
     authority: &crate::project_authz::WriteAuthority,
 ) -> StoreResult<HandoffId> {
+    insert_manual_handoff_inner(conn, h, authority, true)
+}
+
+pub(crate) fn insert_manual_handoff_with_refusal(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    authority: &crate::project_authz::WriteAuthority,
+    create_refusal: bool,
+) -> StoreResult<HandoffId> {
+    insert_manual_handoff_inner(conn, h, authority, create_refusal)
+}
+
+fn insert_manual_handoff_inner(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    authority: &crate::project_authz::WriteAuthority,
+    create_refusal: bool,
+) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
     crate::project_authz::authorize_handoff_begin_write(
         &tx,
         h.workspace_id,
         h.project_id,
         authority,
+        create_refusal,
     )?;
     let id = insert_handoff_row(&tx, h, true)?;
     if let Some(session_id) = h.from_session_id.as_ref() {
@@ -6970,6 +6989,27 @@ pub(crate) fn insert_message_with_authority(
     m: &NewAgentMessage,
     authority: &crate::project_authz::WriteAuthority,
 ) -> StoreResult<MessageId> {
+    insert_message_inner(conn, m, authority, false)
+}
+
+/// Send with both the sender and recipient write scopes checked in the same
+/// transaction. Browser composition authorizes both coordinates; the MCP and
+/// HTTP send preflights intentionally keep their existing recipient-only
+/// transaction check.
+pub(crate) fn insert_message_with_source_and_recipient_authority(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<MessageId> {
+    insert_message_inner(conn, m, authority, true)
+}
+
+fn insert_message_inner(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    authority: &crate::project_authz::WriteAuthority,
+    check_source: bool,
+) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
         && m.evidence
@@ -6981,6 +7021,14 @@ pub(crate) fn insert_message_with_authority(
         ));
     }
     let tx = conn.transaction()?;
+    if check_source {
+        crate::project_authz::authorize_page_write(
+            &tx,
+            m.from_workspace_id,
+            m.from_project_id,
+            authority,
+        )?;
+    }
     crate::project_authz::authorize_page_write(&tx, m.to_workspace_id, m.to_project_id, authority)?;
     // Backpressure: bound the recipient's pending depth. Counting inside the
     // transaction (single-writer actor) makes the check-then-insert atomic.

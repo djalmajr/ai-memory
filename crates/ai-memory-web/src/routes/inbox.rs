@@ -834,7 +834,6 @@ async fn editable_message(
 pub(crate) async fn begin_edit(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
-    actor: Option<axum::Extension<ActorContext>>,
     level: Option<axum::Extension<AuthLevel>>,
     headers: HeaderMap,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
@@ -849,14 +848,12 @@ pub(crate) async fn begin_edit(
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-    let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
     match state
         .wiki
         .begin_agent_message_edit_with_authority(
             workspace_id,
             project_id,
             id,
-            actor,
             writer.caller.write_authority(),
         )
         .await
@@ -945,7 +942,6 @@ pub(crate) async fn save_edit(
 pub(crate) async fn release_edit(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
-    actor: Option<axum::Extension<ActorContext>>,
     level: Option<axum::Extension<AuthLevel>>,
     headers: HeaderMap,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
@@ -960,14 +956,12 @@ pub(crate) async fn release_edit(
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-    let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
     match state
         .wiki
         .release_agent_message_edit_with_authority(
             workspace_id,
             project_id,
             id,
-            actor,
             writer.caller.write_authority(),
         )
         .await

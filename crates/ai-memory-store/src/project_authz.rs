@@ -379,8 +379,9 @@ pub(crate) fn authorize_handoff_begin_write(
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     authority: &WriteAuthority,
+    create_refusal: bool,
 ) -> StoreResult<()> {
-    authorize_page_write_inner(conn, workspace_id, project_id, authority, true)
+    authorize_page_write_inner(conn, workspace_id, project_id, authority, create_refusal)
 }
 
 fn authorize_page_write_inner(

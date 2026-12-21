@@ -7758,11 +7758,16 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffBegin, &parts)
             .await
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
+        let create_refusal = args.project.as_deref().is_some_and(|project| {
+            let project = project.trim();
+            !project.is_empty() && !project.contains('/')
+        });
         let id = self
             .writer
-            .insert_manual_handoff_with_authority(
+            .insert_manual_handoff_with_refusal(
                 handoff,
                 Self::caller_from_parts(Some(&parts)).write_authority(),
+                create_refusal,
             )
             .await
             .map_err(|e| {
@@ -31823,6 +31828,55 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn mcp_handoff_begin_default_rechecks_revoked_grant_with_preflight_refusal() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let args = || HandoffBeginArgs {
+                project: None,
+                workspace: None,
+                ..race_handoff_begin_args()
+            };
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user))),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, proj, 50)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let control = server
+                .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, proj, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[tokio::test]
         async fn mcp_handoff_accept_rechecks_revoked_grant_without_claiming() {
             let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
                 race_fixture().await;
@@ -32214,6 +32268,22 @@ mod tests {
                 proposals[0].status,
                 ai_memory_store::AutoImproveProposalStatus::Pending
             );
+            let page_path = PagePath::new("notes/race-auto.md").unwrap();
+            assert!(
+                !_wiki.abs_path(ws, proj, &page_path).exists(),
+                "the refused approval must leave no installed file"
+            );
+            let notes_dir = _wiki.project_root(ws, proj).join("notes");
+            let leftover = std::fs::read_dir(notes_dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(".ai-memory-tmp.") || name.starts_with(".ai-memory-delete.")
+                });
+            assert!(!leftover, "the refused approval left a temporary file");
+            assert_refused_scope_manifests_are_coherent(&_wiki, &_tmp, ws, proj).await;
             let control = server
                 .memory_auto_improve(
                     Parameters(race_auto_improve_args(session_id)),
@@ -32257,6 +32327,11 @@ mod tests {
                     .await
                     .unwrap()
                     .is_some()
+            );
+            assert!(
+                _wiki
+                    .abs_path(ws, proj, &PagePath::new("notes/race-auto.md").unwrap())
+                    .exists()
             );
         }
 

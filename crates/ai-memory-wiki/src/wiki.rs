@@ -441,7 +441,7 @@ impl Wiki {
         );
         let id = self
             .writer
-            .insert_message_with_authority(message, authority)
+            .insert_message_with_source_and_recipient_authority(message, authority)
             .await?;
         if let Some(mut ctx) = admission {
             self.describe_queued_message(&mut ctx, id, to_agent, from_ws, from_proj)
@@ -473,26 +473,12 @@ impl Wiki {
         to_workspace_id: ai_memory_core::WorkspaceId,
         to_project_id: ai_memory_core::ProjectId,
         id: ai_memory_core::MessageId,
-        actor: ActorContext,
         authority: WriteAuthority,
     ) -> WikiResult<Option<ai_memory_core::AgentMessage>> {
-        let admission = self
-            .authorize_operation(
-                to_workspace_id,
-                to_project_id,
-                AdmissionOp::MessagePop,
-                actor,
-                Vec::new(),
-            )
-            .await?;
-        let message = self
+        Ok(self
             .writer
             .begin_message_edit_with_authority(to_workspace_id, to_project_id, id, authority)
-            .await?;
-        if let Some(ctx) = admission {
-            self.notify_operation_observers(&ctx);
-        }
-        Ok(message)
+            .await?)
     }
 
     /// Return a held message to the queue unchanged. Returns `false` when it
@@ -515,26 +501,12 @@ impl Wiki {
         to_workspace_id: ai_memory_core::WorkspaceId,
         to_project_id: ai_memory_core::ProjectId,
         id: ai_memory_core::MessageId,
-        actor: ActorContext,
         authority: WriteAuthority,
     ) -> WikiResult<bool> {
-        let admission = self
-            .authorize_operation(
-                to_workspace_id,
-                to_project_id,
-                AdmissionOp::MessageCancel,
-                actor,
-                Vec::new(),
-            )
-            .await?;
-        let released = self
+        Ok(self
             .writer
             .finish_message_edit_with_authority(to_workspace_id, to_project_id, id, None, authority)
-            .await?;
-        if released && let Some(ctx) = admission {
-            self.notify_operation_observers(&ctx);
-        }
-        Ok(released)
+            .await?)
     }
 
     /// Save new text for a held message and return it to the queue. The text

@@ -395,6 +395,7 @@ pub(crate) enum WriteCmd {
     InsertManualHandoff {
         handoff: NewHandoff,
         authority: crate::project_authz::WriteAuthority,
+        create_refusal: bool,
         reply: oneshot::Sender<StoreResult<HandoffId>>,
     },
     CheckpointSessionHandoff {
@@ -436,6 +437,7 @@ pub(crate) enum WriteCmd {
     InsertMessage {
         message: NewAgentMessage,
         authority: crate::project_authz::WriteAuthority,
+        check_source: bool,
         reply: oneshot::Sender<StoreResult<MessageId>>,
     },
     /// Pop (claim exactly once) a message from a recipient project's inbox.
@@ -1062,6 +1064,10 @@ struct WriterInner {
     join: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     before_join: Option<Box<dyn FnOnce() + Send + Sync>>,
+    // Integration tests build this crate without `cfg(test)`. Keep the seam in
+    // debug builds too, where it is inert unless a test installs a barrier.
+    #[cfg(any(test, debug_assertions))]
+    message_edit_race: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
 
 impl WriterHandle {
@@ -1079,6 +1085,8 @@ impl WriterHandle {
                 join: Mutex::new(Some(handle)),
                 #[cfg(test)]
                 before_join: None,
+                #[cfg(any(test, debug_assertions))]
+                message_edit_race: Mutex::new(None),
             }),
         }
     }
@@ -2281,10 +2289,22 @@ impl WriterHandle {
         handoff: NewHandoff,
         authority: crate::project_authz::WriteAuthority,
     ) -> StoreResult<HandoffId> {
+        self.insert_manual_handoff_with_refusal(handoff, authority, true)
+            .await
+    }
+
+    /// Insert a handoff using the refusal shape selected by its preflight branch.
+    pub async fn insert_manual_handoff_with_refusal(
+        &self,
+        handoff: NewHandoff,
+        authority: crate::project_authz::WriteAuthority,
+        create_refusal: bool,
+    ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::InsertManualHandoff {
             handoff,
             authority,
+            create_refusal,
             reply: tx,
         })
         .await?;
@@ -2452,10 +2472,29 @@ impl WriterHandle {
         message: NewAgentMessage,
         authority: crate::project_authz::WriteAuthority,
     ) -> StoreResult<MessageId> {
+        self.insert_message_inner(message, authority, false).await
+    }
+
+    /// Send with both sender and recipient write scopes checked in one transaction.
+    pub async fn insert_message_with_source_and_recipient_authority(
+        &self,
+        message: NewAgentMessage,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<MessageId> {
+        self.insert_message_inner(message, authority, true).await
+    }
+
+    async fn insert_message_inner(
+        &self,
+        message: NewAgentMessage,
+        authority: crate::project_authz::WriteAuthority,
+        check_source: bool,
+    ) -> StoreResult<MessageId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::InsertMessage {
             message,
             authority,
+            check_source,
             reply: tx,
         })
         .await?;
@@ -2513,6 +2552,37 @@ impl WriterHandle {
             .await
     }
 
+    /// Install a test-only pause before message-edit writer commands.
+    /// Debug builds use this for cross-crate integration tests; release builds
+    /// do not contain the seam.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_message_edit_race(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: Arc<tokio::sync::Barrier>,
+    ) {
+        *self
+            .inner
+            .message_edit_race
+            .lock()
+            .expect("message edit race mutex poisoned") = Some((entered, release));
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    async fn pause_message_edit_race(&self) {
+        let race = self
+            .inner
+            .message_edit_race
+            .lock()
+            .expect("message edit race mutex poisoned")
+            .take();
+        if let Some((entered, release)) = race {
+            entered.wait().await;
+            release.wait().await;
+        }
+    }
+
     /// Take a pending message out for editing with transaction-time authority.
     pub async fn begin_message_edit_with_authority(
         &self,
@@ -2521,6 +2591,8 @@ impl WriterHandle {
         message_id: MessageId,
         authority: crate::project_authz::WriteAuthority,
     ) -> StoreResult<Option<AgentMessage>> {
+        #[cfg(any(test, debug_assertions))]
+        self.pause_message_edit_race().await;
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::BeginMessageEdit {
             to_workspace_id,
@@ -2566,6 +2638,8 @@ impl WriterHandle {
         replacement: Option<(Option<String>, String)>,
         authority: crate::project_authz::WriteAuthority,
     ) -> StoreResult<bool> {
+        #[cfg(any(test, debug_assertions))]
+        self.pause_message_edit_race().await;
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::FinishMessageEdit {
             to_workspace_id,
@@ -5497,12 +5571,18 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::InsertManualHandoff {
                 handoff,
                 authority,
+                create_refusal,
                 reply,
             } => {
                 let result = if authority.is_none() {
                     ops::insert_manual_handoff(&mut conn, &handoff)
                 } else {
-                    ops::insert_manual_handoff_with_authority(&mut conn, &handoff, &authority)
+                    ops::insert_manual_handoff_with_refusal(
+                        &mut conn,
+                        &handoff,
+                        &authority,
+                        create_refusal,
+                    )
                 };
                 send_or_warn(reply, result, "insert_manual_handoff");
             }
@@ -5580,10 +5660,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::InsertMessage {
                 message,
                 authority,
+                check_source,
                 reply,
             } => {
                 let result = if authority.is_none() {
                     ops::insert_message(&mut conn, &message)
+                } else if check_source {
+                    ops::insert_message_with_source_and_recipient_authority(
+                        &mut conn, &message, &authority,
+                    )
                 } else {
                     ops::insert_message_with_authority(&mut conn, &message, &authority)
                 };
