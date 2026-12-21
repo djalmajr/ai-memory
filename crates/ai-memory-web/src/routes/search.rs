@@ -181,15 +181,9 @@ pub(crate) async fn handler(
             {
                 Ok(resolved) => resolved,
                 Err(refusal) => {
-                    if matches!(
-                        &refusal,
-                        ai_memory_store::ScopeResolutionError::ProjectNameAmbiguous { .. }
-                    ) {
-                        return super::page::localized_refusal_response_for_caller(
-                            &i18n, caller, &refusal,
-                        );
-                    }
-                    return super::page::localized_refusal_response(&i18n, &refusal);
+                    return super::page::localized_refusal_response_for_caller(
+                        &i18n, caller, &refusal,
+                    );
                 }
             };
             // Scope lookup accepts canonical and legacy keys, but page URLs

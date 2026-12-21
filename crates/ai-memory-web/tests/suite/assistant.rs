@@ -3372,19 +3372,73 @@ async fn proxy_search_fixture(marker: &str) -> Harness {
 
 #[tokio::test]
 async fn web_proxy_scoped_search_checks_the_callers_private_profile() {
-    let h = proxy_search_fixture("WEBPROXYSCOPED52").await;
-    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
-    let uri = format!("/web/search?q=webproxyscoped52&scope=default/{profile}");
-    let (status, body) = search_as_proxy(&h, &uri).await;
-    assert!(!body.contains("WEBPROXYSCOPED52"), "{body}");
-    assert!(!body.contains("profile/private.md"), "{body}");
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (h, profile, _profile_id) = proxy_html_fixture("WEBPROXYSCOPED54").await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "notes/readable.md",
+        "webproxyreadable54 readable hit",
+    )
+    .await;
+    for uri in [
+        format!("/web/search?q=webproxyscoped54&workspace=default&project={profile}"),
+        format!("/web/search?q=webproxyscoped54&scope=default/{profile}"),
+    ] {
+        let (status, body) = search_as_proxy(&h, &uri).await;
+        let missing_uri = uri.replace(&profile, "missing-project");
+        let (missing_status, missing_body) = search_as_proxy(&h, &missing_uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_eq!(
+            missing_status,
+            StatusCode::NOT_FOUND,
+            "{missing_uri}: {missing_body}"
+        );
+        assert_eq!(body, missing_body, "{uri} differs from a missing project");
+        assert!(!body.contains(&profile), "{uri} leaked the project: {body}");
+        assert!(!body.contains("WEBPROXYSCOPED54"), "{uri}: {body}");
+        assert!(!body.contains("profile/private.md"), "{uri}: {body}");
+    }
 
     // The caller-aware check still admits an ordinary readable project.
     let (status, body) =
-        search_as_proxy(&h, "/web/search?q=webproxyreadable52&scope=default/scratch").await;
+        search_as_proxy(&h, "/web/search?q=webproxyreadable54&scope=default/scratch").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body.contains("notes/readable.md"), "{body}");
+
+    // Root and the database owner keep reading their own private profile.
+    for session in [&h.root, &h.alice] {
+        let outcome = call(
+            &h.router,
+            "GET",
+            &format!("/web/search?q=webproxyscoped54&workspace=default&project={profile}"),
+            Some(session),
+            Some(&session.csrf),
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+        assert!(
+            outcome.text.contains("WEBPROXYSCOPED54"),
+            "{}",
+            outcome.text
+        );
+    }
+
+    // Another database user keeps the existing forbidden response.
+    let other = call(
+        &h.router,
+        "GET",
+        &format!("/web/search?q=webproxyscoped54&workspace=default&project={profile}"),
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::FORBIDDEN, "{}", other.text);
+    assert!(!other.text.contains("WEBPROXYSCOPED54"), "{}", other.text);
 }
 
 #[tokio::test]
@@ -4831,6 +4885,105 @@ async fn insert_html_message(
         })
         .await
         .unwrap()
+}
+
+async fn tie_probe(
+    uri: &'static str,
+    name: &str,
+    count: usize,
+    batch: usize,
+) -> (StatusCode, String) {
+    let (h, _profile, _profile_id) = proxy_html_fixture(&format!("TIE-{name}")).await;
+    let target = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, name, None)
+        .await
+        .unwrap();
+    for i in 0..count {
+        insert_html_message(&h, target, target, &format!("tie-{i}")).await;
+    }
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    conn.execute("UPDATE agent_messages SET created_at=1000", [])
+        .unwrap();
+    drop(conn);
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::channel(1);
+    let (resume_tx, resume_rx) = tokio::sync::mpsc::channel(1);
+    crate::routes::test_batch::arm(target, batch, reached_tx, resume_rx);
+    let router = h.router.clone();
+    let task = tokio::spawn(async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                    .header("x-memory-actor-user", "ci-bot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx.recv()).await;
+    if reached.is_err() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the mounted route did not reach the batch boundary");
+    }
+    if reached.unwrap().is_none() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the batch hook was not installed");
+    }
+    let _ = resume_tx.send(()).await;
+    let result = task.await;
+    crate::routes::test_batch::clear(target);
+    let (status, body) = result.unwrap();
+    (status, body)
+}
+
+#[tokio::test]
+async fn web_proxy_html_inbox_history_tied_created_at_preserves_every_message() {
+    let (status, body) = tie_probe(
+        "/web/inbox?workspace=default&project=tie-inbox",
+        "tie-inbox",
+        5,
+        2,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for i in 0..5 {
+        assert_eq!(
+            body.matches(&format!("body for tie-{i}")).count(),
+            1,
+            "tie-{i}: {body}"
+        );
+    }
+    assert_eq!(body.matches("body for tie-").count(), 5, "{body}");
+    assert!(body.contains("5 queued"), "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_project_pending_tied_created_at_preserves_every_message() {
+    let (status, body) = tie_probe("/web/w/default/tie-project", "tie-project", 5, 2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for i in 0..5 {
+        assert_eq!(
+            body.matches(&format!("body for tie-{i}")).count(),
+            1,
+            "tie-{i}: {body}"
+        );
+    }
+    assert_eq!(body.matches("body for tie-").count(), 5, "{body}");
+    assert!(body.contains("5 pending"), "{body}");
 }
 
 #[tokio::test]
