@@ -59,7 +59,7 @@ pub(crate) fn proxy_read_unavailable() -> ai_memory_store::ScopeResolutionError 
 }
 
 mod agents;
-mod api;
+pub(crate) mod api;
 mod assistant;
 mod documentation;
 mod graph;
@@ -78,29 +78,26 @@ mod session;
 pub(crate) mod statics;
 mod workstreams;
 
-/// Whether the viewer may read `workspace/project` (#708).
+/// Whether the caller may read `workspace/project` (#708).
 ///
-/// For the routes that read a repository by name without resolving a scope
-/// first — the page views and the project listing. Those went straight from a
-/// URL to the page body, so the guard never saw them.
-///
-/// No viewer — an install with no database users, or root — returns
-/// `Ok(None)` without a lookup, so these routes behave exactly as they did
-/// before. Otherwise returns the scope the check resolved.
+/// The page views and project listing resolve the repository here instead of
+/// going straight from a URL to the page body. An unrestricted caller keeps
+/// the old no-lookup behaviour; a database user and a trusted-proxy caller are
+/// both checked with their full identity, not reduced to `Option<UserId>`.
 pub(crate) async fn authorize_read(
     state: &WebState,
-    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    caller: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
 ) -> Result<Option<ai_memory_store::ResolvedScope>, ai_memory_store::ScopeResolutionError> {
-    let Some(axum::Extension(viewer)) = viewer else {
+    if caller == ai_memory_store::ScopeCaller::Unrestricted {
         return Ok(None);
-    };
-    ai_memory_store::lookup_existing_scope_guarded(
+    }
+    ai_memory_store::lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
-        Some(viewer.user()),
+        caller,
         ai_memory_store::ProjectAccess::Read,
     )
     .await
@@ -108,22 +105,22 @@ pub(crate) async fn authorize_read(
 }
 
 /// Resolve `workspace/project` for a route that needs its ids, refusing a
-/// viewer without read access (#708).
+/// caller without read access (#708).
 ///
-/// Unlike [`authorize_read`] it always resolves, viewer or not, because the
-/// history and session views read by id. No-create and fail-closed, like
-/// every read path.
+/// Unlike [`authorize_read`] it always resolves, including for an unrestricted
+/// caller, because the history and session views read by id. No-create and
+/// fail-closed, like every read path.
 pub(crate) async fn resolve_read_scope(
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
 ) -> Result<ai_memory_store::ResolvedScope, ai_memory_store::ScopeResolutionError> {
-    ai_memory_store::lookup_existing_scope_guarded(
+    ai_memory_store::lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
-        viewer,
+        caller,
         ai_memory_store::ProjectAccess::Read,
     )
     .await

@@ -70,11 +70,13 @@ pub(crate) async fn handler(
     Path((workspace, project, raw_session)): Path<(String, String, String)>,
     Query(query): Query<SessionQuery>,
 ) -> Response {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
     let owner = session_owner_filter_for(actor, auth);
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
-    let scope = match super::resolve_read_scope(&state, viewer, &workspace, &project).await {
+    let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
         Ok(scope) => scope,
-        Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
+        Err(refusal) => {
+            return super::page::localized_refusal_response_for_caller(&i18n, caller, &refusal);
+        }
     };
     let Ok(session_id) = raw_session.parse::<SessionId>() else {
         return (StatusCode::BAD_REQUEST, "invalid session id").into_response();

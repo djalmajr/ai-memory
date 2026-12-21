@@ -10390,6 +10390,58 @@ impl ReaderPool {
         .await
     }
 
+    /// List a project's pending inbox with sender names, starting at an
+    /// offset. The proxy route scans these batches before applying its own
+    /// visibility gate, so hidden rows cannot consume a visible page's limit.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn list_inbox_with_senders_offset(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        viewer: Option<UserId>,
+        offset: usize,
+        limit: usize,
+    ) -> StoreResult<Vec<InboxEntry>> {
+        let limit = limit.clamp(1, 200);
+        let offset = offset.min(i64::MAX as usize);
+        self.with_conn(move |conn| {
+            let sender_visible = readable_repository_predicate("sp.id", viewer);
+            let columns = crate::ops::MESSAGE_COLUMNS;
+            let sender_at = columns.split(',').count();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT m.*, sw.name, sp.name \
+                 FROM (SELECT {columns} FROM agent_messages \
+                       WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                       ORDER BY created_at ASC, id ASC LIMIT {limit} OFFSET {offset}) m \
+                 LEFT JOIN projects sp ON sp.id = m.from_project_id \
+                                      AND sp.workspace_id = m.from_workspace_id{sender_visible} \
+                 LEFT JOIN workspaces sw ON sw.id = sp.workspace_id \
+                 ORDER BY m.created_at ASC, m.id ASC"
+            ))?;
+            let rows = stmt.query_map(
+                params![workspace_id.as_bytes(), project_id.as_bytes()],
+                |row| {
+                    let message = crate::ops::row_to_agent_message(row)?;
+                    let workspace: Option<String> = row.get(sender_at)?;
+                    let project: Option<String> = row.get(sender_at + 1)?;
+                    Ok((message, workspace.zip(project)))
+                },
+            )?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (message, sender) = row?;
+                out.push(InboxEntry {
+                    message: message?,
+                    sender,
+                });
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// The project's lint summary (#2021): counts from the frontmatter of
     /// its current `_lint/report.md`, or `None` when there is none.
     ///

@@ -34,9 +34,10 @@ pub(crate) async fn global_handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
 ) -> Response {
-    let viewer_id = viewer.map(|axum::Extension(viewer)| viewer.user());
-    match render_global(&i18n, &state, viewer_id).await {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    match render_global(&i18n, &state, caller).await {
         Ok(Html(body)) => super::private_page(body),
         Err(status) => status.into_response(),
     }
@@ -47,12 +48,15 @@ pub(crate) async fn project_handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path((workspace, project)): Path<(String, String)>,
 ) -> Response {
-    let viewer_id = viewer.as_ref().map(|axum::Extension(viewer)| viewer.user());
-    let scope = match super::resolve_read_scope(&state, viewer_id, &workspace, &project).await {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
         Ok(scope) => scope,
-        Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
+        Err(refusal) => {
+            return super::page::localized_refusal_response_for_caller(&i18n, caller, &refusal);
+        }
     };
     let graph = match state
         .reader
@@ -71,11 +75,9 @@ pub(crate) async fn project_handler(
 async fn render_global(
     i18n: &ai_memory_core::i18n::Localizer,
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
 ) -> Result<Html<String>, StatusCode> {
-    let edges = state
-        .reader
-        .cross_project_edges(None, viewer)
+    let edges = super::api::cross_project_edges_for_caller(state, None, caller)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (svg_nodes, svg_edges, rows) = aggregate_projects(&edges);

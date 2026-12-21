@@ -34,7 +34,7 @@ pub struct PageProvenance {
     pub sources: Vec<PageSource>,
     /// Count after source scope and ownership checks.
     pub source_count: usize,
-    /// Live readable disagreements; capped at twenty.
+    /// Live readable disagreements; the default window is capped at twenty.
     pub disagreements: Vec<PageDisagreement>,
     /// Count after far-end authorization and expiry filtering.
     pub disagreement_count: usize,
@@ -76,6 +76,16 @@ pub struct PageCompiledSources {
     /// The requested window, oldest observation first; sources whose
     /// observation is no longer stored come last.
     pub sources: Vec<CompiledSource>,
+}
+
+struct PageProvenanceQuery {
+    ws: WorkspaceId,
+    project: ProjectId,
+    path: String,
+    viewer: Option<UserId>,
+    owner: OwnerFilter,
+    offset: usize,
+    disagreement_limit: Option<usize>,
 }
 
 impl ReaderPool {
@@ -196,6 +206,57 @@ impl ReaderPool {
         owner: OwnerFilter,
         offset: usize,
     ) -> StoreResult<Option<PageProvenance>> {
+        self.page_provenance_inner(PageProvenanceQuery {
+            ws,
+            project,
+            path,
+            viewer,
+            owner,
+            offset,
+            disagreement_limit: Some(20),
+        })
+        .await
+    }
+
+    /// Read evidence with every live readable disagreement. The source list
+    /// keeps its twenty-row window; only the disagreement list is unbounded.
+    ///
+    /// # Errors
+    /// Returns pool, SQL and malformed stored-ID errors.
+    pub async fn page_provenance_all_disagreements(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        path: String,
+        viewer: Option<UserId>,
+        owner: OwnerFilter,
+        offset: usize,
+    ) -> StoreResult<Option<PageProvenance>> {
+        self.page_provenance_inner(PageProvenanceQuery {
+            ws,
+            project,
+            path,
+            viewer,
+            owner,
+            offset,
+            disagreement_limit: None,
+        })
+        .await
+    }
+
+    async fn page_provenance_inner(
+        &self,
+        query: PageProvenanceQuery,
+    ) -> StoreResult<Option<PageProvenance>> {
+        let PageProvenanceQuery {
+            ws,
+            project,
+            path,
+            viewer,
+            owner,
+            offset,
+            disagreement_limit,
+        } = query;
         self.with_conn(move |conn| {
             let id: Option<Vec<u8>> = conn
                 .query_row(
@@ -281,9 +342,12 @@ impl ReaderPool {
                     r.get(0)
                 })?;
             let kind = crate::reader::page_kind_expr("pg.path", "pg.frontmatter_json");
+            let limit_clause = disagreement_limit
+                .map(|limit| format!(" LIMIT {limit}"))
+                .unwrap_or_default();
             let mut stmt = conn.prepare(&format!(
                 "SELECT pg.path,pg.title,w.name,pr.name,l.from_page_id=?1,{kind} {edges} \
-                 ORDER BY w.name,pr.name,pg.path LIMIT 20"
+                 ORDER BY w.name,pr.name,pg.path{limit_clause}"
             ))?;
             let disagreements = stmt
                 .query_map(params![id, now], |r| {

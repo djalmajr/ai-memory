@@ -35,13 +35,13 @@ pub(crate) async fn handler(
     if agent.as_str() != raw {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let scope =
-        match super::resolve_read_scope(&state, viewer.map(|v| v.0.user()), &workspace, &project)
-            .await
-        {
-            Ok(scope) => scope,
-            Err(e) => return super::page::localized_refusal_response(&i18n, &e),
-        };
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
+        Ok(scope) => scope,
+        Err(e) => {
+            return super::page::localized_refusal_response_for_caller(&i18n, caller, &e);
+        }
+    };
     let owner = super::api::session_owner_filter_for(actor, auth);
     let rows = match state
         .reader

@@ -55,14 +55,16 @@ pub(crate) async fn handler(
     Path((workspace, project)): Path<(String, String)>,
     Query(query): Query<crate::operations::UsageQuery>,
 ) -> Response {
-    let viewer_id = viewer.as_ref().map(|axum::Extension(viewer)| viewer.user());
-    let authorized = match super::authorize_read(&state, viewer, &workspace, &project).await {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let authorized = match super::authorize_read(&state, caller, &workspace, &project).await {
         Ok(authorized) => authorized,
-        Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
+        Err(refusal) => {
+            return super::page::localized_refusal_response_for_caller(&i18n, caller, &refusal);
+        }
     };
     let owner = super::api::session_owner_filter_for(actor, auth);
     render(
-        &i18n, &state, workspace, project, viewer_id, authorized, owner, query,
+        &i18n, &state, workspace, project, caller, authorized, owner, query,
     )
     .await
     .into_response()
@@ -74,7 +76,7 @@ async fn render(
     state: &WebState,
     workspace: String,
     project: String,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
     owner: ai_memory_core::OwnerFilter,
     query: crate::operations::UsageQuery,
@@ -89,7 +91,7 @@ async fn render(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         },
-        mailbox(i18n, state, &workspace, &project, viewer, authorized),
+        mailbox(i18n, state, &workspace, &project, caller, authorized),
         sessions(
             i18n,
             state,
@@ -107,7 +109,7 @@ async fn render(
     // accessible only through scoped API detail routes.
     let summary = state
         .reader
-        .project_stats_by_name(&workspace, &project, viewer)
+        .project_stats_by_name(&workspace, &project, caller.user_id())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     // Resolved once, reused for every scope-keyed lookup below (agent
@@ -364,27 +366,73 @@ async fn mailbox(
     state: &WebState,
     workspace: &str,
     project: &str,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
 ) -> Result<(Vec<MailboxRow>, u64), StatusCode> {
     let Some(scope) = mailbox_scope(state, workspace, project, authorized).await? else {
         return Ok((Vec::new(), 0));
     };
-    let (entries, total) = tokio::try_join!(
-        state.reader.list_inbox_with_senders(
-            scope.workspace_id,
-            scope.project_id,
-            viewer,
-            MAILBOX_LIMIT
-        ),
-        state
-            .reader
-            .pending_message_count(scope.workspace_id, scope.project_id),
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let total = total.max(entries.len() as u64);
+    let (entries, total) = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        // Filter whole batches before applying the display limit. The raw
+        // query is oldest-first, like the original project mailbox.
+        let mut visible = Vec::new();
+        let mut batch_offset = 0_usize;
+        loop {
+            let batch = state
+                .reader
+                .list_inbox_with_senders_offset(
+                    scope.workspace_id,
+                    scope.project_id,
+                    caller.user_id(),
+                    batch_offset,
+                    200,
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let batch_len = batch.len();
+            for entry in batch {
+                let readable = match &entry.sender {
+                    Some((workspace, project)) => {
+                        match super::api::caller_can_read(state, caller, workspace, project).await {
+                            Ok(readable) => readable,
+                            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                        }
+                    }
+                    None => false,
+                };
+                if readable {
+                    visible.push(entry);
+                }
+            }
+            if batch_len < 200 {
+                break;
+            }
+            let Some(next) = batch_offset.checked_add(200) else {
+                break;
+            };
+            batch_offset = next;
+        }
+        let total = visible.len() as u64;
+        (visible, total)
+    } else {
+        let (entries, total) = tokio::try_join!(
+            state.reader.list_inbox_with_senders(
+                scope.workspace_id,
+                scope.project_id,
+                caller.user_id(),
+                MAILBOX_LIMIT,
+            ),
+            state
+                .reader
+                .pending_message_count(scope.workspace_id, scope.project_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let total = total.max(entries.len() as u64);
+        (entries, total)
+    };
     let rows = entries
         .into_iter()
+        .take(MAILBOX_LIMIT)
         .map(|entry| {
             let (sender, sender_href) = match entry.sender {
                 Some((workspace, project)) => (
