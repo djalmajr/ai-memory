@@ -10390,22 +10390,24 @@ impl ReaderPool {
         .await
     }
 
-    /// List a project's pending inbox with sender names, starting at an
-    /// offset. The proxy route scans these batches before applying its own
-    /// visibility gate, so hidden rows cannot consume a visible page's limit.
+    /// List a project's pending inbox with sender names after `after`
+    /// (exclusive), ordered by `(created_at, id)`. The proxy route scans these
+    /// batches before applying its own visibility gate, so hidden rows cannot
+    /// consume a visible page's limit. A null cursor starts at the oldest row;
+    /// the cursor keeps its place when the row changes state.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn list_inbox_with_senders_offset(
+    pub async fn list_inbox_with_senders_after(
         &self,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         viewer: Option<UserId>,
-        offset: usize,
         limit: usize,
+        after: Option<MessageId>,
     ) -> StoreResult<Vec<InboxEntry>> {
         let limit = limit.clamp(1, 200);
-        let offset = offset.min(i64::MAX as usize);
+        let cursor = after.map(|id| id.as_bytes().to_vec());
         self.with_conn(move |conn| {
             let sender_visible = readable_repository_predicate("sp.id", viewer);
             let columns = crate::ops::MESSAGE_COLUMNS;
@@ -10414,14 +10416,20 @@ impl ReaderPool {
                 "SELECT m.*, sw.name, sp.name \
                  FROM (SELECT {columns} FROM agent_messages \
                        WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
-                       ORDER BY created_at ASC, id ASC LIMIT {limit} OFFSET {offset}) m \
+                         AND (?3 IS NULL OR (created_at, id) > (SELECT created_at, id FROM agent_messages \
+                               WHERE id = ?3 AND to_workspace_id = ?1 AND to_project_id = ?2)) \
+                       ORDER BY created_at ASC, id ASC LIMIT {limit}) m \
                  LEFT JOIN projects sp ON sp.id = m.from_project_id \
                                       AND sp.workspace_id = m.from_workspace_id{sender_visible} \
                  LEFT JOIN workspaces sw ON sw.id = sp.workspace_id \
                  ORDER BY m.created_at ASC, m.id ASC"
             ))?;
             let rows = stmt.query_map(
-                params![workspace_id.as_bytes(), project_id.as_bytes()],
+                params![
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                    cursor.as_deref()
+                ],
                 |row| {
                     let message = crate::ops::row_to_agent_message(row)?;
                     let workspace: Option<String> = row.get(sender_at)?;

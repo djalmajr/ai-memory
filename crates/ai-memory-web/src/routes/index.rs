@@ -45,6 +45,7 @@ pub(crate) async fn handler(
         return Err(StatusCode::BAD_REQUEST);
     }
     let caller = super::scope_caller_from_extensions(level, viewer);
+    let mut read_cache = super::api::RequestReadCache::default();
     let viewer_id = caller.user_id();
     let (mut summaries, mut counts, mut registered) =
         if caller == ai_memory_store::ScopeCaller::ProxyUser {
@@ -69,7 +70,7 @@ pub(crate) async fn handler(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         };
     if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        summaries = super::api::projects_for_caller(&state, caller, summaries)
+        summaries = super::api::projects_for_caller(&state, caller, summaries, &mut read_cache)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         counts = match super::inbox::proxy_counts_for_projects(&state, &summaries).await {
@@ -78,8 +79,14 @@ pub(crate) async fn handler(
         };
         let mut visible_agents = Vec::with_capacity(registered.len());
         for agent in registered {
-            match super::api::caller_can_read(&state, caller, &agent.workspace, &agent.project)
-                .await
+            match super::api::caller_can_read(
+                &state,
+                caller,
+                &agent.workspace,
+                &agent.project,
+                &mut read_cache,
+            )
+            .await
             {
                 Ok(true) => visible_agents.push(agent),
                 Ok(false) => {}

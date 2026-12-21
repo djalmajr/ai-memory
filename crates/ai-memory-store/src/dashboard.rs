@@ -152,6 +152,53 @@ impl ReaderPool {
             .await
     }
 
+    /// Read mailbox history after `after` (exclusive), using the same
+    /// descending `(created_at, id)` order as [`Self::message_history_filtered`].
+    /// The proxy uses this for its batch scans so an insert between batches
+    /// cannot shift the remaining rows. The state predicate is applied before
+    /// the limit, while the cursor lookup deliberately ignores state changes.
+    pub async fn message_history_filtered_after(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+        mailbox: MessageBox,
+        state: Option<MessageState>,
+        limit: usize,
+        after: Option<ai_memory_core::MessageId>,
+    ) -> StoreResult<Vec<AgentMessage>> {
+        self.with_conn(move |conn| {
+            let scope = match mailbox {
+                MessageBox::Inbox => "to_workspace_id",
+                MessageBox::Outbox => "from_workspace_id",
+            };
+            let proj = match mailbox {
+                MessageBox::Inbox => "to_project_id",
+                MessageBox::Outbox => "from_project_id",
+            };
+            let cursor = after.map(|id| id.as_bytes().to_vec());
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
+                 AND (?5 IS NULL OR state=?5) \
+                 AND (?4 IS NULL OR (created_at, id) < (SELECT created_at, id FROM agent_messages \
+                       WHERE id = ?4 AND {scope}=?1 AND {proj}=?2)) \
+                 ORDER BY created_at DESC,id DESC LIMIT ?3",
+                crate::ops::MESSAGE_COLUMNS
+            ))?;
+            let rows = stmt.query_map(
+                params![
+                    ws.as_bytes(),
+                    project.as_bytes(),
+                    limit.clamp(1, 100) as i64,
+                    cursor.as_deref(),
+                    state.map(|s| s.as_str()),
+                ],
+                crate::ops::row_to_agent_message,
+            )?;
+            rows.map(|r| r?).collect()
+        })
+        .await
+    }
+
     /// Read mailbox history with its state predicate applied before pagination.
     pub async fn message_history_filtered(
         &self,

@@ -53,6 +53,7 @@ pub(crate) async fn handler(
     Query(query): Query<InboxQuery>,
 ) -> Response {
     let caller = super::scope_caller_from_extensions(level, viewer);
+    let mut read_cache = super::api::RequestReadCache::default();
     let viewer_id = caller.user_id();
     let (mut projects, mut counts, mut directory) =
         if caller == ai_memory_store::ScopeCaller::ProxyUser {
@@ -76,7 +77,9 @@ pub(crate) async fn handler(
             }
         };
     if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        projects = match super::api::projects_for_caller(&state, caller, projects).await {
+        projects = match super::api::projects_for_caller(&state, caller, projects, &mut read_cache)
+            .await
+        {
             Ok(projects) => projects,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
@@ -86,8 +89,14 @@ pub(crate) async fn handler(
         };
         let mut visible_agents = Vec::with_capacity(directory.len());
         for agent in directory {
-            match super::api::caller_can_read(&state, caller, &agent.workspace, &agent.project)
-                .await
+            match super::api::caller_can_read(
+                &state,
+                caller,
+                &agent.workspace,
+                &agent.project,
+                &mut read_cache,
+            )
+            .await
             {
                 Ok(true) => visible_agents.push(agent),
                 Ok(false) => {}
@@ -172,7 +181,9 @@ pub(crate) async fn handler(
         };
         match resolved {
             Ok(s) => Some(s),
-            Err(e @ ScopeResolutionError::ProjectNameAmbiguous { .. }) => {
+            Err(e @ ScopeResolutionError::ProjectNameAmbiguous { .. })
+                if caller != ai_memory_store::ScopeCaller::ProxyUser =>
+            {
                 let reason = if i18n.tag() == "en" {
                     format!("{e}.")
                 } else {
@@ -417,33 +428,37 @@ async fn proxy_message_page(
     visible: &HashMap<(String, String), String>,
 ) -> Result<(Vec<AgentMessage>, bool), StatusCode> {
     let mut found = Vec::new();
-    let mut batch_offset = 0_usize;
+    let mut after = None;
+    #[cfg(test)]
+    let batch_size = super::test_batch::batch_size(scope.project_id);
+    #[cfg(not(test))]
+    let batch_size = 100;
     loop {
         let batch = state
             .reader
-            .message_history_filtered(
+            .message_history_filtered_after(
                 scope.workspace_id,
                 scope.project_id,
                 mailbox,
                 message_state,
-                100,
-                batch_offset,
+                batch_size,
+                after,
             )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let batch_len = batch.len();
+        let next_after = batch.last().map(|message| message.id);
         for message in batch {
             if proxy_message_visible(&message, visible) {
                 found.push(message);
             }
         }
-        if batch_len < 100 || found.len() >= offset.saturating_add(51) {
+        #[cfg(test)]
+        super::test_batch::pause(scope.project_id).await;
+        if batch_len < batch_size || found.len() >= offset.saturating_add(51) {
             break;
         }
-        let Some(next) = batch_offset.checked_add(100) else {
-            break;
-        };
-        batch_offset = next;
+        after = next_after;
     }
     let more = found.len() > offset.saturating_add(50);
     let messages = found.into_iter().skip(offset).take(50).collect();
@@ -458,32 +473,34 @@ async fn proxy_message_count(
     visible: &HashMap<(String, String), String>,
 ) -> Result<usize, StatusCode> {
     let mut total = 0_usize;
-    let mut batch_offset = 0_usize;
+    let mut after = None;
+    #[cfg(test)]
+    let batch_size = super::test_batch::batch_size(scope.project_id);
+    #[cfg(not(test))]
+    let batch_size = 100;
     loop {
         let batch = state
             .reader
-            .message_history_filtered(
+            .message_history_filtered_after(
                 scope.workspace_id,
                 scope.project_id,
                 mailbox,
                 message_state,
-                100,
-                batch_offset,
+                batch_size,
+                after,
             )
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let batch_len = batch.len();
+        let next_after = batch.last().map(|message| message.id);
         total += batch
             .iter()
             .filter(|message| proxy_message_visible(message, visible))
             .count();
-        if batch_len < 100 {
+        if batch_len < batch_size {
             break;
         }
-        let Some(next) = batch_offset.checked_add(100) else {
-            break;
-        };
-        batch_offset = next;
+        after = next_after;
     }
     Ok(total)
 }

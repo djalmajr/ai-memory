@@ -45,6 +45,7 @@ pub(crate) async fn handler(
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let caller = super::scope_caller_from_extensions(auth, viewer);
+    let mut read_cache = super::api::RequestReadCache::default();
     if let Err(refusal) = super::authorize_read(&state, caller, &workspace, &project).await {
         return localized_refusal_response_for_caller(&i18n, caller, &refusal);
     }
@@ -88,7 +89,7 @@ pub(crate) async fn handler(
     // not enough: fetch the complete neighbour set and apply the same
     // caller-aware project gate before applying the display limit.
     let (related_links, cites_total, related_backlinks, cited_by_total) =
-        match related_for_page(&state, caller, &meta).await {
+        match related_for_page(&state, caller, &meta, &mut read_cache).await {
             Ok(links) => links,
             Err(status) => return status.into_response(),
         };
@@ -125,7 +126,7 @@ pub(crate) async fn handler(
         &workspace,
         &project,
         caller,
-        super::api::owner_filter_for(actor),
+        (super::api::owner_filter_for(actor), &mut read_cache),
         &query.knowledge,
     )
     .await
@@ -193,6 +194,7 @@ async fn related_for_page(
     state: &WebState,
     caller: ai_memory_store::ScopeCaller,
     meta: &ai_memory_store::PageMeta,
+    cache: &mut super::api::RequestReadCache,
 ) -> Result<
     (
         Vec<ai_memory_store::RelatedPage>,
@@ -208,12 +210,13 @@ async fn related_for_page(
             .page_links(meta.workspace_id, meta.project_id, meta.path.clone(), None)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let links = super::api::related_pages_for_caller(state, caller, page_links.links)
+        let links = super::api::related_pages_for_caller(state, caller, page_links.links, cache)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let backlinks = super::api::related_pages_for_caller(state, caller, page_links.backlinks)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let backlinks =
+            super::api::related_pages_for_caller(state, caller, page_links.backlinks, cache)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let links_total = links.len();
         let backlinks_total = backlinks.len();
         return Ok((

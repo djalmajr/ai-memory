@@ -180,7 +180,11 @@ pub(crate) async fn handler(
             .await
             {
                 Ok(resolved) => resolved,
-                Err(refusal) => return super::page::localized_refusal_response(&i18n, &refusal),
+                Err(refusal) => {
+                    return super::page::localized_refusal_response_for_caller(
+                        &i18n, caller, &refusal,
+                    );
+                }
             };
             // Scope lookup accepts canonical and legacy keys, but page URLs
             // use the exact stored name. Resolve it only after authorization,

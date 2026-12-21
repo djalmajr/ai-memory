@@ -71,9 +71,10 @@ pub(crate) async fn view(
     workspace: &str,
     project: &str,
     caller: ai_memory_store::ScopeCaller,
-    owner: OwnerFilter,
+    owner: (OwnerFilter, &mut crate::routes::api::RequestReadCache),
     q: &KnowledgeQuery,
 ) -> Result<KnowledgeView, StatusCode> {
+    let (owner, cache) = owner;
     let bad = StatusCode::BAD_REQUEST;
     if caller == ai_memory_store::ScopeCaller::ProxyUser && q.recall_global.as_deref() == Some("1")
     {
@@ -164,6 +165,7 @@ pub(crate) async fn view(
                 caller,
                 &disagreement.page.workspace,
                 &disagreement.page.project,
+                cache,
             )
             .await
             {
