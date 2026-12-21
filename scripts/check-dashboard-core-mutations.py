@@ -102,11 +102,16 @@ CASES = [
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "addressed_messages_are_claimed_once_only_by_the_selected_harness"],
     },
     {
-        "name": "edit-mail-with-read-only-mailbox", "file": "crates/ai-memory-web/src/routes/inbox.rs",
-        "start": "async fn editable_message(", "end": "/// Take a queued message",
-        "before": "&input.project,\n        writer.viewer,\n        ProjectAccess::Write",
-        "after": "&input.project,\n        writer.viewer,\n        ProjectAccess::Read",
-        "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_edit_needs_write_access_to_the_sender_project_too"],
+        # The mailbox write check of `editable_message` is now backed by the
+        # transaction recheck of `begin_message_edit_with_authority`, which
+        # refuses with the same 403; a mutant of the preflight alone is
+        # equivalent at the HTTP boundary. Guard the transaction layer instead,
+        # through the race test that revokes the grant after admission.
+        "name": "edit-mail-with-read-only-mailbox", "file": "crates/ai-memory-store/src/ops.rs",
+        "start": "pub(crate) fn begin_message_edit_with_authority(", "end": "pub(crate) fn finish_message_edit_with_authority(",
+        "before": "crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;",
+        "after": "let _ = authority;",
+        "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "web_begin_edit_rechecks_revoked_grant_without_holding"],
     },
     {
         "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-web/src/routes/inbox.rs",
