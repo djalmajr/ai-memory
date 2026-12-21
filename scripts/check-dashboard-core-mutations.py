@@ -73,7 +73,7 @@ CASES = [
     {
         "name": "expose-restricted-mailbox-projects", "file": "crates/ai-memory-web/src/routes/inbox.rs",
         "start": "pub(crate) async fn handler(", "end": "#[derive(Deserialize)]",
-        "before": "list_projects_with_stats(viewer)", "after": "list_projects_with_stats(viewer.and(None))",
+        "before": "list_projects_with_stats(viewer_id)", "after": "list_projects_with_stats(viewer_id.and(None))",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_inbox_queue_context_hides_foreign_projects_and_preserves_mail"],
     },
     {
