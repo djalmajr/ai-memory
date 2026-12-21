@@ -164,6 +164,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the remaining trusted-proxy HTML contradiction window: proxy callers now filter the complete disagreement set before applying the 20-row display limit, so private profiles cannot hide readable edges or change the visible count, and inbox batches use a stable `(created_at, id)` order. Root and database viewers retain their existing behavior. (#54)
 - Fixed ambiguous project names leaking holder repositories and aliases through the proxy inbox and search routes. Proxy callers now receive the same not-found response as a missing project; root and database viewers keep the existing response. (#70)
 - Fixed proxy mailbox batch races by using `(created_at, id)` cursors, and memoized authorization decisions only within each request. Root and database viewers retain their existing behavior. (#68)
+- Fixed proxy mailbox batches losing rows when the cursor row was deleted: the caller now carries the last seen `(created_at, id)` pair, and new per-mailbox indexes let SQLite seek the keyset range instead of scanning the project partition. (#73)
 - Fixed scoped `/web/search` refusals for trusted-proxy callers: a forbidden private profile now returns the same 404 body as a missing project instead of exposing a 403. Root and database viewers keep their existing responses. (#70)
 - Fixed `ai-memory restore` refusing the boot-time pre-migration backup
   package: the package tars the whole data dir, so its archive also carries

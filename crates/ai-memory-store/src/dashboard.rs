@@ -156,7 +156,8 @@ impl ReaderPool {
     /// descending `(created_at, id)` order as [`Self::message_history_filtered`].
     /// The proxy uses this for its batch scans so an insert between batches
     /// cannot shift the remaining rows. The state predicate is applied before
-    /// the limit, while the cursor lookup deliberately ignores state changes.
+    /// the limit. `after` is the last returned pair, kept by the caller so a
+    /// deleted cursor row cannot invalidate the next batch.
     pub async fn message_history_filtered_after(
         &self,
         ws: WorkspaceId,
@@ -164,7 +165,7 @@ impl ReaderPool {
         mailbox: MessageBox,
         state: Option<MessageState>,
         limit: usize,
-        after: Option<ai_memory_core::MessageId>,
+        after: Option<(i64, ai_memory_core::MessageId)>,
     ) -> StoreResult<Vec<AgentMessage>> {
         self.with_conn(move |conn| {
             let scope = match mailbox {
@@ -175,26 +176,47 @@ impl ReaderPool {
                 MessageBox::Inbox => "to_project_id",
                 MessageBox::Outbox => "from_project_id",
             };
-            let cursor = after.map(|id| id.as_bytes().to_vec());
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
-                 AND (?5 IS NULL OR state=?5) \
-                 AND (?4 IS NULL OR (created_at, id) < (SELECT created_at, id FROM agent_messages \
-                       WHERE id = ?4 AND {scope}=?1 AND {proj}=?2)) \
-                 ORDER BY created_at DESC,id DESC LIMIT ?3",
-                crate::ops::MESSAGE_COLUMNS
-            ))?;
-            let rows = stmt.query_map(
-                params![
-                    ws.as_bytes(),
-                    project.as_bytes(),
-                    limit.clamp(1, 100) as i64,
-                    cursor.as_deref(),
-                    state.map(|s| s.as_str()),
-                ],
-                crate::ops::row_to_agent_message,
-            )?;
-            rows.map(|r| r?).collect()
+            match after {
+                Some((after_created_at, after_id)) => {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
+                         AND (?5 IS NULL OR state=?5) \
+                         AND (created_at < ?4 OR (created_at = ?4 AND id < ?6)) \
+                         ORDER BY created_at DESC,id DESC LIMIT ?3",
+                        crate::ops::MESSAGE_COLUMNS
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![
+                            ws.as_bytes(),
+                            project.as_bytes(),
+                            limit.clamp(1, 100) as i64,
+                            after_created_at,
+                            state.map(|s| s.as_str()),
+                            after_id.as_bytes(),
+                        ],
+                        crate::ops::row_to_agent_message,
+                    )?;
+                    rows.map(|r| r?).collect()
+                }
+                None => {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
+                         AND (?4 IS NULL OR state=?4) \
+                         ORDER BY created_at DESC,id DESC LIMIT ?3",
+                        crate::ops::MESSAGE_COLUMNS
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![
+                            ws.as_bytes(),
+                            project.as_bytes(),
+                            limit.clamp(1, 100) as i64,
+                            state.map(|s| s.as_str()),
+                        ],
+                        crate::ops::row_to_agent_message,
+                    )?;
+                    rows.map(|r| r?).collect()
+                }
+            }
         })
         .await
     }

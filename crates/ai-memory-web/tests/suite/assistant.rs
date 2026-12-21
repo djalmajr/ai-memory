@@ -4950,6 +4950,196 @@ async fn tie_probe(
     (status, body)
 }
 
+async fn delete_cursor_probe(uri: &'static str, name: &str, batch: usize, descending: bool) {
+    let (h, _profile, _profile_id) = proxy_html_fixture(&format!("DELETE-{name}")).await;
+    let target = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, name, None)
+        .await
+        .unwrap();
+    let mut ids = Vec::with_capacity(5);
+    for i in 0..5 {
+        ids.push(insert_html_message(&h, target, target, &format!("delete-{i}")).await);
+    }
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        conn.execute(
+            "UPDATE agent_messages SET created_at=?1 WHERE id=?2",
+            rusqlite::params![1000_i64 * (i as i64 + 1), id.as_bytes()],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    assert!(batch > 0 && batch < 5);
+    let cursor = if descending {
+        ids[5 - batch]
+    } else {
+        ids[batch - 1]
+    };
+
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::channel(1);
+    let (resume_tx, resume_rx) = tokio::sync::mpsc::channel(1);
+    crate::routes::test_batch::arm(target, batch, reached_tx, resume_rx);
+    let router = h.router.clone();
+    let task = tokio::spawn(async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                    .header("x-memory-actor-user", "ci-bot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx.recv()).await;
+    if reached.is_err() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the mounted route did not reach the batch boundary");
+    }
+    if reached.unwrap().is_none() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the batch hook was not installed");
+    }
+
+    // Remove the row that was the last item of the first batch. The next
+    // batch must use the saved tuple, not look that row up again.
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    conn.execute(
+        "DELETE FROM agent_messages WHERE id=?1",
+        rusqlite::params![cursor.as_bytes()],
+    )
+    .unwrap();
+    drop(conn);
+    resume_tx.send(()).await.unwrap();
+    let (status, body) = task.await.unwrap();
+    crate::routes::test_batch::clear(target);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for i in 0..5 {
+        let subject = format!("delete-{i}");
+        assert_eq!(
+            body.matches(&format!("body for {subject}")).count(),
+            1,
+            "{subject}: {body}"
+        );
+    }
+    assert_eq!(body.matches("body for delete-").count(), 5, "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_inbox_deleted_cursor_preserves_following_messages() {
+    delete_cursor_probe(
+        "/web/inbox?workspace=default&project=delete-inbox",
+        "delete-inbox",
+        2,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn web_proxy_html_project_deleted_cursor_preserves_following_messages() {
+    delete_cursor_probe("/web/w/default/delete-project", "delete-project", 2, false).await;
+}
+
+#[tokio::test]
+async fn web_proxy_html_outbox_tied_created_at_and_batch_insert_preserve_messages() {
+    let (h, _profile, _profile_id) = proxy_html_fixture("OUTBOX54").await;
+    let target = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "outbox-target", None)
+        .await
+        .unwrap();
+    let peer = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "outbox-peer", None)
+        .await
+        .unwrap();
+    for i in 0..5 {
+        insert_html_message(&h, target, peer, &format!("outbox-{i}")).await;
+        insert_html_message(&h, peer, target, &format!("inbox-decoy-{i}")).await;
+    }
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    conn.execute("UPDATE agent_messages SET created_at=1000", [])
+        .unwrap();
+    drop(conn);
+
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::channel(1);
+    let (resume_tx, resume_rx) = tokio::sync::mpsc::channel(1);
+    crate::routes::test_batch::arm(target, 2, reached_tx, resume_rx);
+    let router = h.router.clone();
+    let task = tokio::spawn(async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/web/inbox?workspace=default&project=outbox-target&box=outbox")
+                    .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                    .header("x-memory-actor-user", "ci-bot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx.recv()).await;
+    if reached.is_err() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the outbox route did not reach the batch boundary");
+    }
+    if reached.unwrap().is_none() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the outbox batch hook was not installed");
+    }
+
+    let new_id = insert_html_message(&h, target, peer, "outbox-new").await;
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE agent_messages SET created_at=?1 WHERE id=?2",
+        rusqlite::params![1001_i64, new_id.as_bytes()],
+    )
+    .unwrap();
+    drop(conn);
+    resume_tx.send(()).await.unwrap();
+    let (status, body) = task.await.unwrap();
+    crate::routes::test_batch::clear(target);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for i in 0..5 {
+        let subject = format!("outbox-{i}");
+        assert_eq!(
+            body.matches(&format!("body for {subject}")).count(),
+            1,
+            "{subject}: {body}"
+        );
+    }
+    assert_eq!(body.matches("body for inbox-decoy-").count(), 0, "{body}");
+    assert!(body.matches("body for outbox-new").count() <= 1, "{body}");
+}
+
 #[tokio::test]
 async fn web_proxy_html_inbox_history_tied_created_at_preserves_every_message() {
     let (status, body) = tie_probe(

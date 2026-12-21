@@ -10394,7 +10394,8 @@ impl ReaderPool {
     /// (exclusive), ordered by `(created_at, id)`. The proxy route scans these
     /// batches before applying its own visibility gate, so hidden rows cannot
     /// consume a visible page's limit. A null cursor starts at the oldest row;
-    /// the cursor keeps its place when the row changes state.
+    /// the caller keeps the last returned pair so deleting that row cannot
+    /// invalidate the next batch.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -10404,48 +10405,81 @@ impl ReaderPool {
         project_id: ProjectId,
         viewer: Option<UserId>,
         limit: usize,
-        after: Option<MessageId>,
+        after: Option<(i64, MessageId)>,
     ) -> StoreResult<Vec<InboxEntry>> {
         let limit = limit.clamp(1, 200);
-        let cursor = after.map(|id| id.as_bytes().to_vec());
         self.with_conn(move |conn| {
             let sender_visible = readable_repository_predicate("sp.id", viewer);
             let columns = crate::ops::MESSAGE_COLUMNS;
             let sender_at = columns.split(',').count();
-            let mut stmt = conn.prepare(&format!(
-                "SELECT m.*, sw.name, sp.name \
-                 FROM (SELECT {columns} FROM agent_messages \
-                       WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
-                         AND (?3 IS NULL OR (created_at, id) > (SELECT created_at, id FROM agent_messages \
-                               WHERE id = ?3 AND to_workspace_id = ?1 AND to_project_id = ?2)) \
-                       ORDER BY created_at ASC, id ASC LIMIT {limit}) m \
-                 LEFT JOIN projects sp ON sp.id = m.from_project_id \
-                                      AND sp.workspace_id = m.from_workspace_id{sender_visible} \
-                 LEFT JOIN workspaces sw ON sw.id = sp.workspace_id \
-                 ORDER BY m.created_at ASC, m.id ASC"
-            ))?;
-            let rows = stmt.query_map(
-                params![
-                    workspace_id.as_bytes(),
-                    project_id.as_bytes(),
-                    cursor.as_deref()
-                ],
-                |row| {
-                    let message = crate::ops::row_to_agent_message(row)?;
-                    let workspace: Option<String> = row.get(sender_at)?;
-                    let project: Option<String> = row.get(sender_at + 1)?;
-                    Ok((message, workspace.zip(project)))
-                },
-            )?;
-            let mut out = Vec::new();
-            for row in rows {
-                let (message, sender) = row?;
-                out.push(InboxEntry {
-                    message: message?,
-                    sender,
-                });
+            match after {
+                Some((after_created_at, after_id)) => {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT m.*, sw.name, sp.name \
+                         FROM (SELECT {columns} FROM agent_messages \
+                               WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                                 AND (created_at > ?3 OR (created_at = ?3 AND id > ?4)) \
+                               ORDER BY created_at ASC, id ASC LIMIT {limit}) m \
+                         LEFT JOIN projects sp ON sp.id = m.from_project_id \
+                                              AND sp.workspace_id = m.from_workspace_id{sender_visible} \
+                         LEFT JOIN workspaces sw ON sw.id = sp.workspace_id \
+                         ORDER BY m.created_at ASC, m.id ASC"
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![
+                            workspace_id.as_bytes(),
+                            project_id.as_bytes(),
+                            after_created_at,
+                            after_id.as_bytes(),
+                        ],
+                        |row| {
+                            let message = crate::ops::row_to_agent_message(row)?;
+                            let workspace: Option<String> = row.get(sender_at)?;
+                            let project: Option<String> = row.get(sender_at + 1)?;
+                            Ok((message, workspace.zip(project)))
+                        },
+                    )?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        let (message, sender) = row?;
+                        out.push(InboxEntry {
+                            message: message?,
+                            sender,
+                        });
+                    }
+                    Ok(out)
+                }
+                None => {
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT m.*, sw.name, sp.name \
+                         FROM (SELECT {columns} FROM agent_messages \
+                               WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
+                               ORDER BY created_at ASC, id ASC LIMIT {limit}) m \
+                         LEFT JOIN projects sp ON sp.id = m.from_project_id \
+                                              AND sp.workspace_id = m.from_workspace_id{sender_visible} \
+                         LEFT JOIN workspaces sw ON sw.id = sp.workspace_id \
+                         ORDER BY m.created_at ASC, m.id ASC"
+                    ))?;
+                    let rows = stmt.query_map(
+                        params![workspace_id.as_bytes(), project_id.as_bytes()],
+                        |row| {
+                            let message = crate::ops::row_to_agent_message(row)?;
+                            let workspace: Option<String> = row.get(sender_at)?;
+                            let project: Option<String> = row.get(sender_at + 1)?;
+                            Ok((message, workspace.zip(project)))
+                        },
+                    )?;
+                    let mut out = Vec::new();
+                    for row in rows {
+                        let (message, sender) = row?;
+                        out.push(InboxEntry {
+                            message: message?,
+                            sender,
+                        });
+                    }
+                    Ok(out)
+                }
             }
-            Ok(out)
         })
         .await
     }
