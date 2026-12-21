@@ -55,7 +55,7 @@ CASES = [
     {
         "name": "expose-private-notification-projects", "file": "crates/ai-memory-web/src/routes/notifications.rs",
         "start": "pub(crate) async fn handler(", "end": "let notifications =",
-        "before": "pending_inbox_counts(viewer.map(|v| v.0.user()))", "after": "pending_inbox_counts(viewer.filter(|_| false).map(|v| v.0.user()))",
+        "before": "pending_inbox_counts(caller.user_id())", "after": "pending_inbox_counts(caller.user_id().filter(|_| false))",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_notifications_are_read_only_and_hide_restricted_projects"],
     },
     {
