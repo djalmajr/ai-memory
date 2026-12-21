@@ -4949,6 +4949,9 @@ async fn web_proxy_html_knowledge_filters_contradictions_before_display_limit() 
         body.contains("2 live readable edges; at most 20 shown"),
         "{body}"
     );
+    // "22 live readable edges" also contains "2 live readable edges"; the
+    // private profile's 20 edges must not reach the proxy's number.
+    assert!(!body.contains("22 live readable edges"), "{body}");
     assert_eq!(body.matches("This page contradicts:").count(), 2, "{body}");
     assert!(body.contains("notes/readable-00.md"), "{body}");
     assert!(body.contains("notes/readable-01.md"), "{body}");
@@ -4993,6 +4996,19 @@ async fn web_proxy_html_knowledge_counts_all_readable_contradictions() {
         "{body}"
     );
     assert_eq!(body.matches("This page contradicts:").count(), 20, "{body}");
+    // The proxy keeps the same first 20 edges as root, in the store's order.
+    for i in 0..20 {
+        assert!(
+            body.contains(&format!("notes/readable-{i:02}.md")),
+            "{body}"
+        );
+    }
+    for i in 20..25 {
+        assert!(
+            !body.contains(&format!("notes/readable-{i:02}.md")),
+            "{body}"
+        );
+    }
 
     let alice = call(
         &h.router,
@@ -5061,6 +5077,7 @@ async fn web_proxy_html_knowledge_filters_incoming_contradictions_before_display
         body.contains("2 live readable edges; at most 20 shown"),
         "{body}"
     );
+    assert!(!body.contains("22 live readable edges"), "{body}");
     assert_eq!(body.matches("Contradicted by:").count(), 2, "{body}");
     assert!(body.contains("notes/incoming-public-0.md"), "{body}");
     assert!(body.contains("notes/incoming-public-1.md"), "{body}");
