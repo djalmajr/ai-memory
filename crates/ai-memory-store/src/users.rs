@@ -62,6 +62,21 @@ pub struct LoginUser {
     pub password_hash: Option<String>,
 }
 
+/// The observable result of removing a disabled human identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteUserOutcome {
+    /// Username that was removed.
+    pub username: String,
+    /// API credentials removed with the user.
+    pub credentials_removed: i64,
+    /// Web sessions removed with the user.
+    pub sessions_removed: i64,
+    /// Project and workspace grants removed with the user.
+    pub grants_removed: i64,
+    /// The private profile project, when one exists, as `workspace/project`.
+    pub profile_project: Option<String>,
+}
+
 /// Insert a human identity. `password_hash` is already Argon2id PHC (or
 /// `None` for API-only brownfield-style rows). No API credential is created.
 ///
@@ -346,6 +361,170 @@ pub fn set_user_disabled(
     }
     tx.commit()?;
     Ok(rows > 0)
+}
+
+/// The non-identity owner marker left by deleting a user.
+///
+/// The simple UUID hex keeps the marker bounded and distinct from every
+/// `user:<username>` or `oidc:<...>` identity produced for a live operator.
+pub(crate) fn deleted_identity_storage_key(user_id: UserId) -> String {
+    format!("user-deleted:{}", user_id.0.as_simple())
+}
+
+/// Whether a stored owner value is the marker left by user deletion.
+pub fn is_deleted_identity_storage_key(value: &str) -> bool {
+    value
+        .strip_prefix("user-deleted:")
+        .is_some_and(|hex| hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Remove a disabled human identity and everything owned by it.
+///
+/// The transaction checks the disabled state, self-deletion and the active
+/// root invariant before writing. Foreign-key cascades are used when the
+/// connection has them enabled; the fallback also cleans up every reference
+/// explicitly so a connection with foreign keys disabled cannot leave orphans.
+///
+/// # Errors
+/// Invalid state / SQL. `Ok(None)` means the user was not found.
+pub fn delete_user(
+    conn: &mut Connection,
+    user_id: UserId,
+    operator: Option<UserId>,
+) -> StoreResult<Option<DeleteUserOutcome>> {
+    let tx = conn.transaction()?;
+    let Some(user) = find_user_by_id(&tx, user_id)? else {
+        return Ok(None);
+    };
+    if operator == Some(user_id) {
+        return Err(StoreError::InvalidState("cannot delete yourself".into()));
+    }
+    if user.disabled_at.is_none() {
+        return Err(StoreError::InvalidState(
+            "user must be disabled before deletion".into(),
+        ));
+    }
+    if user.role == UserRole::Root {
+        let other_active_roots: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM users \
+             WHERE role = 'root' AND disabled_at IS NULL AND id != ?1",
+            params![user_id.as_bytes()],
+            |row| row.get(0),
+        )?;
+        if other_active_roots == 0 {
+            return Err(StoreError::InvalidState(
+                "cannot demote or disable the last recoverable root".into(),
+            ));
+        }
+    }
+
+    let profile_name = ai_memory_core::profile::user_profile_project(user_id);
+    let profile_project: Option<String> = tx
+        .query_row(
+            "SELECT w.name || '/' || p.name \
+             FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
+             WHERE w.name = 'default' AND p.name = ?1",
+            params![profile_name],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let (credentials_removed, sessions_removed, grants_removed): (i64, i64, i64) = tx.query_row(
+        "SELECT \
+           (SELECT COUNT(*) FROM api_credentials WHERE user_id = ?1), \
+           (SELECT COUNT(*) FROM web_sessions WHERE user_id = ?1), \
+           (SELECT COUNT(*) FROM project_grants WHERE user_id = ?1) + \
+           (SELECT COUNT(*) FROM workspace_grants WHERE user_id = ?1)",
+        params![user_id.as_bytes()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+
+    let detail = serde_json::json!({
+        "username": user.username.clone(),
+        "user_id": user_id.to_string(),
+        "credentials_removed": credentials_removed,
+        "sessions_removed": sessions_removed,
+        "grants_removed": grants_removed,
+        "profile_project": profile_project.clone(),
+    });
+    tx.execute(
+        "INSERT INTO audit_log (at, op, workspace_id, project_id, page_id, author_id, detail) \
+         VALUES (?1, 'delete_user', NULL, NULL, NULL, ?2, ?3)",
+        params![
+            Timestamp::now().as_microsecond(),
+            operator.map(|id| id.as_bytes().to_vec()),
+            detail.to_string(),
+        ],
+    )?;
+
+    // Ownership is keyed by the reusable username, not by the immutable user
+    // id. Replace only the exact old key; a prefix such as alice2 must not be
+    // touched. The marker is not NULL, so these rows never become shared.
+    let old_owner = format!("user:{}", user.username);
+    let new_owner = deleted_identity_storage_key(user_id);
+    for (table, column) in [
+        ("handoffs", "owner_user"),
+        ("handoffs", "accepted_by_user"),
+        ("sessions", "actor_user"),
+        ("agent_messages", "from_owner_user"),
+        ("agent_messages", "claimed_by_user"),
+        ("auto_improve_proposals", "staged_by_actor_user"),
+        ("managed_runs", "owner_user"),
+        ("page_access", "actor"),
+        ("profile_candidates", "contributor"),
+    ] {
+        tx.execute(
+            &format!("UPDATE {table} SET {column} = ?1 WHERE {column} = ?2"),
+            params![&new_owner, &old_owner],
+        )?;
+    }
+
+    let foreign_keys: i64 = tx.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    if foreign_keys == 0 {
+        delete_user_rows_without_foreign_keys(&tx, user_id)?;
+    }
+    tx.execute(
+        "DELETE FROM users WHERE id = ?1",
+        params![user_id.as_bytes()],
+    )?;
+    tx.commit()?;
+    Ok(Some(DeleteUserOutcome {
+        username: user.username,
+        credentials_removed,
+        sessions_removed,
+        grants_removed,
+        profile_project,
+    }))
+}
+
+/// Explicit cleanup for connections opened with `PRAGMA foreign_keys=OFF`.
+fn delete_user_rows_without_foreign_keys(conn: &Connection, user_id: UserId) -> StoreResult<()> {
+    let id = user_id.as_bytes();
+    conn.execute(
+        "DELETE FROM api_credentials WHERE user_id = ?1",
+        params![id],
+    )?;
+    conn.execute("DELETE FROM web_sessions WHERE user_id = ?1", params![id])?;
+    conn.execute("DELETE FROM project_grants WHERE user_id = ?1", params![id])?;
+    conn.execute(
+        "DELETE FROM workspace_grants WHERE user_id = ?1",
+        params![id],
+    )?;
+    for (table, column) in [
+        ("pages", "author_id"),
+        ("audit_log", "author_id"),
+        ("page_feedback", "author_id"),
+        ("auto_improve_proposals", "decided_by_author_id"),
+        ("auto_improve_proposal_events", "author_id"),
+        ("projects", "created_by"),
+        ("project_grants", "granted_by"),
+        ("workspace_grants", "granted_by"),
+    ] {
+        conn.execute(
+            &format!("UPDATE {table} SET {column} = NULL WHERE {column} = ?1"),
+            params![id],
+        )?;
+    }
+    Ok(())
 }
 
 /// Patch name/email/role with a last-root recheck.
@@ -964,6 +1143,557 @@ mod tests {
         crate::migrations::run_to(&mut conn, 54)
             .expect("V52 must guard only references affected by its users-table rebuild");
         assert_eq!(schema_version(&conn), 54);
+    }
+
+    #[test]
+    fn delete_user_cleans_up_with_and_without_foreign_keys() {
+        for foreign_keys in [true, false] {
+            let mut conn = fresh_conn();
+            conn.pragma_update(
+                None,
+                "foreign_keys",
+                if foreign_keys { "ON" } else { "OFF" },
+            )
+            .unwrap();
+            let mut alice = sample("alice");
+            alice.validate().unwrap();
+            let alice_id =
+                insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+            web_sessions::insert_web_session(&conn, alice_id, &[1u8; 32], &[2u8; 32]).unwrap();
+            assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+            for n in 0u8..2 {
+                api_credentials::insert_api_credential(
+                    &conn,
+                    ai_memory_core::ApiCredentialId::new(),
+                    alice_id,
+                    "key",
+                    &[n; 32],
+                    None,
+                )
+                .unwrap();
+            }
+
+            let ws = ai_memory_core::WorkspaceId::new();
+            let project = ai_memory_core::ProjectId::new();
+            let profile = ai_memory_core::ProjectId::new();
+            conn.execute(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'default', 1)",
+                params![ws.as_bytes()],
+            )
+            .unwrap();
+            for (project_id, name) in [(project, "client"), (profile, "profile")] {
+                let name = if name == "profile" {
+                    ai_memory_core::profile::user_profile_project(alice_id)
+                } else {
+                    name.to_string()
+                };
+                conn.execute(
+                    "INSERT INTO projects (id, workspace_id, name, created_at) \
+                     VALUES (?1, ?2, ?3, 1)",
+                    params![project_id.as_bytes(), ws.as_bytes(), name],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO project_grants \
+                 (workspace_id, project_id, user_id, level, granted_at) \
+                 VALUES (?1, ?2, ?3, 'write', 1)",
+                params![ws.as_bytes(), project.as_bytes(), alice_id.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_grants \
+                 (workspace_id, user_id, level, granted_at) VALUES (?1, ?2, 'read', 1)",
+                params![ws.as_bytes(), alice_id.as_bytes()],
+            )
+            .unwrap();
+            for (page_id, latest, body) in [([3u8; 16], 0, "old body"), ([4u8; 16], 1, "new body")]
+            {
+                conn.execute(
+                    "INSERT INTO pages \
+                     (id, workspace_id, project_id, path, title, tier, body, body_sha256, \
+                      frontmatter_json, is_latest, pinned, created_at, updated_at, author_id) \
+                     VALUES (?1, ?2, ?3, 'notes/a.md', 'title', 'semantic', ?4, ?5, '{}', ?6, 0, 1, 1, ?7)",
+                    params![
+                        page_id.as_slice(),
+                        ws.as_bytes(),
+                        project.as_bytes(),
+                        body,
+                        [5u8; 32].as_slice(),
+                        latest,
+                        alice_id.as_bytes()
+                    ],
+                )
+                .unwrap();
+            }
+
+            let outcome = delete_user(&mut conn, alice_id, None).unwrap().unwrap();
+            assert_eq!(outcome.credentials_removed, 2);
+            assert_eq!(outcome.sessions_removed, 1);
+            assert_eq!(outcome.grants_removed, 2);
+            assert_eq!(
+                outcome.profile_project,
+                Some(format!(
+                    "default/{}",
+                    ai_memory_core::profile::user_profile_project(alice_id)
+                ))
+            );
+            assert!(find_user_by_id(&conn, alice_id).unwrap().is_none());
+            let (credentials, sessions, grants): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT \
+                       (SELECT COUNT(*) FROM api_credentials WHERE user_id = ?1), \
+                       (SELECT COUNT(*) FROM web_sessions WHERE user_id = ?1), \
+                       (SELECT COUNT(*) FROM project_grants WHERE user_id = ?1) + \
+                       (SELECT COUNT(*) FROM workspace_grants WHERE user_id = ?1)",
+                    params![alice_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((credentials, sessions, grants), (0, 0, 0));
+            let (pages, null_authors, profile_rows): (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT \
+                       (SELECT COUNT(*) FROM pages WHERE project_id = ?1), \
+                       (SELECT COUNT(*) FROM pages WHERE project_id = ?1 AND author_id IS NULL), \
+                       (SELECT COUNT(*) FROM projects WHERE id = ?2)",
+                    params![project.as_bytes(), profile.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!((pages, null_authors, profile_rows), (2, 2, 1));
+            let body: String = conn
+                .query_row(
+                    "SELECT body FROM pages WHERE id = ?1",
+                    params![[4u8; 16].as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(body, "new body");
+            assert_foreign_keys_clean(&conn);
+        }
+    }
+
+    #[test]
+    fn delete_user_tombstones_owner_columns_and_writes_audit() {
+        for foreign_keys in [true, false] {
+            let mut conn = fresh_conn();
+            conn.pragma_update(
+                None,
+                "foreign_keys",
+                if foreign_keys { "ON" } else { "OFF" },
+            )
+            .unwrap();
+            let mut alice = sample("alice");
+            alice.validate().unwrap();
+            let alice_id =
+                insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+            let mut bob = sample("bob");
+            bob.validate().unwrap();
+            let bob_id =
+                insert_human_user(&conn, &bob, UserRole::User, Some("phc"), false).unwrap();
+            assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+
+            let ws = ai_memory_core::WorkspaceId::new();
+            let project = ai_memory_core::ProjectId::new();
+            let profile = ai_memory_core::ProjectId::new();
+            conn.execute(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'default', 1)",
+                params![ws.as_bytes()],
+            )
+            .unwrap();
+            for (project_id, name) in [(project, "client"), (profile, "profile")] {
+                let name = if name == "profile" {
+                    ai_memory_core::profile::user_profile_project(alice_id)
+                } else {
+                    name.to_string()
+                };
+                conn.execute(
+                    "INSERT INTO projects (id, workspace_id, name, created_at) \
+                     VALUES (?1, ?2, ?3, 1)",
+                    params![project_id.as_bytes(), ws.as_bytes(), name],
+                )
+                .unwrap();
+            }
+
+            let handoff = |owner: &str, created_at: i64| {
+                let id = ai_memory_core::HandoffId::new();
+                conn.execute(
+                    "INSERT INTO handoffs \
+                     (id, workspace_id, project_id, from_agent, summary, state, created_at, \
+                      owner_user, accepted_by_user) \
+                     VALUES (?1, ?2, ?3, 'open-code', 'summary', 'open', ?4, ?5, ?5)",
+                    params![
+                        id.as_bytes(),
+                        ws.as_bytes(),
+                        project.as_bytes(),
+                        created_at,
+                        owner,
+                    ],
+                )
+                .unwrap();
+                id
+            };
+            let alice_handoff = handoff("user:alice", 1);
+            let bob_handoff = handoff("user:bob", 2);
+            let alice2_handoff = handoff("user:alice2", 3);
+
+            let session = |owner: &str| {
+                let id = ai_memory_core::SessionId::new();
+                conn.execute(
+                    "INSERT INTO sessions \
+                     (id, workspace_id, project_id, agent_kind, started_at, actor_user) \
+                     VALUES (?1, ?2, ?3, 'open-code', 1, ?4)",
+                    params![id.as_bytes(), ws.as_bytes(), project.as_bytes(), owner],
+                )
+                .unwrap();
+                id
+            };
+            let alice_session = session("user:alice");
+            let bob_session = session("user:bob");
+
+            let message = |owner: &str| {
+                let id = ai_memory_core::MessageId::new();
+                conn.execute(
+                    "INSERT INTO agent_messages \
+                     (id, from_workspace_id, from_project_id, from_agent, from_owner_user, \
+                      to_workspace_id, to_project_id, body, created_at, claimed_by_user) \
+                     VALUES (?1, ?2, ?3, 'open-code', ?4, ?2, ?3, 'body', 1, ?4)",
+                    params![id.as_bytes(), ws.as_bytes(), project.as_bytes(), owner,],
+                )
+                .unwrap();
+                id
+            };
+            let alice_message = message("user:alice");
+            let bob_message = message("user:bob");
+
+            let run_id = ai_memory_core::AutoImproveRunId::new();
+            conn.execute(
+                "INSERT INTO auto_improve_runs \
+                 (id, workspace_id, project_id, proposal_actor_json, created_at) \
+                 VALUES (?1, ?2, ?3, '{}', 1)",
+                params![run_id.as_bytes(), ws.as_bytes(), project.as_bytes()],
+            )
+            .unwrap();
+            let proposal = |path: &str, owner: &str| {
+                let id = ai_memory_core::AutoImproveProposalId::new();
+                conn.execute(
+                    "INSERT INTO auto_improve_proposals \
+                     (id, run_id, workspace_id, project_id, status, operation, target_path, kind, \
+                      title, confidence, rationale, body_markdown, body_sha256, artifact_path, \
+                      staged_at, staged_by_actor_user) \
+                     VALUES (?1, ?2, ?3, ?4, 'pending', 'create', ?5, 'note', 'title', 0.9, \
+                      'r', 'body', ?6, 'artifact', 1, ?7)",
+                    params![
+                        id.as_bytes(),
+                        run_id.as_bytes(),
+                        ws.as_bytes(),
+                        project.as_bytes(),
+                        path,
+                        [7u8; 32].as_slice(),
+                        owner,
+                    ],
+                )
+                .unwrap();
+                id
+            };
+            let alice_proposal = proposal("notes/alice.md", "user:alice");
+            let bob_proposal = proposal("notes/bob.md", "user:bob");
+
+            let workstream = ai_memory_core::WorkstreamId::new();
+            conn.execute(
+                "INSERT INTO workstreams \
+                 (id, workspace_id, project_id, repo_fingerprint, worktree_fingerprint, name, \
+                  cwd, created_at, selected_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'repo', 'tree', 'workstream', '/repo', 1, 1, 1)",
+                params![workstream.as_bytes(), ws.as_bytes(), project.as_bytes()],
+            )
+            .unwrap();
+            let managed_run = |owner: &str| {
+                let id = ai_memory_core::ManagedRunId::new();
+                conn.execute(
+                    "INSERT INTO managed_runs \
+                     (id, workstream_id, agent_kind, lease_owner, state, lease_expires_at, \
+                      started_at, owner_user) \
+                     VALUES (?1, ?2, 'open-code', 'lease', 'finished', 1, 1, ?3)",
+                    params![id.as_bytes(), workstream.as_bytes(), owner],
+                )
+                .unwrap();
+                id
+            };
+            let alice_run = managed_run("user:alice");
+            let bob_run = managed_run("user:bob");
+
+            let page = [9u8; 16];
+            conn.execute(
+                "INSERT INTO pages \
+                 (id, workspace_id, project_id, path, title, tier, body, body_sha256, \
+                  frontmatter_json, is_latest, pinned, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'notes/page.md', 'title', 'semantic', 'body', ?4, \
+                  '{}', 1, 0, 1, 1)",
+                params![
+                    page.as_slice(),
+                    ws.as_bytes(),
+                    project.as_bytes(),
+                    [8u8; 32].as_slice()
+                ],
+            )
+            .unwrap();
+            for owner in ["user:alice", "user:alice2", "user:bob"] {
+                conn.execute(
+                    "INSERT INTO page_access (page_id, actor) VALUES (?1, ?2)",
+                    params![page.as_slice(), owner],
+                )
+                .unwrap();
+            }
+            for (source, owner) in [
+                ("page:alice", "user:alice"),
+                ("page:alice2", "user:alice2"),
+                ("page:bob", "user:bob"),
+            ] {
+                conn.execute(
+                    "INSERT INTO profile_candidates \
+                     (workspace_id, project_id, source_kind, source_ref, topic_key, category, \
+                      statement, quote, observed_at, generality, contributor) \
+                     VALUES (?1, ?2, 'page', ?3, 'topic', 'workflow', 'statement', 'quote', 1, \
+                      'general', ?4)",
+                    params![ws.as_bytes(), project.as_bytes(), source, owner],
+                )
+                .unwrap();
+            }
+
+            let outcome = delete_user(&mut conn, alice_id, None).unwrap().unwrap();
+            let marker = deleted_identity_storage_key(alice_id);
+            assert_eq!(outcome.username, "alice");
+            let (handoff_owner, handoff_accept): (String, String) = conn
+                .query_row(
+                    "SELECT owner_user, accepted_by_user FROM handoffs WHERE id = ?1",
+                    params![alice_handoff.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (handoff_owner, handoff_accept),
+                (marker.clone(), marker.clone())
+            );
+            let session_owner: String = conn
+                .query_row(
+                    "SELECT actor_user FROM sessions WHERE id = ?1",
+                    params![alice_session.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(session_owner, marker);
+            let (message_from, message_claimed): (String, String) = conn
+                .query_row(
+                    "SELECT from_owner_user, claimed_by_user FROM agent_messages WHERE id = ?1",
+                    params![alice_message.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                (message_from, message_claimed),
+                (marker.clone(), marker.clone())
+            );
+            let proposal_owner: String = conn
+                .query_row(
+                    "SELECT staged_by_actor_user FROM auto_improve_proposals WHERE id = ?1",
+                    params![alice_proposal.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(proposal_owner, marker);
+            let run_owner: String = conn
+                .query_row(
+                    "SELECT owner_user FROM managed_runs WHERE id = ?1",
+                    params![alice_run.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(run_owner, marker);
+            let page_actor: String = conn
+                .query_row(
+                    "SELECT actor FROM page_access WHERE page_id = ?1 AND actor = ?2",
+                    params![page.as_slice(), marker.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(page_actor, marker);
+            let contributor: String = conn
+                .query_row(
+                    "SELECT contributor FROM profile_candidates WHERE source_ref = 'page:alice'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(contributor, marker);
+
+            for (table, column, id) in [
+                ("handoffs", "owner_user", bob_handoff.as_bytes()),
+                ("sessions", "actor_user", bob_session.as_bytes()),
+                ("agent_messages", "from_owner_user", bob_message.as_bytes()),
+                (
+                    "auto_improve_proposals",
+                    "staged_by_actor_user",
+                    bob_proposal.as_bytes(),
+                ),
+                ("managed_runs", "owner_user", bob_run.as_bytes()),
+            ] {
+                let sql = format!("SELECT {column} FROM {table} WHERE id = ?1");
+                let value: String = conn.query_row(&sql, params![id], |row| row.get(0)).unwrap();
+                assert_eq!(value, "user:bob", "{table}.{column}");
+            }
+            let alice2_owner: String = conn
+                .query_row(
+                    "SELECT owner_user FROM handoffs WHERE id = ?1",
+                    params![alice2_handoff.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(alice2_owner, "user:alice2");
+            let bob_page_actor: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM page_access WHERE page_id = ?1 AND actor = 'user:bob'",
+                    params![page.as_slice()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(bob_page_actor, 1);
+            let bob_contributor: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM profile_candidates WHERE source_ref = 'page:bob' AND contributor = 'user:bob'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(bob_contributor, 1);
+
+            let (op, author, detail): (String, Option<Vec<u8>>, String) = conn
+                .query_row(
+                    "SELECT op, author_id, detail FROM audit_log WHERE op = 'delete_user'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(op, "delete_user");
+            assert!(author.is_none());
+            let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+            assert_eq!(
+                detail,
+                serde_json::json!({
+                    "username": "alice",
+                    "user_id": alice_id.to_string(),
+                    "credentials_removed": 0,
+                    "sessions_removed": 0,
+                    "grants_removed": 0,
+                    "profile_project": format!("default/{}", ai_memory_core::profile::user_profile_project(alice_id)),
+                })
+            );
+            assert!(find_user_by_id(&conn, bob_id).unwrap().is_some());
+            assert_foreign_keys_clean(&conn);
+        }
+    }
+
+    #[test]
+    fn delete_user_records_operator_not_deleted_user() {
+        let mut conn = fresh_conn();
+        let mut alice = sample("alice");
+        alice.validate().unwrap();
+        let alice_id =
+            insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+        let mut operator = sample("operator");
+        operator.validate().unwrap();
+        let operator_id =
+            insert_human_user(&conn, &operator, UserRole::User, Some("phc"), false).unwrap();
+        assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+        delete_user(&mut conn, alice_id, Some(operator_id))
+            .unwrap()
+            .unwrap();
+        let author: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT author_id FROM audit_log WHERE op = 'delete_user'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(author.as_deref(), Some(operator_id.as_bytes().as_slice()));
+        assert_ne!(author.as_deref(), Some(alice_id.as_bytes().as_slice()));
+    }
+
+    #[test]
+    fn delete_user_rolls_back_audit_and_owner_rewrite_on_failure() {
+        let mut conn = fresh_conn();
+        let mut alice = sample("alice");
+        alice.validate().unwrap();
+        let alice_id =
+            insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+        assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+        let ws = ai_memory_core::WorkspaceId::new();
+        let project = ai_memory_core::ProjectId::new();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'default', 1)",
+            params![ws.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, created_at) \
+             VALUES (?1, ?2, 'client', 1)",
+            params![project.as_bytes(), ws.as_bytes()],
+        )
+        .unwrap();
+        let handoff = ai_memory_core::HandoffId::new();
+        conn.execute(
+            "INSERT INTO handoffs \
+             (id, workspace_id, project_id, from_agent, summary, state, created_at, owner_user) \
+             VALUES (?1, ?2, ?3, 'open-code', 'summary', 'open', 1, 'user:alice')",
+            params![handoff.as_bytes(), ws.as_bytes(), project.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "CREATE TRIGGER fail_delete_user_owner_rewrite \
+             BEFORE UPDATE OF owner_user ON handoffs \
+             WHEN OLD.owner_user = 'user:alice' \
+             BEGIN SELECT RAISE(ABORT, 'forced owner rewrite failure'); END",
+            [],
+        )
+        .unwrap();
+        assert!(delete_user(&mut conn, alice_id, None).is_err());
+        assert!(find_user_by_id(&conn, alice_id).unwrap().is_some());
+        let (audit, owner): (i64, String) = conn
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM audit_log WHERE op = 'delete_user'), \
+                   (SELECT owner_user FROM handoffs WHERE id = ?1)",
+                params![handoff.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(audit, 0);
+        assert_eq!(owner, "user:alice");
+    }
+
+    #[test]
+    fn delete_user_refuses_active_self_and_last_root() {
+        let mut conn = fresh_conn();
+        let mut alice = sample("alice");
+        alice.validate().unwrap();
+        let alice_id =
+            insert_human_user(&conn, &alice, UserRole::User, Some("phc"), false).unwrap();
+        let err = delete_user(&mut conn, alice_id, None).unwrap_err();
+        assert!(
+            matches!(&err, StoreError::InvalidState(m) if m == "user must be disabled before deletion")
+        );
+        assert!(set_user_disabled(&mut conn, alice_id, true).unwrap());
+        let err = delete_user(&mut conn, alice_id, Some(alice_id)).unwrap_err();
+        assert!(matches!(&err, StoreError::InvalidState(m) if m == "cannot delete yourself"));
+
+        let mut root = sample("root");
+        root.validate().unwrap();
+        let root_id = insert_human_user(&conn, &root, UserRole::Root, None, false).unwrap();
+        assert!(set_user_disabled(&mut conn, root_id, true).unwrap());
+        let err = delete_user(&mut conn, root_id, None).unwrap_err();
+        assert!(matches!(&err, StoreError::InvalidState(m) if m.contains("last recoverable root")));
+        assert!(find_user_by_id(&conn, root_id).unwrap().is_some());
     }
 
     #[test]

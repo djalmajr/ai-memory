@@ -264,6 +264,15 @@ version in [`docs/changelog/`](docs/changelog/):
   exist, dropping the rest, and rewriting the V116 history row's
   checksum to the embedded one without deleting the row — and every other checksum
   stays fatal for the runner, as today. (#45)
+- Fixed disabled-user deletion: `DELETE /admin/users/{username}` now removes a
+  disabled user and their API credentials, web sessions and grants in one
+  transaction, writes an audit row, and changes exact username-keyed owner values
+  to `user-deleted:<user id in simple hex>` so a reused name cannot inherit
+  handoffs, sessions, messages, proposals, runs, page access or profile
+  candidates. It preserves pages, versions and the private profile, and refuses
+  active, missing, self and last-root deletions with the appropriate status.
+  Open sessions are ended by the normal idle auto-end without an owner; the
+  exact deletion marker is recognized instead of being rejected as malformed.
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to

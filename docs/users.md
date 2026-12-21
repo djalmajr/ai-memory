@@ -513,6 +513,29 @@ Pass `--yes` to skip the prompt (CI / scripts). Re-enable with
 `ai-memory user enable alice`. The last enabled root with a password
 cannot be disabled or demoted.
 
+To remove a disabled user and their data, call `DELETE /admin/users/{username}`
+with the same root capability. The route answers 404 for an unknown user,
+409 when the user is active or is the caller, and 409 when deleting the last
+active root would leave no other active root. Success returns `deleted`,
+`credentials_removed`, `sessions_removed`, `grants_removed` and
+`profile_project`. API credentials, web sessions and project/workspace grants
+are removed in one transaction; pages, versions and the private
+`default/_profile.<user id>` project remain, with authorship set to null. The
+deletion also writes one `delete_user` audit row with the operator, username,
+user id, removal counts and retained profile. Handoff, session, message,
+proposal, managed-run, page-access and profile-candidate owner values change
+from `user:<username>` to `user-deleted:<user id in simple hex>` in that same
+transaction. They never become `NULL` or pass to a new user who reuses the
+name. The response names the retained profile as `workspace/project`, or
+`null` when it does not exist.
+
+Open sessions keep the deletion marker instead of being ended by `delete_user`.
+The idle auto-end treats that exact marker as an anonymous owner and ends the
+session like any other idle session; substantive sessions still get the usual
+session page without the deleted user's attribution, while lifecycle-only
+sessions end without one. A later user never inherits the session, and
+malformed marker-like values remain invalid.
+
 ### 5. Issue, rotate, or revoke a native API key
 
 Machine clients use `aim_` credentials, not passwords:

@@ -6474,7 +6474,10 @@ pub(crate) fn accept_handoff_in_transaction(
 }
 
 fn validate_identity_storage_key(value: Option<&str>, label: &str) -> StoreResult<()> {
-    if value.is_some_and(|value| IdentityKey::from_storage_key(value).is_none()) {
+    if value.is_some_and(|value| {
+        !crate::users::is_deleted_identity_storage_key(value)
+            && IdentityKey::from_storage_key(value).is_none()
+    }) {
         return Err(StoreError::InvalidState(format!(
             "{label} is not a qualified identity storage key"
         )));

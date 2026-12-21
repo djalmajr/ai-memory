@@ -851,7 +851,10 @@ pub fn admin_router_with_token_tool_retention(
     let users = Router::new()
         .route("/admin/users", get(handle_list_users))
         .route("/admin/human-users", post(handle_create_human_user))
-        .route("/admin/users/{username}", patch(handle_patch_user))
+        .route(
+            "/admin/users/{username}",
+            patch(handle_patch_user).delete(handle_delete_user),
+        )
         .route(
             "/admin/users/{username}/reset-password",
             post(handle_reset_password),
@@ -9818,6 +9821,38 @@ async fn handle_enable_user(
     ))
 }
 
+async fn handle_delete_user(
+    State(state): State<Arc<AdminState>>,
+    axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
+    operator: Option<axum::Extension<ai_memory_core::UserId>>,
+    axum::extract::Path(username): axum::extract::Path<String>,
+) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    require_root(level)?;
+    let user = lookup_user_by_username(&state, &username).await?;
+    let operator = operator.map(|axum::Extension(id)| id);
+    let Some(outcome) = state
+        .writer
+        .delete_user(user.id, operator)
+        .await
+        .map_err(map_user_store_err)?
+    else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("no such user: {username}") })),
+        ));
+    };
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "deleted": outcome.username,
+            "credentials_removed": outcome.credentials_removed,
+            "sessions_removed": outcome.sessions_removed,
+            "grants_removed": outcome.grants_removed,
+            "profile_project": outcome.profile_project,
+        })),
+    ))
+}
+
 async fn handle_create_api_credential(
     State(state): State<Arc<AdminState>>,
     axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
@@ -16537,6 +16572,63 @@ mod tests {
         (tmp, store, router)
     }
 
+    /// Dual-auth router with the human password/cookie runtime attached.
+    /// Used for deletion tests that exercise the real session identity and
+    /// CSRF path rather than a synthetic operator extension.
+    fn user_admin_human_router_with_store(root_token: &'static str) -> (TempDir, Store, Router) {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let pepper = ai_memory_store::TokenPepper::new("test-pepper-admin");
+        let router = admin_router(AdminState {
+            compact_jobs: Default::default(),
+            ingest_metrics: std::sync::Arc::new(ai_memory_core::IngestMetrics::default()),
+            mcp_metrics: std::sync::Arc::new(crate::McpMetrics::default()),
+            writer: store.writer.clone(),
+            reader: store.reader.clone(),
+            wiki,
+            llm_providers: LlmProviders::default(),
+            auto_improve_require_approval: false,
+            auto_improve_require_approval_prefixes: Vec::new(),
+            auto_improve_review_config: Default::default(),
+            embedder: None,
+            provider_health: ProviderHealth::default(),
+            decay_params: DecayParams::default(),
+            contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
+            contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
+            data_dir: tmp.path().to_path_buf(),
+            db_path: store.db_path().to_path_buf(),
+            bind: "127.0.0.1:49374".to_string(),
+            home_dir: None,
+            bootstrap_gate: BootstrapGate::default(),
+            token_pepper: Some(pepper.clone()),
+            active_project: ai_memory_core::ActiveProject::new(),
+            scope_invalidator: None,
+            trusted_proxy_identity: false,
+        });
+        let runtime = crate::human_auth::HumanAuthRuntime {
+            reader: store.reader.clone(),
+            writer: store.writer.clone(),
+            recovery_token_hash: None,
+            root_username: "root".into(),
+            root_name: None,
+            root_email: None,
+            reserved_passwords: vec!["root-token".into()],
+            trusted_proxy_cidrs: Vec::new(),
+            limiter: Default::default(),
+        };
+        let auth_state = Arc::new(
+            crate::auth::AuthState::new(Some(root_token.to_string()))
+                .with_multiuser(pepper, store.reader.clone(), store.writer.clone())
+                .with_human(runtime),
+        );
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            crate::human_auth::require_dual_auth,
+        ));
+        (tmp, store, router)
+    }
+
     const BACKFILL_ROUTE: &str = "/admin/sessions/backfill-summaries";
 
     async fn seed_summary_backfill_cursor_fixture(
@@ -17025,6 +17117,124 @@ mod tests {
         );
     }
 
+    async fn delete_user(
+        router: &Router,
+        token: &str,
+        username: &str,
+    ) -> axum::http::Response<Body> {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/users/{username}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn delete_user_with_cookie(
+        router: &Router,
+        username: &str,
+        session: &str,
+        csrf: &str,
+    ) -> axum::http::Response<Body> {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/users/{username}"))
+                    .header(
+                        "cookie",
+                        format!("ai_memory_session={session}; ai_memory_csrf={csrf}"),
+                    )
+                    .header("x-csrf-token", csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn create_user_with_session(
+        store: &Store,
+        username: &str,
+        role: ai_memory_core::UserRole,
+        disabled: bool,
+    ) -> (ai_memory_core::UserId, String, String) {
+        let id = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: username.to_string(),
+                    name: None,
+                    email: None,
+                },
+                role,
+                Some("phc".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let session = format!("{username}-session-secret");
+        let csrf = format!("{username}-csrf-secret");
+        store
+            .writer
+            .issue_web_session(
+                id,
+                "phc".to_string(),
+                role,
+                false,
+                ai_memory_store::hash_session_secret(&session),
+                ai_memory_store::hash_session_secret(&csrf),
+            )
+            .await
+            .unwrap();
+        if disabled {
+            let db = rusqlite::Connection::open(store.db_path()).unwrap();
+            db.execute(
+                "UPDATE users SET disabled_at = 1 WHERE id = ?1",
+                rusqlite::params![id.as_bytes()],
+            )
+            .unwrap();
+        }
+        (id, session, csrf)
+    }
+
+    async fn write_authored_fixture_page(
+        store: &Store,
+        ws: ai_memory_core::WorkspaceId,
+        project: ai_memory_core::ProjectId,
+        path: &str,
+        body: &str,
+        author: ai_memory_core::UserId,
+    ) {
+        store
+            .writer
+            .upsert_page(ai_memory_core::NewPage {
+                workspace_id: ws,
+                project_id: project,
+                path: ai_memory_core::PagePath::new(path).unwrap(),
+                title: "title".into(),
+                body: body.into(),
+                tier: ai_memory_core::Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: Some(author),
+                expires_at: None,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+    }
+
     async fn post_disable_user(
         router: &Router,
         root_token: &str,
@@ -17302,6 +17512,7 @@ mod tests {
                 serde_json::Value::Null,
             ),
             ("POST", "/admin/users/alice/enable", serde_json::Value::Null),
+            ("DELETE", "/admin/users/alice", serde_json::Value::Null),
             ("GET", "/admin/api-credentials", serde_json::Value::Null),
         ]
     }
@@ -18945,6 +19156,620 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_user_route_enforces_root_disabled_and_missing() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let _ = post_create_human_user(
+            &router,
+            "root-token",
+            serde_json::json!({"username": "alice"}),
+        )
+        .await;
+
+        let (status, json) =
+            admin_call(&router, "DELETE", "/admin/users/alice", "root-token", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json["error"], "user must be disabled before deletion");
+
+        let (status, _) =
+            admin_call(&router, "DELETE", "/admin/users/ghost", "root-token", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, _) =
+            admin_call(&router, "DELETE", "/admin/users/alice", "not-root", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, json) = admin_call(&router, "GET", "/admin/users", "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["users"][0]["username"], "alice");
+    }
+
+    #[tokio::test]
+    async fn delete_user_removes_owned_rows_and_preserves_pages_and_profile() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let (alice, _, _) =
+            create_user_with_session(&store, "alice", ai_memory_core::UserRole::User, false).await;
+        let pepper = ai_memory_store::TokenPepper::new("test-pepper-admin");
+        let mut alice_tokens = Vec::new();
+        for _ in 0..2 {
+            let token = ai_memory_store::generate_api_key().unwrap();
+            store
+                .writer
+                .create_api_credential(
+                    ai_memory_core::ApiCredentialId::new(),
+                    alice,
+                    "key".to_string(),
+                    ai_memory_store::hash_token(&token, &pepper),
+                    None,
+                )
+                .await
+                .unwrap();
+            alice_tokens.push(token);
+        }
+        let control = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "control".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".to_string()),
+                false,
+            )
+            .await
+            .unwrap();
+        let control_token = ai_memory_store::generate_api_key().unwrap();
+        store
+            .writer
+            .create_api_credential(
+                ai_memory_core::ApiCredentialId::new(),
+                control,
+                "control-key".to_string(),
+                ai_memory_store::hash_token(&control_token, &pepper),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "client", None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .grant_memory(alice, project, ai_memory_store::GrantLevel::Write, None)
+            .await
+            .unwrap();
+        store
+            .writer
+            .grant_workspace(alice, ws, ai_memory_store::GrantLevel::Read, None)
+            .await
+            .unwrap();
+        let profile_name = ai_memory_core::profile::user_profile_project(alice);
+        let (profile, _) = store
+            .writer
+            .get_or_create_project_as(ws, &profile_name, None, Some(alice))
+            .await
+            .unwrap();
+        write_authored_fixture_page(&store, ws, project, "notes/a.md", "old", alice).await;
+        write_authored_fixture_page(&store, ws, project, "notes/a.md", "new", alice).await;
+
+        {
+            let db = rusqlite::Connection::open(store.db_path()).unwrap();
+            db.execute(
+                "UPDATE users SET disabled_at = 1 WHERE id = ?1",
+                rusqlite::params![alice.as_bytes()],
+            )
+            .unwrap();
+        }
+
+        let (status, _) = admin_call(
+            &router,
+            "GET",
+            "/admin/users",
+            alice_tokens[0].as_str(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = admin_call(
+            &router,
+            "DELETE",
+            "/admin/users/alice",
+            alice_tokens[0].as_str(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, json) =
+            admin_call(&router, "DELETE", "/admin/users/alice", "root-token", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "deleted": "alice",
+                "credentials_removed": 2,
+                "sessions_removed": 1,
+                "grants_removed": 2,
+                "profile_project": format!("default/{profile_name}"),
+            })
+        );
+
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (users, credentials, sessions, grants): (i64, i64, i64, i64) = db
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM users WHERE id = ?1), \
+                   (SELECT COUNT(*) FROM api_credentials WHERE user_id = ?1), \
+                   (SELECT COUNT(*) FROM web_sessions WHERE user_id = ?1), \
+                   (SELECT COUNT(*) FROM project_grants WHERE user_id = ?1) + \
+                   (SELECT COUNT(*) FROM workspace_grants WHERE user_id = ?1)",
+                rusqlite::params![alice.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((users, credentials, sessions, grants), (0, 0, 0, 0));
+        let (pages, anonymous_pages): (i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*), SUM(author_id IS NULL) FROM pages WHERE project_id = ?1",
+                rusqlite::params![project.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((pages, anonymous_pages), (2, 2));
+        let profile_rows: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM projects WHERE id = ?1",
+                rusqlite::params![profile.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(profile_rows, 1);
+        let control_credentials: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM api_credentials WHERE user_id = ?1",
+                rusqlite::params![control.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(control_credentials, 1);
+
+        let stored = store
+            .reader
+            .page_body_by_ids(ws, project, "notes/a.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.body, "new");
+        let versions = store
+            .reader
+            .page_versions(ws, project, "notes/a.md".to_string(), 10, 0)
+            .await
+            .unwrap();
+        assert_eq!(versions.total, 2);
+        assert!(
+            versions
+                .versions
+                .iter()
+                .all(|version| version.author.is_none())
+        );
+
+        let (status, _) = admin_call(
+            &router,
+            "GET",
+            "/admin/users",
+            alice_tokens[0].as_str(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) =
+            admin_call(&router, "GET", "/admin/users", control_token.as_str(), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn delete_user_recreated_username_does_not_inherit_handoff() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let old = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(ws, "client", None)
+            .await
+            .unwrap();
+        let old_session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: old_session,
+                workspace_id: ws,
+                project_id: project,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some("user:alice".into()),
+                occurred_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let bob_session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                id: bob_session,
+                workspace_id: ws,
+                project_id: project,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: Some("user:bob".into()),
+                occurred_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let handoff = |owner: &str, summary: &str| {
+            let owner = owner.to_string();
+            let summary = summary.to_string();
+            let writer = store.writer.clone();
+            async move {
+                writer
+                    .insert_handoff(ai_memory_core::NewHandoff {
+                        workspace_id: ws,
+                        project_id: project,
+                        from_session_id: None,
+                        from_agent: AgentKind::Codex,
+                        to_agent: None,
+                        cwd: None,
+                        summary,
+                        open_questions: Vec::new(),
+                        next_steps: Vec::new(),
+                        files_touched: Vec::new(),
+                        owner_user: Some(owner),
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        let old_handoff = handoff("user:alice", "old baton").await;
+        let bob_handoff = handoff("user:bob", "bob baton").await;
+        assert!(store.writer.set_user_disabled(old, true).await.unwrap());
+        let response = delete_user(&router, "root-token", "alice").await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let new = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert_ne!(new, old);
+        let alice_sessions = store
+            .reader
+            .sessions_for_scope(
+                ws,
+                project,
+                ai_memory_core::OwnerFilter::User("user:alice".into()),
+                true,
+                10,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !alice_sessions
+                .iter()
+                .any(|session| session.session_id == old_session)
+        );
+        let all_sessions = store
+            .reader
+            .sessions_for_scope(ws, project, ai_memory_core::OwnerFilter::Any, true, 10, 0)
+            .await
+            .unwrap();
+        let old_session_row = all_sessions
+            .iter()
+            .find(|session| session.session_id == old_session)
+            .unwrap();
+        assert_eq!(
+            old_session_row.actor_user.as_deref(),
+            Some(format!("user-deleted:{}", old.0.as_simple()).as_str())
+        );
+        assert!(
+            all_sessions
+                .iter()
+                .any(|session| session.session_id == bob_session)
+        );
+
+        let inherited = store
+            .reader
+            .latest_open_handoff(
+                ws,
+                project,
+                None,
+                ai_memory_core::OwnerFilter::User("user:alice".into()),
+            )
+            .await
+            .unwrap();
+        assert!(inherited.is_none());
+        let claimed = store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: old_handoff,
+                workspace_id: ws,
+                project_id: project,
+                accepting_agent: AgentKind::Codex,
+                accepting_session: None,
+                accepting_user: Some("user:alice".into()),
+                owner_filter: ai_memory_core::OwnerFilter::User("user:alice".into()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap();
+        assert!(!claimed);
+
+        let bob = store
+            .reader
+            .latest_open_handoff(
+                ws,
+                project,
+                None,
+                ai_memory_core::OwnerFilter::User("user:bob".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob.map(|handoff| handoff.scope.id), Some(bob_handoff));
+        let tombstoned = store
+            .reader
+            .handoff_by_id(old_handoff)
+            .await
+            .unwrap()
+            .unwrap();
+        let marker = format!("user-deleted:{}", old.0.as_simple());
+        assert_eq!(
+            tombstoned.origin.owner_user.as_deref(),
+            Some(marker.as_str())
+        );
+        assert!(
+            store
+                .reader
+                .list_handoffs(ws, project, None, ai_memory_core::OwnerFilter::Any, 10,)
+                .await
+                .is_ok()
+        );
+
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (count, author): (i64, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT COUNT(*), MAX(author_id) FROM audit_log WHERE op = 'delete_user'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(author.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_user_trusted_proxy_root_writes_null_audit_author() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let mut state = admin_state_for_store(&tmp, &store, wiki);
+        state.trusted_proxy_identity = true;
+        let router = admin_router(state);
+        let root_actor = ActorContext {
+            issuer: Some("https://issuer.example".into()),
+            sub: Some("root-subject".into()),
+            ..ActorContext::default()
+        };
+        let auth_state = Arc::new(
+            crate::auth::AuthState::new(Some("root-token".into()))
+                .with_root_actor(root_actor)
+                .with_trusted_proxy_bearer("proxy-token")
+                .with_multiuser(
+                    ai_memory_store::TokenPepper::new("test-pepper-admin"),
+                    store.reader.clone(),
+                    store.writer.clone(),
+                ),
+        );
+        let router = router.layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            crate::human_auth::require_dual_auth,
+        ));
+        let alice = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "alice".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                Some("phc".into()),
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(store.writer.set_user_disabled(alice, true).await.unwrap());
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/admin/users/alice")
+                    .header("authorization", "Bearer proxy-token")
+                    .header("x-memory-actor-issuer", "https://issuer.example")
+                    .header("x-memory-actor-sub", "root-subject")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (count, author): (i64, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT COUNT(*), MAX(author_id) FROM audit_log WHERE op = 'delete_user'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(author.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_user_invalidates_web_session_cookie() {
+        let (_tmp, store, router) = user_admin_human_router_with_store("root-token");
+        let (victim, session, csrf) =
+            create_user_with_session(&store, "victim", ai_memory_core::UserRole::Root, false).await;
+        let _keeper =
+            create_user_with_session(&store, "keeper", ai_memory_core::UserRole::Root, false).await;
+        let cookie = format!("ai_memory_session={session}; ai_memory_csrf={csrf}");
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/users")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        {
+            let db = rusqlite::Connection::open(store.db_path()).unwrap();
+            db.execute(
+                "UPDATE users SET disabled_at = 1 WHERE id = ?1",
+                rusqlite::params![victim.as_bytes()],
+            )
+            .unwrap();
+        }
+        let response = delete_user(&router, "root-token", "victim").await;
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/users")
+                    .header("cookie", &cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let sessions: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM web_sessions WHERE user_id = ?1",
+                rusqlite::params![victim.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sessions, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_user_refuses_self_with_a_database_session() {
+        let (_tmp, store, router) = user_admin_human_router_with_store("root-token");
+        let (alice, session, csrf) =
+            create_user_with_session(&store, "alice", ai_memory_core::UserRole::Root, false).await;
+        let response = delete_user_with_cookie(&router, "alice", &session, &csrf).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["error"], "cannot delete yourself");
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let users: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE id = ?1",
+                rusqlite::params![alice.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(users, 1);
+    }
+
+    #[tokio::test]
+    async fn delete_user_refuses_last_root_unless_another_active_root_remains() {
+        let (_tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let (solo, _, _) =
+            create_user_with_session(&store, "solo", ai_memory_core::UserRole::Root, true).await;
+        let response = delete_user(&router, "root-token", "solo").await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap()
+                .contains("last recoverable root")
+        );
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let users: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM users WHERE id = ?1",
+                rusqlite::params![solo.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(users, 1);
+        drop(db);
+
+        let (keeper, _, _) =
+            create_user_with_session(&store, "keeper", ai_memory_core::UserRole::Root, false).await;
+        let (status, _) =
+            admin_call(&router, "DELETE", "/admin/users/solo", "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let (solo_rows, keeper_rows): (i64, i64) = db
+            .query_row(
+                "SELECT \
+                   (SELECT COUNT(*) FROM users WHERE id = ?1), \
+                   (SELECT COUNT(*) FROM users WHERE id = ?2)",
+                rusqlite::params![solo.as_bytes(), keeper.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((solo_rows, keeper_rows), (0, 1));
     }
 
     #[tokio::test]
