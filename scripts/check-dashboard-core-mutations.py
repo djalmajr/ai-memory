@@ -117,7 +117,7 @@ CASES = [
         "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-store/src/ops.rs",
         "start": "fn authorize_message_edit_origin(", "end": "pub(crate) fn begin_message_edit_with_authority(",
         "before": "crate::project_authz::authorize_page_write(\n            tx,\n            from_workspace_id,\n            from_project_id,\n            authority,\n        )?;",
-        "after": "let _ = authority;",
+        "after": "let _ = (authority, from_workspace_id, from_project_id);",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "web_begin_edit_rechecks_revoked_source_grant_without_holding"],
     },
     {
