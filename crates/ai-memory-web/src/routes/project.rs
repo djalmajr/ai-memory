@@ -372,49 +372,63 @@ async fn mailbox(
     let Some(scope) = mailbox_scope(state, workspace, project, authorized).await? else {
         return Ok((Vec::new(), 0));
     };
-    let (entries, total) = tokio::try_join!(
-        state.reader.list_inbox_with_senders(
-            scope.workspace_id,
-            scope.project_id,
-            caller.user_id(),
-            if caller == ai_memory_store::ScopeCaller::ProxyUser {
-                200
-            } else {
-                MAILBOX_LIMIT
-            }
-        ),
-        state
-            .reader
-            .pending_message_count(scope.workspace_id, scope.project_id),
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let entries = if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        let mut visible = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let readable = match &entry.sender {
-                Some((workspace, project)) => {
-                    match super::api::caller_can_read(state, caller, workspace, project).await {
-                        Ok(readable) => readable,
-                        Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    let (entries, total) = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        // Filter whole batches before applying the display limit. The raw
+        // query is oldest-first, like the original project mailbox.
+        let mut visible = Vec::new();
+        let mut batch_offset = 0_usize;
+        loop {
+            let batch = state
+                .reader
+                .list_inbox_with_senders_offset(
+                    scope.workspace_id,
+                    scope.project_id,
+                    caller.user_id(),
+                    batch_offset,
+                    200,
+                )
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let batch_len = batch.len();
+            for entry in batch {
+                let readable = match &entry.sender {
+                    Some((workspace, project)) => {
+                        match super::api::caller_can_read(state, caller, workspace, project).await {
+                            Ok(readable) => readable,
+                            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+                        }
                     }
+                    None => false,
+                };
+                if readable {
+                    visible.push(entry);
                 }
-                None => false,
-            };
-            if readable {
-                visible.push(entry);
             }
+            if batch_len < 200 {
+                break;
+            }
+            let Some(next) = batch_offset.checked_add(200) else {
+                break;
+            };
+            batch_offset = next;
         }
-        visible
+        let total = visible.len() as u64;
+        (visible, total)
     } else {
-        entries
-    };
-    // The raw pending count also includes messages whose sender is hidden.
-    // For a proxy caller, expose only the count after the same sender gate;
-    // otherwise the badge reveals how many private messages exist.
-    let total = if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        entries.len() as u64
-    } else {
-        total.max(entries.len() as u64)
+        let (entries, total) = tokio::try_join!(
+            state.reader.list_inbox_with_senders(
+                scope.workspace_id,
+                scope.project_id,
+                caller.user_id(),
+                MAILBOX_LIMIT,
+            ),
+            state
+                .reader
+                .pending_message_count(scope.workspace_id, scope.project_id),
+        )
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let total = total.max(entries.len() as u64);
+        (entries, total)
     };
     let rows = entries
         .into_iter()

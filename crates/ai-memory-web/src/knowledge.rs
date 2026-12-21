@@ -3,7 +3,7 @@ use crate::{
     state::WebState,
     templates::{HitTrace, encode_segment, page_href, session_href},
 };
-use ai_memory_core::{OwnerFilter, Tier, UserId};
+use ai_memory_core::{OwnerFilter, Tier};
 use ai_memory_store::{PageFilter, PageMeta, PageProvenance};
 use axum::http::StatusCode;
 use std::sync::Arc;
@@ -70,11 +70,15 @@ pub(crate) async fn view(
     meta: &PageMeta,
     workspace: &str,
     project: &str,
-    viewer: Option<UserId>,
+    caller: ai_memory_store::ScopeCaller,
     owner: OwnerFilter,
     q: &KnowledgeQuery,
 ) -> Result<KnowledgeView, StatusCode> {
     let bad = StatusCode::BAD_REQUEST;
+    if caller == ai_memory_store::ScopeCaller::ProxyUser && q.recall_global.as_deref() == Some("1")
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if [
         &q.recall_q,
         &q.recall_kind,
@@ -130,13 +134,38 @@ pub(crate) async fn view(
             meta.workspace_id,
             meta.project_id,
             meta.path.clone(),
-            viewer,
+            caller.user_id(),
             owner.clone(),
             offset,
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    let disagreements = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        let mut visible = Vec::with_capacity(disagreements.len());
+        for disagreement in disagreements {
+            match crate::routes::api::caller_can_read(
+                state,
+                caller,
+                &disagreement.page.workspace,
+                &disagreement.page.project,
+            )
+            .await
+            {
+                Ok(true) => visible.push(disagreement),
+                Ok(false) => {}
+                Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+            }
+        }
+        visible
+    } else {
+        disagreements
+    };
+    let disagreement_count = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        disagreements.len()
+    } else {
+        disagreement_count
+    };
     let base = page_href(workspace, project, &meta.path);
     let query = q.recall_q.as_deref().unwrap_or("").trim().to_string();
     let global = q.recall_global.as_deref() == Some("1");
@@ -162,7 +191,7 @@ pub(crate) async fn view(
         if global {
             let hits = state
                 .reader
-                .search_pages_with_meta(query.clone(), limit + 1, None, viewer, filter)
+                .search_pages_with_meta(query.clone(), limit + 1, None, caller.user_id(), filter)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             recall_note=match hits.iter().take(limit).position(|h|h.id==page_id){Some(i)=>format!("Recomputed now: cross-project FTS-only retrieval, position {}. This stream has no hybrid RRF explanation.",i+1),None=>"Recomputed now: this page is outside the current result window. It may have changed or expired.".into()};

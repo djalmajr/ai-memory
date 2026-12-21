@@ -4745,3 +4745,363 @@ async fn web_proxy_html_base_path_and_ordinary_project_controls() {
         outcome.text
     );
 }
+
+async fn seed_linked_html_page(
+    h: &Harness,
+    project: ProjectId,
+    path: &str,
+    links: Vec<ai_memory_core::LinkTarget>,
+) {
+    seed_page(&h.wiki, h.ws, project, path, "linked page").await;
+    h.store
+        .writer
+        .upsert_page(ai_memory_core::NewPage {
+            workspace_id: h.ws,
+            project_id: project,
+            path: PagePath::new(path).unwrap(),
+            title: path.to_owned(),
+            body: "linked page".into(),
+            tier: Tier::Semantic,
+            frontmatter_json: json!({"kind": "fact"}),
+            pinned: false,
+            links,
+            author_id: None,
+            expires_at: None,
+            entities: Vec::new(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+}
+
+async fn insert_html_message(
+    h: &Harness,
+    from: ProjectId,
+    to: ProjectId,
+    subject: &str,
+) -> ai_memory_core::MessageId {
+    h.store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: h.ws,
+            from_project_id: from,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: h.ws,
+            to_project_id: to,
+            to_agent: None,
+            subject: Some(subject.to_owned()),
+            body: format!("body for {subject}"),
+            nature: ai_memory_core::MessageNature::Unknown,
+            evidence: None,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn web_proxy_html_knowledge_and_backlinks_hide_private_profile() {
+    let (h, profile, profile_id) = proxy_html_fixture("KNOWLEDGE54").await;
+    seed_linked_html_page(
+        &h,
+        h.scratch,
+        "notes/contra.md",
+        vec![ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some(profile.clone()),
+            path: PagePath::new("profile/private.md").unwrap(),
+            relation: Some(ai_memory_core::Relation::Contradicts),
+        }],
+    )
+    .await;
+    seed_linked_html_page(&h, h.scratch, "notes/backlink-target.md", vec![]).await;
+    seed_linked_html_page(
+        &h,
+        profile_id,
+        "profile/backlink.md",
+        vec![ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some("scratch".to_owned()),
+            path: PagePath::new("notes/backlink-target.md").unwrap(),
+            relation: None,
+        }],
+    )
+    .await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "notes/recall.md",
+        "RECALL54MARKER public recall page",
+    )
+    .await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        profile_id,
+        "profile/recall.md",
+        "RECALL54MARKER private recall page",
+    )
+    .await;
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/contra.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+    assert!(!body.contains("This page contradicts"), "{body}");
+    let root = call(
+        &h.router,
+        "GET",
+        "/web/w/default/scratch/p/notes/contra.md",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(root.text.contains(&profile), "{}", root.text);
+    assert!(root.text.contains("This page contradicts"), "{}", root.text);
+
+    let (status, body) =
+        search_as_proxy(&h, "/web/w/default/scratch/p/notes/backlink-target.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("profile/backlink.md"), "{body}");
+    let root = call(
+        &h.router,
+        "GET",
+        "/web/w/default/scratch/p/notes/backlink-target.md",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(root.text.contains(&profile), "{}", root.text);
+    assert!(root.text.contains("profile/backlink.md"), "{}", root.text);
+
+    let recall_uri = "/web/w/default/scratch/p/notes/recall.md?recall_q=RECALL54MARKER&recall_global=1&recall_explain=1";
+    let (status, body) = search_as_proxy(&h, recall_uri).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body.contains("projectless search is not available under this access"),
+        "{body}"
+    );
+    assert!(!body.contains("RECALL54MARKER"), "{body}");
+    let root = call(
+        &h.router,
+        "GET",
+        recall_uri,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(root.text.contains("position"), "{}", root.text);
+}
+
+#[tokio::test]
+async fn web_proxy_html_global_counts_and_directory_match_project_mailbox() {
+    let (h, profile, profile_id) = proxy_html_fixture("COUNTS54").await;
+    h.store
+        .writer
+        .begin_session(ai_memory_core::NewSession {
+            occurred_at: None,
+            id: ai_memory_core::SessionId::new(),
+            workspace_id: h.ws,
+            project_id: profile_id,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    insert_html_message(&h, profile_id, h.scratch, "private-count-message").await;
+    insert_html_message(&h, h.scratch, h.scratch, "public-count-message").await;
+
+    let (status, body) = search_as_proxy(&h, "/web").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("data-inbox=\"1\""), "{body}");
+    assert!(!body.contains("data-inbox=\"2\""), "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("private-count-message"), "{body}");
+
+    let (status, body) = search_as_proxy(&h, "/web/inbox/notifications").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let notifications: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(notifications["pending"], 1, "{body}");
+    assert_eq!(notifications["project_count"], 1, "{body}");
+    assert_eq!(notifications["projects"][0]["pending"], 1, "{body}");
+
+    let (status, body) = search_as_proxy(&h, "/web/inbox?workspace=default&project=scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("1 queued"), "{body}");
+    assert!(!body.contains("2 queued"), "{body}");
+    assert!(body.contains("public-count-message"), "{body}");
+    assert!(!body.contains("private-count-message"), "{body}");
+    assert!(!body.contains(&profile), "{body}");
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("1 pending"), "{body}");
+    assert!(!body.contains("of 2 pending"), "{body}");
+    assert!(body.contains("public-count-message"), "{body}");
+    assert!(!body.contains("private-count-message"), "{body}");
+
+    let root = call(
+        &h.router,
+        "GET",
+        "/web/inbox/notifications",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    let root_notifications: Value = serde_json::from_str(&root.text).unwrap();
+    assert_eq!(root_notifications["pending"], 2, "{}", root.text);
+}
+
+#[tokio::test]
+async fn web_proxy_html_project_mailbox_filters_before_batch_limit() {
+    let (h, _profile, profile_id) = proxy_html_fixture("BATCH54").await;
+    for i in 0..201 {
+        insert_html_message(&h, profile_id, h.scratch, &format!("private-batch-{i}")).await;
+    }
+    insert_html_message(&h, h.scratch, h.scratch, "visible-after-hidden-batch").await;
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("visible-after-hidden-batch"), "{body}");
+    assert!(body.contains("1 pending"), "{body}");
+    assert!(!body.contains("private-batch"), "{body}");
+    assert!(!body.contains("of 202 pending"), "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_proxy_message_pages_use_offset_after_filtering() {
+    let (h, _profile, profile_id) = proxy_html_fixture("PAGES54").await;
+    for i in 0..120 {
+        insert_html_message(&h, h.scratch, h.scratch, &format!("pagination-{i}")).await;
+    }
+    for i in 0..100 {
+        insert_html_message(&h, profile_id, h.scratch, &format!("hidden-page-{i}")).await;
+    }
+
+    let (status, first) =
+        search_as_proxy(&h, "/web/inbox?workspace=default&project=scratch&offset=0").await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) =
+        search_as_proxy(&h, "/web/inbox?workspace=default&project=scratch&offset=50").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_ne!(first, second, "offset must select a different page");
+    assert!(first.contains("pagination-119"), "{first}");
+    assert!(second.contains("pagination-69"), "{second}");
+    assert!(!second.contains("pagination-119"), "{second}");
+    assert!(!first.contains("hidden-page"), "{first}");
+    assert!(!second.contains("hidden-page"), "{second}");
+
+    let (status, body) = search_as_proxy(&h, "/web/inbox/notifications").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let notifications: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(notifications["pending"], 120, "{body}");
+    assert_eq!(notifications["project_count"], 1, "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_editing_count_excludes_hidden_senders() {
+    let (h, _profile, profile_id) = proxy_html_fixture("EDITING54").await;
+    let id = insert_html_message(&h, profile_id, h.scratch, "hidden-editing").await;
+    h.store
+        .writer
+        .begin_message_edit(h.ws, h.scratch, id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (status, body) = search_as_proxy(&h, "/web/inbox?workspace=default&project=scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains("held-note"), "{body}");
+    assert!(!body.contains("hidden-editing"), "{body}");
+    let root = call(
+        &h.router,
+        "GET",
+        "/web/inbox?workspace=default&project=scratch",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(root.text.contains("held-note"), "{}", root.text);
+}
+
+#[tokio::test]
+async fn web_proxy_html_global_listings_omit_ambiguous_project_names() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+
+    let (h, _profile, _profile_id) = proxy_html_fixture("AMBIGUOUS54").await;
+    let declared = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "widget", None)
+        .await
+        .unwrap();
+    let (clone, _) = h
+        .store
+        .writer
+        .resolve_project_by_identity_for_capture(
+            h.ws,
+            RepositoryIdentity {
+                identity: "github.com/acme/widget".to_owned(),
+                source: IdentitySource::GitRemote,
+            },
+            IdentityStyle::Path,
+            "acme-widget",
+            Some("/work/widget".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(declared, clone);
+    seed_page(&h.wiki, h.ws, declared, "notes/widget.md", "widget page").await;
+
+    for uri in ["/web", "/web/inbox", "/web/inbox/notifications"] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(!body.contains("default/widget"), "{uri}: {body}");
+        if uri.ends_with("notifications") {
+            let notifications: Value = serde_json::from_str(&body).unwrap();
+            assert!(
+                notifications["projects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|project| project["project"] != "widget"),
+                "{body}"
+            );
+        }
+    }
+    let root = call(
+        &h.router,
+        "GET",
+        "/web",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(root.text.contains("default/widget"), "{}", root.text);
+}

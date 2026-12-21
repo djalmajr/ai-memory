@@ -33,27 +33,27 @@ pub(crate) async fn handler(
     auth: Option<Extension<ai_memory_core::AuthLevel>>,
 ) -> Response {
     let caller = super::scope_caller_from_extensions(auth, viewer);
-    let mut counts = match state.reader.pending_inbox_counts(caller.user_id()).await {
-        Ok(counts) => counts,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    let mut counts = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        Vec::new()
+    } else {
+        match state.reader.pending_inbox_counts(caller.user_id()).await {
+            Ok(counts) => counts,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
     };
     if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        let mut visible = Vec::with_capacity(counts.len());
-        for count in counts {
-            match super::api::caller_can_read(
-                &state,
-                caller,
-                &count.workspace_name,
-                &count.project_name,
-            )
-            .await
-            {
-                Ok(true) => visible.push(count),
-                Ok(false) => {}
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
-        }
-        counts = visible;
+        let projects = match state.reader.list_projects_with_stats(None).await {
+            Ok(projects) => projects,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let projects = match super::api::projects_for_caller(&state, caller, projects).await {
+            Ok(projects) => projects,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        counts = match super::inbox::proxy_counts_for_projects(&state, &projects).await {
+            Ok(counts) => counts,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
     }
     counts.sort_by(|a, b| {
         b.pending

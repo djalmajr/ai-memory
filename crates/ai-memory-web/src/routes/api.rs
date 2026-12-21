@@ -274,7 +274,13 @@ pub(crate) async fn caller_can_read(
     .await
     {
         Ok(_) => Ok(true),
-        Err(error) if error.is_forbidden() || error.is_not_found() => Ok(false),
+        Err(error)
+            if error.is_forbidden()
+                || error.is_not_found()
+                || matches!(&error, ScopeResolutionError::ProjectNameAmbiguous { .. }) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(scope_error_response(error)),
     }
 }

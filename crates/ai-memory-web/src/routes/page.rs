@@ -45,7 +45,6 @@ pub(crate) async fn handler(
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let caller = super::scope_caller_from_extensions(auth, viewer);
-    let viewer_id = caller.user_id();
     if let Err(refusal) = super::authorize_read(&state, caller, &workspace, &project).await {
         return localized_refusal_response_for_caller(&i18n, caller, &refusal);
     }
@@ -115,12 +114,17 @@ pub(crate) async fn handler(
         outline
     };
 
+    if caller == ai_memory_store::ScopeCaller::ProxyUser
+        && query.knowledge.recall_global.as_deref() == Some("1")
+    {
+        return localized_refusal_response(&i18n, &super::proxy_search_unavailable());
+    }
     let knowledge = match crate::knowledge::view(
         &state,
         &meta,
         &workspace,
         &project,
-        viewer_id,
+        caller,
         super::api::owner_filter_for(actor),
         &query.knowledge,
     )

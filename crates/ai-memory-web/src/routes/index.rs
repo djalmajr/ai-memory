@@ -46,33 +46,36 @@ pub(crate) async fn handler(
     }
     let caller = super::scope_caller_from_extensions(level, viewer);
     let viewer_id = caller.user_id();
-    let (mut summaries, mut counts, mut registered) = tokio::try_join!(
-        state.reader.list_projects_with_stats(viewer_id),
-        // One grouped query for every card; the badge shows only where mail waits.
-        state.reader.pending_inbox_counts(viewer_id),
-        state.reader.registered_agents(viewer_id),
-    )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (mut summaries, mut counts, mut registered) =
+        if caller == ai_memory_store::ScopeCaller::ProxyUser {
+            let summaries = state
+                .reader
+                .list_projects_with_stats(None)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let registered = state
+                .reader
+                .registered_agents(None)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            (summaries, Vec::new(), registered)
+        } else {
+            tokio::try_join!(
+                state.reader.list_projects_with_stats(viewer_id),
+                // One grouped query for every card; the badge shows only where mail waits.
+                state.reader.pending_inbox_counts(viewer_id),
+                state.reader.registered_agents(viewer_id),
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        };
     if caller == ai_memory_store::ScopeCaller::ProxyUser {
         summaries = super::api::projects_for_caller(&state, caller, summaries)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let mut visible_counts = Vec::with_capacity(counts.len());
-        for count in counts {
-            match super::api::caller_can_read(
-                &state,
-                caller,
-                &count.workspace_name,
-                &count.project_name,
-            )
-            .await
-            {
-                Ok(true) => visible_counts.push(count),
-                Ok(false) => {}
-                Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
-            }
-        }
-        counts = visible_counts;
+        counts = match super::inbox::proxy_counts_for_projects(&state, &summaries).await {
+            Ok(counts) => counts,
+            Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+        };
         let mut visible_agents = Vec::with_capacity(registered.len());
         for agent in registered {
             match super::api::caller_can_read(&state, caller, &agent.workspace, &agent.project)

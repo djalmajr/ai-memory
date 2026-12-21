@@ -54,35 +54,36 @@ pub(crate) async fn handler(
 ) -> Response {
     let caller = super::scope_caller_from_extensions(level, viewer);
     let viewer_id = caller.user_id();
-    let (mut projects, mut counts, mut directory) = match tokio::try_join!(
-        state.reader.list_projects_with_stats(viewer_id),
-        state.reader.pending_inbox_counts(viewer_id),
-        state.reader.registered_agents(viewer_id),
-    ) {
-        Ok(data) => data,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+    let (mut projects, mut counts, mut directory) =
+        if caller == ai_memory_store::ScopeCaller::ProxyUser {
+            let projects = match state.reader.list_projects_with_stats(None).await {
+                Ok(projects) => projects,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            let directory = match state.reader.registered_agents(None).await {
+                Ok(directory) => directory,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            (projects, Vec::new(), directory)
+        } else {
+            match tokio::try_join!(
+                state.reader.list_projects_with_stats(viewer_id),
+                state.reader.pending_inbox_counts(viewer_id),
+                state.reader.registered_agents(viewer_id),
+            ) {
+                Ok(data) => data,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        };
     if caller == ai_memory_store::ScopeCaller::ProxyUser {
         projects = match super::api::projects_for_caller(&state, caller, projects).await {
             Ok(projects) => projects,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let mut visible_counts = Vec::with_capacity(counts.len());
-        for count in counts {
-            match super::api::caller_can_read(
-                &state,
-                caller,
-                &count.workspace_name,
-                &count.project_name,
-            )
-            .await
-            {
-                Ok(true) => visible_counts.push(count),
-                Ok(false) => {}
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
-        }
-        counts = visible_counts;
+        counts = match proxy_counts_for_projects(&state, &projects).await {
+            Ok(counts) => counts,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
         let mut visible_agents = Vec::with_capacity(directory.len());
         for agent in directory {
             match super::api::caller_can_read(&state, caller, &agent.workspace, &agent.project)
@@ -200,15 +201,7 @@ pub(crate) async fn handler(
             }
         })
         .collect::<Vec<_>>();
-    let visible: HashMap<_, _> = projects
-        .iter()
-        .map(|p| {
-            (
-                (p.workspace_id.clone(), p.project_id.clone()),
-                format!("{} / {}", p.workspace_name, p.project_name),
-            )
-        })
-        .collect();
+    let visible = visible_project_labels(&projects);
     let (messages, more) = match &scope {
         Some(scope) if caller == ai_memory_store::ScopeCaller::ProxyUser => {
             match proxy_message_page(
@@ -383,6 +376,20 @@ pub(crate) async fn handler(
     }
 }
 
+pub(crate) fn visible_project_labels(
+    projects: &[ai_memory_store::ProjectSummary],
+) -> HashMap<(String, String), String> {
+    projects
+        .iter()
+        .map(|project| {
+            (
+                (project.workspace_id.clone(), project.project_id.clone()),
+                format!("{} / {}", project.workspace_name, project.project_name),
+            )
+        })
+        .collect()
+}
+
 fn proxy_message_visible(
     message: &AgentMessage,
     visible: &HashMap<(String, String), String>,
@@ -479,6 +486,46 @@ async fn proxy_message_count(
         batch_offset = next;
     }
     Ok(total)
+}
+
+/// Count pending mail for already-filtered projects, applying the same
+/// sender and recipient visibility gate as the project mailbox.
+pub(crate) async fn proxy_counts_for_projects(
+    state: &WebState,
+    projects: &[ai_memory_store::ProjectSummary],
+) -> Result<Vec<ai_memory_store::InboxCount>, StatusCode> {
+    let visible = visible_project_labels(projects);
+    let mut counts = Vec::new();
+    for project in projects {
+        let workspace_id = match project.workspace_id.parse::<ai_memory_core::WorkspaceId>() {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        let project_id = match project.project_id.parse::<ProjectId>() {
+            Ok(id) => id,
+            Err(_) => continue,
+        };
+        let scope = ai_memory_store::ResolvedScope {
+            workspace_id,
+            project_id,
+        };
+        let pending = proxy_message_count(
+            state,
+            &scope,
+            MessageBox::Inbox,
+            Some(MessageState::Pending),
+            &visible,
+        )
+        .await?;
+        if pending > 0 {
+            counts.push(ai_memory_store::InboxCount {
+                workspace_name: project.workspace_name.clone(),
+                project_name: project.project_name.clone(),
+                pending: pending as u64,
+            });
+        }
+    }
+    Ok(counts)
 }
 
 #[derive(Deserialize)]
