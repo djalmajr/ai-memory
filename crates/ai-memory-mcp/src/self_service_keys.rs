@@ -99,6 +99,22 @@ struct KeyBody {
     label: String,
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static FORCED_API_CREDENTIAL_WRITE_RESULT: bool;
+}
+
+#[cfg(test)]
+pub(crate) async fn api_credential_write_result(
+    write: impl std::future::Future<Output = Result<bool, StoreError>>,
+) -> Result<bool, StoreError> {
+    // Keep the race seam local to the request instead of sharing test state.
+    match FORCED_API_CREDENTIAL_WRITE_RESULT.try_with(|forced| *forced) {
+        Ok(forced) => Ok(forced),
+        Err(_) => write.await,
+    }
+}
+
 pub(crate) fn validate_label(label: &str) -> Result<&str, String> {
     let label = label.trim();
     if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
@@ -152,11 +168,17 @@ async fn update_credential(
         .map_err(store_error)?
         .filter(|key| key.user_id == user && key.revoked_at.is_none())
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "credential not found"))?;
-    let updated = state
+    #[cfg(test)]
+    let write = api_credential_write_result(
+        state
+            .writer
+            .update_api_credential_label(key.id, label.to_owned()),
+    );
+    #[cfg(not(test))]
+    let write = state
         .writer
-        .update_api_credential_label(key.id, label.to_owned())
-        .await
-        .map_err(store_error)?;
+        .update_api_credential_label(key.id, label.to_owned());
+    let updated = write.await.map_err(store_error)?;
     if !updated {
         return Err(error(StatusCode::NOT_FOUND, "credential not found"));
     }
