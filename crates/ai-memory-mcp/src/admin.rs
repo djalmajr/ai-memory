@@ -9950,11 +9950,17 @@ async fn handle_rotate_api_credential(
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
     let token_hash = ai_memory_store::hash_token(&token, pepper);
     let preview = ai_memory_store::api_key_preview(&token);
-    let updated = state
+    #[cfg(test)]
+    let write = crate::self_service_keys::api_credential_write_result(
+        state
+            .writer
+            .rotate_api_credential(id, token_hash, Some(preview)),
+    );
+    #[cfg(not(test))]
+    let write = state
         .writer
-        .rotate_api_credential(id, token_hash, Some(preview))
-        .await
-        .map_err(map_user_store_err)?;
+        .rotate_api_credential(id, token_hash, Some(preview));
+    let updated = write.await.map_err(map_user_store_err)?;
     if !updated {
         return Err((
             StatusCode::NOT_FOUND,
@@ -10004,11 +10010,17 @@ async fn handle_patch_api_credential(
             Json(serde_json::json!({ "error": "credential is revoked" })),
         ));
     }
-    let updated = state
+    #[cfg(test)]
+    let write = crate::self_service_keys::api_credential_write_result(
+        state
+            .writer
+            .update_api_credential_label(id, label.to_owned()),
+    );
+    #[cfg(not(test))]
+    let write = state
         .writer
-        .update_api_credential_label(id, label.to_owned())
-        .await
-        .map_err(map_user_store_err)?;
+        .update_api_credential_label(id, label.to_owned());
+    let updated = write.await.map_err(map_user_store_err)?;
     if !updated {
         return Err((
             StatusCode::NOT_FOUND,
@@ -19801,6 +19813,83 @@ mod tests {
             )
             .unwrap();
         assert_eq!((solo_rows, keeper_rows), (0, 1));
+    }
+
+    async fn api_credential_admin_fixture() -> (TempDir, Store, Router, String) {
+        let (tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let created_user = post_create_human_user(
+            &router,
+            "root-token",
+            serde_json::json!({"username": "alice"}),
+        )
+        .await;
+        assert_eq!(created_user.status(), StatusCode::OK);
+        let created = admin_call(
+            &router,
+            "POST",
+            "/admin/api-credentials",
+            "root-token",
+            Some(serde_json::json!({"username": "alice", "label": "before"})),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK);
+        let id = created.1["credential"]["id"].as_str().unwrap().to_string();
+        (tmp, store, router, id)
+    }
+
+    #[tokio::test]
+    async fn patch_api_credential_admin_returns_not_found_when_write_reports_no_update() {
+        let (_tmp, store, router, id) = api_credential_admin_fixture().await;
+        let uri = format!("/admin/api-credentials/{id}");
+        let (status, body) = crate::self_service_keys::FORCED_API_CREDENTIAL_WRITE_RESULT
+            .scope(
+                false,
+                admin_call(
+                    &router,
+                    "PATCH",
+                    &uri,
+                    "root-token",
+                    Some(serde_json::json!({"label": "after"})),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+        let stored = store
+            .reader
+            .find_api_credential(id.parse().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.label, "before");
+
+        // Control: the normal write still renames the active credential.
+        let (status, body) = admin_call(
+            &router,
+            "PATCH",
+            &uri,
+            "root-token",
+            Some(serde_json::json!({"label": "after"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["credential"]["label"], "after");
+    }
+
+    #[tokio::test]
+    async fn rotate_api_credential_returns_not_found_when_write_reports_no_update() {
+        let (_tmp, _store, router, id) = api_credential_admin_fixture().await;
+        let uri = format!("/admin/api-credentials/{id}/rotate");
+        let (status, body) = crate::self_service_keys::FORCED_API_CREDENTIAL_WRITE_RESULT
+            .scope(false, admin_call(&router, "POST", &uri, "root-token", None))
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+
+        // Control: the normal rotation still issues a secret.
+        let (status, body) = admin_call(&router, "POST", &uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body["token"].as_str().unwrap().starts_with("aim_"));
     }
 
     #[tokio::test]

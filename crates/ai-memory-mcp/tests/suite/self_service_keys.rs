@@ -397,6 +397,25 @@ async fn self_service_keys_update_credential_changes_own_label_without_rotating_
 }
 
 #[tokio::test]
+async fn self_service_keys_update_credential_returns_not_found_when_write_reports_no_update() {
+    let h = harness().await;
+    let issued = issue(&h, &h.alice, "before").await;
+    let id = issued.1["id"].as_str().unwrap().to_string();
+
+    let (status, body) = crate::self_service_keys::FORCED_API_CREDENTIAL_WRITE_RESULT
+        .scope(false, update(&h, &h.alice, &id, "after", true))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body, json!({"error": "credential not found"}));
+    assert_eq!(credential(&h, &id).await.label, "before");
+
+    // Control: without the forced result, the same active key is renamed.
+    let (status, body) = update(&h, &h.alice, &id, "after", true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"id": id, "label": "after"}));
+}
+
+#[tokio::test]
 async fn self_service_keys_update_credential_refuses_foreign_revoked_unknown_csrf_and_machine() {
     let h = harness().await;
     let alice = issue(&h, &h.alice, "alice").await.1;
