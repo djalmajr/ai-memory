@@ -10414,11 +10414,11 @@ impl ReaderPool {
                 "SELECT m.*, sw.name, sp.name \
                  FROM (SELECT {columns} FROM agent_messages \
                        WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'pending' \
-                       ORDER BY created_at ASC LIMIT {limit} OFFSET {offset}) m \
+                       ORDER BY created_at ASC, id ASC LIMIT {limit} OFFSET {offset}) m \
                  LEFT JOIN projects sp ON sp.id = m.from_project_id \
                                       AND sp.workspace_id = m.from_workspace_id{sender_visible} \
                  LEFT JOIN workspaces sw ON sw.id = sp.workspace_id \
-                 ORDER BY m.created_at ASC"
+                 ORDER BY m.created_at ASC, m.id ASC"
             ))?;
             let rows = stmt.query_map(
                 params![workspace_id.as_bytes(), project_id.as_bytes()],

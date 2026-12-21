@@ -122,26 +122,41 @@ pub(crate) async fn view(
         tier,
         ..PageFilter::default()
     };
+    let provenance = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        state
+            .reader
+            .page_provenance_all_disagreements(
+                meta.workspace_id,
+                meta.project_id,
+                meta.path.clone(),
+                caller.user_id(),
+                owner.clone(),
+                offset,
+            )
+            .await
+    } else {
+        state
+            .reader
+            .page_provenance(
+                meta.workspace_id,
+                meta.project_id,
+                meta.path.clone(),
+                caller.user_id(),
+                owner.clone(),
+                offset,
+            )
+            .await
+    };
     let PageProvenance {
         page_id,
         sources,
         source_count,
         disagreements,
         disagreement_count,
-    } = state
-        .reader
-        .page_provenance(
-            meta.workspace_id,
-            meta.project_id,
-            meta.path.clone(),
-            caller.user_id(),
-            owner.clone(),
-            offset,
-        )
-        .await
+    } = provenance
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let disagreements = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+    let (disagreements, disagreement_count) = if caller == ai_memory_store::ScopeCaller::ProxyUser {
         let mut visible = Vec::with_capacity(disagreements.len());
         for disagreement in disagreements {
             match crate::routes::api::caller_can_read(
@@ -157,14 +172,11 @@ pub(crate) async fn view(
                 Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
             }
         }
-        visible
+        let count = visible.len();
+        visible.truncate(20);
+        (visible, count)
     } else {
-        disagreements
-    };
-    let disagreement_count = if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        disagreements.len()
-    } else {
-        disagreement_count
+        (disagreements, disagreement_count)
     };
     let base = page_href(workspace, project, &meta.path);
     let query = q.recall_q.as_deref().unwrap_or("").trim().to_string();

@@ -4775,6 +4775,38 @@ async fn seed_linked_html_page(
         .unwrap();
 }
 
+async fn seed_html_contradiction_edges(
+    h: &Harness,
+    path: &str,
+    profile: &str,
+    profile_id: ProjectId,
+    private_edges: usize,
+    readable_edges: usize,
+) {
+    let mut links = Vec::with_capacity(private_edges + readable_edges);
+    for i in 0..private_edges {
+        let path = format!("profile/private-{i:02}.md");
+        seed_page(&h.wiki, h.ws, profile_id, &path, "private contradiction").await;
+        links.push(ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some(profile.to_owned()),
+            path: PagePath::new(path).unwrap(),
+            relation: Some(ai_memory_core::Relation::Contradicts),
+        });
+    }
+    for i in 0..readable_edges {
+        let path = format!("notes/readable-{i:02}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "readable contradiction").await;
+        links.push(ai_memory_core::LinkTarget {
+            workspace: None,
+            project: None,
+            path: PagePath::new(path).unwrap(),
+            relation: Some(ai_memory_core::Relation::Contradicts),
+        });
+    }
+    seed_linked_html_page(h, h.scratch, path, links).await;
+}
+
 async fn insert_html_message(
     h: &Harness,
     from: ProjectId,
@@ -4907,6 +4939,160 @@ async fn web_proxy_html_knowledge_and_backlinks_hide_private_profile() {
 }
 
 #[tokio::test]
+async fn web_proxy_html_knowledge_filters_contradictions_before_display_limit() {
+    let (h, profile, profile_id) = proxy_html_fixture("WINDOW54").await;
+    seed_html_contradiction_edges(&h, "notes/window.md", &profile, profile_id, 20, 2).await;
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/window.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("2 live readable edges; at most 20 shown"),
+        "{body}"
+    );
+    assert_eq!(body.matches("This page contradicts:").count(), 2, "{body}");
+    assert!(body.contains("notes/readable-00.md"), "{body}");
+    assert!(body.contains("notes/readable-01.md"), "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("profile/private-"), "{body}");
+
+    let root = call(
+        &h.router,
+        "GET",
+        "/web/w/default/scratch/p/notes/window.md",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(
+        root.text
+            .contains("22 live readable edges; at most 20 shown"),
+        "{}",
+        root.text
+    );
+    assert_eq!(
+        root.text.matches("This page contradicts:").count(),
+        20,
+        "{}",
+        root.text
+    );
+    assert!(root.text.contains(&profile), "{}", root.text);
+}
+
+#[tokio::test]
+async fn web_proxy_html_knowledge_counts_all_readable_contradictions() {
+    let (h, profile, profile_id) = proxy_html_fixture("COUNT54").await;
+    seed_html_contradiction_edges(&h, "notes/many.md", &profile, profile_id, 0, 25).await;
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/many.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("25 live readable edges; at most 20 shown"),
+        "{body}"
+    );
+    assert_eq!(body.matches("This page contradicts:").count(), 20, "{body}");
+
+    let alice = call(
+        &h.router,
+        "GET",
+        "/web/w/default/scratch/p/notes/many.md",
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(alice.status, StatusCode::OK, "{}", alice.text);
+    assert!(
+        alice
+            .text
+            .contains("25 live readable edges; at most 20 shown"),
+        "{}",
+        alice.text
+    );
+    assert_eq!(
+        alice.text.matches("This page contradicts:").count(),
+        20,
+        "{}",
+        alice.text
+    );
+}
+
+#[tokio::test]
+async fn web_proxy_html_knowledge_filters_incoming_contradictions_before_display_limit() {
+    let (h, profile, profile_id) = proxy_html_fixture("INCOMING54").await;
+    seed_linked_html_page(&h, h.scratch, "notes/incoming.md", vec![]).await;
+    for i in 0..20 {
+        let path = format!("profile/incoming-{i:02}.md");
+        seed_linked_html_page(
+            &h,
+            profile_id,
+            &path,
+            vec![ai_memory_core::LinkTarget {
+                workspace: None,
+                project: Some("scratch".to_owned()),
+                path: PagePath::new("notes/incoming.md").unwrap(),
+                relation: Some(ai_memory_core::Relation::Contradicts),
+            }],
+        )
+        .await;
+    }
+    for i in 0..2 {
+        let path = format!("notes/incoming-public-{i}.md");
+        seed_linked_html_page(
+            &h,
+            h.scratch,
+            &path,
+            vec![ai_memory_core::LinkTarget {
+                workspace: None,
+                project: None,
+                path: PagePath::new("notes/incoming.md").unwrap(),
+                relation: Some(ai_memory_core::Relation::Contradicts),
+            }],
+        )
+        .await;
+    }
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/incoming.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains("2 live readable edges; at most 20 shown"),
+        "{body}"
+    );
+    assert_eq!(body.matches("Contradicted by:").count(), 2, "{body}");
+    assert!(body.contains("notes/incoming-public-0.md"), "{body}");
+    assert!(body.contains("notes/incoming-public-1.md"), "{body}");
+    assert!(!body.contains(&profile), "{body}");
+
+    let root = call(
+        &h.router,
+        "GET",
+        "/web/w/default/scratch/p/notes/incoming.md",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(
+        root.text
+            .contains("22 live readable edges; at most 20 shown"),
+        "{}",
+        root.text
+    );
+    assert_eq!(
+        root.text.matches("Contradicted by:").count(),
+        20,
+        "{}",
+        root.text
+    );
+    assert!(root.text.contains(&profile), "{}", root.text);
+}
+
+#[tokio::test]
 async fn web_proxy_html_global_counts_and_directory_match_project_mailbox() {
     let (h, profile, profile_id) = proxy_html_fixture("COUNTS54").await;
     h.store
@@ -4973,17 +5159,98 @@ async fn web_proxy_html_global_counts_and_directory_match_project_mailbox() {
 #[tokio::test]
 async fn web_proxy_html_project_mailbox_filters_before_batch_limit() {
     let (h, _profile, profile_id) = proxy_html_fixture("BATCH54").await;
-    for i in 0..201 {
-        insert_html_message(&h, profile_id, h.scratch, &format!("private-batch-{i}")).await;
+    for i in 0..100 {
+        insert_html_message(&h, profile_id, h.scratch, &format!("hidden-a{i}")).await;
     }
-    insert_html_message(&h, h.scratch, h.scratch, "visible-after-hidden-batch").await;
+    insert_html_message(&h, h.scratch, h.scratch, "visible-a").await;
+    insert_html_message(&h, h.scratch, h.scratch, "visible-b").await;
+    for i in 0..150 {
+        insert_html_message(&h, profile_id, h.scratch, &format!("hidden-b{i}")).await;
+    }
+    insert_html_message(&h, h.scratch, h.scratch, "visible-c").await;
+    insert_html_message(&h, h.scratch, h.scratch, "visible-d").await;
 
     let (status, body) = search_as_proxy(&h, "/web/w/default/scratch").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert!(body.contains("visible-after-hidden-batch"), "{body}");
-    assert!(body.contains("1 pending"), "{body}");
-    assert!(!body.contains("private-batch"), "{body}");
-    assert!(!body.contains("of 202 pending"), "{body}");
+    for subject in ["visible-a", "visible-b", "visible-c", "visible-d"] {
+        assert!(body.contains(subject), "{subject} missing from {body}");
+    }
+    assert!(body.contains("4 pending"), "{body}");
+    assert!(!body.contains("of 6 pending"), "{body}");
+    assert!(!body.contains("hidden-a"), "{body}");
+    assert!(!body.contains("hidden-b"), "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_project_mailbox_orders_tied_messages_by_id() {
+    let (h, _profile, _profile_id) = proxy_html_fixture("TIE54").await;
+    let first = insert_html_message(&h, h.scratch, h.scratch, "tie-first").await;
+    let second = insert_html_message(&h, h.scratch, h.scratch, "tie-second").await;
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    let high = [0xff_u8; 16];
+    let low = [0x00_u8; 16];
+    conn.execute(
+        "UPDATE agent_messages SET id=?1, created_at=?2 WHERE id=?3",
+        rusqlite::params![high.as_slice(), 1_700_000_000_000_000_i64, first.as_bytes()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE agent_messages SET id=?1, created_at=?2 WHERE id=?3",
+        rusqlite::params![low.as_slice(), 1_700_000_000_000_000_i64, second.as_bytes()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first_at = body.find("tie-first").unwrap();
+    let second_at = body.find("tie-second").unwrap();
+    assert!(second_at < first_at, "tied rows must use id order: {body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_project_mailbox_tied_batch_order_uses_id() {
+    let (h, _profile, _profile_id) = proxy_html_fixture("TIEBATCH54").await;
+    let mut ids = Vec::with_capacity(254);
+    for i in 0..254 {
+        ids.push(insert_html_message(&h, h.scratch, h.scratch, &format!("tie-batch-{i:03}")).await);
+    }
+    let mut conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    let tx = conn.transaction().unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let mut bytes = [0_u8; 16];
+        bytes[0] = 255_u8 - i as u8;
+        bytes[1] = i as u8;
+        tx.execute(
+            "UPDATE agent_messages SET id=?1, created_at=?2 WHERE id=?3",
+            rusqlite::params![bytes.as_slice(), 1_700_000_000_000_000_i64, id.as_bytes()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(conn);
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let expected = [
+        "tie-batch-253",
+        "tie-batch-252",
+        "tie-batch-251",
+        "tie-batch-250",
+        "tie-batch-249",
+    ];
+    let mut previous = 0;
+    for subject in expected {
+        let at = body
+            .find(subject)
+            .unwrap_or_else(|| panic!("{subject} missing from {body}"));
+        assert!(
+            at >= previous,
+            "tied batch rows are out of id order: {body}"
+        );
+        previous = at;
+    }
+    assert!(!body.contains("tie-batch-000"), "{body}");
 }
 
 #[tokio::test]
