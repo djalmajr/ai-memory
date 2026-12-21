@@ -394,6 +394,8 @@ pub(crate) enum WriteCmd {
     },
     InsertManualHandoff {
         handoff: NewHandoff,
+        authority: crate::project_authz::WriteAuthority,
+        create_refusal: bool,
         reply: oneshot::Sender<StoreResult<HandoffId>>,
     },
     CheckpointSessionHandoff {
@@ -402,6 +404,7 @@ pub(crate) enum WriteCmd {
     },
     AcceptHandoff {
         acceptance: HandoffAcceptance,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     /// Expire every open handoff in one scope (#513). See
@@ -427,17 +430,21 @@ pub(crate) enum WriteCmd {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         owner_filter: OwnerFilter,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     /// Send a cross-project message into a recipient project's inbox (V64).
     InsertMessage {
         message: NewAgentMessage,
+        authority: crate::project_authz::WriteAuthority,
+        check_source: bool,
         reply: oneshot::Sender<StoreResult<MessageId>>,
     },
     /// Pop (claim exactly once) a message from a recipient project's inbox.
     PopMessage {
         claim: MessageClaim,
         specific_id: Option<MessageId>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<Option<AgentMessage>>>,
     },
     /// Take a pending message out of the queue so its sender can edit it.
@@ -445,6 +452,7 @@ pub(crate) enum WriteCmd {
         to_workspace_id: WorkspaceId,
         to_project_id: ProjectId,
         message_id: MessageId,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<Option<AgentMessage>>>,
     },
     /// Return an `editing` message to the queue, with new text or unchanged.
@@ -453,6 +461,7 @@ pub(crate) enum WriteCmd {
         to_project_id: ProjectId,
         message_id: MessageId,
         replacement: Option<(Option<String>, String)>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     /// Retract still-pending outbox messages a project has sent.
@@ -460,6 +469,7 @@ pub(crate) enum WriteCmd {
         from_workspace_id: WorkspaceId,
         from_project_id: ProjectId,
         specific_id: Option<MessageId>,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<u64>>,
     },
     /// Retro-fit sessions + observations to per-cwd projects and graveyard
@@ -932,6 +942,7 @@ pub(crate) enum WriteCmd {
     },
     ApproveAutoImproveProposal {
         input: ApproveAutoImproveProposal,
+        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<ApproveAutoImproveProposalResult>>,
     },
     EnsureAutoImproveSchedulerState {
@@ -1053,6 +1064,10 @@ struct WriterInner {
     join: Mutex<Option<JoinHandle<()>>>,
     #[cfg(test)]
     before_join: Option<Box<dyn FnOnce() + Send + Sync>>,
+    // Integration tests build this crate without `cfg(test)`. Keep the seam in
+    // debug builds too, where it is inert unless a test installs a barrier.
+    #[cfg(any(test, debug_assertions))]
+    message_edit_race: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
 }
 
 impl WriterHandle {
@@ -1070,6 +1085,8 @@ impl WriterHandle {
                 join: Mutex::new(Some(handle)),
                 #[cfg(test)]
                 before_join: None,
+                #[cfg(any(test, debug_assertions))]
+                message_edit_race: Mutex::new(None),
             }),
         }
     }
@@ -2262,9 +2279,35 @@ impl WriterHandle {
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn insert_manual_handoff(&self, handoff: NewHandoff) -> StoreResult<HandoffId> {
+        self.insert_manual_handoff_with_authority(handoff, None)
+            .await
+    }
+
+    /// Insert an explicit handoff with the caller authority checked in the transaction.
+    pub async fn insert_manual_handoff_with_authority(
+        &self,
+        handoff: NewHandoff,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<HandoffId> {
+        self.insert_manual_handoff_with_refusal(handoff, authority, true)
+            .await
+    }
+
+    /// Insert a handoff using the refusal shape selected by its preflight branch.
+    pub async fn insert_manual_handoff_with_refusal(
+        &self,
+        handoff: NewHandoff,
+        authority: crate::project_authz::WriteAuthority,
+        create_refusal: bool,
+    ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertManualHandoff { handoff, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertManualHandoff {
+            handoff,
+            authority,
+            create_refusal,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -2295,9 +2338,19 @@ impl WriterHandle {
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn accept_handoff(&self, acceptance: HandoffAcceptance) -> StoreResult<bool> {
+        self.accept_handoff_with_authority(acceptance, None).await
+    }
+
+    /// Accept a handoff with the caller authority checked in the transaction.
+    pub async fn accept_handoff_with_authority(
+        &self,
+        acceptance: HandoffAcceptance,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AcceptHandoff {
             acceptance,
+            authority,
             reply: tx,
         })
         .await?;
@@ -2376,12 +2429,26 @@ impl WriterHandle {
         project_id: ProjectId,
         owner_filter: OwnerFilter,
     ) -> StoreResult<bool> {
+        self.cancel_handoff_with_authority(handoff_id, workspace_id, project_id, owner_filter, None)
+            .await
+    }
+
+    /// Cancel a handoff with the caller authority checked in the transaction.
+    pub async fn cancel_handoff_with_authority(
+        &self,
+        handoff_id: HandoffId,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::CancelHandoff {
             handoff_id,
             workspace_id,
             project_id,
             owner_filter,
+            authority,
             reply: tx,
         })
         .await?;
@@ -2396,9 +2463,41 @@ impl WriterHandle {
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn insert_message(&self, message: NewAgentMessage) -> StoreResult<MessageId> {
+        self.insert_message_with_authority(message, None).await
+    }
+
+    /// Send a message with the caller authority checked in the transaction.
+    pub async fn insert_message_with_authority(
+        &self,
+        message: NewAgentMessage,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<MessageId> {
+        self.insert_message_inner(message, authority, false).await
+    }
+
+    /// Send with both sender and recipient write scopes checked in one transaction.
+    pub async fn insert_message_with_source_and_recipient_authority(
+        &self,
+        message: NewAgentMessage,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<MessageId> {
+        self.insert_message_inner(message, authority, true).await
+    }
+
+    async fn insert_message_inner(
+        &self,
+        message: NewAgentMessage,
+        authority: crate::project_authz::WriteAuthority,
+        check_source: bool,
+    ) -> StoreResult<MessageId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertMessage { message, reply: tx })
-            .await?;
+        self.send(WriteCmd::InsertMessage {
+            message,
+            authority,
+            check_source,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -2415,10 +2514,22 @@ impl WriterHandle {
         claim: MessageClaim,
         specific_id: Option<MessageId>,
     ) -> StoreResult<Option<AgentMessage>> {
+        self.pop_message_with_authority(claim, specific_id, None)
+            .await
+    }
+
+    /// Pop a message with the caller authority checked in the transaction.
+    pub async fn pop_message_with_authority(
+        &self,
+        claim: MessageClaim,
+        specific_id: Option<MessageId>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<Option<AgentMessage>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::PopMessage {
             claim,
             specific_id,
+            authority,
             reply: tx,
         })
         .await?;
@@ -2437,11 +2548,57 @@ impl WriterHandle {
         to_project_id: ProjectId,
         message_id: MessageId,
     ) -> StoreResult<Option<AgentMessage>> {
+        self.begin_message_edit_with_authority(to_workspace_id, to_project_id, message_id, None)
+            .await
+    }
+
+    /// Install a test-only pause before message-edit writer commands.
+    /// Debug builds use this for cross-crate integration tests; release builds
+    /// do not contain the seam.
+    #[cfg(any(test, debug_assertions))]
+    #[doc(hidden)]
+    pub fn set_message_edit_race(
+        &self,
+        entered: Arc<tokio::sync::Barrier>,
+        release: Arc<tokio::sync::Barrier>,
+    ) {
+        *self
+            .inner
+            .message_edit_race
+            .lock()
+            .expect("message edit race mutex poisoned") = Some((entered, release));
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    async fn pause_message_edit_race(&self) {
+        let race = self
+            .inner
+            .message_edit_race
+            .lock()
+            .expect("message edit race mutex poisoned")
+            .take();
+        if let Some((entered, release)) = race {
+            entered.wait().await;
+            release.wait().await;
+        }
+    }
+
+    /// Take a pending message out for editing with transaction-time authority.
+    pub async fn begin_message_edit_with_authority(
+        &self,
+        to_workspace_id: WorkspaceId,
+        to_project_id: ProjectId,
+        message_id: MessageId,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<Option<AgentMessage>> {
+        #[cfg(any(test, debug_assertions))]
+        self.pause_message_edit_race().await;
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::BeginMessageEdit {
             to_workspace_id,
             to_project_id,
             message_id,
+            authority,
             reply: tx,
         })
         .await?;
@@ -2462,12 +2619,34 @@ impl WriterHandle {
         message_id: MessageId,
         replacement: Option<(Option<String>, String)>,
     ) -> StoreResult<bool> {
+        self.finish_message_edit_with_authority(
+            to_workspace_id,
+            to_project_id,
+            message_id,
+            replacement,
+            None,
+        )
+        .await
+    }
+
+    /// Return a held message with transaction-time authority.
+    pub async fn finish_message_edit_with_authority(
+        &self,
+        to_workspace_id: WorkspaceId,
+        to_project_id: ProjectId,
+        message_id: MessageId,
+        replacement: Option<(Option<String>, String)>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<bool> {
+        #[cfg(any(test, debug_assertions))]
+        self.pause_message_edit_race().await;
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::FinishMessageEdit {
             to_workspace_id,
             to_project_id,
             message_id,
             replacement,
+            authority,
             reply: tx,
         })
         .await?;
@@ -2486,11 +2665,24 @@ impl WriterHandle {
         from_project_id: ProjectId,
         specific_id: Option<MessageId>,
     ) -> StoreResult<u64> {
+        self.cancel_messages_with_authority(from_workspace_id, from_project_id, specific_id, None)
+            .await
+    }
+
+    /// Cancel messages with the caller authority checked in the transaction.
+    pub async fn cancel_messages_with_authority(
+        &self,
+        from_workspace_id: WorkspaceId,
+        from_project_id: ProjectId,
+        specific_id: Option<MessageId>,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<u64> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::CancelMessages {
             from_workspace_id,
             from_project_id,
             specific_id,
+            authority,
             reply: tx,
         })
         .await?;
@@ -4240,9 +4432,23 @@ impl WriterHandle {
         &self,
         input: ApproveAutoImproveProposal,
     ) -> StoreResult<ApproveAutoImproveProposalResult> {
+        self.approve_auto_improve_proposal_with_authority(input, None)
+            .await
+    }
+
+    /// Approve a proposal with the caller authority checked in the transaction.
+    pub async fn approve_auto_improve_proposal_with_authority(
+        &self,
+        input: ApproveAutoImproveProposal,
+        authority: crate::project_authz::WriteAuthority,
+    ) -> StoreResult<ApproveAutoImproveProposalResult> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::ApproveAutoImproveProposal { input, reply: tx })
-            .await?;
+        self.send(WriteCmd::ApproveAutoImproveProposal {
+            input,
+            authority,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -5362,16 +5568,38 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = ops::insert_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "insert_handoff");
             }
-            WriteCmd::InsertManualHandoff { handoff, reply } => {
-                let result = ops::insert_manual_handoff(&mut conn, &handoff);
+            WriteCmd::InsertManualHandoff {
+                handoff,
+                authority,
+                create_refusal,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    ops::insert_manual_handoff(&mut conn, &handoff)
+                } else {
+                    ops::insert_manual_handoff_with_refusal(
+                        &mut conn,
+                        &handoff,
+                        &authority,
+                        create_refusal,
+                    )
+                };
                 send_or_warn(reply, result, "insert_manual_handoff");
             }
             WriteCmd::CheckpointSessionHandoff { handoff, reply } => {
                 let result = ops::checkpoint_session_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "checkpoint_session_handoff");
             }
-            WriteCmd::AcceptHandoff { acceptance, reply } => {
-                let result = ops::accept_handoff(&mut conn, &acceptance);
+            WriteCmd::AcceptHandoff {
+                acceptance,
+                authority,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    ops::accept_handoff(&mut conn, &acceptance)
+                } else {
+                    ops::accept_handoff_with_authority(&mut conn, &acceptance, &authority)
+                };
                 send_or_warn(reply, result, "accept_handoff");
             }
             WriteCmd::ExpireOpenHandoffs {
@@ -5406,41 +5634,77 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 workspace_id,
                 project_id,
                 owner_filter,
+                authority,
                 reply,
             } => {
-                let result = ops::cancel_handoff(
-                    &mut conn,
-                    &handoff_id,
-                    &workspace_id,
-                    &project_id,
-                    &owner_filter,
-                );
+                let result = if authority.is_none() {
+                    ops::cancel_handoff(
+                        &mut conn,
+                        &handoff_id,
+                        &workspace_id,
+                        &project_id,
+                        &owner_filter,
+                    )
+                } else {
+                    ops::cancel_handoff_with_authority(
+                        &mut conn,
+                        &handoff_id,
+                        &workspace_id,
+                        &project_id,
+                        &owner_filter,
+                        &authority,
+                    )
+                };
                 send_or_warn(reply, result, "cancel_handoff");
             }
-            WriteCmd::InsertMessage { message, reply } => {
-                let result = ops::insert_message(&mut conn, &message);
+            WriteCmd::InsertMessage {
+                message,
+                authority,
+                check_source,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    ops::insert_message(&mut conn, &message)
+                } else if check_source {
+                    ops::insert_message_with_source_and_recipient_authority(
+                        &mut conn, &message, &authority,
+                    )
+                } else {
+                    ops::insert_message_with_authority(&mut conn, &message, &authority)
+                };
                 send_or_warn(reply, result, "insert_message");
             }
             WriteCmd::PopMessage {
                 claim,
                 specific_id,
+                authority,
                 reply,
             } => {
-                let result = ops::pop_message(&mut conn, &claim, specific_id);
+                let result = if authority.is_none() {
+                    ops::pop_message(&mut conn, &claim, specific_id)
+                } else {
+                    ops::pop_message_with_authority(&mut conn, &claim, specific_id, &authority)
+                };
                 send_or_warn(reply, result, "pop_message");
             }
             WriteCmd::BeginMessageEdit {
                 to_workspace_id,
                 to_project_id,
                 message_id,
+                authority,
                 reply,
             } => {
-                let result = ops::begin_message_edit(
-                    &mut conn,
-                    &to_workspace_id,
-                    &to_project_id,
-                    message_id,
-                );
+                let result = if authority.is_none() {
+                    ops::begin_message_edit(&mut conn, &to_workspace_id, &to_project_id, message_id)
+                } else {
+                    ops::begin_message_edit_with_authority(
+                        &mut conn,
+                        &to_workspace_id,
+                        &to_project_id,
+                        message_id,
+                        &authority,
+                    )
+                };
                 send_or_warn(reply, result, "begin_message_edit");
             }
             WriteCmd::FinishMessageEdit {
@@ -5448,31 +5712,56 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 to_project_id,
                 message_id,
                 replacement,
+                authority,
                 reply,
             } => {
-                let result = ops::finish_message_edit(
-                    &mut conn,
-                    &to_workspace_id,
-                    &to_project_id,
-                    message_id,
-                    replacement
-                        .as_ref()
-                        .map(|(subject, body)| (subject.as_deref(), body.as_str())),
-                );
+                let result = if authority.is_none() {
+                    ops::finish_message_edit(
+                        &mut conn,
+                        &to_workspace_id,
+                        &to_project_id,
+                        message_id,
+                        replacement
+                            .as_ref()
+                            .map(|(subject, body)| (subject.as_deref(), body.as_str())),
+                    )
+                } else {
+                    ops::finish_message_edit_with_authority(
+                        &mut conn,
+                        &to_workspace_id,
+                        &to_project_id,
+                        message_id,
+                        replacement
+                            .as_ref()
+                            .map(|(subject, body)| (subject.as_deref(), body.as_str())),
+                        &authority,
+                    )
+                };
                 send_or_warn(reply, result, "finish_message_edit");
             }
             WriteCmd::CancelMessages {
                 from_workspace_id,
                 from_project_id,
                 specific_id,
+                authority,
                 reply,
             } => {
-                let result = ops::cancel_messages(
-                    &mut conn,
-                    &from_workspace_id,
-                    &from_project_id,
-                    specific_id,
-                );
+                let result = if authority.is_none() {
+                    ops::cancel_messages(
+                        &mut conn,
+                        &from_workspace_id,
+                        &from_project_id,
+                        specific_id,
+                    )
+                } else {
+                    ops::cancel_messages_with_authority(
+                        &mut conn,
+                        &from_workspace_id,
+                        &from_project_id,
+                        specific_id,
+                        &authority,
+                    )
+                };
                 send_or_warn(reply, result, "cancel_messages");
             }
             WriteCmd::Reorg {
@@ -6242,8 +6531,18 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = crate::auto_improve::fail_proposal(&mut conn, &input);
                 send_or_warn(reply, result, "fail_auto_improve_proposal");
             }
-            WriteCmd::ApproveAutoImproveProposal { input, reply } => {
-                let result = crate::auto_improve::approve_proposal(&mut conn, &input);
+            WriteCmd::ApproveAutoImproveProposal {
+                input,
+                authority,
+                reply,
+            } => {
+                let result = if authority.is_none() {
+                    crate::auto_improve::approve_proposal(&mut conn, &input)
+                } else {
+                    crate::auto_improve::approve_proposal_with_authority(
+                        &mut conn, &input, &authority,
+                    )
+                };
                 send_or_warn(reply, result, "approve_auto_improve_proposal");
             }
             WriteCmd::EnsureAutoImproveSchedulerState {

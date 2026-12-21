@@ -2480,10 +2480,17 @@ impl AiMemoryServer {
     /// internal error.
     fn wiki_write_error(&self, error: ai_memory_wiki::WikiError) -> McpError {
         match error {
-            ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::PageWriteForbidden {
-                message,
-                ..
-            }) => Self::scope_error(ai_memory_store::ScopeResolutionError::Forbidden(message)),
+            ai_memory_wiki::WikiError::Store(error) => Self::store_write_error(error),
+            error => McpError::internal_error(error.to_string(), None),
+        }
+    }
+
+    /// Map a transaction-time write refusal without authorizing the scope again.
+    fn store_write_error(error: ai_memory_store::StoreError) -> McpError {
+        match error {
+            ai_memory_store::StoreError::PageWriteForbidden { message, .. } => {
+                Self::scope_error(ai_memory_store::ScopeResolutionError::Forbidden(message))
+            }
             error => McpError::internal_error(error.to_string(), None),
         }
     }
@@ -5585,7 +5592,7 @@ impl AiMemoryServer {
             let mut approval_actor = request_actor.clone();
             approval_actor.agent = Some("auto_improve_auto_approve".into());
             match wiki
-                .approve_auto_improve_proposal(
+                .approve_auto_improve_proposal_with_authority(
                     ws,
                     proj,
                     *proposal_id,
@@ -5595,9 +5602,10 @@ impl AiMemoryServer {
                         op: ai_memory_wiki::AdmissionOp::WritePage,
                         ..ai_memory_wiki::AdmissionContext::default()
                     }),
+                    Self::caller_from_parts(Some(&parts)).write_authority(),
                 )
                 .await
-                .map_err(|e| McpError::internal_error(e.to_string(), None))?
+                .map_err(|e| self.wiki_write_error(e))?
             {
                 ai_memory_store::ApproveAutoImproveProposalResult::Approved { page_id } => {
                     outcomes.push(serde_json::json!({
@@ -7750,15 +7758,20 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffBegin, &parts)
             .await
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
+        let create_refusal = args.project.as_deref().is_some_and(|project| {
+            let project = project.trim();
+            !project.is_empty() && !project.contains('/')
+        });
         let id = self
             .writer
-            .insert_manual_handoff(handoff)
+            .insert_manual_handoff_with_refusal(
+                handoff,
+                Self::caller_from_parts(Some(&parts)).write_authority(),
+                create_refusal,
+            )
             .await
             .map_err(|e| {
-                Self::with_manifest_warning(
-                    McpError::internal_error(e.to_string(), None),
-                    manifest_warning.as_ref(),
-                )
+                Self::with_manifest_warning(Self::store_write_error(e), manifest_warning.as_ref())
             })?;
         self.notify_operation_observers(admission.as_ref());
         let mut result = serde_json::json!({ "handoff_id": id.to_string() });
@@ -8012,18 +8025,21 @@ impl AiMemoryServer {
                     .unwrap_or(AgentKind::Other);
                 let claimed = self
                     .writer
-                    .accept_handoff(ai_memory_core::HandoffAcceptance {
-                        handoff_id: h.scope.id,
-                        workspace_id: ws,
-                        project_id: proj,
-                        accepting_agent,
-                        accepting_session: None,
-                        accepting_user: actor_user.clone(),
-                        owner_filter: owner_filter.clone(),
-                        receiving_cwd,
-                    })
+                    .accept_handoff_with_authority(
+                        ai_memory_core::HandoffAcceptance {
+                            handoff_id: h.scope.id,
+                            workspace_id: ws,
+                            project_id: proj,
+                            accepting_agent,
+                            accepting_session: None,
+                            accepting_user: actor_user.clone(),
+                            owner_filter: owner_filter.clone(),
+                            receiving_cwd,
+                        },
+                        Self::caller_from_parts(Some(&parts)).write_authority(),
+                    )
                     .await
-                    .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    .map_err(Self::store_write_error)?;
                 if claimed {
                     self.notify_operation_observers(admission.as_ref());
                     // Return the row as the claim left it, not the open row read
@@ -8175,9 +8191,15 @@ impl AiMemoryServer {
             .await?;
         let cancelled = self
             .writer
-            .cancel_handoff(handoff_id, ws, proj, cancel_owner_filter)
+            .cancel_handoff_with_authority(
+                handoff_id,
+                ws,
+                proj,
+                cancel_owner_filter,
+                Self::caller_from_parts(Some(&parts)).write_authority(),
+            )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::store_write_error)?;
         if cancelled {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -8395,9 +8417,12 @@ impl AiMemoryServer {
         let queued_to_agent = message.to_agent;
         let id = self
             .writer
-            .insert_message(message)
+            .insert_message_with_authority(
+                message,
+                Self::caller_from_parts(Some(&parts)).write_authority(),
+            )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::store_write_error)?;
         if let (Some(wiki), Some(ctx)) = (self.wiki.as_ref(), admission.as_mut()) {
             wiki.describe_queued_message(ctx, id, queued_to_agent, from_ws, from_proj)
                 .await;
@@ -8569,7 +8594,7 @@ impl AiMemoryServer {
             .await?;
         let popped = self
             .writer
-            .pop_message(
+            .pop_message_with_authority(
                 ai_memory_core::MessageClaim {
                     workspace_id: ws,
                     project_id: proj,
@@ -8578,9 +8603,10 @@ impl AiMemoryServer {
                     claiming_user: actor_user,
                 },
                 specific_id,
+                Self::caller_from_parts(Some(&parts)).write_authority(),
             )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::store_write_error)?;
         match popped {
             None => ok_json(&serde_json::json!({ "message": null })),
             Some(message) => {
@@ -8647,9 +8673,14 @@ impl AiMemoryServer {
             .await?;
         let cancelled = self
             .writer
-            .cancel_messages(ws, proj, specific_id)
+            .cancel_messages_with_authority(
+                ws,
+                proj,
+                specific_id,
+                Self::caller_from_parts(Some(&parts)).write_authority(),
+            )
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+            .map_err(Self::store_write_error)?;
         if cancelled > 0 {
             self.notify_operation_observers(admission.as_ref());
         }
@@ -31053,6 +31084,7 @@ mod tests {
         ) {
             let entered = Arc::new(tokio::sync::Barrier::new(2));
             let release = Arc::new(tokio::sync::Barrier::new(2));
+            let pause_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let app = axum::Router::new().route(
                 "/guard",
                 axum::routing::post({
@@ -31061,11 +31093,22 @@ mod tests {
                     move |headers: axum::http::HeaderMap, body: String| {
                         let entered = entered.clone();
                         let release = release.clone();
-                        let pause = body.contains("PAUSE")
-                            || headers
-                                .get("x-memory-op")
-                                .and_then(|value| value.to_str().ok())
-                                == Some("delete");
+                        let pause_once = pause_once.clone();
+                        let operation = headers
+                            .get("x-memory-op")
+                            .and_then(|value| value.to_str().ok());
+                        let pause = (body.contains("PAUSE")
+                            || operation == Some("delete")
+                            || matches!(
+                                operation,
+                                Some("handoff_begin")
+                                    | Some("handoff_accept")
+                                    | Some("handoff_cancel")
+                                    | Some("message_send")
+                                    | Some("message_pop")
+                                    | Some("message_cancel")
+                            ))
+                            && pause_once.swap(false, std::sync::atomic::Ordering::SeqCst);
                         async move {
                             if pause {
                                 entered.wait().await;
@@ -31104,6 +31147,12 @@ mod tests {
                 events: vec![
                     ai_memory_wiki::AdmissionOp::WritePage,
                     ai_memory_wiki::AdmissionOp::Delete,
+                    ai_memory_wiki::AdmissionOp::HandoffBegin,
+                    ai_memory_wiki::AdmissionOp::HandoffAccept,
+                    ai_memory_wiki::AdmissionOp::HandoffCancel,
+                    ai_memory_wiki::AdmissionOp::MessageSend,
+                    ai_memory_wiki::AdmissionOp::MessagePop,
+                    ai_memory_wiki::AdmissionOp::MessageCancel,
                 ],
                 blocking: true,
                 projects: Vec::new(),
@@ -31614,6 +31663,676 @@ mod tests {
                         .exists()
                 );
             }
+        }
+
+        fn race_handoff_begin_args() -> HandoffBeginArgs {
+            HandoffBeginArgs {
+                summary: "race handoff".into(),
+                open_questions: vec![],
+                next_steps: vec![],
+                files_touched: vec![],
+                cwd: None,
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+                shared: Some(true),
+            }
+        }
+
+        fn race_handoff_accept_args(id: &HandoffId) -> HandoffAcceptArgs {
+            HandoffAcceptArgs {
+                cwd: None,
+                any_owner: None,
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+                handoff_id: Some(id.to_string()),
+            }
+        }
+
+        fn race_handoff_cancel_args(id: &HandoffId) -> HandoffCancelArgs {
+            HandoffCancelArgs {
+                any_owner: None,
+                handoff_id: id.to_string(),
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+            }
+        }
+
+        fn race_message_send_args(recipient: &str) -> MessageSendArgs {
+            MessageSendArgs {
+                to_workspace: "default".into(),
+                to_project: recipient.into(),
+                to_agent: None,
+                body: "race message".into(),
+                subject: None,
+                nature: ai_memory_core::MessageNature::Unknown,
+                evidence: None,
+                from_agent: None,
+                from_project: Some("scratch".into()),
+                from_workspace: Some("default".into()),
+            }
+        }
+
+        fn race_message_pop_args(id: &ai_memory_core::MessageId) -> MessagePopArgs {
+            MessagePopArgs {
+                agent: None,
+                message_id: Some(id.to_string()),
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+            }
+        }
+
+        fn race_message_cancel_args(id: &ai_memory_core::MessageId) -> MessageCancelArgs {
+            MessageCancelArgs {
+                message_id: Some(id.to_string()),
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+            }
+        }
+
+        async fn seed_race_handoff(store: &Store, ws: WorkspaceId, proj: ProjectId) -> HandoffId {
+            store
+                .writer
+                .insert_handoff(ai_memory_core::NewHandoff {
+                    workspace_id: ws,
+                    project_id: proj,
+                    from_session_id: None,
+                    from_agent: AgentKind::Other,
+                    to_agent: None,
+                    cwd: None,
+                    summary: "seeded handoff".into(),
+                    open_questions: vec![],
+                    next_steps: vec![],
+                    files_touched: vec![],
+                    owner_user: None,
+                })
+                .await
+                .unwrap()
+        }
+
+        async fn seed_race_message(
+            store: &Store,
+            ws: WorkspaceId,
+            proj: ProjectId,
+        ) -> ai_memory_core::MessageId {
+            store
+                .writer
+                .insert_message(ai_memory_core::NewAgentMessage {
+                    from_workspace_id: ws,
+                    from_project_id: proj,
+                    from_agent: AgentKind::Other,
+                    from_session_id: None,
+                    from_owner_user: None,
+                    to_workspace_id: ws,
+                    to_project_id: proj,
+                    to_agent: None,
+                    subject: None,
+                    body: "seeded message".into(),
+                    nature: ai_memory_core::MessageNature::Unknown,
+                    evidence: None,
+                })
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_begin_rechecks_revoked_grant_without_creating() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_handoff_begin(
+                    Parameters(race_handoff_begin_args()),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, proj, 50)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let control = server
+                .memory_handoff_begin(
+                    Parameters(race_handoff_begin_args()),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_handoff_begin(
+                    Parameters(race_handoff_begin_args()),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, proj, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_begin_default_rechecks_revoked_grant_with_preflight_refusal() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let args = || HandoffBeginArgs {
+                project: None,
+                workspace: None,
+                ..race_handoff_begin_args()
+            };
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user))),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, proj, 50)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let control = server
+                .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, proj, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_accept_rechecks_revoked_grant_without_claiming() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let id = seed_race_handoff(&store, ws, proj).await;
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_handoff_accept(
+                    Parameters(race_handoff_accept_args(&id)),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert_eq!(
+                store
+                    .reader
+                    .handoff_by_id(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .lifecycle
+                    .state,
+                HandoffState::Open
+            );
+            let control = server
+                .memory_handoff_accept(
+                    Parameters(race_handoff_accept_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_handoff_accept(
+                    Parameters(race_handoff_accept_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .handoff_by_id(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .lifecycle
+                    .state,
+                HandoffState::Accepted
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_cancel_rechecks_revoked_grant_without_expiring() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let id = seed_race_handoff(&store, ws, proj).await;
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_handoff_cancel(
+                    Parameters(race_handoff_cancel_args(&id)),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert_eq!(
+                store
+                    .reader
+                    .handoff_by_id(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .lifecycle
+                    .state,
+                HandoffState::Open
+            );
+            let control = server
+                .memory_handoff_cancel(
+                    Parameters(race_handoff_cancel_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_handoff_cancel(
+                    Parameters(race_handoff_cancel_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .handoff_by_id(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .lifecycle
+                    .state,
+                HandoffState::Expired
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_message_send_rechecks_revoked_grant_without_creating() {
+            let (_tmp, store, server, ws, _proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let recipient = store
+                .writer
+                .get_or_create_project(ws, "recipient", None)
+                .await
+                .unwrap();
+            store
+                .writer
+                .set_access_mode(recipient, ai_memory_store::AccessMode::Restricted)
+                .await
+                .unwrap();
+            store
+                .writer
+                .grant_memory(user, recipient, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            let race = revoke_during_admission(&store, user, recipient, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_message_send(
+                    Parameters(race_message_send_args("recipient")),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert!(
+                store
+                    .reader
+                    .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 50)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let control = server
+                .memory_message_send(
+                    Parameters(race_message_send_args("recipient")),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, recipient, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_message_send(
+                    Parameters(race_message_send_args("recipient")),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .list_messages(ws, recipient, ai_memory_core::MessageBox::Inbox, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_message_pop_rechecks_revoked_grant_without_consuming() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let id = seed_race_message(&store, ws, proj).await;
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_message_pop(
+                    Parameters(race_message_pop_args(&id)),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert_eq!(
+                store
+                    .reader
+                    .list_messages(ws, proj, ai_memory_core::MessageBox::Inbox, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let control = server
+                .memory_message_pop(
+                    Parameters(race_message_pop_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_message_pop(
+                    Parameters(race_message_pop_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .reader
+                    .list_messages(ws, proj, ai_memory_core::MessageBox::Inbox, 50)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_message_cancel_rechecks_revoked_grant_without_cancelling() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let id = seed_race_message(&store, ws, proj).await;
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_message_cancel(
+                    Parameters(race_message_cancel_args(&id)),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert_eq!(
+                store
+                    .reader
+                    .list_messages(ws, proj, ai_memory_core::MessageBox::Outbox, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let control = server
+                .memory_message_cancel(
+                    Parameters(race_message_cancel_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+            store
+                .writer
+                .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_message_cancel(
+                    Parameters(race_message_cancel_args(&id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap();
+            assert!(
+                store
+                    .reader
+                    .list_messages(ws, proj, ai_memory_core::MessageBox::Outbox, 50)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        struct RaceAutoImproveLlm;
+
+        #[async_trait::async_trait]
+        impl ai_memory_llm::LlmProvider for RaceAutoImproveLlm {
+            fn name(&self) -> &'static str {
+                "race-auto-improve"
+            }
+
+            fn model(&self) -> &str {
+                "race-model"
+            }
+
+            async fn complete(
+                &self,
+                _request: ai_memory_llm::ChatRequest,
+            ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+                Ok(ai_memory_llm::ChatResponse {
+                    text: String::new(),
+                    usage: None,
+                    model: self.model().to_string(),
+                })
+            }
+
+            async fn complete_structured_raw(
+                &self,
+                _request: ai_memory_llm::ChatRequest,
+                _schema: serde_json::Value,
+            ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+                Ok(serde_json::json!({
+                    "summary": "race proposal",
+                    "proposals": [{
+                        "operation": "create_or_update",
+                        "path": "notes/race-auto.md",
+                        "title": "Race lesson",
+                        "kind": "note",
+                        "confidence": 0.93,
+                        "rationale": "race lesson",
+                        "evidence": [{"page": "session", "quote": "durable lesson"}],
+                        "body_markdown": "# PAUSE\n\nrace lesson"
+                    }],
+                    "rejected_candidates": []
+                }))
+            }
+        }
+
+        fn race_auto_improve_args(session_id: SessionId) -> AutoImproveArgs {
+            AutoImproveArgs {
+                session_id: Some(session_id.to_string()),
+                dry_run: None,
+                stage: None,
+                mode: None,
+                project: Some("scratch".into()),
+                workspace: Some("default".into()),
+                min_observations: Some(1),
+                min_session_duration_secs: Some(0),
+                min_confidence: Some(0.75),
+                max_input_tokens: None,
+                max_proposals: Some(5),
+                include_raw_fallback: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn mcp_auto_improve_rechecks_revoked_grant_without_writing() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let session_id = super::seeded_auto_improve_session(&store, ws, proj).await;
+            let llm: Arc<dyn LlmProvider> = Arc::new(RaceAutoImproveLlm);
+            let mut providers = LlmProviders::default();
+            providers.overrides.insert(LlmWorkload::AutoImprove, llm);
+            let server = server.with_llm_providers(providers);
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_auto_improve(
+                    Parameters(race_auto_improve_args(session_id)),
+                    OptionalParts(race_parts(user)),
+                ),
+                race
+            );
+            let race_error = result.unwrap_err();
+            assert!(
+                store
+                    .reader
+                    .page_body_by_ids(ws, proj, "notes/race-auto.md")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let proposals = store
+                .reader
+                .list_auto_improve_proposals(ws, proj, None, 100)
+                .await
+                .unwrap();
+            assert_eq!(proposals.len(), 1);
+            assert_eq!(
+                proposals[0].status,
+                ai_memory_store::AutoImproveProposalStatus::Pending
+            );
+            let page_path = PagePath::new("notes/race-auto.md").unwrap();
+            assert!(
+                !_wiki.abs_path(ws, proj, &page_path).exists(),
+                "the refused approval must leave no installed file"
+            );
+            let notes_dir = _wiki.project_root(ws, proj).join("notes");
+            let leftover = std::fs::read_dir(notes_dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .any(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(".ai-memory-tmp.") || name.starts_with(".ai-memory-delete.")
+                });
+            assert!(!leftover, "the refused approval left a temporary file");
+            assert_refused_scope_manifests_are_coherent(&_wiki, &_tmp, ws, proj).await;
+            let control = server
+                .memory_auto_improve(
+                    Parameters(race_auto_improve_args(session_id)),
+                    OptionalParts(race_parts(user)),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(control.message, race_error.message);
+        }
+
+        #[tokio::test]
+        async fn mcp_auto_improve_valid_grant_lands() {
+            let (_tmp, store, server, ws, proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let session_id = super::seeded_auto_improve_session(&store, ws, proj).await;
+            let llm: Arc<dyn LlmProvider> = Arc::new(RaceAutoImproveLlm);
+            let mut providers = LlmProviders::default();
+            providers.overrides.insert(LlmWorkload::AutoImprove, llm);
+            let server = server.with_llm_providers(providers);
+            let release_race = async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), entered.wait())
+                    .await
+                    .unwrap();
+                tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+                    .await
+                    .unwrap();
+            };
+            let (result, _) = tokio::join!(
+                server.memory_auto_improve(
+                    Parameters(race_auto_improve_args(session_id)),
+                    OptionalParts(race_parts(user)),
+                ),
+                release_race
+            );
+            result.unwrap();
+            assert!(
+                store
+                    .reader
+                    .page_body_by_ids(ws, proj, "notes/race-auto.md")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                _wiki
+                    .abs_path(ws, proj, &PagePath::new("notes/race-auto.md").unwrap())
+                    .exists()
+            );
         }
 
         #[tokio::test]

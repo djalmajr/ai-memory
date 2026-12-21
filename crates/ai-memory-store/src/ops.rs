@@ -5981,7 +5981,40 @@ pub fn insert_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<Hand
 /// stale pending handoffs (#2012). The caller must have checked that the
 /// session is the caller's own, in this scope.
 pub fn insert_manual_handoff(conn: &mut Connection, h: &NewHandoff) -> StoreResult<HandoffId> {
+    insert_manual_handoff_with_authority(conn, h, &None)
+}
+
+pub(crate) fn insert_manual_handoff_with_authority(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<HandoffId> {
+    insert_manual_handoff_inner(conn, h, authority, true)
+}
+
+pub(crate) fn insert_manual_handoff_with_refusal(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    authority: &crate::project_authz::WriteAuthority,
+    create_refusal: bool,
+) -> StoreResult<HandoffId> {
+    insert_manual_handoff_inner(conn, h, authority, create_refusal)
+}
+
+fn insert_manual_handoff_inner(
+    conn: &mut Connection,
+    h: &NewHandoff,
+    authority: &crate::project_authz::WriteAuthority,
+    create_refusal: bool,
+) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_handoff_begin_write(
+        &tx,
+        h.workspace_id,
+        h.project_id,
+        authority,
+        create_refusal,
+    )?;
     let id = insert_handoff_row(&tx, h, true)?;
     if let Some(session_id) = h.from_session_id.as_ref() {
         let expired = tx.execute(
@@ -6336,7 +6369,21 @@ fn insert_handoff_row(
 /// claimed handoff came from; it bounds the post-claim sweep of stale automatic
 /// handoffs.
 pub fn accept_handoff(conn: &mut Connection, acceptance: &HandoffAcceptance) -> StoreResult<bool> {
+    accept_handoff_with_authority(conn, acceptance, &None)
+}
+
+pub(crate) fn accept_handoff_with_authority(
+    conn: &mut Connection,
+    acceptance: &HandoffAcceptance,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<bool> {
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(
+        &tx,
+        acceptance.workspace_id,
+        acceptance.project_id,
+        authority,
+    )?;
     let claimed = accept_handoff_in_transaction(&tx, acceptance, None)?;
     tx.commit()?;
     Ok(claimed)
@@ -6763,8 +6810,27 @@ pub fn cancel_handoff(
     project_id: &ProjectId,
     owner_filter: &OwnerFilter,
 ) -> StoreResult<bool> {
+    cancel_handoff_with_authority(
+        conn,
+        handoff_id,
+        workspace_id,
+        project_id,
+        owner_filter,
+        &None,
+    )
+}
+
+pub(crate) fn cancel_handoff_with_authority(
+    conn: &mut Connection,
+    handoff_id: &HandoffId,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    owner_filter: &OwnerFilter,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(&tx, *workspace_id, *project_id, authority)?;
     // Same reasoning as the accept path: the owner predicate lives in the
     // UPDATE so cancelling somebody else's baton is a 0-row no-op instead of a
     // read-then-write race.
@@ -6915,6 +6981,35 @@ pub(crate) const MESSAGE_COLUMNS: &str = "id, from_workspace_id, from_project_id
 /// already at [`MAX_PENDING_INBOX_MESSAGES`] pending — the caller surfaces this
 /// as a full-inbox rejection rather than flooding the recipient.
 pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult<MessageId> {
+    insert_message_with_authority(conn, m, &None)
+}
+
+pub(crate) fn insert_message_with_authority(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<MessageId> {
+    insert_message_inner(conn, m, authority, false)
+}
+
+/// Send with both the sender and recipient write scopes checked in the same
+/// transaction. Browser composition authorizes both coordinates; the MCP and
+/// HTTP send preflights intentionally keep their existing recipient-only
+/// transaction check.
+pub(crate) fn insert_message_with_source_and_recipient_authority(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<MessageId> {
+    insert_message_inner(conn, m, authority, true)
+}
+
+fn insert_message_inner(
+    conn: &mut Connection,
+    m: &NewAgentMessage,
+    authority: &crate::project_authz::WriteAuthority,
+    check_source: bool,
+) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
         && m.evidence
@@ -6926,6 +7021,15 @@ pub fn insert_message(conn: &mut Connection, m: &NewAgentMessage) -> StoreResult
         ));
     }
     let tx = conn.transaction()?;
+    if check_source {
+        crate::project_authz::authorize_page_write(
+            &tx,
+            m.from_workspace_id,
+            m.from_project_id,
+            authority,
+        )?;
+    }
+    crate::project_authz::authorize_page_write(&tx, m.to_workspace_id, m.to_project_id, authority)?;
     // Backpressure: bound the recipient's pending depth. Counting inside the
     // transaction (single-writer actor) makes the check-then-insert atomic.
     let pending: i64 = tx.query_row(
@@ -6996,7 +7100,22 @@ pub fn pop_message(
     claim: &MessageClaim,
     specific_id: Option<MessageId>,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
+    pop_message_with_authority(conn, claim, specific_id, &None)
+}
+
+pub(crate) fn pop_message_with_authority(
+    conn: &mut Connection,
+    claim: &MessageClaim,
+    specific_id: Option<MessageId>,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(
+        &tx,
+        claim.workspace_id,
+        claim.project_id,
+        authority,
+    )?;
     let popped = pop_message_in_transaction(&tx, claim, specific_id)?;
     tx.commit()?;
     Ok(popped)
@@ -7111,8 +7230,24 @@ pub fn cancel_messages(
     from_project_id: &ProjectId,
     specific_id: Option<MessageId>,
 ) -> StoreResult<u64> {
+    cancel_messages_with_authority(conn, from_workspace_id, from_project_id, specific_id, &None)
+}
+
+pub(crate) fn cancel_messages_with_authority(
+    conn: &mut Connection,
+    from_workspace_id: &WorkspaceId,
+    from_project_id: &ProjectId,
+    specific_id: Option<MessageId>,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<u64> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(
+        &tx,
+        *from_workspace_id,
+        *from_project_id,
+        authority,
+    )?;
     let changed = match specific_id {
         Some(id) => tx.execute(
             "UPDATE agent_messages SET state = 'cancelled' \
@@ -7158,8 +7293,19 @@ pub fn begin_message_edit(
     to_project_id: &ProjectId,
     id: MessageId,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
+    begin_message_edit_with_authority(conn, to_workspace_id, to_project_id, id, &None)
+}
+
+pub(crate) fn begin_message_edit_with_authority(
+    conn: &mut Connection,
+    to_workspace_id: &WorkspaceId,
+    to_project_id: &ProjectId,
+    id: MessageId,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;
     let changed = tx.execute(
         "UPDATE agent_messages SET state = 'editing' \
          WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 \
@@ -7206,8 +7352,20 @@ pub fn finish_message_edit(
     id: MessageId,
     replacement: Option<(Option<&str>, &str)>,
 ) -> StoreResult<bool> {
+    finish_message_edit_with_authority(conn, to_workspace_id, to_project_id, id, replacement, &None)
+}
+
+pub(crate) fn finish_message_edit_with_authority(
+    conn: &mut Connection,
+    to_workspace_id: &WorkspaceId,
+    to_project_id: &ProjectId,
+    id: MessageId,
+    replacement: Option<(Option<&str>, &str)>,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;
     let changed = match replacement {
         Some((subject, body)) => tx.execute(
             "UPDATE agent_messages \

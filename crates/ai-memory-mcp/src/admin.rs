@@ -2823,6 +2823,13 @@ async fn handle_auto_improve(
     headers: HeaderMap,
     Json(req): Json<AutoImproveRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
+    let write_authority = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.as_ref().map(|axum::Extension(level)| *level),
+        author_ext
+            .as_ref()
+            .map(|axum::Extension(author)| ai_memory_core::AuthorizedViewer(*author)),
+    )
+    .write_authority();
     if req.eval.is_some() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -2944,6 +2951,7 @@ async fn handle_auto_improve(
             require_approval_prefixes: state.auto_improve_require_approval_prefixes.clone(),
             actor,
             author_id,
+            write_authority,
             admission_ctx: Some(AdmissionContext {
                 op: AdmissionOp::WritePage,
                 skip_webhooks,
@@ -3010,6 +3018,7 @@ struct AutoImproveFinalizeContext {
     require_approval_prefixes: Vec<String>,
     actor: ai_memory_core::ActorContext,
     author_id: Option<ai_memory_core::UserId>,
+    write_authority: ai_memory_store::WriteAuthority,
     admission_ctx: Option<AdmissionContext>,
 }
 
@@ -3056,13 +3065,14 @@ async fn finalize_auto_improve_proposals(
         let approval_actor = auto_improve_auto_approve_actor(ctx.actor.clone());
         match state
             .wiki
-            .approve_auto_improve_proposal(
+            .approve_auto_improve_proposal_with_authority(
                 ctx.workspace_id,
                 ctx.project_id,
                 *proposal_id,
                 approval_actor,
                 ctx.author_id,
                 ctx.admission_ctx.clone(),
+                ctx.write_authority,
             )
             .await
         {
@@ -3081,6 +3091,9 @@ async fn finalize_auto_improve_proposals(
                     status: "conflict".into(),
                     page_id: None,
                 });
+            }
+            Err(WikiError::Store(StoreError::PageWriteForbidden { message, .. })) => {
+                return Err(scope_err(ScopeResolutionError::Forbidden(message)));
             }
             Err(e) => return Err(internal_err(e.to_string())),
         }
@@ -3808,6 +3821,13 @@ async fn handle_pending_write_approve(
         Ok(ids) => ids,
         Err(e) => return e,
     };
+    let write_authority = ai_memory_store::ScopeCaller::from_auth(
+        level_ext.as_ref().map(|axum::Extension(level)| *level),
+        author_ext
+            .as_ref()
+            .map(|axum::Extension(author)| ai_memory_core::AuthorizedViewer(*author)),
+    )
+    .write_authority();
     let actor = actor_ext
         .map(|axum::Extension(actor)| actor)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
@@ -3827,7 +3847,15 @@ async fn handle_pending_write_approve(
     }
     match state
         .wiki
-        .approve_auto_improve_proposal(ws, proj, proposal_id, actor, author_id, admission_ctx)
+        .approve_auto_improve_proposal_with_authority(
+            ws,
+            proj,
+            proposal_id,
+            actor,
+            author_id,
+            admission_ctx,
+            write_authority,
+        )
         .await
     {
         Ok(ApproveAutoImproveProposalResult::Approved { page_id }) => (
@@ -3838,6 +3866,9 @@ async fn handle_pending_write_approve(
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "status": "conflict" })),
         ),
+        Err(WikiError::Store(StoreError::PageWriteForbidden { message, .. })) => {
+            scope_err(ScopeResolutionError::Forbidden(message))
+        }
         Err(WikiError::Store(StoreError::InvalidState(msg))) => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "error": msg })),
