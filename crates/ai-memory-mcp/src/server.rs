@@ -5919,6 +5919,7 @@ impl AiMemoryServer {
                                 project_id,
                             },
                             promoted_from: None,
+                            create_refusal: false,
                         },
                         None => {
                             self.resolve_write_target_with_actor(
@@ -5987,6 +5988,7 @@ impl AiMemoryServer {
                             project_id,
                         },
                         promoted_from: None,
+                        create_refusal: false,
                     }
                 }
                 Some(other) => {
@@ -7382,6 +7384,7 @@ impl AiMemoryServer {
                 project_id: proj,
             },
             promoted_from: None,
+            create_refusal: false,
         };
         let result = self
             .write_page_in_scope(write, parts, Some(resolved))
@@ -7758,10 +7761,7 @@ impl AiMemoryServer {
             .authorize_operation(ws, proj, ai_memory_wiki::AdmissionOp::HandoffBegin, &parts)
             .await
             .map_err(|error| Self::with_manifest_warning(error, manifest_warning.as_ref()))?;
-        let create_refusal = args.project.as_deref().is_some_and(|project| {
-            let project = project.trim();
-            !project.is_empty() && !project.contains('/')
-        });
+        let create_refusal = resolved_scope.create_refusal;
         let id = self
             .writer
             .insert_manual_handoff_with_refusal(
@@ -31338,6 +31338,57 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn mcp_refused_write_preserves_existing_scope_manifests() {
+            let (tmp, store, server, ws, proj, user, wiki, entered, release) = race_fixture().await;
+            seed_race_page(&store, &server, ws, proj, user, "notes/existing.md").await;
+            let workspace_manifest = tmp
+                .path()
+                .join("wiki")
+                .join(ws.to_string())
+                .join("_meta.md");
+            let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
+            let workspace_before = std::fs::read(&workspace_manifest).unwrap();
+            let project_before = std::fs::read(&project_manifest).unwrap();
+            let write_args = || WritePageArgs {
+                metadata: Default::default(),
+                path: "notes/mcp-existing-manifest-refusal.md".into(),
+                body: "# PAUSE\n".into(),
+                title: None,
+                tier: None,
+                tags: vec![],
+                pinned: false,
+                project: Some("scratch".into()),
+                project_id: None,
+                workspace: Some("default".into()),
+                scope: None,
+                expires_at: None,
+                session_id: None,
+                create_only: true,
+                expected_page_id: None,
+            };
+            let race = revoke_during_admission(&store, user, proj, &entered, &release, true);
+            let (result, _) = tokio::join!(
+                server.memory_write_page(Parameters(write_args()), OptionalParts(race_parts(user))),
+                race
+            );
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read(&workspace_manifest).unwrap(),
+                workspace_before
+            );
+            assert_eq!(std::fs::read(&project_manifest).unwrap(), project_before);
+            assert!(
+                !wiki
+                    .abs_path(
+                        ws,
+                        proj,
+                        &PagePath::new("notes/mcp-existing-manifest-refusal.md").unwrap()
+                    )
+                    .exists()
+            );
+        }
+
+        #[tokio::test]
         async fn mcp_unconditional_write_rechecks_revoked_grant_without_writing() {
             let (_tmp, store, server, ws, proj, user, wiki, entered, release) =
                 race_fixture().await;
@@ -31874,6 +31925,91 @@ mod tests {
                     .len(),
                 1
             );
+        }
+
+        async fn assert_malformed_handoff_refusal(label: &str) {
+            let (_tmp, store, server, ws, _proj, user, _wiki, entered, release) =
+                race_fixture().await;
+            let target = store
+                .writer
+                .get_or_create_project(ws, label, None)
+                .await
+                .unwrap();
+            store
+                .writer
+                .set_access_mode(target, ai_memory_store::AccessMode::Restricted)
+                .await
+                .unwrap();
+            store
+                .writer
+                .grant_memory(user, target, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            let args = || HandoffBeginArgs {
+                project: Some(label.to_owned()),
+                workspace: Some("default".into()),
+                ..race_handoff_begin_args()
+            };
+            let race = revoke_during_admission(&store, user, target, &entered, &release, false);
+            let (result, _) = tokio::join!(
+                server.memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user))),
+                race
+            );
+            let race_error = result.unwrap_err();
+            let control = server
+                .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap_err();
+            assert_eq!(control.code, race_error.code, "{label}");
+            assert_eq!(control.message, race_error.message, "{label}");
+            assert!(
+                race_error.message.contains("this needs write access"),
+                "{label}: {}",
+                race_error.message
+            );
+            assert!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, target, 50)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                "{label}"
+            );
+            store
+                .writer
+                .grant_memory(user, target, ai_memory_store::GrantLevel::Write, None)
+                .await
+                .unwrap();
+            server
+                .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .reader
+                    .open_handoffs_for_project(ws, target, 50)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "{label}"
+            );
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_begin_leading_slash_uses_preflight_refusal() {
+            assert_malformed_handoff_refusal("/b").await;
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_begin_trailing_slash_uses_preflight_refusal() {
+            assert_malformed_handoff_refusal("a/").await;
+        }
+
+        #[tokio::test]
+        async fn mcp_handoff_begin_multiple_slashes_use_preflight_refusal() {
+            assert_malformed_handoff_refusal("a/b/c").await;
         }
 
         #[tokio::test]

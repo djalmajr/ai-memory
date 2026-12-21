@@ -62,6 +62,8 @@ pub struct ResolvedWriteScope {
     pub scope: ResolvedScope,
     /// Previous name when this resolution promoted the row in place.
     pub promoted_from: Option<String>,
+    /// Whether this write used the create-on-write refusal branch.
+    pub create_refusal: bool,
 }
 
 impl ResolvedScope {
@@ -402,6 +404,7 @@ pub async fn create_explicit_scope(
             project_id: resolved.project_id,
         },
         promoted_from: resolved.promoted_from,
+        create_refusal: true,
     })
 }
 
@@ -758,6 +761,7 @@ async fn create_project_in_workspace_guarded(
     Ok(ResolvedWriteScope {
         scope,
         promoted_from: resolved.promoted_from,
+        create_refusal: true,
     })
 }
 
@@ -1400,6 +1404,7 @@ impl<'a> ScopeResolver<'a> {
             return Ok(ResolvedWriteScope {
                 scope,
                 promoted_from: None,
+                create_refusal: false,
             });
         };
         let Some(writer) = self.writer else {
@@ -1454,6 +1459,7 @@ impl<'a> ScopeResolver<'a> {
             return Ok(ResolvedWriteScope {
                 scope,
                 promoted_from: None,
+                create_refusal: false,
             });
         }
         let workspace_id = match trimmed_opt(explicit_workspace) {
@@ -1495,6 +1501,7 @@ impl<'a> ScopeResolver<'a> {
         Ok(ResolvedWriteScope {
             scope,
             promoted_from: resolved.promoted_from,
+            create_refusal: true,
         })
     }
 
