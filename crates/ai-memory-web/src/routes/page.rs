@@ -390,7 +390,16 @@ pub(crate) fn localized_refusal_response_for_caller(
     caller: ai_memory_store::ScopeCaller,
     refusal: &ai_memory_store::ScopeResolutionError,
 ) -> Response {
-    if caller == ai_memory_store::ScopeCaller::ProxyUser && refusal.is_forbidden() {
+    // An ambiguous name answers like a missing project for the proxy: the
+    // global listings already omit it, and the refusal would name every
+    // holder's repository and alias.
+    if caller == ai_memory_store::ScopeCaller::ProxyUser
+        && (refusal.is_forbidden()
+            || matches!(
+                refusal,
+                ai_memory_store::ScopeResolutionError::ProjectNameAmbiguous { .. }
+            ))
+    {
         return not_found_response(i18n);
     }
     localized_refusal_response(i18n, refusal)

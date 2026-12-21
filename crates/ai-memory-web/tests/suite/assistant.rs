@@ -5388,4 +5388,19 @@ async fn web_proxy_html_global_listings_omit_ambiguous_project_names() {
     .await;
     assert_eq!(root.status, StatusCode::OK, "{}", root.text);
     assert!(root.text.contains("default/widget"), "{}", root.text);
+
+    // The project and page routes answer an ambiguous name like a missing
+    // project for the proxy, without naming the holders.
+    let (_, missing) = search_as_proxy(&h, "/web/w/default/missing-project").await;
+    for uri in [
+        "/web/w/default/widget",
+        "/web/w/default/widget/p/notes/widget.md",
+    ] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert!(!body.contains("acme/widget"), "{uri}: {body}");
+        assert!(!body.contains("acme-widget"), "{uri}: {body}");
+        assert!(!body.contains("/work/widget"), "{uri}: {body}");
+        assert_eq!(body, missing, "{uri}");
+    }
 }
