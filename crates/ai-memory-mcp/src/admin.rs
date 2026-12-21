@@ -19878,13 +19878,32 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_api_credential_returns_not_found_when_write_reports_no_update() {
-        let (_tmp, _store, router, id) = api_credential_admin_fixture().await;
+        let (_tmp, store, router, id) = api_credential_admin_fixture().await;
+        let stored = || async {
+            let credential = store
+                .reader
+                .find_api_credential(id.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            serde_json::to_value(credential).unwrap()
+        };
+        let before = stored().await;
+        assert!(
+            before["preview"].is_string(),
+            "the fixture credential has a preview"
+        );
         let uri = format!("/admin/api-credentials/{id}/rotate");
         let (status, body) = crate::self_service_keys::FORCED_API_CREDENTIAL_WRITE_RESULT
             .scope(false, admin_call(&router, "POST", &uri, "root-token", None))
             .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body, serde_json::json!({"error": "no such credential"}));
+        assert_eq!(
+            stored().await,
+            before,
+            "a refused rotation keeps the credential"
+        );
 
         // Control: the normal rotation still issues a secret.
         let (status, body) = admin_call(&router, "POST", &uri, "root-token", None).await;
