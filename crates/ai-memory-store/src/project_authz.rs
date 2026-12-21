@@ -369,6 +369,27 @@ pub(crate) fn authorize_page_write(
     project_id: ProjectId,
     authority: &WriteAuthority,
 ) -> StoreResult<()> {
+    authorize_page_write_inner(conn, workspace_id, project_id, authority, false)
+}
+
+/// Handoff creation uses the create-on-write preflight's refusal wording.
+/// The authorization decision is still the same single transaction-time one.
+pub(crate) fn authorize_handoff_begin_write(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    authority: &WriteAuthority,
+) -> StoreResult<()> {
+    authorize_page_write_inner(conn, workspace_id, project_id, authority, true)
+}
+
+fn authorize_page_write_inner(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    authority: &WriteAuthority,
+    create_refusal: bool,
+) -> StoreResult<()> {
     match authority {
         None => Ok(()),
         Some(caller) => {
@@ -386,17 +407,24 @@ pub(crate) fn authorize_page_write(
             )?;
             match authorize_project(&authz, ProjectAccess::Write) {
                 Ok(()) => Ok(()),
-                Err(_) => {
+                Err(error) => {
                     let project_name: String = conn.query_row(
                         "SELECT name FROM projects WHERE id = ?1",
                         params![project_id.as_bytes()],
                         |row| row.get(0),
                     )?;
-                    let message = crate::scope::refusal_message(
-                        &project_name,
-                        authz.grant,
-                        ProjectAccess::Write,
-                    );
+                    let message = if create_refusal {
+                        format!(
+                            "not authorized for {project_name}: this needs write access. {}",
+                            error.message()
+                        )
+                    } else {
+                        crate::scope::refusal_message(
+                            &project_name,
+                            authz.grant,
+                            ProjectAccess::Write,
+                        )
+                    };
                     Err(StoreError::PageWriteForbidden {
                         workspace_id,
                         project_id,

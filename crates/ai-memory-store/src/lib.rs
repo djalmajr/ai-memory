@@ -97,7 +97,7 @@ pub use profile::{
 };
 pub use project_authz::{
     AccessMode, GLOBAL_SCOPE_WRITE_FORBIDDEN, GrantLevel, ProjectAccess, ProjectAuthz,
-    ProjectPrincipal, RESTRICTED_PROJECT_FORBIDDEN, ScopeCaller, authorize_project,
+    ProjectPrincipal, RESTRICTED_PROJECT_FORBIDDEN, ScopeCaller, WriteAuthority, authorize_project,
     resolve_project_authz,
 };
 pub use query_signals::{

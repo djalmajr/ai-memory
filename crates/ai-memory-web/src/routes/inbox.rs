@@ -560,10 +560,24 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({"error":message}))).into_response()
 }
 
+fn wiki_write_refusal(error: &ai_memory_wiki::WikiError) -> Option<Response> {
+    match error {
+        ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::PageWriteForbidden {
+            message,
+            ..
+        }) => {
+            let refusal = ai_memory_store::ScopeResolutionError::Forbidden(message.clone());
+            Some(super::page::refusal_response(&refusal))
+        }
+        _ => None,
+    }
+}
+
 /// What a browser write needs after the checks every write shares.
 struct BrowserWriter {
     viewer: Option<ai_memory_core::UserId>,
     distinguishes: bool,
+    caller: ai_memory_store::ScopeCaller,
 }
 
 /// The checks every browser write to the mailbox shares: the UI header, the
@@ -575,6 +589,7 @@ async fn authorize_browser_write(
     level: Option<axum::Extension<AuthLevel>>,
     headers: &HeaderMap,
 ) -> Result<BrowserWriter, Response> {
+    let caller = super::scope_caller_from_extensions(level, viewer);
     // A custom header plus JSON prevents a cross-site form from using cached
     // Basic credentials. Cookie sessions additionally pass dual-auth CSRF.
     if headers.get("x-ai-memory-ui").and_then(|h| h.to_str().ok()) != Some("1") {
@@ -620,6 +635,7 @@ async fn authorize_browser_write(
     Ok(BrowserWriter {
         viewer,
         distinguishes,
+        caller,
     })
 }
 
@@ -634,6 +650,7 @@ pub(crate) async fn send(
     let BrowserWriter {
         viewer,
         distinguishes,
+        caller,
     } = match authorize_browser_write(&state, viewer, level, &headers).await {
         Ok(writer) => writer,
         Err(refusal) => return refusal,
@@ -708,7 +725,11 @@ pub(crate) async fn send(
         nature: ai_memory_core::MessageNature::Unknown,
         evidence: None,
     };
-    match state.wiki.send_agent_message(message, actor).await {
+    match state
+        .wiki
+        .send_agent_message_with_authority(message, actor, caller.write_authority())
+        .await
+    {
         Ok(id) => (
             StatusCode::CREATED,
             Json(serde_json::json!({"message_id":id.to_string(),"state":"pending"})),
@@ -721,6 +742,9 @@ pub(crate) async fn send(
             )
         }
         Err(e) => {
+            if let Some(response) = wiki_write_refusal(&e) {
+                return response;
+            }
             tracing::warn!(error=%e,"browser message refused");
             error(
                 StatusCode::FORBIDDEN,
@@ -810,6 +834,7 @@ async fn editable_message(
 pub(crate) async fn begin_edit(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<axum::Extension<ActorContext>>,
     level: Option<axum::Extension<AuthLevel>>,
     headers: HeaderMap,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
@@ -824,9 +849,16 @@ pub(crate) async fn begin_edit(
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
+    let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
     match state
         .wiki
-        .begin_agent_message_edit(workspace_id, project_id, id)
+        .begin_agent_message_edit_with_authority(
+            workspace_id,
+            project_id,
+            id,
+            actor,
+            writer.caller.write_authority(),
+        )
         .await
     {
         Ok(Some(message)) => Json(serde_json::json!({
@@ -840,7 +872,12 @@ pub(crate) async fn begin_edit(
             StatusCode::CONFLICT,
             "An agent already collected this message, or it is no longer queued.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => {
+            if let Some(response) = wiki_write_refusal(&e) {
+                return response;
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 
@@ -874,13 +911,14 @@ pub(crate) async fn save_edit(
     let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
     match state
         .wiki
-        .save_agent_message_edit(
+        .save_agent_message_edit_with_authority(
             workspace_id,
             project_id,
             id,
             Some(subject.trim().to_owned()),
             body.trim().to_owned(),
             actor,
+            writer.caller.write_authority(),
         )
         .await
     {
@@ -891,6 +929,9 @@ pub(crate) async fn save_edit(
             "This message is no longer being edited.",
         ),
         Err(e) => {
+            if let Some(response) = wiki_write_refusal(&e) {
+                return response;
+            }
             tracing::warn!(error=%e,"browser message edit refused");
             error(
                 StatusCode::FORBIDDEN,
@@ -904,6 +945,7 @@ pub(crate) async fn save_edit(
 pub(crate) async fn release_edit(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    actor: Option<axum::Extension<ActorContext>>,
     level: Option<axum::Extension<AuthLevel>>,
     headers: HeaderMap,
     axum::extract::Path(raw_id): axum::extract::Path<String>,
@@ -918,9 +960,16 @@ pub(crate) async fn release_edit(
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
+    let actor = actor.map_or_else(ActorContext::anonymous, |a| a.0);
     match state
         .wiki
-        .release_agent_message_edit(workspace_id, project_id, id)
+        .release_agent_message_edit_with_authority(
+            workspace_id,
+            project_id,
+            id,
+            actor,
+            writer.caller.write_authority(),
+        )
         .await
     {
         Ok(true) => Json(serde_json::json!({"message_id": id.to_string(), "state": "pending"}))
@@ -929,6 +978,11 @@ pub(crate) async fn release_edit(
             StatusCode::CONFLICT,
             "This message is no longer being edited.",
         ),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => {
+            if let Some(response) = wiki_write_refusal(&e) {
+                return response;
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }

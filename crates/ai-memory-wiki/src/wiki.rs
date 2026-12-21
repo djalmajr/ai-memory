@@ -13,12 +13,9 @@ use ai_memory_store::{
     ApproveAutoImproveProposal, ApproveAutoImproveProposalResult, AutoImproveProposalDetail,
     ConditionalBatchUpsert, ConditionalUpsert, FailAutoImproveProposal, MergeProjectPage,
     MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, PurgeSessionSummary, ReaderPool,
-    ScopeCaller, ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
+    ScopeRow, WriteAuthority, WriterHandle, artifact_path_for, f32_vec_to_bytes,
 };
 use tokio::sync::RwLock;
-
-/// `None` is Internal; `Some` carries the caller principal and operator mode.
-type WriteAuthority = Option<ScopeCaller>;
 
 use crate::admission::{AdmissionChain, AdmissionContext, AdmissionOp, is_admission_unavailable};
 use crate::confinement::{
@@ -405,8 +402,19 @@ impl Wiki {
     /// the single writer. Callers must authorize both project coordinates.
     pub async fn send_agent_message(
         &self,
+        message: ai_memory_core::NewAgentMessage,
+        actor: ActorContext,
+    ) -> WikiResult<ai_memory_core::MessageId> {
+        self.send_agent_message_with_authority(message, actor, None)
+            .await
+    }
+
+    /// Send a browser message with transaction-time write authority.
+    pub async fn send_agent_message_with_authority(
+        &self,
         mut message: ai_memory_core::NewAgentMessage,
         actor: ActorContext,
+        authority: WriteAuthority,
     ) -> WikiResult<ai_memory_core::MessageId> {
         message.body = self
             .sanitizer
@@ -431,7 +439,10 @@ impl Wiki {
             message.from_workspace_id,
             message.from_project_id,
         );
-        let id = self.writer.insert_message(message).await?;
+        let id = self
+            .writer
+            .insert_message_with_authority(message, authority)
+            .await?;
         if let Some(mut ctx) = admission {
             self.describe_queued_message(&mut ctx, id, to_agent, from_ws, from_proj)
                 .await;
@@ -456,6 +467,34 @@ impl Wiki {
             .await?)
     }
 
+    /// Take a pending message out for editing with transaction-time authority.
+    pub async fn begin_agent_message_edit_with_authority(
+        &self,
+        to_workspace_id: ai_memory_core::WorkspaceId,
+        to_project_id: ai_memory_core::ProjectId,
+        id: ai_memory_core::MessageId,
+        actor: ActorContext,
+        authority: WriteAuthority,
+    ) -> WikiResult<Option<ai_memory_core::AgentMessage>> {
+        let admission = self
+            .authorize_operation(
+                to_workspace_id,
+                to_project_id,
+                AdmissionOp::MessagePop,
+                actor,
+                Vec::new(),
+            )
+            .await?;
+        let message = self
+            .writer
+            .begin_message_edit_with_authority(to_workspace_id, to_project_id, id, authority)
+            .await?;
+        if let Some(ctx) = admission {
+            self.notify_operation_observers(&ctx);
+        }
+        Ok(message)
+    }
+
     /// Return a held message to the queue unchanged. Returns `false` when it
     /// is not being edited in that project.
     pub async fn release_agent_message_edit(
@@ -468,6 +507,34 @@ impl Wiki {
             .writer
             .finish_message_edit(to_workspace_id, to_project_id, id, None)
             .await?)
+    }
+
+    /// Return a held message with transaction-time authority.
+    pub async fn release_agent_message_edit_with_authority(
+        &self,
+        to_workspace_id: ai_memory_core::WorkspaceId,
+        to_project_id: ai_memory_core::ProjectId,
+        id: ai_memory_core::MessageId,
+        actor: ActorContext,
+        authority: WriteAuthority,
+    ) -> WikiResult<bool> {
+        let admission = self
+            .authorize_operation(
+                to_workspace_id,
+                to_project_id,
+                AdmissionOp::MessageCancel,
+                actor,
+                Vec::new(),
+            )
+            .await?;
+        let released = self
+            .writer
+            .finish_message_edit_with_authority(to_workspace_id, to_project_id, id, None, authority)
+            .await?;
+        if released && let Some(ctx) = admission {
+            self.notify_operation_observers(&ctx);
+        }
+        Ok(released)
     }
 
     /// Save new text for a held message and return it to the queue. The text
@@ -483,6 +550,30 @@ impl Wiki {
         body: String,
         actor: ActorContext,
     ) -> WikiResult<bool> {
+        self.save_agent_message_edit_with_authority(
+            to_workspace_id,
+            to_project_id,
+            id,
+            subject,
+            body,
+            actor,
+            None,
+        )
+        .await
+    }
+
+    /// Save a held message with transaction-time write authority.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_agent_message_edit_with_authority(
+        &self,
+        to_workspace_id: ai_memory_core::WorkspaceId,
+        to_project_id: ai_memory_core::ProjectId,
+        id: ai_memory_core::MessageId,
+        subject: Option<String>,
+        body: String,
+        actor: ActorContext,
+        authority: WriteAuthority,
+    ) -> WikiResult<bool> {
         let body: String = self.sanitizer.scrub(&body).chars().take(8_000).collect();
         let subject =
             subject.map(|s| -> String { self.sanitizer.scrub(&s).chars().take(200).collect() });
@@ -497,7 +588,13 @@ impl Wiki {
             .await?;
         let saved = self
             .writer
-            .finish_message_edit(to_workspace_id, to_project_id, id, Some((subject, body)))
+            .finish_message_edit_with_authority(
+                to_workspace_id,
+                to_project_id,
+                id,
+                Some((subject, body)),
+                authority,
+            )
             .await?;
         if saved && let Some(mut ctx) = admission {
             ctx.message_id = Some(id.to_string());
@@ -2868,6 +2965,30 @@ impl Wiki {
         author_id: Option<UserId>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<ApproveAutoImproveProposalResult> {
+        self.approve_auto_improve_proposal_with_authority(
+            workspace_id,
+            project_id,
+            proposal_id,
+            actor,
+            author_id,
+            admission_ctx,
+            None,
+        )
+        .await
+    }
+
+    /// Approve a proposal with the caller authority checked in the store transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn approve_auto_improve_proposal_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        proposal_id: AutoImproveProposalId,
+        actor: ActorContext,
+        author_id: Option<UserId>,
+        admission_ctx: Option<AdmissionContext>,
+        authority: WriteAuthority,
+    ) -> WikiResult<ApproveAutoImproveProposalResult> {
         self.inspect_project_tree(workspace_id, project_id)?;
         let reader = self
             .store_reader
@@ -2963,15 +3084,18 @@ impl Wiki {
                 replace_file_with_rollback_snapshot(&self.git, &abs, emitted.as_bytes())?;
             match self
                 .writer
-                .approve_auto_improve_proposal(ApproveAutoImproveProposal {
-                    workspace_id,
-                    project_id,
-                    proposal_id,
-                    page,
-                    actor: actor.clone(),
-                    author_id,
-                    checkpoint: None,
-                })
+                .approve_auto_improve_proposal_with_authority(
+                    ApproveAutoImproveProposal {
+                        workspace_id,
+                        project_id,
+                        proposal_id,
+                        page,
+                        actor: actor.clone(),
+                        author_id,
+                        checkpoint: None,
+                    },
+                    authority,
+                )
                 .await
             {
                 Ok(ApproveAutoImproveProposalResult::Approved { page_id }) => {
@@ -5844,7 +5968,7 @@ mod tests {
             write_wiki
                 .write_page_with_authority(
                     req(from, proj, "notes/race.md", "race", serde_json::json!({})),
-                    Some(ScopeCaller::Unrestricted),
+                    Some(ai_memory_store::ScopeCaller::Unrestricted),
                 )
                 .await
         });

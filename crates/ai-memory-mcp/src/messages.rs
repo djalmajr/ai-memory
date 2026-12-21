@@ -136,6 +136,9 @@ fn admission_refused(operation: &str, error: impl std::fmt::Display) -> Reply {
 fn store_err(error: StoreError) -> Reply {
     match error {
         StoreError::InvalidState(msg) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
+        StoreError::PageWriteForbidden { message, .. } => {
+            scope_err(ai_memory_store::ScopeResolutionError::Forbidden(message))
+        }
         other => internal_err(other.to_string()),
     }
 }
@@ -294,7 +297,7 @@ pub(crate) async fn send(
     let queued_to_agent = message.to_agent;
     let id = state
         .writer
-        .insert_message(message)
+        .insert_message_with_authority(message, caller.write_authority())
         .await
         .map_err(store_err)?;
     if let Some(mut ctx) = admission {
@@ -387,7 +390,11 @@ pub(crate) async fn pop(
         claiming_session: None,
         claiming_user,
     };
-    match state.writer.pop_message(claim, specific_id).await {
+    match state
+        .writer
+        .pop_message_with_authority(claim, specific_id, caller.write_authority())
+        .await
+    {
         Ok(Some(message)) => {
             if let Some(ctx) = admission.as_ref() {
                 state.wiki.notify_operation_observers(ctx);
@@ -401,7 +408,7 @@ pub(crate) async fn pop(
             ))
         }
         Ok(None) => Ok((StatusCode::OK, Json(json!({ "message": null })))),
-        Err(e) => Err(internal_err(e.to_string())),
+        Err(e) => Err(store_err(e)),
     }
 }
 
@@ -448,9 +455,9 @@ pub(crate) async fn cancel(
         .map_err(|e| admission_refused("cancel", e))?;
     let cancelled = state
         .writer
-        .cancel_messages(ws, proj, specific_id)
+        .cancel_messages_with_authority(ws, proj, specific_id, caller.write_authority())
         .await
-        .map_err(|e| internal_err(e.to_string()))?;
+        .map_err(store_err)?;
     if cancelled > 0
         && let Some(ctx) = admission.as_ref()
     {

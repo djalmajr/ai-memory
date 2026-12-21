@@ -1289,6 +1289,14 @@ pub fn approve_proposal(
     conn: &mut Connection,
     input: &ApproveAutoImproveProposal,
 ) -> StoreResult<ApproveAutoImproveProposalResult> {
+    approve_proposal_with_authority(conn, input, &None)
+}
+
+pub(crate) fn approve_proposal_with_authority(
+    conn: &mut Connection,
+    input: &ApproveAutoImproveProposal,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<ApproveAutoImproveProposalResult> {
     if input.page.workspace_id != input.workspace_id || input.page.project_id != input.project_id {
         return Err(StoreError::InvalidState(
             "approval page scope does not match proposal scope".into(),
@@ -1301,6 +1309,12 @@ pub fn approve_proposal(
     }
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(
+        &tx,
+        input.workspace_id,
+        input.project_id,
+        authority,
+    )?;
     let proposal = tx
         .query_row(
             "SELECT operation, target_path, target_latest_page_id_at_stage, \
