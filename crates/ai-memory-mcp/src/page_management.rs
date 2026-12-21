@@ -145,6 +145,19 @@ fn scope_error(e: &ScopeResolutionError) -> Response {
 /// server-side problem, not a refusal: the same generic 500 as any other
 /// internal failure.
 fn wiki_error(e: &WikiError) -> Response {
+    if matches!(
+        e,
+        WikiError::Store(ai_memory_store::StoreError::Forbidden(_))
+    ) || matches!(
+        e,
+        WikiError::Store(ai_memory_store::StoreError::PageWriteForbidden { .. })
+    ) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "no_write_access",
+            "you may read this project but not write to it",
+        );
+    }
     if is_admission_rejected(e) {
         return json_error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -172,6 +185,14 @@ fn checkpoint_or_warn(wiki: &Wiki, message: impl AsRef<str>) {
 
 fn viewer_id(viewer: Option<Extension<AuthorizedViewer>>) -> Option<UserId> {
     viewer.map(|Extension(v)| v.user())
+}
+
+fn request_write_authority(
+    level: AuthLevel,
+    viewer: Option<&Extension<AuthorizedViewer>>,
+) -> Option<ai_memory_store::ScopeCaller> {
+    ai_memory_store::ScopeCaller::from_auth(Some(level), viewer.map(|extension| extension.0))
+        .write_authority()
 }
 
 /// Resolve `workspace`/`project` for a mutation: readable first (404 when it
@@ -447,7 +468,12 @@ async fn write(
         evidence: Vec::new(),
         trust_class: Some(TrustClass::OperatorAuthored),
     };
-    match state.wiki.write_page_if(request, precondition).await {
+    let write_authority = request_write_authority(level, viewer.as_ref());
+    match state
+        .wiki
+        .write_page_if_with_authority(request, precondition, write_authority)
+        .await
+    {
         Ok(ConditionalWrite::Written(page_id)) => {
             checkpoint_or_warn(&state.wiki, format!("page_write: {}", path.as_str()));
             Json(json!({"page_id": page_id.to_string(), "path": path.as_str()})).into_response()
@@ -591,9 +617,14 @@ async fn patch(
         // as `memory_patch_page` does.
         trust_class: None,
     };
+    let write_authority = request_write_authority(level, viewer.as_ref());
     match state
         .wiki
-        .write_page_if(request, ai_memory_store::PagePrecondition::Latest(expected))
+        .write_page_if_with_authority(
+            request,
+            ai_memory_store::PagePrecondition::Latest(expected),
+            write_authority,
+        )
         .await
     {
         Ok(ConditionalWrite::Written(page_id)) => {
@@ -696,15 +727,17 @@ async fn delete(
         op: AdmissionOp::Delete,
         ..AdmissionContext::default()
     });
+    let write_authority = request_write_authority(level, viewer.as_ref());
     match state
         .wiki
-        .delete_page_if_latest(
+        .delete_page_if_latest_with_authority(
             scope.workspace_id,
             scope.project_id,
             &path,
             expected,
             admission_ctx,
             Some(author),
+            write_authority,
         )
         .await
     {

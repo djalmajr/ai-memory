@@ -13,9 +13,12 @@ use ai_memory_store::{
     ApproveAutoImproveProposal, ApproveAutoImproveProposalResult, AutoImproveProposalDetail,
     ConditionalBatchUpsert, ConditionalUpsert, FailAutoImproveProposal, MergeProjectPage,
     MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, PurgeSessionSummary, ReaderPool,
-    ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
+    ScopeCaller, ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
 };
 use tokio::sync::RwLock;
+
+/// `None` is Internal; `Some` carries the caller principal and operator mode.
+type WriteAuthority = Option<ScopeCaller>;
 
 use crate::admission::{AdmissionChain, AdmissionContext, AdmissionOp, is_admission_unavailable};
 use crate::confinement::{
@@ -169,6 +172,7 @@ enum PageStoreRemoval {
     Delete {
         author_id: Option<UserId>,
         expected_latest_id: Option<PageId>,
+        authority: WriteAuthority,
     },
     Decay {
         expected_latest_id: PageId,
@@ -275,6 +279,8 @@ pub struct Wiki {
     page_locks: Arc<std::sync::Mutex<HashMap<PageKey, Arc<tokio::sync::Mutex<()>>>>>,
     #[cfg(test)]
     reindex_read_barrier: Option<Arc<tokio::sync::Barrier>>,
+    #[cfg(test)]
+    manifest_race_barriers: Option<ManifestRaceBarriers>,
     /// Scopes this process has already materialized `_meta.md` manifests for.
     /// Keeps [`Wiki::ensure_scope_manifests`] to one hash lookup per page
     /// write after the scope's first — the store query and the two manifest
@@ -290,6 +296,14 @@ pub struct Wiki {
 
 /// Key uniquely identifying a page for per-path write serialization.
 type PageKey = (WorkspaceId, ProjectId, PagePath);
+
+#[cfg(test)]
+type ManifestRaceBarriers = (
+    Arc<tokio::sync::Barrier>,
+    Arc<tokio::sync::Barrier>,
+    Arc<tokio::sync::Barrier>,
+    Arc<tokio::sync::Barrier>,
+);
 
 impl Wiki {
     /// Construct a wiki handle rooted at `<data_dir>/wiki/`. Creates the
@@ -314,6 +328,8 @@ impl Wiki {
             page_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             #[cfg(test)]
             reindex_read_barrier: None,
+            #[cfg(test)]
+            manifest_race_barriers: None,
             manifested_scopes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_tombstones_deleted_pages: false,
         })
@@ -850,6 +866,12 @@ impl Wiki {
             // Nothing on disk to move (a project with zero written pages).
             false
         };
+
+        #[cfg(test)]
+        if let Some((_, _, move_paused, move_release)) = &self.manifest_race_barriers {
+            move_paused.wait().await;
+            move_release.wait().await;
+        }
 
         match self
             .writer
@@ -1825,6 +1847,27 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<ai_memory_core::UserId>,
     ) -> WikiResult<bool> {
+        self.delete_page_with_authority(
+            workspace_id,
+            project_id,
+            path,
+            admission_ctx,
+            author_id,
+            None,
+        )
+        .await
+    }
+
+    /// Delete a page with the authority re-evaluated by the writer transaction.
+    pub async fn delete_page_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+        admission_ctx: Option<AdmissionContext>,
+        author_id: Option<ai_memory_core::UserId>,
+        authority: WriteAuthority,
+    ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.read().await;
         // Same-path writers hold this from file rename through upsert; without
@@ -1841,6 +1884,7 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: None,
+                authority,
             },
         )
         .await
@@ -1866,6 +1910,31 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<UserId>,
     ) -> WikiResult<bool> {
+        self.delete_page_if_latest_with_authority(
+            workspace_id,
+            project_id,
+            path,
+            expected_latest_id,
+            admission_ctx,
+            author_id,
+            None,
+        )
+        .await
+    }
+
+    /// Conditional delete with the final authority checked in the delete
+    /// transaction. A refusal restores the quarantined file.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_page_if_latest_with_authority(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+        expected_latest_id: PageId,
+        admission_ctx: Option<AdmissionContext>,
+        author_id: Option<UserId>,
+        authority: WriteAuthority,
+    ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
         self.ensure_project_workspace(workspace_id, project_id)
@@ -1887,6 +1956,7 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: Some(expected_latest_id),
+                authority,
             },
         )
         .await
@@ -2062,24 +2132,33 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: Some(expected),
+                authority,
             } => {
                 self.writer
-                    .delete_page_if_latest(
+                    .delete_page_if_latest_with_authority(
                         workspace_id,
                         project_id,
                         path.clone(),
                         expected,
                         author_id,
+                        authority,
                     )
                     .await
             }
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: None,
+                authority,
             } => {
                 // A hand-edited file can exist before the watcher indexes it.
                 self.writer
-                    .delete_page(workspace_id, project_id, path.clone(), author_id)
+                    .delete_page_with_authority(
+                        workspace_id,
+                        project_id,
+                        path.clone(),
+                        author_id,
+                        authority,
+                    )
                     .await
                     .map(|deleted| deleted || quarantined.is_some())
             }
@@ -3500,7 +3579,7 @@ impl Wiki {
     /// Returns [`WikiError`] for any filesystem, parsing, or store
     /// error.
     pub async fn apply_batch(&self, requests: Vec<WritePageRequest>) -> WikiResult<Vec<PageId>> {
-        match self.apply_batch_inner(requests, None).await? {
+        match self.apply_batch_inner(requests, None, None).await? {
             ConditionalBatchWrite::Written(ids) => Ok(ids),
             ConditionalBatchWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page batch reported a precondition mismatch",
@@ -3517,14 +3596,26 @@ impl Wiki {
         &self,
         requests: Vec<(WritePageRequest, PagePrecondition)>,
     ) -> WikiResult<ConditionalBatchWrite> {
+        self.apply_batch_if_with_authority(requests, None).await
+    }
+
+    /// Conditional batch write with the authority checked for every page in
+    /// the writer transaction before any file or row is committed.
+    pub async fn apply_batch_if_with_authority(
+        &self,
+        requests: Vec<(WritePageRequest, PagePrecondition)>,
+        authority: WriteAuthority,
+    ) -> WikiResult<ConditionalBatchWrite> {
         let (requests, preconditions): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        self.apply_batch_inner(requests, Some(preconditions)).await
+        self.apply_batch_inner(requests, Some(preconditions), authority)
+            .await
     }
 
     async fn apply_batch_inner(
         &self,
         requests: Vec<WritePageRequest>,
         preconditions: Option<Vec<PagePrecondition>>,
+        authority: WriteAuthority,
     ) -> WikiResult<ConditionalBatchWrite> {
         if requests.is_empty() {
             return Ok(ConditionalBatchWrite::Written(Vec::new()));
@@ -3717,11 +3808,13 @@ impl Wiki {
                         .into_iter()
                         .zip(preconditions.iter().copied())
                         .collect();
-                    self.writer.upsert_pages_batch_if(pages).await
+                    self.writer
+                        .upsert_pages_batch_if_with_authority(pages, authority)
+                        .await
                 }
                 None => self
                     .writer
-                    .upsert_pages_batch(pages)
+                    .upsert_pages_batch_with_authority(pages, authority)
                     .await
                     .map(ConditionalBatchUpsert::Upserted),
             };
@@ -3743,7 +3836,6 @@ impl Wiki {
 
             (ids, dispatches)
         };
-
         // Embed each applied version like `write_page` does, after the
         // guards are released. Unlike `write_page`, a store error while
         // persisting a vector is logged rather than returned: the batch has
@@ -3828,7 +3920,16 @@ impl Wiki {
     /// # Errors
     /// Returns [`WikiError`] for any filesystem, parsing, or store error.
     pub async fn write_page(&self, req: WritePageRequest) -> WikiResult<PageId> {
-        match self.write_page_inner(req, None, None).await? {
+        self.write_page_with_authority(req, None).await
+    }
+
+    /// Write a page with the authority re-evaluated in the writer transaction.
+    pub async fn write_page_with_authority(
+        &self,
+        req: WritePageRequest,
+        authority: WriteAuthority,
+    ) -> WikiResult<PageId> {
+        match self.write_page_inner(req, None, None, authority).await? {
             ConditionalWrite::Written(id) => Ok(id),
             ConditionalWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page write reported a precondition mismatch",
@@ -3853,7 +3954,20 @@ impl Wiki {
         req: WritePageRequest,
         precondition: PagePrecondition,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None).await
+        self.write_page_if_with_authority(req, precondition, None)
+            .await
+    }
+
+    /// Conditional page write with the final authority checked in the same
+    /// transaction as the version precondition.
+    pub async fn write_page_if_with_authority(
+        &self,
+        req: WritePageRequest,
+        precondition: PagePrecondition,
+        authority: WriteAuthority,
+    ) -> WikiResult<ConditionalWrite> {
+        self.write_page_inner(req, Some(precondition), None, authority)
+            .await
     }
 
     /// Write a rule-based summary and attach it to the selected ended session.
@@ -3874,7 +3988,7 @@ impl Wiki {
         // waits for this task, and cancellation never starts further pages.
         let wiki = self.clone();
         tokio::spawn(async move {
-            wiki.write_page_inner(req, Some(precondition), Some(candidate))
+            wiki.write_page_inner(req, Some(precondition), Some(candidate), None)
                 .await
         })
         .await
@@ -3886,6 +4000,7 @@ impl Wiki {
         req: WritePageRequest,
         precondition: Option<PagePrecondition>,
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
+        authority: WriteAuthority,
     ) -> WikiResult<ConditionalWrite> {
         self.confined_page_path(
             req.workspace_id,
@@ -4053,10 +4168,14 @@ impl Wiki {
                 }
                 (None, None) => self
                     .writer
-                    .upsert_page(page)
+                    .upsert_page_with_authority(page, authority)
                     .await
                     .map(ConditionalUpsert::Upserted),
-                (None, Some(precondition)) => self.writer.upsert_page_if(page, precondition).await,
+                (None, Some(precondition)) => {
+                    self.writer
+                        .upsert_page_if_with_authority(page, precondition, authority)
+                        .await
+                }
             };
             match written {
                 Ok(ConditionalUpsert::Upserted(id)) => {
@@ -4079,6 +4198,11 @@ impl Wiki {
                 }
             }
         };
+        #[cfg(test)]
+        if let Some((write_paused, write_release, _, _)) = &self.manifest_race_barriers {
+            write_paused.wait().await;
+            write_release.wait().await;
+        }
         // Embed if configured. We do this on the caller's task so the
         // tool reply still happens "indexes commit in the same
         // transaction" (basic-memory #763 lesson): no fire-and-forget
@@ -5689,6 +5813,164 @@ mod tests {
             checkpoints[0].summary,
             "upgrade baseline: existing wiki tree before recovery checkpoints"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn manifest_stays_inside_mutation_lock_during_project_move() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let from = store.writer.get_or_create_workspace("from").await.unwrap();
+        let to = store.writer.get_or_create_workspace("to").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(from, "scratch", None)
+            .await
+            .unwrap();
+        let mut wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let write_paused = Arc::new(tokio::sync::Barrier::new(2));
+        let write_release = Arc::new(tokio::sync::Barrier::new(2));
+        let move_paused = Arc::new(tokio::sync::Barrier::new(2));
+        let move_release = Arc::new(tokio::sync::Barrier::new(2));
+        wiki.manifest_race_barriers = Some((
+            write_paused.clone(),
+            write_release.clone(),
+            move_paused.clone(),
+            move_release.clone(),
+        ));
+        let write_wiki = wiki.clone();
+        let write_task = tokio::spawn(async move {
+            write_wiki
+                .write_page_with_authority(
+                    req(from, proj, "notes/race.md", "race", serde_json::json!({})),
+                    Some(ScopeCaller::Unrestricted),
+                )
+                .await
+        });
+        finish_lock_test(write_paused.wait()).await;
+        let move_wiki = wiki.clone();
+        let move_task =
+            tokio::spawn(
+                async move { move_wiki.move_project_workspace(proj, from, to, None).await },
+            );
+        finish_lock_test(move_paused.wait()).await;
+        finish_lock_test(write_release.wait()).await;
+        let write_result =
+            tokio::time::timeout(std::time::Duration::from_secs(5), write_task).await;
+        let old_project = tmp
+            .path()
+            .join("wiki")
+            .join(from.to_string())
+            .join(proj.to_string());
+        let new_project = tmp
+            .path()
+            .join("wiki")
+            .join(to.to_string())
+            .join(proj.to_string());
+        let old_manifest_during_move = old_project.join("_meta.md").exists();
+        let new_manifest_during_move = new_project.join("_meta.md").exists();
+        finish_lock_test(move_release.wait()).await;
+        let move_result = finish_lock_test(move_task).await;
+        write_result
+            .expect("write task must finish")
+            .unwrap()
+            .unwrap();
+        move_result.unwrap().unwrap();
+        assert!(
+            !old_manifest_during_move,
+            "the old-scope manifest was written while the move was paused"
+        );
+        assert!(
+            new_manifest_during_move,
+            "the move must carry the manifest to the new scope"
+        );
+        assert!(!old_project.join("_meta.md").exists());
+        assert!(new_project.join("notes/race.md").exists());
+    }
+
+    async fn delete_manifest_fixture() -> (
+        TempDir,
+        Store,
+        Wiki,
+        WorkspaceId,
+        ProjectId,
+        PageId,
+        PagePath,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        let ws = store.writer.get_or_create_workspace("acme").await.unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "webapp", None)
+            .await
+            .unwrap();
+        let path = PagePath::new("notes/delete-manifest.md").unwrap();
+        wiki.write_page(req(
+            ws,
+            proj,
+            path.as_str(),
+            "delete",
+            serde_json::json!({}),
+        ))
+        .await
+        .unwrap();
+        let current = store
+            .reader
+            .latest_page_id_by_ids(ws, proj, path.as_str().to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let workspace_manifest = tmp
+            .path()
+            .join("wiki")
+            .join(ws.to_string())
+            .join("_meta.md");
+        let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
+        std::fs::remove_file(workspace_manifest).unwrap();
+        std::fs::remove_file(project_manifest).unwrap();
+        // A fresh handle has an empty manifest cache, like a process restart.
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone());
+        (tmp, store, wiki, ws, proj, current, path)
+    }
+
+    fn assert_delete_manifests(wiki: &Wiki, tmp: &TempDir, ws: WorkspaceId, proj: ProjectId) {
+        let workspace_manifest = tmp
+            .path()
+            .join("wiki")
+            .join(ws.to_string())
+            .join("_meta.md");
+        let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let workspace = std::fs::read_to_string(workspace_manifest).unwrap();
+        let project = std::fs::read_to_string(project_manifest).unwrap();
+        assert!(workspace.contains("workspace: acme"), "{workspace}");
+        assert!(project.contains("project: webapp"), "{project}");
+    }
+
+    #[tokio::test]
+    async fn delete_recreates_scope_manifests() {
+        let (tmp, _store, wiki, ws, proj, _current, path) = delete_manifest_fixture().await;
+        assert!(wiki.delete_page(ws, proj, &path, None, None).await.unwrap());
+        assert_delete_manifests(&wiki, &tmp, ws, proj);
+        wiki.reindex_all().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn conditional_delete_recreates_scope_manifests() {
+        let (tmp, _store, wiki, ws, proj, current, path) = delete_manifest_fixture().await;
+        assert!(
+            wiki.delete_page_if_latest(ws, proj, &path, current, None, None)
+                .await
+                .unwrap()
+        );
+        assert_delete_manifests(&wiki, &tmp, ws, proj);
+        wiki.reindex_all().await.unwrap();
     }
 
     fn req(

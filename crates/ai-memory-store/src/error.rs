@@ -330,6 +330,19 @@ pub enum StoreError {
     #[error("forbidden: {0}")]
     Forbidden(&'static str),
 
+    /// A page write was refused by the transaction-time authority check.
+    /// The scope ids and the preflight-compatible message travel with the
+    /// refusal so the MCP surface does not have to authorize the scope again.
+    #[error("forbidden: {message}")]
+    PageWriteForbidden {
+        /// The workspace the page write targeted.
+        workspace_id: ai_memory_core::WorkspaceId,
+        /// The project the page write targeted.
+        project_id: ai_memory_core::ProjectId,
+        /// The same refusal message produced by scope preflight.
+        message: String,
+    },
+
     /// A persisted row contains malformed data.
     #[error("malformed record: {0}")]
     MalformedRecord(String),

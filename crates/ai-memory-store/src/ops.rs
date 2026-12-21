@@ -197,8 +197,19 @@ pub struct EmbeddingWrite {
 ///
 /// Returns the id of the page row that should now be considered current.
 pub fn upsert_page(conn: &mut Connection, page: &NewPage) -> StoreResult<PageId> {
+    upsert_page_with_authority(conn, page, &None)
+}
+
+/// Upsert a page with the authority that must be re-evaluated in this
+/// transaction. The check happens before the first page mutation.
+pub(crate) fn upsert_page_with_authority(
+    conn: &mut Connection,
+    page: &NewPage,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<PageId> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(&tx, page.workspace_id, page.project_id, authority)?;
     let result_id = upsert_page_in_tx(&tx, page, now)?;
     tx.commit()?;
     Ok(result_id)
@@ -309,8 +320,20 @@ pub fn upsert_page_if(
     page: &NewPage,
     precondition: PagePrecondition,
 ) -> StoreResult<ConditionalUpsert> {
+    upsert_page_if_with_authority(conn, page, precondition, &None)
+}
+
+/// Conditional page upsert with the final authority check in the same
+/// transaction as the precondition and mutation.
+pub(crate) fn upsert_page_if_with_authority(
+    conn: &mut Connection,
+    page: &NewPage,
+    precondition: PagePrecondition,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<ConditionalUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(&tx, page.workspace_id, page.project_id, authority)?;
     let current = latest_page_id_in_tx(&tx, page)?;
     let holds = match precondition {
         PagePrecondition::Absent => current.is_none(),
@@ -433,8 +456,26 @@ pub fn upsert_pages_batch_if(
     conn: &mut Connection,
     pages: &[(NewPage, PagePrecondition)],
 ) -> StoreResult<ConditionalBatchUpsert> {
+    upsert_pages_batch_if_with_authority(conn, pages, &None)
+}
+
+/// Conditional batch upsert with every page authorized before any page is
+/// changed. A denied item therefore rolls back the whole batch.
+pub(crate) fn upsert_pages_batch_if_with_authority(
+    conn: &mut Connection,
+    pages: &[(NewPage, PagePrecondition)],
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<ConditionalBatchUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    for page in pages.iter().map(|(page, _)| page) {
+        crate::project_authz::authorize_page_write(
+            &tx,
+            page.workspace_id,
+            page.project_id,
+            authority,
+        )?;
+    }
     for (index, (page, precondition)) in pages.iter().enumerate() {
         let current = latest_page_id_in_tx(&tx, page)?;
         let holds = match precondition {
@@ -1565,8 +1606,25 @@ pub fn ensure_project_workspace(
 /// list of {sessions, concepts, decisions} pages and trust that
 /// either the whole batch supersedes or the wiki is unchanged.
 pub fn upsert_pages_batch(conn: &mut Connection, pages: &[NewPage]) -> StoreResult<Vec<PageId>> {
+    upsert_pages_batch_with_authority(conn, pages, &None)
+}
+
+/// Batch page upsert with the final authority check before the first write.
+pub(crate) fn upsert_pages_batch_with_authority(
+    conn: &mut Connection,
+    pages: &[NewPage],
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<Vec<PageId>> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
+    for page in pages {
+        crate::project_authz::authorize_page_write(
+            &tx,
+            page.workspace_id,
+            page.project_id,
+            authority,
+        )?;
+    }
     let mut out = Vec::with_capacity(pages.len());
     for page in pages {
         let id = upsert_page_in_tx(&tx, page, now)?;
@@ -5497,7 +5555,27 @@ pub fn delete_page(
     path: &PagePath,
     author_id: Option<ai_memory_core::UserId>,
 ) -> StoreResult<bool> {
-    delete_page_inner(conn, workspace_id, project_id, path, None, author_id)
+    delete_page_with_authority(conn, workspace_id, project_id, path, author_id, &None)
+}
+
+/// Delete a page after re-evaluating its write authority in the transaction.
+pub(crate) fn delete_page_with_authority(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &PagePath,
+    author_id: Option<ai_memory_core::UserId>,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<bool> {
+    delete_page_inner(
+        conn,
+        workspace_id,
+        project_id,
+        path,
+        None,
+        author_id,
+        authority,
+    )
 }
 
 /// Delete every version of `path` only when `expected_latest_id` is still its
@@ -5511,6 +5589,27 @@ pub fn delete_page_if_latest(
     expected_latest_id: PageId,
     author_id: Option<ai_memory_core::UserId>,
 ) -> StoreResult<bool> {
+    delete_page_if_latest_with_authority(
+        conn,
+        workspace_id,
+        project_id,
+        path,
+        expected_latest_id,
+        author_id,
+        &None,
+    )
+}
+
+/// Conditional delete with the final authority check in its transaction.
+pub(crate) fn delete_page_if_latest_with_authority(
+    conn: &mut Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    path: &PagePath,
+    expected_latest_id: PageId,
+    author_id: Option<ai_memory_core::UserId>,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<bool> {
     delete_page_inner(
         conn,
         workspace_id,
@@ -5518,6 +5617,7 @@ pub fn delete_page_if_latest(
         path,
         Some(expected_latest_id),
         author_id,
+        authority,
     )
 }
 
@@ -5528,8 +5628,10 @@ fn delete_page_inner(
     path: &PagePath,
     expected_latest_id: Option<PageId>,
     author_id: Option<ai_memory_core::UserId>,
+    authority: &crate::project_authz::WriteAuthority,
 ) -> StoreResult<bool> {
     let tx = conn.transaction()?;
+    crate::project_authz::authorize_page_write(&tx, workspace_id, project_id, authority)?;
     // Capture the latest page id BEFORE the delete so the audit row can point
     // at it. None when the page is absent (delete is an idempotent no-op).
     let page_id: Option<[u8; 16]> = tx
