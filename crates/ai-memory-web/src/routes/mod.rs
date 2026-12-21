@@ -239,3 +239,63 @@ pub(crate) fn build_api(state: Arc<WebState>) -> Router {
 pub(crate) fn build_favicon() -> Router {
     Router::new().route("/favicon.ico", get(statics::favicon))
 }
+
+#[cfg(test)]
+pub(crate) mod test_batch {
+    use ai_memory_core::ProjectId;
+    use std::sync::Mutex;
+    use tokio::sync::mpsc::{Receiver, Sender};
+
+    struct Hook {
+        batch_size: usize,
+        reached: Sender<()>,
+        resume: Receiver<()>,
+    }
+
+    static HOOKS: Mutex<Vec<(ProjectId, Hook)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn arm(
+        project: ProjectId,
+        batch_size: usize,
+        reached: Sender<()>,
+        resume: Receiver<()>,
+    ) {
+        let mut hooks = HOOKS.lock().unwrap();
+        assert!(!hooks.iter().any(|(p, _)| *p == project));
+        hooks.push((
+            project,
+            Hook {
+                batch_size,
+                reached,
+                resume,
+            },
+        ));
+    }
+
+    pub(crate) fn batch_size(project: ProjectId) -> usize {
+        HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(p, _)| *p == project)
+            .map_or(100, |(_, hook)| hook.batch_size)
+    }
+
+    pub(crate) fn clear(project: ProjectId) {
+        HOOKS.lock().unwrap().retain(|(p, _)| *p != project);
+    }
+
+    pub(crate) async fn pause(project: ProjectId) {
+        let hook = {
+            let mut hooks = HOOKS.lock().unwrap();
+            hooks
+                .iter()
+                .position(|(p, _)| *p == project)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(mut hook) = hook {
+            let _ = hook.reached.send(()).await;
+            let _ = hook.resume.recv().await;
+        }
+    }
+}

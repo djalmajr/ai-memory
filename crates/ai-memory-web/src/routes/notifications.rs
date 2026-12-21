@@ -33,6 +33,7 @@ pub(crate) async fn handler(
     auth: Option<Extension<ai_memory_core::AuthLevel>>,
 ) -> Response {
     let caller = super::scope_caller_from_extensions(auth, viewer);
+    let mut read_cache = super::api::RequestReadCache::default();
     let mut counts = if caller == ai_memory_store::ScopeCaller::ProxyUser {
         Vec::new()
     } else {
@@ -46,7 +47,14 @@ pub(crate) async fn handler(
             Ok(projects) => projects,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let projects = match super::api::projects_for_caller(&state, caller, projects).await {
+        let projects = match super::api::projects_for_caller(
+            &state,
+            caller,
+            projects,
+            &mut read_cache,
+        )
+        .await
+        {
             Ok(projects) => projects,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };

@@ -83,6 +83,7 @@ async fn render(
 ) -> Result<Response, StatusCode> {
     let calls_query = query.store_query()?;
     let session_view = query.session_view()?;
+    let mut read_cache = super::api::RequestReadCache::default();
     let (pages, (mailbox, mailbox_total), sessions) = tokio::try_join!(
         async {
             state
@@ -91,7 +92,15 @@ async fn render(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         },
-        mailbox(i18n, state, &workspace, &project, caller, authorized),
+        mailbox(
+            i18n,
+            state,
+            &workspace,
+            &project,
+            caller,
+            authorized,
+            &mut read_cache
+        ),
         sessions(
             i18n,
             state,
@@ -368,6 +377,7 @@ async fn mailbox(
     project: &str,
     caller: ai_memory_store::ScopeCaller,
     authorized: Option<ResolvedScope>,
+    cache: &mut super::api::RequestReadCache,
 ) -> Result<(Vec<MailboxRow>, u64), StatusCode> {
     let Some(scope) = mailbox_scope(state, workspace, project, authorized).await? else {
         return Ok((Vec::new(), 0));
@@ -376,24 +386,31 @@ async fn mailbox(
         // Filter whole batches before applying the display limit. The raw
         // query is oldest-first, like the original project mailbox.
         let mut visible = Vec::new();
-        let mut batch_offset = 0_usize;
+        let mut after = None;
+        #[cfg(test)]
+        let batch_size = super::test_batch::batch_size(scope.project_id);
+        #[cfg(not(test))]
+        let batch_size = 200;
         loop {
             let batch = state
                 .reader
-                .list_inbox_with_senders_offset(
+                .list_inbox_with_senders_after(
                     scope.workspace_id,
                     scope.project_id,
                     caller.user_id(),
-                    batch_offset,
-                    200,
+                    batch_size,
+                    after,
                 )
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             let batch_len = batch.len();
+            let next_after = batch.last().map(|entry| entry.message.id);
             for entry in batch {
                 let readable = match &entry.sender {
                     Some((workspace, project)) => {
-                        match super::api::caller_can_read(state, caller, workspace, project).await {
+                        match super::api::caller_can_read(state, caller, workspace, project, cache)
+                            .await
+                        {
                             Ok(readable) => readable,
                             Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
                         }
@@ -404,13 +421,12 @@ async fn mailbox(
                     visible.push(entry);
                 }
             }
-            if batch_len < 200 {
+            #[cfg(test)]
+            super::test_batch::pause(scope.project_id).await;
+            if batch_len < batch_size {
                 break;
             }
-            let Some(next) = batch_offset.checked_add(200) else {
-                break;
-            };
-            batch_offset = next;
+            after = next_after;
         }
         let total = visible.len() as u64;
         (visible, total)

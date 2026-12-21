@@ -5403,4 +5403,236 @@ async fn web_proxy_html_global_listings_omit_ambiguous_project_names() {
         assert!(!body.contains("/work/widget"), "{uri}: {body}");
         assert_eq!(body, missing, "{uri}");
     }
+
+    // The mailbox and both search scope spellings have the same proxy
+    // contract: an ambiguous name is indistinguishable from a missing one.
+    for uri in [
+        "/web/inbox?workspace=default&project=widget",
+        "/web/search?q=widget&workspace=default&project=widget",
+        "/web/search?q=widget&scope=default/widget",
+    ] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        let missing_uri = uri.replace("widget", "missing-project");
+        let (missing_status, missing_body) = search_as_proxy(&h, &missing_uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_eq!(missing_status, StatusCode::NOT_FOUND, "{missing_uri}");
+        assert_eq!(body, missing_body, "{uri}");
+        for holder in ["acme/widget", "acme-widget", "/work/widget"] {
+            assert!(!body.contains(holder), "{uri} leaked {holder}: {body}");
+        }
+    }
+
+    // Root and a database user retain the existing ambiguous-name response.
+    for session in [&h.root, &h.alice] {
+        let inbox = call(
+            &h.router,
+            "GET",
+            "/web/inbox?workspace=default&project=widget",
+            Some(session),
+            Some(&session.csrf),
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(inbox.status, StatusCode::OK, "{}", inbox.text);
+        assert!(inbox.text.contains("acme/widget"), "{}", inbox.text);
+        let search = call(
+            &h.router,
+            "GET",
+            "/web/search?q=widget&scope=default/widget",
+            Some(session),
+            Some(&session.csrf),
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(search.status, StatusCode::BAD_REQUEST, "{}", search.text);
+        assert!(search.text.contains("acme/widget"), "{}", search.text);
+    }
+}
+
+#[tokio::test]
+async fn web_proxy_html_read_cache_is_per_request() {
+    let (h, _profile, _profile_id) = proxy_html_fixture("CACHEREAD54").await;
+    let target = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "cache-target-54", None)
+        .await
+        .unwrap();
+    let mut links = Vec::new();
+    for i in 0..6 {
+        let path = format!("notes/target-{i}.md");
+        seed_page(&h.wiki, h.ws, target, &path, &format!("target {i}")).await;
+        links.push(ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some("cache-target-54".to_owned()),
+            path: PagePath::new(path).unwrap(),
+            relation: Some(ai_memory_core::Relation::Contradicts),
+        });
+    }
+    seed_linked_html_page(&h, h.scratch, "notes/cache.md", links).await;
+
+    let before = crate::routes::api::test_authz_queries::count("default", "cache-target-54");
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/cache.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("6 live readable edges"), "{body}");
+    for i in 0..6 {
+        assert!(body.contains(&format!("notes/target-{i}.md")), "{body}");
+    }
+    let after = crate::routes::api::test_authz_queries::count("default", "cache-target-54");
+    assert_eq!(after - before, 1, "one authorization lookup per project");
+
+    // A new request must authorize again, rather than reuse the first
+    // request's decision through shared state.
+    let before_second = crate::routes::api::test_authz_queries::count("default", "cache-target-54");
+    let (status, second) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/cache.md").await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert!(second.contains("6 live readable edges"), "{second}");
+    let after_second = crate::routes::api::test_authz_queries::count("default", "cache-target-54");
+    assert_eq!(after_second - before_second, 1, "{second}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_message_batch_insert_is_stable() {
+    let (h, _profile, _profile_id) = proxy_html_fixture("MSG-RACE54").await;
+    let target = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "message-race-54", None)
+        .await
+        .unwrap();
+    for i in 0..6 {
+        insert_html_message(&h, target, target, &format!("race-{i}")).await;
+    }
+
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::channel(1);
+    let (resume_tx, resume_rx) = tokio::sync::mpsc::channel(1);
+    crate::routes::test_batch::arm(target, 2, reached_tx, resume_rx);
+    let router = h.router.clone();
+    let task = tokio::spawn(async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/web/inbox?workspace=default&project=message-race-54")
+                    .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                    .header("x-memory-actor-user", "ci-bot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx.recv()).await;
+    if reached.is_err() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the mounted route did not reach the batch boundary");
+    }
+    if reached.unwrap().is_none() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the batch hook was not installed");
+    }
+
+    insert_html_message(&h, target, target, "race-new").await;
+    resume_tx.send(()).await.unwrap();
+    let (status, body) = task.await.unwrap();
+    crate::routes::test_batch::clear(target);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for i in 0..6 {
+        let subject = format!("race-{i}");
+        assert_eq!(
+            body.matches(&format!("body for {subject}")).count(),
+            1,
+            "{subject}: {body}"
+        );
+    }
+    assert!(body.matches("body for race-new").count() <= 1, "{body}");
+}
+
+#[tokio::test]
+async fn web_proxy_html_project_batch_insert_is_stable() {
+    let (h, _profile, _profile_id) = proxy_html_fixture("PROJECT-RACE54").await;
+    let target = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "project-race-54", None)
+        .await
+        .unwrap();
+    for i in 0..5 {
+        insert_html_message(&h, target, target, &format!("project-race-{i}")).await;
+    }
+
+    let (reached_tx, mut reached_rx) = tokio::sync::mpsc::channel(1);
+    let (resume_tx, resume_rx) = tokio::sync::mpsc::channel(1);
+    crate::routes::test_batch::arm(target, 2, reached_tx, resume_rx);
+    let router = h.router.clone();
+    let task = tokio::spawn(async move {
+        let response = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/web/w/default/project-race-54")
+                    .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                    .header("x-memory-actor-user", "ci-bot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(10), reached_rx.recv()).await;
+    if reached.is_err() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the project route did not reach the batch boundary");
+    }
+    if reached.unwrap().is_none() {
+        let _ = resume_tx.send(()).await;
+        let _ = task.await;
+        crate::routes::test_batch::clear(target);
+        panic!("the project batch hook was not installed");
+    }
+
+    // Put the inserted row before the cursor. Offset paging repeats a row
+    // after this insertion; the keyset cursor leaves the original rows intact.
+    let new_id = insert_html_message(&h, target, target, "project-race-new").await;
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE agent_messages SET created_at=?1 WHERE id=?2",
+        rusqlite::params![1_i64, new_id.as_bytes()],
+    )
+    .unwrap();
+    drop(conn);
+    resume_tx.send(()).await.unwrap();
+    let (status, body) = task.await.unwrap();
+    crate::routes::test_batch::clear(target);
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for i in 0..5 {
+        let subject = format!("project-race-{i}");
+        assert_eq!(
+            body.matches(&format!("body for {subject}")).count(),
+            1,
+            "{subject}: {body}"
+        );
+    }
+    assert!(
+        body.matches("body for project-race-new").count() <= 1,
+        "{body}"
+    );
 }

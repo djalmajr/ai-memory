@@ -77,7 +77,8 @@ async fn render_global(
     state: &WebState,
     caller: ai_memory_store::ScopeCaller,
 ) -> Result<Html<String>, StatusCode> {
-    let edges = super::api::cross_project_edges_for_caller(state, None, caller)
+    let mut read_cache = super::api::RequestReadCache::default();
+    let edges = super::api::cross_project_edges_for_caller(state, None, caller, &mut read_cache)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let (svg_nodes, svg_edges, rows) = aggregate_projects(&edges);

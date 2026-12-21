@@ -1,6 +1,6 @@
 //! JSON routes for third-party read-only frontends.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use ai_memory_core::{ObservationKind, PagePath, ProjectId, SessionId, WorkspaceId};
 use ai_memory_store::{
@@ -177,7 +177,8 @@ async fn graph_handler(
     if caller == ScopeCaller::ProxyUser && scope.is_none() {
         return Err(scope_error_response(super::proxy_read_unavailable()));
     }
-    let edges = cross_project_edges_for_caller(&state, scope, caller).await?;
+    let mut read_cache = RequestReadCache::default();
+    let edges = cross_project_edges_for_caller(&state, scope, caller, &mut read_cache).await?;
     Ok(with_no_store(
         Json(serde_json::json!({ "edges": edges })).into_response(),
     ))
@@ -217,6 +218,7 @@ async fn projects_handler(
     Query(query): Query<ProjectListQuery>,
 ) -> Result<Response, Response> {
     let caller = super::scope_caller_from_extensions(auth, viewer);
+    let mut read_cache = RequestReadCache::default();
     let workspace = query
         .workspace
         .as_deref()
@@ -228,7 +230,7 @@ async fn projects_handler(
             .list_projects_with_stats_for_workspace(workspace.to_owned(), caller.user_id())
             .await
             .map_err(internal_error)?;
-        projects_for_caller(&state, caller, projects).await?
+        projects_for_caller(&state, caller, projects, &mut read_cache).await?
     } else {
         if caller == ScopeCaller::ProxyUser {
             return Err(scope_error_response(super::proxy_read_unavailable()));
@@ -258,13 +260,30 @@ async fn pages_handler(
     Ok(with_no_store(Json(pages).into_response()))
 }
 
+/// Authorization decisions memoized for one HTTP request. The map is never
+/// stored in [`WebState`], so concurrent requests cannot reuse each other's
+/// decisions.
+#[derive(Default)]
+pub(crate) struct RequestReadCache {
+    decisions: HashMap<(String, String), bool>,
+}
+
 pub(crate) async fn caller_can_read(
     state: &WebState,
     caller: ScopeCaller,
     workspace: &str,
     project: &str,
+    cache: &mut RequestReadCache,
 ) -> Result<bool, Response> {
-    match lookup_existing_scope_guarded_for_caller(
+    let key = (workspace.to_owned(), project.to_owned());
+    if caller == ScopeCaller::ProxyUser
+        && let Some(decision) = cache.decisions.get(&key)
+    {
+        return Ok(*decision);
+    }
+    #[cfg(test)]
+    test_authz_queries::record(workspace, project);
+    let decision = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
@@ -282,6 +301,42 @@ pub(crate) async fn caller_can_read(
             Ok(false)
         }
         Err(error) => Err(scope_error_response(error)),
+    };
+    if caller == ScopeCaller::ProxyUser
+        && let Ok(read) = &decision
+    {
+        cache.decisions.insert(key, *read);
+    }
+    decision
+}
+
+#[cfg(test)]
+pub(crate) mod test_authz_queries {
+    use std::sync::Mutex;
+
+    static QUERIES: Mutex<Vec<(String, String, usize)>> = Mutex::new(Vec::new());
+
+    pub(crate) fn record(workspace: &str, project: &str) {
+        let mut queries = QUERIES.lock().unwrap();
+        for (stored_workspace, stored_project, count) in queries.iter_mut() {
+            if stored_workspace == workspace && stored_project == project {
+                *count += 1;
+                return;
+            }
+        }
+        queries.push((workspace.to_owned(), project.to_owned(), 1));
+    }
+
+    pub(crate) fn count(workspace: &str, project: &str) -> usize {
+        QUERIES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(stored_workspace, stored_project, _)| {
+                stored_workspace == workspace && stored_project == project
+            })
+            .map(|(_, _, count)| *count)
+            .unwrap_or(0)
     }
 }
 
@@ -289,10 +344,11 @@ pub(crate) async fn related_pages_for_caller(
     state: &WebState,
     caller: ScopeCaller,
     pages: Vec<RelatedPage>,
+    cache: &mut RequestReadCache,
 ) -> Result<Vec<RelatedPage>, Response> {
     let mut visible = Vec::with_capacity(pages.len());
     for page in pages {
-        if caller_can_read(state, caller, &page.workspace, &page.project).await? {
+        if caller_can_read(state, caller, &page.workspace, &page.project, cache).await? {
             visible.push(page);
         }
     }
@@ -303,6 +359,7 @@ pub(crate) async fn projects_for_caller(
     state: &WebState,
     caller: ScopeCaller,
     projects: Vec<ai_memory_store::ProjectSummary>,
+    cache: &mut RequestReadCache,
 ) -> Result<Vec<ai_memory_store::ProjectSummary>, Response> {
     if caller != ScopeCaller::ProxyUser {
         return Ok(projects);
@@ -314,6 +371,7 @@ pub(crate) async fn projects_for_caller(
             caller,
             &project.workspace_name,
             &project.project_name,
+            cache,
         )
         .await?
         {
@@ -327,6 +385,7 @@ pub(crate) async fn cross_project_edges_for_caller(
     state: &WebState,
     scope: Option<(WorkspaceId, ProjectId)>,
     caller: ScopeCaller,
+    cache: &mut RequestReadCache,
 ) -> Result<Vec<ai_memory_store::CrossProjectEdge>, Response> {
     let edges = state
         .reader
@@ -338,9 +397,16 @@ pub(crate) async fn cross_project_edges_for_caller(
     }
     let mut visible = Vec::with_capacity(edges.len());
     for edge in edges {
-        let from_read =
-            caller_can_read(state, caller, &edge.from_workspace, &edge.from_project).await?;
-        let to_read = caller_can_read(state, caller, &edge.to_workspace, &edge.to_project).await?;
+        let from_read = caller_can_read(
+            state,
+            caller,
+            &edge.from_workspace,
+            &edge.from_project,
+            cache,
+        )
+        .await?;
+        let to_read =
+            caller_can_read(state, caller, &edge.to_workspace, &edge.to_project, cache).await?;
         if from_read && to_read {
             visible.push(edge);
         }
@@ -371,6 +437,7 @@ async fn page_handler(
         .read_page(meta.workspace_id, meta.project_id, &page_path)
         .map_err(|_| not_found("page file not found"))?;
 
+    let mut read_cache = RequestReadCache::default();
     let mut links = state
         .reader
         .page_links(
@@ -382,10 +449,20 @@ async fn page_handler(
         .await
         .map_err(internal_error)?;
     if caller == ScopeCaller::ProxyUser {
-        links.links =
-            related_pages_for_caller(&state, caller, std::mem::take(&mut links.links)).await?;
-        links.backlinks =
-            related_pages_for_caller(&state, caller, std::mem::take(&mut links.backlinks)).await?;
+        links.links = related_pages_for_caller(
+            &state,
+            caller,
+            std::mem::take(&mut links.links),
+            &mut read_cache,
+        )
+        .await?;
+        links.backlinks = related_pages_for_caller(
+            &state,
+            caller,
+            std::mem::take(&mut links.backlinks),
+            &mut read_cache,
+        )
+        .await?;
     }
 
     let page = ApiPage {
