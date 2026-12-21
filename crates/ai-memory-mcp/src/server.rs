@@ -31927,12 +31927,18 @@ mod tests {
             );
         }
 
-        async fn assert_malformed_handoff_refusal(label: &str) {
+        /// Refuses a handoff to `label` inside the transaction and then in the
+        /// preflight, proves nothing was written, and returns both errors.
+        async fn late_and_preflight_handoff_refusals(
+            label: &str,
+            project: &str,
+            workspace: Option<&str>,
+        ) -> (McpError, McpError) {
             let (_tmp, store, server, ws, _proj, user, _wiki, entered, release) =
                 race_fixture().await;
             let target = store
                 .writer
-                .get_or_create_project(ws, label, None)
+                .get_or_create_project(ws, project, None)
                 .await
                 .unwrap();
             store
@@ -31947,7 +31953,7 @@ mod tests {
                 .unwrap();
             let args = || HandoffBeginArgs {
                 project: Some(label.to_owned()),
-                workspace: Some("default".into()),
+                workspace: workspace.map(str::to_owned),
                 ..race_handoff_begin_args()
             };
             let race = revoke_during_admission(&store, user, target, &entered, &release, false);
@@ -31960,13 +31966,6 @@ mod tests {
                 .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code, "{label}");
-            assert_eq!(control.message, race_error.message, "{label}");
-            assert!(
-                race_error.message.contains("this needs write access"),
-                "{label}: {}",
-                race_error.message
-            );
             assert!(
                 store
                     .reader
@@ -31994,6 +31993,41 @@ mod tests {
                     .len(),
                 1,
                 "{label}"
+            );
+            (race_error, control)
+        }
+
+        async fn assert_malformed_handoff_refusal(label: &str) {
+            let (late, preflight) =
+                late_and_preflight_handoff_refusals(label, label, Some("default")).await;
+            assert_eq!(preflight.code, late.code, "{label}");
+            assert_eq!(preflight.message, late.message, "{label}");
+            assert!(
+                late.message.contains("this needs write access"),
+                "{label}: {}",
+                late.message
+            );
+        }
+
+        /// The preflight hides a `workspace/project` the caller cannot reach
+        /// behind "not found". A caller that already passed it learns that the
+        /// access is gone, and never reads the create-on-write text, because
+        /// such a label never creates a project.
+        #[tokio::test]
+        async fn mcp_handoff_begin_workspace_label_late_refusal_names_the_access_problem() {
+            let (late, preflight) =
+                late_and_preflight_handoff_refusals("default/labelled", "labelled", None).await;
+            assert!(
+                late.message.starts_with("not authorized for labelled")
+                    && late.message.contains("This is an access problem"),
+                "{}",
+                late.message
+            );
+            assert!(
+                preflight.message.contains("not found")
+                    && !preflight.message.contains("not authorized"),
+                "{}",
+                preflight.message
             );
         }
 
