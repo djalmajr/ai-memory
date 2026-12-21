@@ -156,7 +156,7 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
-- Fixed page-write authorization races: MCP and management write, patch, delete and batch mutations now carry an explicit principal or Internal authority and re-check `ProjectAccess::Write` in the writer transaction. A late refusal leaves no new database version, restores the prior file, keeps the refusal shape, and leaves no scope manifests in a new scope, including batch all-or-nothing behavior. (#51)
+- Fixed page-write authorization races: MCP and management write, patch, delete and batch mutations carried an explicit principal or Internal authority and re-checked `ProjectAccess::Write` in the writer transaction. A late refusal left no new database version, restored the prior file, kept the refusal shape, and left the new scope's manifests coherent and reindexable, including batch all-or-nothing behavior. Manifest creation stayed inside the mutation lock, so a concurrent project move could not leave a stale old-scope manifest. (#51)
 - Fixed projectless reads by a non-root trusted-proxy caller without an `AuthorizedViewer` on the built-in `/search` and `/api/v1` surfaces: projectless searches and global JSON listings no longer leak other operators' repositories, named scopes use caller-aware read grants, and related-page/graph results are filtered per endpoint. Root and database viewers keep their existing behavior. (#52)
 - Fixed `ai-memory restore` refusing the boot-time pre-migration backup
   package: the package tars the whole data dir, so its archive also carries

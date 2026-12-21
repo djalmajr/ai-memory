@@ -2478,12 +2478,7 @@ impl AiMemoryServer {
     /// Map the transaction's typed refusal without authorizing the scope a
     /// second time. A later grant change must not turn a refusal into an
     /// internal error.
-    async fn wiki_write_error(
-        &self,
-        error: ai_memory_wiki::WikiError,
-        _scope: ai_memory_store::ResolvedScope,
-        _caller: ai_memory_store::ScopeCaller,
-    ) -> McpError {
+    fn wiki_write_error(&self, error: ai_memory_wiki::WikiError) -> McpError {
         match error {
             ai_memory_wiki::WikiError::Store(ai_memory_store::StoreError::PageWriteForbidden {
                 message,
@@ -6153,16 +6148,7 @@ impl AiMemoryServer {
         let written = match written {
             Ok(written) => written,
             Err(error) => {
-                let error = self
-                    .wiki_write_error(
-                        error,
-                        ai_memory_store::ResolvedScope {
-                            workspace_id: ws,
-                            project_id: proj,
-                        },
-                        Self::caller_from_parts(Some(&parts)),
-                    )
-                    .await;
+                let error = self.wiki_write_error(error);
                 return Err(Self::with_manifest_warning(
                     error,
                     manifest_warning.as_ref(),
@@ -6410,16 +6396,7 @@ impl AiMemoryServer {
         let written = match written {
             Ok(written) => written,
             Err(error) => {
-                return Err(self
-                    .wiki_write_error(
-                        error,
-                        ai_memory_store::ResolvedScope {
-                            workspace_id,
-                            project_id,
-                        },
-                        viewer,
-                    )
-                    .await);
+                return Err(self.wiki_write_error(error));
             }
         };
         let ids = match written {
@@ -6628,16 +6605,7 @@ impl AiMemoryServer {
         let result = match result {
             Ok(result) => result,
             Err(error) => {
-                return Err(self
-                    .wiki_write_error(
-                        error,
-                        ai_memory_store::ResolvedScope {
-                            workspace_id,
-                            project_id,
-                        },
-                        viewer,
-                    )
-                    .await);
+                return Err(self.wiki_write_error(error));
             }
         };
         let page_id = match result {
@@ -7549,16 +7517,7 @@ impl AiMemoryServer {
                     )
                     .await;
                 if let Err(error) = result {
-                    return Err(self
-                        .wiki_write_error(
-                            error,
-                            ai_memory_store::ResolvedScope {
-                                workspace_id: ws,
-                                project_id: proj,
-                            },
-                            Self::caller_from_parts(Some(&parts)),
-                        )
-                        .await);
+                    return Err(self.wiki_write_error(error));
                 }
             }
             Some(expected) => {
@@ -7578,16 +7537,7 @@ impl AiMemoryServer {
                 let deleted = match deleted {
                     Ok(deleted) => deleted,
                     Err(error) => {
-                        return Err(self
-                            .wiki_write_error(
-                                error,
-                                ai_memory_store::ResolvedScope {
-                                    workspace_id: ws,
-                                    project_id: proj,
-                                },
-                                Self::caller_from_parts(Some(&parts)),
-                            )
-                            .await);
+                        return Err(self.wiki_write_error(error));
                     }
                 };
                 if !deleted {
@@ -31266,6 +31216,25 @@ mod tests {
                 .expect("release barrier");
         }
 
+        async fn assert_refused_scope_manifests_are_coherent(
+            wiki: &Wiki,
+            tmp: &TempDir,
+            ws: WorkspaceId,
+            proj: ProjectId,
+        ) {
+            let workspace_manifest = tmp
+                .path()
+                .join("wiki")
+                .join(ws.to_string())
+                .join("_meta.md");
+            let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
+            let workspace = std::fs::read_to_string(workspace_manifest).unwrap();
+            let project = std::fs::read_to_string(project_manifest).unwrap();
+            assert!(workspace.contains("workspace: default"), "{workspace}");
+            assert!(project.contains("project: scratch"), "{project}");
+            wiki.reindex_all().await.unwrap();
+        }
+
         #[tokio::test]
         async fn mcp_write_rechecks_revoked_grant_without_writing() {
             let (tmp, store, server, ws, proj, user, wiki, entered, release) = race_fixture().await;
@@ -31316,20 +31285,7 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            let workspace_manifest = tmp
-                .path()
-                .join("wiki")
-                .join(ws.to_string())
-                .join("_meta.md");
-            let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
-            assert!(
-                !workspace_manifest.exists(),
-                "a refused write left the workspace manifest"
-            );
-            assert!(
-                !project_manifest.exists(),
-                "a refused write left the project manifest"
-            );
+            assert_refused_scope_manifests_are_coherent(&wiki, &tmp, ws, proj).await;
         }
 
         #[tokio::test]
@@ -31569,20 +31525,7 @@ mod tests {
                         .is_none()
                 );
             }
-            let workspace_manifest = tmp
-                .path()
-                .join("wiki")
-                .join(ws.to_string())
-                .join("_meta.md");
-            let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
-            assert!(
-                !workspace_manifest.exists(),
-                "a refused batch left the workspace manifest"
-            );
-            assert!(
-                !project_manifest.exists(),
-                "a refused batch left the project manifest"
-            );
+            assert_refused_scope_manifests_are_coherent(&wiki, &tmp, ws, proj).await;
         }
 
         #[tokio::test]

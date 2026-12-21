@@ -1800,13 +1800,18 @@ async fn management_write_rechecks_revoked_grant_and_restores_disk() {
         .join("_meta.md");
     let project_manifest = h.wiki.project_root(h.ws, h.secret).join("_meta.md");
     assert!(
-        !workspace_manifest.exists(),
-        "a refused write left the workspace manifest"
+        workspace_manifest.exists(),
+        "a refused write must leave the workspace manifest"
     );
     assert!(
-        !project_manifest.exists(),
-        "a refused write left the project manifest"
+        project_manifest.exists(),
+        "a refused write must leave the project manifest"
     );
+    let workspace = std::fs::read_to_string(workspace_manifest).unwrap();
+    let project = std::fs::read_to_string(project_manifest).unwrap();
+    assert!(workspace.contains("workspace: default"), "{workspace}");
+    assert!(project.contains("project: secret"), "{project}");
+    h.wiki.reindex_all().await.unwrap();
     assert!(!h.wiki.abs_path(h.ws, h.secret, &page_path(path)).exists());
     assert!(latest(&h, h.secret, path).await.is_none());
 }
