@@ -666,6 +666,34 @@ mod tests {
         run(&mut conn).unwrap();
     }
 
+    #[test]
+    fn v117_creates_both_message_cursor_indexes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn).unwrap();
+        conn.execute_batch(include_str!(
+            "../migrations/V117__agent_message_cursor_indexes.sql"
+        ))
+        .expect("V117 must be idempotent");
+        let columns = |index: &str| -> Vec<String> {
+            conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+                .unwrap()
+                .query_map([index], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        // The key order is what lets the cursor seek a range instead of
+        // scanning every message of the project.
+        assert_eq!(
+            columns("idx_agent_messages_inbox_cursor"),
+            ["to_workspace_id", "to_project_id", "created_at", "id"]
+        );
+        assert_eq!(
+            columns("idx_agent_messages_outbox_cursor"),
+            ["from_workspace_id", "from_project_id", "created_at", "id"]
+        );
+    }
+
     fn v116_schema_snapshot(conn: &Connection) -> Vec<(String, String)> {
         // Index names and DDL, the table's own DDL, columns and FKs, in a
         // stable order. The stored DDL text is compared on purpose: the
