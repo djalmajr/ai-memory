@@ -258,7 +258,7 @@ async fn pages_handler(
     Ok(with_no_store(Json(pages).into_response()))
 }
 
-async fn caller_can_read(
+pub(crate) async fn caller_can_read(
     state: &WebState,
     caller: ScopeCaller,
     workspace: &str,
@@ -279,7 +279,7 @@ async fn caller_can_read(
     }
 }
 
-async fn related_pages_for_caller(
+pub(crate) async fn related_pages_for_caller(
     state: &WebState,
     caller: ScopeCaller,
     pages: Vec<RelatedPage>,
@@ -293,7 +293,7 @@ async fn related_pages_for_caller(
     Ok(visible)
 }
 
-async fn projects_for_caller(
+pub(crate) async fn projects_for_caller(
     state: &WebState,
     caller: ScopeCaller,
     projects: Vec<ai_memory_store::ProjectSummary>,
@@ -317,7 +317,7 @@ async fn projects_for_caller(
     Ok(visible)
 }
 
-async fn cross_project_edges_for_caller(
+pub(crate) async fn cross_project_edges_for_caller(
     state: &WebState,
     scope: Option<(WorkspaceId, ProjectId)>,
     caller: ScopeCaller,
@@ -499,24 +499,18 @@ async fn history_handler(
     use super::history::HistoryError;
     let caller = super::scope_caller_from_extensions(auth, viewer);
     let _ = lookup_project(&state, &workspace, &project, caller).await?;
-    let history = super::history::load(
-        &state,
-        caller.user_id(),
-        &workspace,
-        &project,
-        &path,
-        &query,
-    )
-    .await
-    .map_err(|err| match err {
-        HistoryError::Scope(ScopeResolutionError::ProjectNotFoundInWorkspace {
-            project, ..
-        }) => not_found(format!("project '{project}' not found")),
-        HistoryError::Scope(other) => scope_error_response(other),
-        HistoryError::BadRequest(message) => json_error(StatusCode::BAD_REQUEST, message),
-        HistoryError::NotFound(message) => not_found(message),
-        HistoryError::Internal(error) => internal_error(error),
-    })?;
+    let history = super::history::load(&state, caller, &workspace, &project, &path, &query)
+        .await
+        .map_err(|err| match err {
+            HistoryError::Scope(ScopeResolutionError::ProjectNotFoundInWorkspace {
+                project,
+                ..
+            }) => not_found(format!("project '{project}' not found")),
+            HistoryError::Scope(other) => scope_error_response(other),
+            HistoryError::BadRequest(message) => json_error(StatusCode::BAD_REQUEST, message),
+            HistoryError::NotFound(message) => not_found(message),
+            HistoryError::Internal(error) => internal_error(error),
+        })?;
     let side = |side: &super::history::DiffSide| ApiHistorySide {
         id: side.id.to_string(),
         title: side.title.clone(),

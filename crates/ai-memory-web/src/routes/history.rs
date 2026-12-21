@@ -74,13 +74,13 @@ pub(crate) enum HistoryError {
 /// Resolve the scope, list the versions and diff the selected pair.
 pub(crate) async fn load(
     state: &WebState,
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ai_memory_store::ScopeCaller,
     workspace: &str,
     project: &str,
     path: &str,
     query: &HistoryQuery,
 ) -> Result<History, HistoryError> {
-    let scope = super::resolve_read_scope(state, viewer, workspace, project)
+    let scope = super::resolve_read_scope(state, caller, workspace, project)
         .await
         .map_err(HistoryError::Scope)?;
     let path = PagePath::new(path)
@@ -191,14 +191,15 @@ pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
-    let viewer = viewer.map(|axum::Extension(viewer)| viewer.user());
-    let history = match load(&state, viewer, &workspace, &project, &path, &query).await {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let history = match load(&state, caller, &workspace, &project, &path, &query).await {
         Ok(history) => history,
         Err(HistoryError::Scope(refusal)) => {
-            return super::page::localized_refusal_response(&i18n, &refusal);
+            return super::page::localized_refusal_response_for_caller(&i18n, caller, &refusal);
         }
         Err(HistoryError::BadRequest(message)) => {
             return (StatusCode::BAD_REQUEST, message).into_response();

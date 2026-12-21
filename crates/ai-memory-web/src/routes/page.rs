@@ -37,15 +37,17 @@ pub(crate) async fn handler(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     actor: Option<axum::Extension<ai_memory_core::ActorContext>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     query: Result<Query<NamespaceQuery>, QueryRejection>,
 ) -> Response {
     // A query string that does not parse at all (a repeated key) is ignored
     // too: every page URL takes this extractor, not only namespaces.
     let query = query.map(|Query(q)| q).unwrap_or_default();
-    let viewer_id = viewer.as_ref().map(|axum::Extension(v)| v.user());
-    if let Err(refusal) = super::authorize_read(&state, viewer, &workspace, &project).await {
-        return localized_refusal_response(&i18n, &refusal);
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let viewer_id = caller.user_id();
+    if let Err(refusal) = super::authorize_read(&state, caller, &workspace, &project).await {
+        return localized_refusal_response_for_caller(&i18n, caller, &refusal);
     }
     let meta = match state.reader.page_meta(&workspace, &project, &path).await {
         Ok(Some(m)) => m,
@@ -81,25 +83,19 @@ pub(crate) async fn handler(
         &project,
     );
 
-    // The far end of each link is filtered by what the viewer may read, so a
-    // backlink from a restricted project never reaches the sidebar.
-    let links = match state
-        .reader
-        .page_links_preview(
-            meta.workspace_id,
-            meta.project_id,
-            meta.path.clone(),
-            viewer_id,
-            RELATED_LIMIT,
-        )
-        .await
-    {
-        Ok(l) => l,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+    // The far end of each link is filtered by what the caller may read, so a
+    // backlink from a restricted project never reaches the sidebar. Proxy
+    // callers have no database viewer id, so the store's viewer predicate is
+    // not enough: fetch the complete neighbour set and apply the same
+    // caller-aware project gate before applying the display limit.
+    let (related_links, cites_total, related_backlinks, cited_by_total) =
+        match related_for_page(&state, caller, &meta).await {
+            Ok(links) => links,
+            Err(status) => return status.into_response(),
+        };
     let (cited_by, cited_by_more) =
-        related_rows(links.backlinks, links.backlinks_total, &workspace, &project);
-    let (cites, cites_more) = related_rows(links.links, links.links_total, &workspace, &project);
+        related_rows(related_backlinks, cited_by_total, &workspace, &project);
+    let (cites, cites_more) = related_rows(related_links, cites_total, &workspace, &project);
 
     // `#id` alone would resolve against the injected `<base href>`.
     let own_href = page_href(&workspace, &project, &meta.path);
@@ -187,6 +183,60 @@ pub(crate) async fn handler(
         Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+async fn related_for_page(
+    state: &WebState,
+    caller: ai_memory_store::ScopeCaller,
+    meta: &ai_memory_store::PageMeta,
+) -> Result<
+    (
+        Vec<ai_memory_store::RelatedPage>,
+        usize,
+        Vec<ai_memory_store::RelatedPage>,
+        usize,
+    ),
+    StatusCode,
+> {
+    if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        let page_links = state
+            .reader
+            .page_links(meta.workspace_id, meta.project_id, meta.path.clone(), None)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let links = super::api::related_pages_for_caller(state, caller, page_links.links)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let backlinks = super::api::related_pages_for_caller(state, caller, page_links.backlinks)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let links_total = links.len();
+        let backlinks_total = backlinks.len();
+        return Ok((
+            links.into_iter().take(RELATED_LIMIT).collect(),
+            links_total,
+            backlinks.into_iter().take(RELATED_LIMIT).collect(),
+            backlinks_total,
+        ));
+    }
+
+    let links = state
+        .reader
+        .page_links_preview(
+            meta.workspace_id,
+            meta.project_id,
+            meta.path.clone(),
+            caller.user_id(),
+            RELATED_LIMIT,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok((
+        links.links,
+        links.links_total,
+        links.backlinks,
+        links.backlinks_total,
+    ))
 }
 
 /// Neighbours as rows, and how many of `total` were left out.
@@ -317,13 +367,29 @@ async fn namespace_or_not_found(
 }
 
 /// Render a 404 response with the not-found template body.
-/// The HTML answer to a scope the viewer cannot read.
+/// The default HTML answer to a scope the viewer cannot read.
 ///
-/// A refusal is a 403 that says so, never the not-found page: a developer
-/// whose grant was never issued must not be sent looking for a typo. A
-/// repository that does not exist is still the ordinary not-found page.
+/// Database viewers get an explicit 403 that says so; a repository that does
+/// not exist still gets the ordinary not-found page. Proxy callers use the
+/// caller-aware wrapper below so a private profile is indistinguishable from
+/// a missing project.
 pub(crate) fn refusal_response(refusal: &ai_memory_store::ScopeResolutionError) -> Response {
     localized_refusal_response(&ai_memory_core::i18n::Localizer::default(), refusal)
+}
+
+/// Render an HTML scope refusal without revealing a private project to a
+/// trusted-proxy caller. The proxy has no database identity, so its private
+/// profile is not creatable by it; a forbidden profile and a missing project
+/// therefore have the same not-found response.
+pub(crate) fn localized_refusal_response_for_caller(
+    i18n: &ai_memory_core::i18n::Localizer,
+    caller: ai_memory_store::ScopeCaller,
+    refusal: &ai_memory_store::ScopeResolutionError,
+) -> Response {
+    if caller == ai_memory_store::ScopeCaller::ProxyUser && refusal.is_forbidden() {
+        return not_found_response(i18n);
+    }
+    localized_refusal_response(i18n, refusal)
 }
 
 pub(crate) fn localized_refusal_response(

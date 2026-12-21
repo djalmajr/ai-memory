@@ -6,11 +6,12 @@ use crate::{
     views::{InboxView, MessageRow, RecipientOption, ScopeOption},
 };
 use ai_memory_core::{
-    ActorContext, AgentKind, AuthLevel, Capability, MessageBox, MessageState, NewAgentMessage,
-    ProjectId,
+    ActorContext, AgentKind, AgentMessage, AuthLevel, Capability, MessageBox, MessageState,
+    NewAgentMessage, ProjectId,
 };
 use ai_memory_store::{
-    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded, lookup_project_id_guarded,
+    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded,
+    lookup_project_id_guarded_for_caller,
 };
 use askama::Template;
 use axum::{
@@ -48,17 +49,52 @@ pub(crate) async fn handler(
     State(state): State<Arc<WebState>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
     legacy: Option<axum::Extension<ai_memory_core::LegacyBrowserAuth>>,
+    level: Option<axum::Extension<AuthLevel>>,
     Query(query): Query<InboxQuery>,
 ) -> Response {
-    let viewer = viewer.map(|v| v.0.user());
-    let (projects, counts, directory) = match tokio::try_join!(
-        state.reader.list_projects_with_stats(viewer),
-        state.reader.pending_inbox_counts(viewer),
-        state.reader.registered_agents(viewer),
+    let caller = super::scope_caller_from_extensions(level, viewer);
+    let viewer_id = caller.user_id();
+    let (mut projects, mut counts, mut directory) = match tokio::try_join!(
+        state.reader.list_projects_with_stats(viewer_id),
+        state.reader.pending_inbox_counts(viewer_id),
+        state.reader.registered_agents(viewer_id),
     ) {
         Ok(data) => data,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        projects = match super::api::projects_for_caller(&state, caller, projects).await {
+            Ok(projects) => projects,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+        let mut visible_counts = Vec::with_capacity(counts.len());
+        for count in counts {
+            match super::api::caller_can_read(
+                &state,
+                caller,
+                &count.workspace_name,
+                &count.project_name,
+            )
+            .await
+            {
+                Ok(true) => visible_counts.push(count),
+                Ok(false) => {}
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        counts = visible_counts;
+        let mut visible_agents = Vec::with_capacity(directory.len());
+        for agent in directory {
+            match super::api::caller_can_read(&state, caller, &agent.workspace, &agent.project)
+                .await
+            {
+                Ok(true) => visible_agents.push(agent),
+                Ok(false) => {}
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        directory = visible_agents;
+    }
     let pending: HashMap<_, _> = counts
         .into_iter()
         .map(|c| ((c.workspace_name, c.project_name), c.pending))
@@ -122,16 +158,16 @@ pub(crate) async fn handler(
     } else {
         let resolved = match default_project_id {
             Some(id) => {
-                lookup_project_id_guarded(
+                lookup_project_id_guarded_for_caller(
                     &state.reader,
                     &workspace,
                     id,
-                    viewer,
+                    caller,
                     ProjectAccess::Read,
                 )
                 .await
             }
-            None => super::resolve_read_scope(&state, viewer, &workspace, &project).await,
+            None => super::resolve_read_scope(&state, caller, &workspace, &project).await,
         };
         match resolved {
             Ok(s) => Some(s),
@@ -144,7 +180,9 @@ pub(crate) async fn handler(
                 warning = format!("{reason} {}", i18n.text("web-mailbox-ambiguous-name"));
                 None
             }
-            Err(e) => return super::page::localized_refusal_response(&i18n, &e),
+            Err(e) => {
+                return super::page::localized_refusal_response_for_caller(&i18n, caller, &e);
+            }
         }
     };
     let recipients = directory
@@ -171,27 +209,59 @@ pub(crate) async fn handler(
             )
         })
         .collect();
-    let mut messages = match scope {
-        Some(scope) => match state
-            .reader
-            .message_history_filtered(
-                scope.workspace_id,
-                scope.project_id,
+    let (messages, more) = match &scope {
+        Some(scope) if caller == ai_memory_store::ScopeCaller::ProxyUser => {
+            match proxy_message_page(
+                &state,
+                scope,
                 mailbox,
                 message_state,
-                51,
                 query.offset,
+                &visible,
             )
             .await
-        {
-            Ok(m) => m,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        },
-        None => Vec::new(),
+            {
+                Ok(page) => page,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        Some(scope) => {
+            let mut messages = match state
+                .reader
+                .message_history_filtered(
+                    scope.workspace_id,
+                    scope.project_id,
+                    mailbox,
+                    message_state,
+                    51,
+                    query.offset,
+                )
+                .await
+            {
+                Ok(m) => m,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+            let more = messages.len() > 50;
+            messages.truncate(50);
+            (messages, more)
+        }
+        None => (Vec::new(), false),
     };
-    let more = messages.len() > 50;
-    messages.truncate(50);
     let editing_count = match (&scope, inbox) {
+        (Some(scope), true) if caller == ai_memory_store::ScopeCaller::ProxyUser => {
+            match proxy_message_count(
+                &state,
+                scope,
+                MessageBox::Inbox,
+                Some(MessageState::Editing),
+                &visible,
+            )
+            .await
+            {
+                Ok(count) => count,
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
         (Some(scope), true) => match state
             .reader
             .message_history_filtered(
@@ -311,6 +381,104 @@ pub(crate) async fn handler(
         Ok(html) => super::private_page(html),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
+}
+
+fn proxy_message_visible(
+    message: &AgentMessage,
+    visible: &HashMap<(String, String), String>,
+) -> bool {
+    let from = (
+        message.origin.from_workspace_id.to_string(),
+        message.origin.from_project_id.to_string(),
+    );
+    let to = (
+        message.to_workspace_id.to_string(),
+        message.to_project_id.to_string(),
+    );
+    visible.contains_key(&from) && visible.contains_key(&to)
+}
+
+/// Fetch a page only after removing messages with an unreadable endpoint.
+/// Batches are scanned until the requested page is full or the history is
+/// exhausted, so unreadable rows cannot consume the page's limit.
+async fn proxy_message_page(
+    state: &WebState,
+    scope: &ai_memory_store::ResolvedScope,
+    mailbox: MessageBox,
+    message_state: Option<MessageState>,
+    offset: usize,
+    visible: &HashMap<(String, String), String>,
+) -> Result<(Vec<AgentMessage>, bool), StatusCode> {
+    let mut found = Vec::new();
+    let mut batch_offset = 0_usize;
+    loop {
+        let batch = state
+            .reader
+            .message_history_filtered(
+                scope.workspace_id,
+                scope.project_id,
+                mailbox,
+                message_state,
+                100,
+                batch_offset,
+            )
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let batch_len = batch.len();
+        for message in batch {
+            if proxy_message_visible(&message, visible) {
+                found.push(message);
+            }
+        }
+        if batch_len < 100 || found.len() >= offset.saturating_add(51) {
+            break;
+        }
+        let Some(next) = batch_offset.checked_add(100) else {
+            break;
+        };
+        batch_offset = next;
+    }
+    let more = found.len() > offset.saturating_add(50);
+    let messages = found.into_iter().skip(offset).take(50).collect();
+    Ok((messages, more))
+}
+
+async fn proxy_message_count(
+    state: &WebState,
+    scope: &ai_memory_store::ResolvedScope,
+    mailbox: MessageBox,
+    message_state: Option<MessageState>,
+    visible: &HashMap<(String, String), String>,
+) -> Result<usize, StatusCode> {
+    let mut total = 0_usize;
+    let mut batch_offset = 0_usize;
+    loop {
+        let batch = state
+            .reader
+            .message_history_filtered(
+                scope.workspace_id,
+                scope.project_id,
+                mailbox,
+                message_state,
+                100,
+                batch_offset,
+            )
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let batch_len = batch.len();
+        total += batch
+            .iter()
+            .filter(|message| proxy_message_visible(message, visible))
+            .count();
+        if batch_len < 100 {
+            break;
+        }
+        let Some(next) = batch_offset.checked_add(100) else {
+            break;
+        };
+        batch_offset = next;
+    }
+    Ok(total)
 }
 
 #[derive(Deserialize)]

@@ -30,15 +30,31 @@ struct Notifications {
 pub(crate) async fn handler(
     State(state): State<Arc<WebState>>,
     viewer: Option<Extension<AuthorizedViewer>>,
+    auth: Option<Extension<ai_memory_core::AuthLevel>>,
 ) -> Response {
-    let mut counts = match state
-        .reader
-        .pending_inbox_counts(viewer.map(|v| v.0.user()))
-        .await
-    {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let mut counts = match state.reader.pending_inbox_counts(caller.user_id()).await {
         Ok(counts) => counts,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    if caller == ai_memory_store::ScopeCaller::ProxyUser {
+        let mut visible = Vec::with_capacity(counts.len());
+        for count in counts {
+            match super::api::caller_can_read(
+                &state,
+                caller,
+                &count.workspace_name,
+                &count.project_name,
+            )
+            .await
+            {
+                Ok(true) => visible.push(count),
+                Ok(false) => {}
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        counts = visible;
+    }
     counts.sort_by(|a, b| {
         b.pending
             .cmp(&a.pending)

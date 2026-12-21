@@ -4400,3 +4400,348 @@ async fn unscoped_turn_allows_embed_all_projects_with_explicit_target() {
         json!({"workspace": "default", "project": "scratch", "reembed": false, "dry_run": false, "all_projects": true})
     );
 }
+
+async fn proxy_html_fixture(marker: &str) -> (Harness, String, ProjectId) {
+    let h = harness(vec![], false).await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let profile_scope = ai_memory_store::create_profile_scope(
+        &h.store.reader,
+        &h.store.writer,
+        ai_memory_core::profile::EffectiveProfileShare::User,
+        h.ws,
+        Some(h.alice_id),
+    )
+    .await
+    .unwrap();
+    seed_page(
+        &h.wiki,
+        h.ws,
+        profile_scope.project_id,
+        "profile/private.md",
+        &format!("secret {marker} material"),
+    )
+    .await;
+
+    // A readable page links to the private profile. The explicit link target
+    // makes the fixture independent of Markdown's unresolved-link fallback.
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/linked.md", "public page").await;
+    let linked = ai_memory_core::NewPage {
+        workspace_id: h.ws,
+        project_id: h.scratch,
+        path: PagePath::new("notes/linked.md").unwrap(),
+        title: "linked".into(),
+        body: "public page".into(),
+        tier: Tier::Semantic,
+        frontmatter_json: json!({"kind": "fact"}),
+        pinned: false,
+        links: vec![ai_memory_core::LinkTarget {
+            workspace: None,
+            project: Some(profile.clone()),
+            path: PagePath::new("profile/private.md").unwrap(),
+            relation: None,
+        }],
+        author_id: None,
+        expires_at: None,
+        entities: Vec::new(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    h.store.writer.upsert_page(linked).await.unwrap();
+    (h, profile, profile_scope.project_id)
+}
+
+#[tokio::test]
+async fn web_proxy_html_private_profile_routes_are_refused() {
+    let (h, profile, profile_id) = proxy_html_fixture("HTMLPROXY54").await;
+    let session = ai_memory_core::SessionId::new();
+    h.store
+        .writer
+        .begin_session(ai_memory_core::NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: h.ws,
+            project_id: profile_id,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+        })
+        .await
+        .unwrap();
+    let uris = [
+        format!("/web/w/default/{profile}/p/profile/private.md"),
+        format!("/web/w/default/{profile}"),
+        format!("/web/w/default/{profile}/h/profile/private.md"),
+        format!("/web/w/default/{profile}/s/{session}"),
+        format!("/web/w/default/{profile}/s/{session}/retrievals"),
+        format!("/web/w/default/{profile}/agents/codex"),
+        format!("/web/w/default/{profile}/graph"),
+        format!("/web/inbox?workspace=default&project={profile}"),
+    ];
+    for uri in uris {
+        let (status, body) = search_as_proxy(&h, &uri).await;
+        let missing_uri = uri.replace(&profile, "missing-project");
+        let (missing_status, missing_body) = search_as_proxy(&h, &missing_uri).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_eq!(
+            missing_status,
+            StatusCode::NOT_FOUND,
+            "{missing_uri}: {missing_body}"
+        );
+        assert_eq!(body, missing_body, "{uri} differs from a missing project");
+        assert!(!body.contains(&profile), "{uri} leaked the project: {body}");
+        assert!(!body.contains("HTMLPROXY54"), "{uri}: {body}");
+        assert!(!body.contains("profile/private.md"), "{uri}: {body}");
+    }
+
+    // A trusted proxy has no database user id. ProjectAuthz marks every
+    // `_profile.<id>` restricted and gives ProxyUser no creator or grant, so
+    // even Alice's own profile is refused; the HTML response is not-found.
+    let private_uri = format!("/web/w/default/{profile}/p/profile/private.md");
+    let outcome = call(
+        &h.router,
+        "GET",
+        &private_uri,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert!(outcome.text.contains("HTMLPROXY54"), "{}", outcome.text);
+
+    // The database owner does have the creator access that ProxyUser lacks.
+    let owner = call(
+        &h.router,
+        "GET",
+        &private_uri,
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(owner.status, StatusCode::OK, "{}", owner.text);
+    assert!(owner.text.contains("HTMLPROXY54"), "{}", owner.text);
+}
+
+#[tokio::test]
+async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
+    let (h, profile, profile_id) = proxy_html_fixture("GLOBALHTML54").await;
+    let private_message = ai_memory_core::NewAgentMessage {
+        from_workspace_id: h.ws,
+        from_project_id: profile_id,
+        from_agent: AgentKind::Other,
+        from_session_id: None,
+        from_owner_user: None,
+        to_workspace_id: h.ws,
+        to_project_id: h.scratch,
+        to_agent: None,
+        subject: Some("private subject GLOBALHTML54".into()),
+        body: "private body GLOBALHTML54".into(),
+        nature: ai_memory_core::MessageNature::Unknown,
+        evidence: None,
+    };
+    h.store
+        .writer
+        .insert_message(private_message)
+        .await
+        .unwrap();
+    let private_profile_message = ai_memory_core::NewAgentMessage {
+        from_workspace_id: h.ws,
+        from_project_id: h.scratch,
+        from_agent: AgentKind::Other,
+        from_session_id: None,
+        from_owner_user: None,
+        to_workspace_id: h.ws,
+        to_project_id: profile_id,
+        to_agent: None,
+        subject: Some("private profile notification GLOBALHTML54".into()),
+        body: "private profile notification body GLOBALHTML54".into(),
+        nature: ai_memory_core::MessageNature::Unknown,
+        evidence: None,
+    };
+    h.store
+        .writer
+        .insert_message(private_profile_message)
+        .await
+        .unwrap();
+    let public_message = ai_memory_core::NewAgentMessage {
+        from_workspace_id: h.ws,
+        from_project_id: h.scratch,
+        from_agent: AgentKind::Other,
+        from_session_id: None,
+        from_owner_user: None,
+        to_workspace_id: h.ws,
+        to_project_id: h.scratch,
+        to_agent: None,
+        subject: Some("public subject".into()),
+        body: "public body remains visible".into(),
+        nature: ai_memory_core::MessageNature::Unknown,
+        evidence: None,
+    };
+    h.store.writer.insert_message(public_message).await.unwrap();
+
+    for uri in [
+        "/web",
+        "/web/graph",
+        "/web/inbox/notifications",
+        "/web/inbox",
+    ] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(!body.contains(&profile), "{uri} leaked {profile}: {body}");
+        assert!(!body.contains("GLOBALHTML54"), "{uri}: {body}");
+        assert!(!body.contains("profile/private.md"), "{uri}: {body}");
+    }
+    let (_, body) = search_as_proxy(&h, "/web/inbox").await;
+    assert!(body.contains("public body remains visible"), "{body}");
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("GLOBALHTML54"), "{body}");
+    assert!(body.contains("public body remains visible"), "{body}");
+    assert!(
+        body.contains("1 pending"),
+        "hidden mail changed the visible count: {body}"
+    );
+    assert!(
+        !body.contains("of 2 pending"),
+        "private mail inflated the count: {body}"
+    );
+
+    let (status, body) = search_as_proxy(&h, "/web/w/default/scratch/p/notes/linked.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.contains(&profile), "{body}");
+    assert!(!body.contains("profile/private.md"), "{body}");
+    assert!(!body.contains("GLOBALHTML54"), "{body}");
+
+    // Root is the control that the private link, target and listings really
+    // exist before the proxy filter removes them.
+    let outcome = call(
+        &h.router,
+        "GET",
+        "/web/w/default/scratch/p/notes/linked.md",
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert!(outcome.text.contains(&profile), "{}", outcome.text);
+    assert!(
+        outcome.text.contains("profile/private.md"),
+        "{}",
+        outcome.text
+    );
+    for uri in ["/web", "/web/graph"] {
+        let root = call(
+            &h.router,
+            "GET",
+            uri,
+            Some(&h.root),
+            Some(&h.root.csrf),
+            None,
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(root.status, StatusCode::OK, "{uri}: {}", root.text);
+        assert!(root.text.contains(&profile), "{uri}: {}", root.text);
+    }
+    let root = call(
+        &h.router,
+        "GET",
+        &format!("/web/w/default/{profile}/p/profile/private.md"),
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+    assert!(root.text.contains("GLOBALHTML54"), "{}", root.text);
+}
+
+#[tokio::test]
+async fn web_proxy_html_base_path_and_ordinary_project_controls() {
+    let (h, profile, _) = proxy_html_fixture("BASEPATH54").await;
+    let app = axum::Router::new().nest("/wiki", h.router.clone());
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/wiki/web/w/default/{profile}/p/profile/private.md"
+                ))
+                .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+                .header("x-memory-actor-user", "ci-bot")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("BASEPATH54"));
+
+    let secret = h
+        .store
+        .reader
+        .find_project(h.ws, "secret".to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    seed_page(
+        &h.wiki,
+        h.ws,
+        secret,
+        "notes/ordinary.md",
+        "ordinary restricted project remains readable",
+    )
+    .await;
+    let (status, body) = search_as_proxy(&h, "/web/w/default/secret/p/notes/ordinary.md").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("ordinary restricted project"), "{body}");
+
+    let ungranted = call(
+        &h.router,
+        "GET",
+        "/web/w/default/secret/p/notes/ordinary.md",
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(
+        ungranted.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        ungranted.text
+    );
+
+    h.store
+        .writer
+        .grant_memory(h.alice_id, secret, ai_memory_store::GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let outcome = call(
+        &h.router,
+        "GET",
+        "/web/w/default/secret/p/notes/ordinary.md",
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    assert!(
+        outcome.text.contains("ordinary restricted project"),
+        "{}",
+        outcome.text
+    );
+}
