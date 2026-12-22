@@ -200,6 +200,13 @@ pub(crate) enum WriteCmd {
         session_id: SessionId,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    RetainConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        keep: Vec<String>,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     UpsertPage {
         page: NewPage,
         authority: crate::project_authz::WriteAuthority,
@@ -1778,6 +1785,31 @@ impl WriterHandle {
             workspace_id,
             project_id,
             session_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete one session scope's map-reduce stages outside `keep` and refresh
+    /// the ones that stay, in one transaction. See
+    /// [`crate::ops::retain_consolidation_chunks`].
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn retain_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        keep: Vec<String>,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RetainConsolidationChunks {
+            workspace_id,
+            project_id,
+            session_id,
+            keep,
             reply: tx,
         })
         .await?;
@@ -5280,6 +5312,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result =
                     ops::clear_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
                 send_or_warn(reply, result, "clear_consolidation_chunks");
+            }
+            WriteCmd::RetainConsolidationChunks {
+                workspace_id,
+                project_id,
+                session_id,
+                keep,
+                reply,
+            } => {
+                let result = ops::retain_consolidation_chunks(
+                    &mut conn,
+                    &workspace_id,
+                    &project_id,
+                    &session_id,
+                    &keep,
+                );
+                send_or_warn(reply, result, "retain_consolidation_chunks");
             }
             WriteCmd::UpsertPage {
                 page,
