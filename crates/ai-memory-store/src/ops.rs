@@ -4548,7 +4548,7 @@ pub struct IdleEndCandidate {
 /// to a substantive end, computed once per tick. The enqueue runs INSIDE the
 /// stamp's transaction: a failed enqueue rolls back the stamp and the audit,
 /// leaving the session open for the next tick. A lost candidate is never
-/// enqueued.
+/// enqueued. `resummary` sets when that job is due.
 ///
 /// # Errors
 /// Returns a [`StoreError`] on any SQL or commit failure. A CAS miss is not
@@ -4557,8 +4557,9 @@ pub fn idle_end_sessions(
     conn: &mut Connection,
     candidates: &[IdleEndCandidate],
     enqueue_consolidation: bool,
+    resummary: crate::ResummaryPolicy,
 ) -> StoreResult<Vec<IdleEndResult>> {
-    idle_end_sessions_inner(conn, candidates, enqueue_consolidation, None)
+    idle_end_sessions_inner(conn, candidates, enqueue_consolidation, resummary, None)
 }
 
 /// Test-only: [`idle_end_sessions`] with a `pre_stamp` hook that runs on
@@ -4575,15 +4576,23 @@ pub fn idle_end_sessions_pre_stamp(
     conn: &mut Connection,
     candidates: &[IdleEndCandidate],
     enqueue_consolidation: bool,
+    resummary: crate::ResummaryPolicy,
     pre_stamp: &mut dyn FnMut(&mut Connection),
 ) -> StoreResult<Vec<IdleEndResult>> {
-    idle_end_sessions_inner(conn, candidates, enqueue_consolidation, Some(pre_stamp))
+    idle_end_sessions_inner(
+        conn,
+        candidates,
+        enqueue_consolidation,
+        resummary,
+        Some(pre_stamp),
+    )
 }
 
 fn idle_end_sessions_inner(
     conn: &mut Connection,
     candidates: &[IdleEndCandidate],
     enqueue_consolidation: bool,
+    resummary: crate::ResummaryPolicy,
     mut pre_stamp: Option<&mut dyn FnMut(&mut Connection)>,
 ) -> StoreResult<Vec<IdleEndResult>> {
     let mut results = Vec::with_capacity(candidates.len());
@@ -4673,8 +4682,9 @@ fn idle_end_sessions_inner(
                 // enqueue propagates, the transaction rolls back, and the
                 // session stays open for the next tick.
                 if enqueue_consolidation {
-                    crate::session_consolidation::enqueue_in_tx(
+                    crate::session_consolidation::enqueue_in_tx_with_policy(
                         &tx,
+                        resummary,
                         candidate.workspace_id,
                         candidate.project_id,
                         candidate.session_id,
@@ -18381,7 +18391,14 @@ pub(crate) mod tests {
         )
         .unwrap();
         end_session(&mut conn, &sid, None).unwrap();
-        crate::session_consolidation::enqueue(&mut conn, src_ws, proj, sid).unwrap();
+        crate::session_consolidation::enqueue(
+            &mut conn,
+            crate::ResummaryPolicy::default(),
+            src_ws,
+            proj,
+            sid,
+        )
+        .unwrap();
         conn.execute(
             "INSERT INTO auto_improve_rejections \
              (id, workspace_id, project_id, reason, normalized_fingerprint, summary, created_at) \
@@ -19205,7 +19222,16 @@ pub(crate) mod tests {
             },
         )
         .unwrap();
-        assert!(crate::session_consolidation::enqueue(conn, ws, proj, sid).unwrap());
+        assert!(
+            crate::session_consolidation::enqueue(
+                conn,
+                crate::ResummaryPolicy::default(),
+                ws,
+                proj,
+                sid
+            )
+            .unwrap()
+        );
         conn.execute(
             "UPDATE session_consolidation_jobs SET state = 'completed', completed_at = 1 \
              WHERE session_id = ?1",
@@ -23971,6 +23997,7 @@ pub(crate) mod tests {
                 },
             }],
             true,
+            crate::ResummaryPolicy::default(),
         )
         .unwrap();
         assert_eq!(results, vec![IdleEndResult::EndedSubstantive]);
@@ -24073,6 +24100,7 @@ pub(crate) mod tests {
                 },
             }],
             true,
+            crate::ResummaryPolicy::default(),
         )
         .unwrap();
         assert_eq!(results, vec![IdleEndResult::EndedSubstantive]);

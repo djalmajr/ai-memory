@@ -1440,6 +1440,35 @@ ou uma cujos manifestos tenham sido removidos manualmente. Se o `reindex` relata
 inicie o servidor uma vez contra esse diretório de dados e deixe o backfill gravá-lo,
 depois pare o servidor e reindexe novamente.
 
+### Intervalo mínimo entre resumos de uma sessão longa (opcional)
+
+Uma sessão retomada é resumida de novo desde a primeira observação toda vez que
+termina, então cada rodada do LLM substitui a anterior. `[consolidation]
+min_resummary_interval_secs` (variável
+`AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_INTERVAL_SECS`) define um tempo mínimo
+entre duas delas. O padrão é `0`: todo resumo vence no momento em que é pedido.
+
+Com um intervalo definido, o job enfileirado pelo fim da sessão, pelo
+encerramento por inatividade ou por um checkpoint de compactação vence quando o
+último resumo concluído da sessão completa esse tempo. Isso só vale quando
+aquele resumo cobriu pelo menos `min_resummary_observations` observações
+(padrão `500`). A regra lê o último resumo concluído, não o job que já espera;
+por isso, uma sessão que termina várias vezes mantém um único job pendente, com
+o mesmo vencimento. Um job enfileirado durante um resumo em execução espera a
+partir da conclusão dele.
+
+O job em espera é uma linha comum da fila. Ele sobrevive a um reinício e, quando
+roda, cobre todas as observações que a sessão tiver até ali. Enquanto isso, a
+página da sessão mantém o resumo anterior do LLM em vez do resumo por regras; o
+handoff continua sendo montado com o trabalho novo. Uma página que não é resumo
+do LLM é atualizada como sempre. `memory_consolidate` roda na hora e encerra o
+job em espera.
+
+O status conta o job em espera como pendente, então o pedido pendente mais
+antigo pode ter a idade do intervalo. A poda de observações e o `move-session`
+tratam a sessão como tendo trabalho pendente durante esse tempo. Voltar o
+intervalo para `0` afeta apenas os jobs enfileirados depois.
+
 ### Consolidação map-reduce (opcional)
 
 `[consolidation] chunk_input_tokens` (variável

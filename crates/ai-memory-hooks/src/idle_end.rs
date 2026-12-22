@@ -48,7 +48,7 @@ use ai_memory_store::{
 use ai_memory_wiki::{ConditionalWrite, Wiki, WritePageRequest};
 use tracing::{debug, info, warn};
 
-use crate::router::stored_session_identity;
+use crate::router::{llm_page_waits_for_resummary, stored_session_identity};
 use crate::synth::{SessionDigest, synthesize_session_page};
 
 /// Bounded per-tick selection: one tick ends at most this many sessions; the
@@ -108,8 +108,9 @@ pub struct IdleEndTickInput<'a> {
 enum PageDecision {
     /// The tick wrote the rule-based summary; the id is current.
     Written(PageId),
-    /// The agent's own page is kept as-is (no write); the id is current.
-    KeptAgentPage(PageId),
+    /// The page is kept as-is (no write): the agent's own, or the LLM summary
+    /// while its delayed replacement waits. The id is current.
+    Kept(PageId),
     /// A real `SessionEnd` (or another writer) landed at the path after the
     /// selection: the session is skipped entirely.
     Superseded,
@@ -195,7 +196,7 @@ pub async fn run_idle_end_tick(input: &IdleEndTickInput<'_>) -> anyhow::Result<I
                 outcome.pages_written += 1;
                 (page_id, count)
             }
-            Ok((PageDecision::KeptAgentPage(page_id), count)) => (page_id, count),
+            Ok((PageDecision::Kept(page_id), count)) => (page_id, count),
             Ok((PageDecision::Superseded, _)) => {
                 outcome.skipped += 1;
                 continue;
@@ -316,7 +317,37 @@ async fn summary_page_decision(
             .reader
             .session_observation_count(session.workspace_id, session.project_id, session.session_id)
             .await?;
-        return Ok((PageDecision::KeptAgentPage(page_id), observation_count));
+        return Ok((PageDecision::Kept(page_id), observation_count));
+    }
+    // The LLM summary stays while `min_resummary_interval_secs` holds back the
+    // job this end queues, as on the SessionEnd path. The id is read before
+    // the page, so a version that lands in between fails the stamp's CAS and
+    // the session retries on the next tick.
+    if input.consolidate_on_session_end
+        && input.has_consolidator
+        && let Some(page_id) = input
+            .reader
+            .latest_page_id_by_ids(
+                session.workspace_id,
+                session.project_id,
+                session_page_path(session.session_id),
+            )
+            .await?
+        && llm_page_waits_for_resummary(
+            input.wiki,
+            input.reader,
+            input.writer.resummary_policy(),
+            (session.workspace_id, session.project_id),
+            session.session_id,
+            true,
+        )
+        .await?
+    {
+        let observation_count = input
+            .reader
+            .session_observation_count(session.workspace_id, session.project_id, session.session_id)
+            .await?;
+        return Ok((PageDecision::Kept(page_id), observation_count));
     }
     // Read after the decision above, so anything captured in between is in
     // it — the same order the SessionEnd path uses. The count the digest is

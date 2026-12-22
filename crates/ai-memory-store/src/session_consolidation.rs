@@ -1,5 +1,7 @@
 //! Durable queue state for SessionEnd and open-session checkpoint LLM work.
 
+use std::time::Duration;
+
 use ai_memory_core::{ProjectId, SessionId, WorkspaceId};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -22,6 +24,104 @@ pub const TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR: &str =
 
 const FALLBACK_TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR: &str =
     "consolidation failed: class=fallback-transport-unreachable status=none";
+
+/// Opt-in minimum interval between two LLM summaries of the same long session.
+///
+/// A resumed session is summarized from its first observation again, so each
+/// round replaces the one before. With an interval set, the job queued after a
+/// completed round that covered at least `min_observations` waits until that
+/// round's completion plus the interval. The default is off: every job is due
+/// when it is requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResummaryPolicy {
+    interval_micros: i64,
+    min_observations: i64,
+}
+
+impl ResummaryPolicy {
+    /// Build the policy; a zero `interval` turns it off.
+    #[must_use]
+    pub fn new(interval: Duration, min_observations: u64) -> Self {
+        Self {
+            interval_micros: i64::try_from(interval.as_micros()).unwrap_or(i64::MAX),
+            min_observations: i64::try_from(min_observations).unwrap_or(i64::MAX),
+        }
+    }
+
+    /// Whether the interval applies at all.
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.interval_micros > 0
+    }
+
+    /// Earliest due time after a round of `generation` observations completed
+    /// at `completed_at`, or `None` when that round does not delay the next.
+    fn earliest_after(&self, generation: i64, completed_at: i64) -> Option<i64> {
+        (self.is_enabled() && generation >= self.min_observations)
+            .then(|| completed_at.saturating_add(self.interval_micros))
+    }
+}
+
+/// When a job requested at `now` becomes due. The answer depends only on the
+/// session's last completed round, never on a job already waiting, so ending a
+/// session over and over cannot move its summary further away.
+fn due_at(
+    conn: &Connection,
+    session_id: SessionId,
+    policy: ResummaryPolicy,
+    now: i64,
+) -> StoreResult<i64> {
+    if !policy.is_enabled() {
+        return Ok(now);
+    }
+    let last = conn
+        .query_row(
+            "SELECT generation, completed_at FROM session_consolidation_jobs \
+             WHERE session_id = ?1 AND state = 'completed' AND completed_at IS NOT NULL \
+             ORDER BY completed_at DESC, generation DESC LIMIT 1",
+            params![session_id.as_bytes()],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    Ok(last
+        .and_then(|(generation, completed_at)| policy.earliest_after(generation, completed_at))
+        .map_or(now, |earliest| earliest.max(now)))
+}
+
+/// Whether the session's next LLM summary is held back by `policy`.
+///
+/// `queues_job` says the caller is about to queue one: it will wait when the
+/// last completed round is recent enough, or when a running round that meets
+/// the threshold will hold it back on completion (see [`complete`]). Without
+/// it, only a job already waiting for its due time counts.
+pub(crate) fn resummary_waits(
+    conn: &Connection,
+    session_id: SessionId,
+    policy: ResummaryPolicy,
+    now: i64,
+    queues_job: bool,
+) -> StoreResult<bool> {
+    if !policy.is_enabled() {
+        return Ok(false);
+    }
+    if !queues_job {
+        // A row with an error waits for a retry, not for this policy.
+        return Ok(conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM session_consolidation_jobs \
+             WHERE session_id = ?1 AND state = 'pending' \
+               AND last_error IS NULL AND next_attempt_at > ?2)",
+            params![session_id.as_bytes(), now],
+            |row| row.get(0),
+        )?);
+    }
+    let running = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session_consolidation_jobs \
+         WHERE session_id = ?1 AND state = 'running' AND generation >= ?2)",
+        params![session_id.as_bytes(), policy.min_observations],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(running || due_at(conn, session_id, policy, now)? > now)
+}
 
 /// One atomically claimed session-consolidation job.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,12 +187,14 @@ enum EnqueueEligibility {
 /// returns `false` without creating work.
 pub fn enqueue(
     conn: &mut Connection,
+    policy: ResummaryPolicy,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     session_id: SessionId,
 ) -> StoreResult<bool> {
     enqueue_eligible(
         conn,
+        policy,
         workspace_id,
         project_id,
         session_id,
@@ -113,12 +215,14 @@ pub fn enqueue(
 /// older one.
 pub fn enqueue_checkpoint(
     conn: &mut Connection,
+    policy: ResummaryPolicy,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     session_id: SessionId,
 ) -> StoreResult<bool> {
     enqueue_eligible(
         conn,
+        policy,
         workspace_id,
         project_id,
         session_id,
@@ -128,13 +232,21 @@ pub fn enqueue_checkpoint(
 
 fn enqueue_eligible(
     conn: &mut Connection,
+    policy: ResummaryPolicy,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     session_id: SessionId,
     eligibility: EnqueueEligibility,
 ) -> StoreResult<bool> {
     let tx = conn.transaction()?;
-    let inserted = enqueue_eligible_in_tx(&tx, workspace_id, project_id, session_id, eligibility)?;
+    let inserted = enqueue_eligible_in_tx(
+        &tx,
+        policy,
+        workspace_id,
+        project_id,
+        session_id,
+        eligibility,
+    )?;
     tx.commit()?;
     Ok(inserted)
 }
@@ -147,6 +259,9 @@ fn enqueue_eligible(
 /// generation, missing session, mismatched scope, open session, or
 /// observation-less session returns `false` without creating work.
 ///
+/// The job is due at once: this form never applies a [`ResummaryPolicy`]. The
+/// writer uses [`enqueue_in_tx_with_policy`].
+///
 /// # Errors
 /// Propagates SQL errors; the caller rolls back its own transaction.
 pub fn enqueue_in_tx(
@@ -155,8 +270,29 @@ pub fn enqueue_in_tx(
     project_id: ProjectId,
     session_id: SessionId,
 ) -> StoreResult<bool> {
+    enqueue_in_tx_with_policy(
+        tx,
+        ResummaryPolicy::default(),
+        workspace_id,
+        project_id,
+        session_id,
+    )
+}
+
+/// [`enqueue_in_tx`] with the server's minimum interval between summaries.
+///
+/// # Errors
+/// As [`enqueue_in_tx`].
+pub(crate) fn enqueue_in_tx_with_policy(
+    tx: &Transaction<'_>,
+    policy: ResummaryPolicy,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    session_id: SessionId,
+) -> StoreResult<bool> {
     enqueue_eligible_in_tx(
         tx,
+        policy,
         workspace_id,
         project_id,
         session_id,
@@ -166,12 +302,14 @@ pub fn enqueue_in_tx(
 
 fn enqueue_eligible_in_tx(
     tx: &Transaction<'_>,
+    policy: ResummaryPolicy,
     workspace_id: WorkspaceId,
     project_id: ProjectId,
     session_id: SessionId,
     eligibility: EnqueueEligibility,
 ) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
+    let next_attempt_at = due_at(tx, session_id, policy, now)?;
     let (inserted, supersede_bound_sql) = match eligibility {
         EnqueueEligibility::EndedSession => {
             // Use the persisted end watermark (`ended_observation_count`) as
@@ -185,7 +323,7 @@ fn enqueue_eligible_in_tx(
                  (session_id, workspace_id, project_id, generation, state, requested_at, \
                   next_attempt_at, started_at, completed_at, attempts, claim_id, last_error) \
                  SELECT s.id, s.workspace_id, s.project_id, s.ended_observation_count, \
-                        'pending', ?4, ?4, NULL, NULL, 0, NULL, NULL \
+                        'pending', ?4, ?5, NULL, NULL, 0, NULL, NULL \
                  FROM sessions s \
                  WHERE s.id = ?1 AND s.workspace_id = ?2 AND s.project_id = ?3 \
                    AND s.ended_at IS NOT NULL \
@@ -195,6 +333,7 @@ fn enqueue_eligible_in_tx(
                     workspace_id.as_bytes(),
                     project_id.as_bytes(),
                     now,
+                    next_attempt_at,
                 ],
             )?;
             (
@@ -208,7 +347,7 @@ fn enqueue_eligible_in_tx(
                  (session_id, workspace_id, project_id, generation, state, requested_at, \
                   next_attempt_at, started_at, completed_at, attempts, claim_id, last_error) \
                  SELECT s.id, s.workspace_id, s.project_id, COUNT(o.id), 'pending', ?4, \
-                        ?4, NULL, NULL, 0, NULL, NULL \
+                        ?5, NULL, NULL, 0, NULL, NULL \
                  FROM sessions s \
                  JOIN observations o ON o.session_id = s.id \
                  WHERE s.id = ?1 AND s.workspace_id = ?2 AND s.project_id = ?3 \
@@ -219,6 +358,7 @@ fn enqueue_eligible_in_tx(
                     workspace_id.as_bytes(),
                     project_id.as_bytes(),
                     now,
+                    next_attempt_at,
                 ],
             )?;
             (
@@ -243,8 +383,8 @@ fn enqueue_eligible_in_tx(
 }
 
 /// Claim the job that has been due the longest, including a running job whose
-/// lease expired. A new job is due from the moment it is requested; a job that
-/// failed is due from its retry time, so it goes behind the jobs that were
+/// lease expired. A new job is due from the moment it is requested, or later
+/// when a [`ResummaryPolicy`] holds it back; a job that failed is due from its retry time, so it goes behind the jobs that were
 /// waiting before that.
 pub fn claim_next(
     conn: &mut Connection,
@@ -342,9 +482,19 @@ pub fn claim_next(
 }
 
 /// Mark a claimed job complete. A stale claim cannot complete a newer lease.
-pub fn complete(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
+///
+/// A newer generation queued while this round ran could not see its completion
+/// time, so the interval of `policy` is applied to it here, in the same
+/// transaction. A row that already spent an attempt or recorded an error keeps
+/// its retry time.
+pub fn complete(
+    conn: &mut Connection,
+    policy: ResummaryPolicy,
+    job: &SessionConsolidationJob,
+) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
-    let changed = conn.execute(
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
         "UPDATE session_consolidation_jobs \
          SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
          WHERE session_id = ?2 AND generation = ?3 \
@@ -356,7 +506,17 @@ pub fn complete(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreRe
             job.claim_id.as_bytes(),
         ],
     )?;
-    require_claim_update(changed)
+    require_claim_update(changed)?;
+    if let Some(earliest) = policy.earliest_after(generation_i64(job), now) {
+        tx.execute(
+            "UPDATE session_consolidation_jobs SET next_attempt_at = ?1 \
+             WHERE session_id = ?2 AND generation > ?3 AND state = 'pending' \
+               AND attempts = 0 AND last_error IS NULL",
+            params![earliest, job.session_id.as_bytes(), generation_i64(job)],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// Record a provider failure and either schedule another attempt or terminate.
@@ -700,6 +860,408 @@ mod tests {
             ))
             .await
             .unwrap();
+    }
+
+    /// One queue row as the operator would read it.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Row {
+        generation: i64,
+        state: String,
+        requested_at: i64,
+        next_attempt_at: i64,
+        completed_at: Option<i64>,
+    }
+
+    fn raw(tmp: &tempfile::TempDir) -> Connection {
+        let db = Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db
+    }
+
+    fn rows(tmp: &tempfile::TempDir) -> Vec<Row> {
+        raw(tmp)
+            .prepare(
+                "SELECT generation, state, requested_at, next_attempt_at, completed_at \
+                 FROM session_consolidation_jobs ORDER BY generation",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok(Row {
+                    generation: row.get(0)?,
+                    state: row.get(1)?,
+                    requested_at: row.get(2)?,
+                    next_attempt_at: row.get(3)?,
+                    completed_at: row.get(4)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+    const HOUR_MICROS: i64 = 3_600_000_000;
+
+    /// A long session whose first round completed: two observations, one
+    /// completed job, `policy` set on the writer.
+    async fn summarized_session(
+        policy: ResummaryPolicy,
+    ) -> (tempfile::TempDir, Store, WorkspaceId, ProjectId, SessionId) {
+        let (tmp, mut store, ws, proj, session) = open_session().await;
+        store.writer.set_resummary_policy(policy);
+        insert_observation(&store, ws, proj, session).await;
+        store.writer.end_session(session, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            rows(&tmp)[0].next_attempt_at,
+            rows(&tmp)[0].requested_at,
+            "a session with no completed round is due at once"
+        );
+        let now = Timestamp::now().as_microsecond();
+        let job = store
+            .writer
+            .claim_session_consolidation(now, now - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .writer
+            .complete_session_consolidation(job)
+            .await
+            .unwrap();
+        (tmp, store, ws, proj, session)
+    }
+
+    /// Resume, capture one more observation, end and queue again.
+    async fn resume_and_end(store: &Store, ws: WorkspaceId, proj: ProjectId, session: SessionId) {
+        insert_observation(store, ws, proj, session).await;
+        store.writer.end_session(session, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// The interval applies from the threshold on, and only when it is on. The
+    /// completed round covered two observations.
+    #[tokio::test]
+    async fn resummary_interval_applies_only_when_on_and_from_the_threshold() {
+        for (name, policy, delayed) in [
+            ("off", ResummaryPolicy::default(), false),
+            (
+                "zero interval keeps the threshold inert",
+                ResummaryPolicy::new(Duration::ZERO, 1),
+                false,
+            ),
+            ("below the threshold", ResummaryPolicy::new(HOUR, 3), false),
+            ("at the threshold", ResummaryPolicy::new(HOUR, 2), true),
+            ("above the threshold", ResummaryPolicy::new(HOUR, 1), true),
+        ] {
+            let (tmp, store, ws, proj, session) = summarized_session(policy).await;
+            resume_and_end(&store, ws, proj, session).await;
+            let rows = rows(&tmp);
+            assert_eq!(rows.len(), 2, "{name}");
+            let expected = if delayed {
+                rows[0].completed_at.unwrap() + HOUR_MICROS
+            } else {
+                rows[1].requested_at
+            };
+            assert_eq!(rows[1].next_attempt_at, expected, "{name}: {rows:?}");
+            assert!(
+                (Timestamp::now().as_microsecond() - rows[1].requested_at).abs() < HOUR_MICROS / 60,
+                "{name}: requested_at stays the real request time"
+            );
+        }
+    }
+
+    /// The checkpoint and the idle end reach the same rule.
+    #[tokio::test]
+    async fn checkpoint_and_idle_end_follow_the_resummary_interval() {
+        let policy = ResummaryPolicy::new(HOUR, 2);
+        let (tmp, store, ws, proj, session) = summarized_session(policy).await;
+        insert_observation(&store, ws, proj, session).await;
+        assert!(
+            store
+                .writer
+                .enqueue_session_checkpoint(ws, proj, session)
+                .await
+                .unwrap()
+        );
+        let checkpoint = rows(&tmp);
+        let due = checkpoint[0].completed_at.unwrap() + HOUR_MICROS;
+        assert_eq!(checkpoint[1].next_attempt_at, due);
+
+        insert_observation(&store, ws, proj, session).await;
+        store.writer.end_session(session, None).await.unwrap();
+        let mut conn = raw(&tmp);
+        let tx = conn.transaction().unwrap();
+        assert!(enqueue_in_tx_with_policy(&tx, policy, ws, proj, session).unwrap());
+        tx.commit().unwrap();
+        let idle = rows(&tmp);
+        assert_eq!(idle[2].generation, 4);
+        assert_eq!(idle[2].next_attempt_at, due);
+    }
+
+    #[tokio::test]
+    async fn a_completion_older_than_the_interval_leaves_the_job_due_now() {
+        let (tmp, store, ws, proj, session) =
+            summarized_session(ResummaryPolicy::new(HOUR, 2)).await;
+        raw(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs SET completed_at = completed_at - ?1",
+                [2 * HOUR_MICROS],
+            )
+            .unwrap();
+        resume_and_end(&store, ws, proj, session).await;
+        let rows = rows(&tmp);
+        assert_eq!(rows[1].next_attempt_at, rows[1].requested_at);
+    }
+
+    /// The rule reads the latest completed round, not an older long one or a
+    /// superseded row, whose `completed_at` is only when it was dropped.
+    #[tokio::test]
+    async fn only_the_latest_completed_round_sets_the_due_time() {
+        let (tmp, store, ws, proj, session) =
+            summarized_session(ResummaryPolicy::new(HOUR, 2)).await;
+        let completed = rows(&tmp)[0].completed_at.unwrap();
+        raw(&tmp)
+            .execute(
+                "INSERT INTO session_consolidation_jobs \
+                 (session_id, workspace_id, project_id, generation, state, requested_at, \
+                  next_attempt_at, started_at, completed_at, attempts, claim_id, last_error) \
+                 SELECT session_id, workspace_id, project_id, 1, 'superseded', requested_at, \
+                        next_attempt_at, NULL, completed_at + ?1, 0, NULL, 'superseded' \
+                 FROM session_consolidation_jobs",
+                [HOUR_MICROS],
+            )
+            .unwrap();
+        resume_and_end(&store, ws, proj, session).await;
+        assert_eq!(rows(&tmp)[2].next_attempt_at, completed + HOUR_MICROS);
+
+        // The same row as a completed short round: it is now the latest one,
+        // below the threshold, so nothing waits.
+        raw(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs SET state = 'completed' WHERE generation = 1",
+                [],
+            )
+            .unwrap();
+        resume_and_end(&store, ws, proj, session).await;
+        let rows = rows(&tmp);
+        assert_eq!(rows[3].next_attempt_at, rows[3].requested_at);
+    }
+
+    /// Ending a session again while its summary waits replaces the pending job
+    /// and keeps the due time, so the summary cannot be postponed forever.
+    #[tokio::test]
+    async fn newer_generations_keep_one_pending_job_and_its_due_time() {
+        let (tmp, store, ws, proj, session) =
+            summarized_session(ResummaryPolicy::new(HOUR, 2)).await;
+        resume_and_end(&store, ws, proj, session).await;
+        let first_due = rows(&tmp)[1].next_attempt_at;
+        for _ in 0..2 {
+            resume_and_end(&store, ws, proj, session).await;
+        }
+        let rows = rows(&tmp);
+        let pending: Vec<_> = rows.iter().filter(|row| row.state == "pending").collect();
+        assert_eq!(pending.len(), 1, "{rows:?}");
+        assert_eq!(pending[0].generation, 5);
+        assert_eq!(pending[0].next_attempt_at, first_due);
+        assert_eq!(rows[1].state, "superseded");
+        assert_eq!(rows[2].state, "superseded");
+        // Crash recovery queues the same generation again: nothing is added.
+        assert!(
+            !store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session)
+                .await
+                .unwrap()
+        );
+        assert_eq!(self::rows(&tmp), rows);
+    }
+
+    /// A generation queued while a round runs waits from that round's
+    /// completion, when the round covered enough observations.
+    #[tokio::test]
+    async fn a_job_queued_during_a_running_round_waits_from_its_completion() {
+        for (min_observations, delayed) in [(2, true), (3, false)] {
+            let (tmp, mut store, ws, proj, session) = open_session().await;
+            store
+                .writer
+                .set_resummary_policy(ResummaryPolicy::new(HOUR, min_observations));
+            insert_observation(&store, ws, proj, session).await;
+            store.writer.end_session(session, None).await.unwrap();
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session)
+                .await
+                .unwrap();
+            let now = Timestamp::now().as_microsecond();
+            let running = store
+                .writer
+                .claim_session_consolidation(now, now - 1)
+                .await
+                .unwrap()
+                .unwrap();
+            resume_and_end(&store, ws, proj, session).await;
+            let queued = rows(&tmp);
+            assert_eq!(queued[1].next_attempt_at, queued[1].requested_at);
+
+            store
+                .writer
+                .complete_session_consolidation(running)
+                .await
+                .unwrap();
+            let settled = rows(&tmp);
+            let expected = if delayed {
+                settled[0].completed_at.unwrap() + HOUR_MICROS
+            } else {
+                queued[1].next_attempt_at
+            };
+            assert_eq!(settled[1].next_attempt_at, expected, "{min_observations}");
+            assert_eq!(settled[1].state, "pending");
+            assert_eq!(settled[1].requested_at, queued[1].requested_at);
+        }
+    }
+
+    /// Completion holds back only fresh jobs of its own session: a row waiting
+    /// for a retry keeps its time, and so does another session's job.
+    #[tokio::test]
+    async fn completion_leaves_retries_and_other_sessions_alone() {
+        let (tmp, mut store, ws, proj, session) = open_session().await;
+        store
+            .writer
+            .set_resummary_policy(ResummaryPolicy::new(HOUR, 1));
+        store.writer.end_session(session, None).await.unwrap();
+        store
+            .writer
+            .enqueue_session_consolidation(ws, proj, session)
+            .await
+            .unwrap();
+        let now = Timestamp::now().as_microsecond();
+        let running = store
+            .writer
+            .claim_session_consolidation(now, now - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        resume_and_end(&store, ws, proj, session).await;
+        raw(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs SET attempts = 1, last_error = 'x', \
+                 next_attempt_at = 7 WHERE generation = 2",
+                [],
+            )
+            .unwrap();
+        let other = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: other,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            insert_observation(&store, ws, proj, other).await;
+        }
+        store
+            .writer
+            .enqueue_session_checkpoint(ws, proj, other)
+            .await
+            .unwrap();
+        store
+            .writer
+            .complete_session_consolidation(running)
+            .await
+            .unwrap();
+        let rows = rows(&tmp);
+        assert_eq!(rows[1].next_attempt_at, 7, "a retry keeps its time");
+        assert_eq!(rows[2].next_attempt_at, rows[2].requested_at);
+    }
+
+    /// The waiting job is a plain row: a restart keeps it, it cannot be claimed
+    /// a microsecond early, and it can at its due time.
+    #[tokio::test]
+    async fn a_waiting_job_survives_a_restart_and_is_claimed_when_due() {
+        let (tmp, store, ws, proj, session) =
+            summarized_session(ResummaryPolicy::new(HOUR, 2)).await;
+        resume_and_end(&store, ws, proj, session).await;
+        let due = rows(&tmp)[1].next_attempt_at;
+        store.close().await;
+        drop(store);
+
+        let store = Store::open(tmp.path()).unwrap();
+        assert!(
+            store
+                .writer
+                .claim_session_consolidation(due - 1, 0)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let job = store
+            .writer
+            .claim_session_consolidation(due, 0)
+            .await
+            .unwrap()
+            .expect("the job is due");
+        assert_eq!(job.generation(), 3, "it covers the whole session");
+    }
+
+    /// What the page writers ask before they replace an LLM summary.
+    #[tokio::test]
+    async fn resummary_waits_reports_recent_running_and_pending_rounds() {
+        let policy = ResummaryPolicy::new(HOUR, 2);
+        let off = ResummaryPolicy::default();
+        let (tmp, store, ws, proj, session) = summarized_session(policy).await;
+        let waits = |policy, queues_job| {
+            let reader = store.reader.clone();
+            async move {
+                reader
+                    .session_resummary_waits(session, policy, queues_job)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(waits(policy, true).await, "recent completion");
+        assert!(!waits(policy, false).await, "nothing is queued yet");
+        assert!(!waits(off, true).await);
+        assert!(!waits(ResummaryPolicy::new(HOUR, 3), true).await);
+
+        resume_and_end(&store, ws, proj, session).await;
+        assert!(waits(policy, false).await, "a job waits");
+        assert!(!waits(off, false).await);
+
+        let set = |sql: &str| raw(&tmp).execute(sql, []).unwrap();
+        set("UPDATE session_consolidation_jobs SET last_error = 'x' WHERE generation = 3");
+        assert!(!waits(policy, false).await, "a retry is not this wait");
+        set(
+            "UPDATE session_consolidation_jobs SET last_error = NULL, next_attempt_at = 1 \
+             WHERE generation = 3",
+        );
+        assert!(!waits(policy, false).await, "a due job is not waiting");
+
+        set("UPDATE session_consolidation_jobs SET completed_at = 1 WHERE generation = 2");
+        assert!(!waits(policy, true).await, "old completion");
+        set("UPDATE session_consolidation_jobs SET state = 'running' WHERE generation = 3");
+        assert!(waits(policy, true).await, "a long round is running");
+        assert!(!waits(ResummaryPolicy::new(HOUR, 4), true).await);
     }
 
     #[tokio::test]

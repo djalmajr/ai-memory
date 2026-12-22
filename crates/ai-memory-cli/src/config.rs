@@ -1864,6 +1864,68 @@ pub struct ConsolidationSettings {
     /// identifiers, file paths, and raw session history always stay verbatim in
     /// their original language. (#2185)
     pub output_language: Option<String>,
+    /// Minimum seconds between two LLM summaries of the same long session
+    /// (`0` = off). A resumed session is summarized from the start again when
+    /// it ends, so without this every round replaces the one before. The job
+    /// queued meanwhile stays pending until the last completed summary is this
+    /// old, then covers the whole session. At most one year.
+    pub min_resummary_interval_secs: u64,
+    /// Smallest last summary, in observations covered, that
+    /// `min_resummary_interval_secs` applies to. Shorter sessions are cheap to
+    /// summarize again and stay due at once.
+    pub min_resummary_observations: u64,
+    /// First pause of the consolidation queue when the provider answers that
+    /// it is unavailable; it doubles for each further answer in a row.
+    pub outage_pause_initial_secs: u64,
+    /// Longest such pause, and the cap on the provider's own retry hint. At
+    /// most one year.
+    pub outage_pause_max_secs: u64,
+}
+
+impl ConsolidationSettings {
+    /// Longest wait the seconds-valued keys accept, the same year as
+    /// `sessions.idle_end_after_hours`: a typo cannot park a summary for good.
+    const MAX_WAIT_SECS: u64 = 365 * 24 * 60 * 60;
+
+    /// The store's form of the two `min_resummary_*` keys.
+    #[must_use]
+    pub fn resummary_policy(&self) -> ai_memory_store::ResummaryPolicy {
+        ai_memory_store::ResummaryPolicy::new(
+            std::time::Duration::from_secs(self.min_resummary_interval_secs),
+            self.min_resummary_observations,
+        )
+    }
+
+    /// Refuse waits that would never end or never start.
+    fn validate_waits(&self) -> anyhow::Result<()> {
+        if self.min_resummary_interval_secs > Self::MAX_WAIT_SECS {
+            anyhow::bail!(
+                "consolidation.min_resummary_interval_secs must be 0 (off) or at most {} \
+                 seconds (one year); got {}",
+                Self::MAX_WAIT_SECS,
+                self.min_resummary_interval_secs
+            );
+        }
+        if self.outage_pause_initial_secs == 0 {
+            anyhow::bail!("consolidation.outage_pause_initial_secs must be at least 1 second");
+        }
+        if self.outage_pause_max_secs < self.outage_pause_initial_secs {
+            anyhow::bail!(
+                "consolidation.outage_pause_max_secs ({}) must be at least \
+                 consolidation.outage_pause_initial_secs ({})",
+                self.outage_pause_max_secs,
+                self.outage_pause_initial_secs
+            );
+        }
+        if self.outage_pause_max_secs > Self::MAX_WAIT_SECS {
+            anyhow::bail!(
+                "consolidation.outage_pause_max_secs must be at most {} seconds (one year); got {}",
+                Self::MAX_WAIT_SECS,
+                self.outage_pause_max_secs
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for ConsolidationSettings {
@@ -1876,6 +1938,10 @@ impl Default for ConsolidationSettings {
             input_token_safety_margin:
                 ai_memory_consolidate::DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN,
             output_language: None,
+            min_resummary_interval_secs: 0,
+            min_resummary_observations: 500,
+            outage_pause_initial_secs: 60,
+            outage_pause_max_secs: 600,
         }
     }
 }
@@ -3423,6 +3489,7 @@ impl Config {
                 );
             }
         }
+        config.consolidation.validate_waits()?;
         let min_output_tokens = ai_memory_consolidate::MIN_CONSOLIDATION_MAX_OUTPUT_TOKENS;
         if config.consolidation.max_output_tokens < min_output_tokens {
             anyhow::bail!(
@@ -7101,6 +7168,82 @@ mod tests {
         }
     }
 
+    fn load_consolidation(body: &str) -> anyhow::Result<Config> {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, format!("[consolidation]\n{body}\n")).unwrap();
+        Config::load(Some(&path), Some(tmp.path().to_path_buf()))
+    }
+
+    #[test]
+    fn consolidation_waits_default_to_the_previous_behavior_and_load() {
+        let defaults = ConsolidationSettings::default();
+        assert!(!defaults.resummary_policy().is_enabled());
+        assert_eq!(defaults.min_resummary_observations, 500);
+        assert_eq!(defaults.outage_pause_initial_secs, 60);
+        assert_eq!(defaults.outage_pause_max_secs, 600);
+        let set = load_consolidation(
+            "min_resummary_interval_secs = 21600\nmin_resummary_observations = 200\n\
+             outage_pause_initial_secs = 30\noutage_pause_max_secs = 1800",
+        )
+        .unwrap()
+        .consolidation;
+        assert_eq!(set.min_resummary_interval_secs, 21_600);
+        assert_eq!(set.min_resummary_observations, 200);
+        assert_eq!(
+            set.resummary_policy(),
+            ai_memory_store::ResummaryPolicy::new(std::time::Duration::from_secs(21_600), 200)
+        );
+        assert_eq!(set.outage_pause_initial_secs, 30);
+        assert_eq!(set.outage_pause_max_secs, 1_800);
+        load_consolidation(
+            "min_resummary_interval_secs = 31536000\noutage_pause_initial_secs = 600",
+        )
+        .expect("the bounds themselves are accepted");
+    }
+
+    #[test]
+    fn load_rejects_consolidation_waits_that_cannot_work() {
+        for (body, key) in [
+            (
+                "min_resummary_interval_secs = 31536001",
+                "consolidation.min_resummary_interval_secs",
+            ),
+            (
+                "min_resummary_interval_secs = -1",
+                "consolidation.min_resummary_interval_secs",
+            ),
+            (
+                "min_resummary_observations = -1",
+                "consolidation.min_resummary_observations",
+            ),
+            (
+                "outage_pause_initial_secs = 0",
+                "consolidation.outage_pause_initial_secs",
+            ),
+            (
+                "outage_pause_max_secs = 0",
+                "consolidation.outage_pause_max_secs",
+            ),
+            (
+                "outage_pause_max_secs = 59",
+                "consolidation.outage_pause_max_secs",
+            ),
+            (
+                "outage_pause_initial_secs = 601",
+                "consolidation.outage_pause_max_secs",
+            ),
+            (
+                "outage_pause_max_secs = 31536001",
+                "consolidation.outage_pause_max_secs",
+            ),
+        ] {
+            let error = load_consolidation(body).expect_err(body);
+            let message = format!("{error:#}");
+            assert!(message.contains(key), "{body}: {message}");
+        }
+    }
+
     /// #1234: the floor's promise is a *character* budget -- enough room for
     /// the fixed prompts plus `MIN_OBSERVATION_RESERVE_CHARS` of evidence -- so
     /// the check has to score the configured budget at its own margin against
@@ -7229,6 +7372,10 @@ max_input_tokens = {tokens}
             let cfg = Config::load(Some(&config_path), Some(tmp.path().to_path_buf())).unwrap();
             assert_eq!(cfg.consolidation.max_input_tokens, 16_000);
             assert_eq!(cfg.consolidation.max_output_tokens, 8_000);
+            assert_eq!(cfg.consolidation.min_resummary_interval_secs, 21_600);
+            assert_eq!(cfg.consolidation.min_resummary_observations, 200);
+            assert_eq!(cfg.consolidation.outage_pause_initial_secs, 30);
+            assert_eq!(cfg.consolidation.outage_pause_max_secs, 1_800);
             assert_eq!(cfg.sessions.idle_end_after_hours, 24);
             assert!(cfg.llm_tokenizer_path.is_none());
             assert_eq!(
@@ -7249,6 +7396,10 @@ max_input_tokens = {tokens}
                 .env(CHILD_MARKER, case)
                 .env("AI_MEMORY_CONSOLIDATION__MAX_INPUT_TOKENS", "16000")
                 .env("AI_MEMORY_CONSOLIDATION__MAX_OUTPUT_TOKENS", "8000")
+                .env("AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_INTERVAL_SECS", "21600")
+                .env("AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_OBSERVATIONS", "200")
+                .env("AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_INITIAL_SECS", "30")
+                .env("AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_MAX_SECS", "1800")
                 .env("AI_MEMORY_LLM_REASONING_EFFORT", "medium")
                 .env("AI_MEMORY_LLM_BASE_URL", "http://127.0.0.1:9/v1")
                 .env("AI_MEMORY_LLM_MODEL", "test-model")

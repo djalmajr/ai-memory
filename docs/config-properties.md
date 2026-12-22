@@ -234,6 +234,10 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `chunk_input_tokens` | `0` (off) | `AI_MEMORY_CONSOLIDATION__CHUNK_INPUT_TOKENS` | Per-stage map-reduce packing target in the same approximate token unit as `max_input_tokens`; every call stays under the `max_input_tokens` ceiling, and the pipeline runs only when the projection would lose evidence. |
 | `input_token_safety_margin` | `0.8` (`DEFAULT_CONSOLIDATION_INPUT_TOKEN_SAFETY_MARGIN`) | `AI_MEMORY_CONSOLIDATION__INPUT_TOKEN_SAFETY_MARGIN` | Multiplier on the input budget, above 0 and at most 1. |
 | `output_language` | unset (follows the input's dominant language) | `AI_MEMORY_CONSOLIDATION__OUTPUT_LANGUAGE` | Force the natural language of generated memory prose (for example `English`); evidence, code and paths stay verbatim. At most 40 characters, single line. |
+| `min_resummary_interval_secs` | `0` (off) | `AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_INTERVAL_SECS` | Minimum seconds between two LLM summaries of the same long session. The next summary is queued at once but waits until the last one is this old. At most `31536000` (one year). |
+| `min_resummary_observations` | `500` | `AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_OBSERVATIONS` | The interval applies only when the last completed summary covered at least this many observations. No effect while the interval is `0`. |
+| `outage_pause_initial_secs` | `60` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_INITIAL_SECS` | First pause of the consolidation queue when the provider is unavailable (HTTP 503); it doubles for each further 503 in a row. At least `1`. |
+| `outage_pause_max_secs` | `600` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_MAX_SECS` | Longest such pause, and the cap on the provider's retry hint. At least `outage_pause_initial_secs`, at most `31536000`. |
 
 ## `[auto_improve]`
 

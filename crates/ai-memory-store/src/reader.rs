@@ -6750,6 +6750,31 @@ impl ReaderPool {
         .await
     }
 
+    /// Whether `policy` holds back the session's next LLM summary, so the
+    /// summary already on `sessions/<id>.md` should stay there meanwhile.
+    ///
+    /// `queues_job` says the caller is about to queue a job; without it only a
+    /// job already waiting for its due time counts. Always `false` with the
+    /// policy off.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_resummary_waits(
+        &self,
+        session_id: SessionId,
+        policy: crate::ResummaryPolicy,
+        queues_job: bool,
+    ) -> StoreResult<bool> {
+        if !policy.is_enabled() {
+            return Ok(false);
+        }
+        self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            crate::session_consolidation::resummary_waits(conn, session_id, policy, now, queues_job)
+        })
+        .await
+    }
+
     /// The `(workspace_id, project_id, cwd)` a session was created under,
     /// or `None` when no such session exists. The hook router uses this for
     /// session-sticky attribution: mid-session events inherit the session's

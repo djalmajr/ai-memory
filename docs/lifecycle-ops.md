@@ -1545,6 +1545,35 @@ or one whose manifests were removed by hand. If `reindex` reports a missing mani
 start the server once against that data directory and let the backfill write
 it, then stop the server and reindex again.
 
+### Minimum interval between summaries of a long session (opt-in)
+
+A resumed session is summarized from its first observation again every time it
+ends, so each LLM round replaces the one before. `[consolidation]
+min_resummary_interval_secs` (env
+`AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_INTERVAL_SECS`) sets a minimum time
+between two of them. It is `0` by default: every summary is due when it is
+requested.
+
+With an interval set, the job that a session end, an idle end or a compaction
+checkpoint queues is due when the session's last completed summary is that old.
+This applies only when that summary covered at least
+`min_resummary_observations` observations (default `500`). The rule reads the
+last completed summary, not the job already waiting, so a session that keeps
+ending keeps one pending job with the same due time. A job queued while a
+summary is running waits from that run's completion.
+
+The waiting job is an ordinary queue row. It survives a restart, and when it
+runs it covers every observation the session has by then. Until then the
+session page keeps the previous LLM summary instead of the rule-based one; the
+handoff is still built from the new work. A page that is not an LLM summary is
+refreshed as usual. `memory_consolidate` runs at once and settles the waiting
+job.
+
+Status counts a waiting job as pending, so the oldest pending request can be as
+old as the interval. Observation pruning and `move-session` treat the session
+as having pending work for the same time. Setting the interval back to `0`
+affects only jobs queued afterwards.
+
 ### Map-reduce consolidation (opt-in)
 
 `[consolidation] chunk_input_tokens` (env

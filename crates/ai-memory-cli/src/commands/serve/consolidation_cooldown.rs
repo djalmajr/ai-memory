@@ -8,7 +8,7 @@ use ai_memory_llm::{LlmError, LlmResult, ProviderConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::Config;
+use crate::config::{Config, ConsolidationSettings};
 
 const STATE_FILE: &str = "session-consolidation-cooldown.json";
 
@@ -18,18 +18,50 @@ struct State {
     retry_at: i64,
 }
 
+/// Schedule of the provider-outage pause: it starts at `initial` and doubles
+/// for each further outage in a row, up to `max`.
+#[derive(Clone, Copy)]
+pub(super) struct OutagePause {
+    pub(super) initial: Duration,
+    pub(super) max: Duration,
+}
+
+impl From<&ConsolidationSettings> for OutagePause {
+    fn from(settings: &ConsolidationSettings) -> Self {
+        Self {
+            initial: Duration::from_secs(settings.outage_pause_initial_secs),
+            max: Duration::from_secs(settings.outage_pause_max_secs),
+        }
+    }
+}
+
+impl OutagePause {
+    fn delay(self, streak: u32, retry_hint: Duration) -> Duration {
+        self.initial
+            .saturating_mul(2_u32.saturating_pow(streak))
+            .max(retry_hint)
+            .min(self.max)
+    }
+}
+
 pub(super) struct ConsolidationCooldown {
     path: PathBuf,
     route: [u8; 32],
     retry_at: i64,
     restart_retry_at: i64,
     quota_cooldown: Duration,
+    outage_pause: OutagePause,
     outage_retry_at: Option<tokio::time::Instant>,
     outage_streak: u32,
 }
 
 impl ConsolidationCooldown {
-    pub(super) fn open(data_dir: &Path, route: [u8; 32], quota_cooldown: Duration) -> Self {
+    pub(super) fn open(
+        data_dir: &Path,
+        route: [u8; 32],
+        quota_cooldown: Duration,
+        outage_pause: OutagePause,
+    ) -> Self {
         let path = data_dir.join(STATE_FILE);
         let state = match std::fs::read(&path) {
             Ok(bytes) => match serde_json::from_slice::<State>(&bytes) {
@@ -54,6 +86,7 @@ impl ConsolidationCooldown {
             retry_at: restart_retry_at,
             restart_retry_at,
             quota_cooldown,
+            outage_pause,
             outage_retry_at: None,
             outage_streak: 0,
         }
@@ -113,11 +146,9 @@ impl ConsolidationCooldown {
         if !error.is_provider_unavailable() {
             return None;
         }
-        const DELAYS: [u64; 5] = [60, 120, 240, 480, 600];
-        let index = usize::try_from(self.outage_streak.min(4)).unwrap_or(4);
-        let delay = Duration::from_secs(DELAYS[index])
-            .max(error.retry_after().unwrap_or_default())
-            .min(Duration::from_secs(600));
+        let delay = self
+            .outage_pause
+            .delay(self.outage_streak, error.retry_after().unwrap_or_default());
         self.outage_streak = self.outage_streak.saturating_add(1);
         self.outage_retry_at = Some(tokio::time::Instant::now() + delay);
         Some((delay, self.outage_streak))
@@ -220,10 +251,78 @@ pub(super) fn route_fingerprint(config: &Config) -> LlmResult<[u8; 32]> {
 mod tests {
     use super::*;
 
+    /// The schedule an operator who sets nothing gets.
+    fn default_pause() -> OutagePause {
+        OutagePause::from(&ConsolidationSettings::default())
+    }
+
+    fn unavailable(retry_after: Option<Duration>) -> LlmError {
+        LlmError::Provider {
+            status: 503,
+            body: "overloaded".into(),
+            retry_after,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_outage_pause_follows_the_configured_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |initial, max| {
+            ConsolidationCooldown::open(
+                dir.path(),
+                [0; 32],
+                Duration::from_secs(15),
+                OutagePause {
+                    initial: Duration::from_secs(initial),
+                    max: Duration::from_secs(max),
+                },
+            )
+        };
+        for (initial, max, expected) in [
+            (10, 45, [10, 20, 40, 45, 45]),
+            (30, 30, [30, 30, 30, 30, 30]),
+            (1, 3600, [1, 2, 4, 8, 16]),
+        ] {
+            let mut cooldown = open(initial, max);
+            for seconds in expected {
+                assert_eq!(
+                    cooldown.outage_pause(&unavailable(None)).unwrap().0,
+                    Duration::from_secs(seconds),
+                    "{initial}..{max}"
+                );
+            }
+        }
+        // The provider's hint stops at the configured maximum, below and above
+        // the default one.
+        for (max, hint, expected) in [(45, 90, 45), (3600, 1800, 1800), (3600, 7200, 3600)] {
+            assert_eq!(
+                open(10, max)
+                    .outage_pause(&unavailable(Some(Duration::from_secs(hint))))
+                    .unwrap()
+                    .0,
+                Duration::from_secs(expected),
+                "max {max}, hint {hint}"
+            );
+        }
+        // A long streak keeps the maximum instead of overflowing.
+        let mut cooldown = open(60, 600);
+        for _ in 0..100 {
+            cooldown.outage_pause(&unavailable(None)).unwrap();
+        }
+        assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(600)));
+    }
+
     #[test]
     fn restart_honors_the_longest_deadline_until_a_real_success_clears_it() {
         let dir = tempfile::tempdir().unwrap();
-        let open = || ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let open = || {
+            ConsolidationCooldown::open(
+                dir.path(),
+                [0; 32],
+                Duration::from_secs(15),
+                default_pause(),
+            )
+        };
         let mut live = open();
         let short = Duration::from_secs(15);
         let long = Duration::from_secs(30);
@@ -247,8 +346,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn provider_outage_pause_uses_the_bounded_streak_schedule() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cooldown =
-            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let mut cooldown = ConsolidationCooldown::open(
+            dir.path(),
+            [0; 32],
+            Duration::from_secs(15),
+            default_pause(),
+        );
         let error = LlmError::AmbiguousRetryExhausted {
             class: "provider",
             status: Some(503),
@@ -270,8 +373,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn remaining_is_the_later_of_the_billing_and_outage_deadlines() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cooldown =
-            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let mut cooldown = ConsolidationCooldown::open(
+            dir.path(),
+            [0; 32],
+            Duration::from_secs(15),
+            default_pause(),
+        );
         let billing = Duration::from_secs(300);
         cooldown.pause(0, billing, billing);
         let error = LlmError::AmbiguousRetryExhausted {
@@ -290,8 +397,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn provider_outage_honors_retry_hint_and_is_not_persisted() {
         let dir = tempfile::tempdir().unwrap();
-        let mut cooldown =
-            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let mut cooldown = ConsolidationCooldown::open(
+            dir.path(),
+            [0; 32],
+            Duration::from_secs(15),
+            default_pause(),
+        );
         let error = LlmError::Provider {
             status: 503,
             body: "overloaded".into(),
@@ -302,11 +413,22 @@ mod tests {
         assert_eq!(streak, 1);
         assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(90)));
         assert_eq!(
-            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15)).remaining(0),
+            ConsolidationCooldown::open(
+                dir.path(),
+                [0; 32],
+                Duration::from_secs(15),
+                default_pause()
+            )
+            .remaining(0),
             None
         );
 
-        let mut capped = ConsolidationCooldown::open(dir.path(), [1; 32], Duration::from_secs(15));
+        let mut capped = ConsolidationCooldown::open(
+            dir.path(),
+            [1; 32],
+            Duration::from_secs(15),
+            default_pause(),
+        );
         let huge = LlmError::Provider {
             status: 503,
             body: "overloaded".into(),

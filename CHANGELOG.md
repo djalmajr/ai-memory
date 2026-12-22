@@ -120,6 +120,16 @@ version in [`docs/changelog/`](docs/changelog/):
   chain shares the same admission as the default chain. The cap requires
   `llm_tokenizer_path` and rejects fallback and `[llm.<task>]` chains until
   their tokenizers can be checked independently. (#2)
+- Added `[consolidation] min_resummary_interval_secs` (default `0`, off) and
+  `min_resummary_observations` (default `500`): a minimum time between two LLM
+  summaries of the same long session. A session that is resumed and ended again
+  keeps one pending job, due when its last summary is that old, and that job
+  covers the whole session. The previous LLM page stays in place while the job
+  waits, and handoffs still carry the new work.
+- Added `[consolidation] outage_pause_initial_secs` (default `60`) and
+  `outage_pause_max_secs` (default `600`), which set the pause of the
+  consolidation queue while the provider answers HTTP 503. The defaults keep the
+  previous schedule.
 
 ### Changed
 - Made upstream's `provider_error` the only parser of provider retry hints

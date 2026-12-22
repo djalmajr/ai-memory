@@ -254,7 +254,9 @@ retry limit. Recovery always uses a real queued job.
 The queue also pauses when the provider answers HTTP 503 and reports no
 exhausted quota. The pause is 60 seconds, then 120, 240, 480 and 600 seconds
 for each further 503 in a row. A longer provider retry hint replaces the step,
-up to 600 seconds. A written page, or a model answer that is truncated, empty
+up to 600 seconds. `[consolidation] outage_pause_initial_secs` (default `60`)
+sets the first pause and `outage_pause_max_secs` (default `600`) sets both
+limits; the pause doubles from one to the other. A written page, or a model answer that is truncated, empty
 or unreadable, ends the run of 503s. A fallback chain that reports every
 candidate as failed does not count as this outage.
 

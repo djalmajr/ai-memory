@@ -56,7 +56,7 @@ use crate::config::{
 use ai_memory_mcp::auth::{AuthState, require_bearer};
 
 mod consolidation_cooldown;
-use consolidation_cooldown::{ConsolidationCooldown, route_fingerprint};
+use consolidation_cooldown::{ConsolidationCooldown, OutagePause, route_fingerprint};
 
 /// 10 MB cap on inbound HTTP bodies. The /hook ingress accepts the
 /// agent's raw payload which can include a tool output excerpt
@@ -1521,6 +1521,11 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     store
         .reader
         .set_fts_stopwords(config.search.fts.stopwords());
+    // And for the writer: every handle that queues a session summary is cloned
+    // from this one, so the minimum interval between summaries is set here.
+    store
+        .writer
+        .set_resummary_policy(config.consolidation.resummary_policy());
     let store = store;
 
     // One-shot legacy heal (issue #103): NULL out any project repo_path that
@@ -1835,6 +1840,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                         &config.data_dir,
                         route_fingerprint(config)?,
                         Duration::from_secs(config.llm_quota_cooldown_secs),
+                        OutagePause::from(&config.consolidation),
                     );
                     let task = tokio::spawn(run_session_consolidation_worker(
                         store.writer.clone(),
@@ -7584,6 +7590,7 @@ mod tests {
             store.db_path().parent().unwrap(),
             [0; 32],
             ai_memory_llm::DEFAULT_QUOTA_COOLDOWN,
+            OutagePause::from(&crate::config::ConsolidationSettings::default()),
         )
     }
 
@@ -7993,7 +8000,12 @@ mod tests {
 
         let cooldown = if routed {
             // Changing the configured route can also resume pending work.
-            ConsolidationCooldown::open(tmp.path(), [1; 32], ai_memory_llm::DEFAULT_QUOTA_COOLDOWN)
+            ConsolidationCooldown::open(
+                tmp.path(),
+                [1; 32],
+                ai_memory_llm::DEFAULT_QUOTA_COOLDOWN,
+                OutagePause::from(&crate::config::ConsolidationSettings::default()),
+            )
         } else {
             expire();
             test_consolidation_cooldown(&store)
@@ -8786,6 +8798,125 @@ mod tests {
         )
         .await;
         assert!(body.contains("Durable worker completed"), "{body}");
+    }
+
+    /// Records the prompt and writes a page that names its round.
+    struct RoundLlm {
+        round: &'static str,
+        prompts: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RoundLlm {
+        fn name(&self) -> &'static str {
+            "round"
+        }
+        fn model(&self) -> &str {
+            "round"
+        }
+        async fn complete(
+            &self,
+            _request: ai_memory_llm::ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation asks for structured output")
+        }
+        async fn complete_structured_raw(
+            &self,
+            request: ai_memory_llm::ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            self.prompts.lock().unwrap().push(format!("{request:?}"));
+            Ok(serde_json::json!({
+                "title": self.round,
+                "body_markdown": format!("Summary of the {}.", self.round),
+                "tags": [],
+                "relations": {}
+            }))
+        }
+    }
+
+    /// With the interval on, the end of a resumed session is not summarized
+    /// until its due time, and then one summary covers the whole session and
+    /// replaces the page.
+    #[tokio::test]
+    async fn a_delayed_final_summary_covers_the_whole_session() {
+        let (_tmp, mut store, wiki, ws, proj, session) =
+            session_with_written_page(serde_json::json!({})).await;
+        store
+            .writer
+            .set_resummary_policy(ai_memory_store::ResummaryPolicy::new(
+                Duration::from_secs(3600),
+                1,
+            ));
+        let round = |round| {
+            Arc::new(RoundLlm {
+                round,
+                prompts: std::sync::Mutex::default(),
+            })
+        };
+        let first = round("first round");
+        let page = run_worker_once(&store, wiki.clone(), first.clone(), ws, proj, session).await;
+        assert!(page.contains("Summary of the first round."), "{page}");
+
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id: session,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "resumed".into(),
+                    body: "LATE-WORK after the resume".into(),
+                    importance: 8,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap();
+        store.writer.end_session(session, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session)
+                .await
+                .unwrap()
+        );
+        let now = jiff::Timestamp::now().as_microsecond();
+        assert!(
+            store
+                .writer
+                .claim_session_consolidation(now, now - 1)
+                .await
+                .unwrap()
+                .is_none(),
+            "the second summary waits"
+        );
+
+        // Two hours pass.
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE session_consolidation_jobs \
+                 SET next_attempt_at = next_attempt_at - 7200000000",
+                [],
+            )
+            .unwrap();
+        let second = round("second round");
+        let page = run_worker_once(&store, wiki, second.clone(), ws, proj, session).await;
+        assert!(page.contains("Summary of the second round."), "{page}");
+        let prompts = second.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("LATE-WORK"), "{}", prompts[0]);
+        assert!(
+            !first.prompts.lock().unwrap()[0].contains("LATE-WORK"),
+            "control"
+        );
     }
 
     /// A provider that writes a session page version while the worker's
