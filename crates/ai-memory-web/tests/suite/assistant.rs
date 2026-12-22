@@ -2331,6 +2331,12 @@ async fn a_repeated_proposal_is_one_card_and_leaves_the_limit_alone() {
         .map(|(_, data)| &data.as_ref().unwrap()["body"]["content"])
         .collect();
     assert_eq!(contents, vec!["one", "two", "three"]);
+    let sent = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        sent.iter()
+            .any(|block| block.contains("Do not send it again: answer now")),
+        "a proposal that went out says what to do next: {sent:?}"
+    );
     let repeats: Vec<String> = h
         .llm
         .as_ref()
