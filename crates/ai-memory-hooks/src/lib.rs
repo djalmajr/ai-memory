@@ -70,7 +70,8 @@ pub use file_field::{FILE_FIELD_KEY, FileSkip, file_field};
 pub use gemini::strip_gemini_prompt_expansion;
 pub use hermes::{hermes_is_delegated_child, hermes_is_first_turn, shape_hermes_lifecycle_body};
 pub use idle_end::{
-    IDLE_END_BATCH, IDLE_END_INTERVAL_SECS, IdleEndTickInput, IdleEndTickOutcome, run_idle_end_tick,
+    IDLE_END_BATCH, IDLE_END_INTERVAL_SECS, IdleEndTickInput, IdleEndTickOutcome,
+    run_idle_end_tick, write_session_page_before_final_failure,
 };
 pub use json_repair::replace_lone_surrogate_escapes;
 pub use payload::{

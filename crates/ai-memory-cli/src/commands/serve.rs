@@ -1081,6 +1081,56 @@ async fn session_consolidation_actor(
     }
 }
 
+/// How long a job waits when it would fail for good but its session page could
+/// not be written.
+const SESSION_PAGE_WRITE_RETRY: Duration = Duration::from_secs(60 * 60);
+
+/// Make sure the session page holds the session's last work before `job` is
+/// settled as `failed`, which stops protecting the raw observations from
+/// pruning. Returns whether a rule-based page was written, or `None` when it
+/// could not be: the job then stays queued, and the caller must not settle it.
+async fn page_before_final_failure(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: &Wiki,
+    job: &ai_memory_store::SessionConsolidationJob,
+    error_summary: &str,
+) -> Option<bool> {
+    let session_id = job.session_id();
+    let error = match ai_memory_hooks::write_session_page_before_final_failure(
+        reader,
+        writer,
+        wiki,
+        (job.workspace_id(), job.project_id()),
+        session_id,
+    )
+    .await
+    {
+        Ok(written) => return Some(written),
+        Err(error) => error,
+    };
+    tracing::error!(
+        %error,
+        session = %session_id,
+        generation = job.generation(),
+        "queued LLM consolidation gave up and the rule-based page could not be written; the job stays queued so the raw observations are kept",
+    );
+    // A claim that can no longer be deferred keeps its lease instead: the row
+    // stays `running` and is claimed again when the lease expires.
+    if !job.deferral_is_final() {
+        let retry_at = jiff::Timestamp::now().as_microsecond().saturating_add(
+            i64::try_from(SESSION_PAGE_WRITE_RETRY.as_micros()).unwrap_or(i64::MAX),
+        );
+        if let Err(error) = writer
+            .defer_session_consolidation(job.clone(), error_summary.to_owned(), retry_at)
+            .await
+        {
+            tracing::warn!(%error, session = %session_id, "failed to defer session consolidation");
+        }
+    }
+    None
+}
+
 async fn run_session_consolidation_worker(
     writer: WriterHandle,
     reader: ReaderPool,
@@ -1238,6 +1288,27 @@ async fn run_session_consolidation_worker(
                             i64::try_from(retry_delay.as_micros()).unwrap_or(i64::MAX),
                         );
                         let summary = ai_memory_consolidate::redacted_error_summary(&error);
+                        let is_final = if first_in_streak {
+                            job.failure_is_final(&summary, Some(retry_at))
+                        } else {
+                            job.deferral_is_final()
+                        };
+                        let rule_based_page_written = if is_final {
+                            match page_before_final_failure(
+                                &reader,
+                                &writer,
+                                consolidator.wiki(),
+                                &job,
+                                &summary,
+                            )
+                            .await
+                            {
+                                Some(written) => written,
+                                None => continue,
+                            }
+                        } else {
+                            false
+                        };
                         let settled = if first_in_streak {
                             writer
                                 .fail_session_consolidation(job, summary, Some(retry_at))
@@ -1263,7 +1334,8 @@ async fn run_session_consolidation_worker(
                                         session = %session_id,
                                         generation,
                                         attempts,
-                                        "queued LLM consolidation exhausted retries; heuristic page remains",
+                                        rule_based_page_written,
+                                        "queued LLM consolidation gave up; this job wrote no LLM summary",
                                     );
                                 }
                             }
@@ -1314,13 +1386,26 @@ async fn run_session_consolidation_worker(
                 } else {
                     session_consolidation_retry_at(attempts, &error)
                 };
-                let terminal = retry_at.is_none();
-                if let Err(store_error) = writer
-                    .fail_session_consolidation(
-                        job,
-                        ai_memory_consolidate::redacted_error_summary(&error),
-                        retry_at,
+                let summary = ai_memory_consolidate::redacted_error_summary(&error);
+                let terminal = job.failure_is_final(&summary, retry_at);
+                let rule_based_page_written = if terminal {
+                    match page_before_final_failure(
+                        &reader,
+                        &writer,
+                        consolidator.wiki(),
+                        &job,
+                        &summary,
                     )
+                    .await
+                    {
+                        Some(written) => written,
+                        None => continue,
+                    }
+                } else {
+                    false
+                };
+                if let Err(store_error) = writer
+                    .fail_session_consolidation(job, summary, retry_at)
                     .await
                 {
                     tracing::warn!(
@@ -1335,7 +1420,8 @@ async fn run_session_consolidation_worker(
                         session = %session_id,
                         generation,
                         attempts,
-                        "queued LLM consolidation exhausted retries; heuristic page remains",
+                        rule_based_page_written,
+                        "queued LLM consolidation gave up; this job wrote no LLM summary",
                     );
                 } else {
                     tracing::warn!(
@@ -8917,6 +9003,439 @@ mod tests {
             !first.prompts.lock().unwrap()[0].contains("LATE-WORK"),
             "control"
         );
+    }
+
+    /// What one permanently failed job of a resumed session left behind.
+    struct AfterFinalFailure {
+        body: String,
+        state: String,
+        last_error: Option<String>,
+        pruned: usize,
+        store: Store,
+        wiki: Wiki,
+        ids: (WorkspaceId, ProjectId, SessionId),
+        _tmp: TempDir,
+    }
+
+    /// A session whose page is `frontmatter`'s, resumed with LATE-WORK and
+    /// ended again. Its job fails for good in the real worker, then retention
+    /// prunes everything it may.
+    async fn final_failure_then_prune(
+        interval: u64,
+        frontmatter: serde_json::Value,
+        failure: ConsolidationFailure,
+        attempts_spent: u32,
+        page_writes: axum::http::StatusCode,
+    ) -> AfterFinalFailure {
+        let (tmp, mut store, wiki, ws, proj, session) =
+            session_with_written_page(frontmatter).await;
+        store
+            .writer
+            .set_resummary_policy(ai_memory_store::ResummaryPolicy::new(
+                Duration::from_secs(interval),
+                1,
+            ));
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id: session,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "LATE-WORK".into(),
+                    body: "work after the resume".into(),
+                    importance: 8,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap();
+        let page = store
+            .reader
+            .latest_page_id_by_ids(ws, proj, format!("sessions/{session}.md"))
+            .await
+            .unwrap();
+        store.writer.end_session(session, page).await.unwrap();
+        store
+            .writer
+            .enqueue_session_consolidation(ws, proj, session)
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute(
+            "UPDATE session_consolidation_jobs SET attempts = ?1 WHERE state = 'pending'",
+            [attempts_spent],
+        )
+        .unwrap();
+
+        let app = axum::Router::new().route(
+            "/admission",
+            axum::routing::post(move || async move { page_writes }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let chain = ai_memory_wiki::AdmissionChain::new(vec![ai_memory_wiki::WebhookConfig {
+            name: "page-policy".into(),
+            url: format!("http://{addr}/admission"),
+            timeout_ms: 5_000,
+            failure_policy: ai_memory_wiki::FailurePolicy::Reject,
+            events: vec![ai_memory_wiki::AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            wiki.clone().with_admission_chain(chain),
+            Arc::new(FailingConsolidationLlm {
+                failure,
+                calls: calls.clone(),
+            }),
+            ws,
+            proj,
+        ));
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            Arc::new(tokio::sync::Notify::new()),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        wait_for_test_settled(&store, &calls, 1).await;
+        stop_test_worker(cancel, worker).await;
+
+        let later = jiff::Timestamp::now().as_microsecond() + 30 * 86_400_000_000;
+        let pruned = store
+            .writer
+            .prune_consolidated_observations(ws, proj, later, 1_000)
+            .await
+            .unwrap()
+            .deleted;
+        let (state, last_error) = db
+            .query_row(
+                "SELECT state, last_error FROM session_consolidation_jobs \
+                 ORDER BY generation DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let body = store
+            .reader
+            .page_body_by_ids(ws, proj, &format!("sessions/{session}.md"))
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        AfterFinalFailure {
+            body,
+            state,
+            last_error,
+            pruned,
+            store,
+            wiki,
+            ids: (ws, proj, session),
+            _tmp: tmp,
+        }
+    }
+
+    const KEPT_PAGE: &str = "Written by the agent before the session ended.";
+
+    /// The delayed job fails for good on either settlement path. The page takes
+    /// the resumed work before the raw observations lose their protection.
+    #[tokio::test]
+    async fn a_delayed_job_that_fails_for_good_leaves_its_work_in_the_page() {
+        for (failure, attempts_spent) in [
+            (ConsolidationFailure::MalformedRequest, 0),
+            (
+                ConsolidationFailure::ProviderUnavailable,
+                ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS - 1,
+            ),
+        ] {
+            let after = final_failure_then_prune(
+                3600,
+                serde_json::json!({"consolidated": true}),
+                failure,
+                attempts_spent,
+                axum::http::StatusCode::NO_CONTENT,
+            )
+            .await;
+            assert_eq!(after.state, "failed");
+            assert!(after.body.contains("LATE-WORK"), "{}", after.body);
+            assert_eq!(after.pruned, 2, "the page holds the work now");
+        }
+    }
+
+    /// Only the server's own older summary is replaced: with the interval off
+    /// nothing changes, and the agent's page is never touched.
+    #[tokio::test]
+    async fn a_final_failure_leaves_other_pages_alone() {
+        for (interval, frontmatter) in [
+            (0, serde_json::json!({"consolidated": true})),
+            (3600, serde_json::json!({})),
+        ] {
+            let after = final_failure_then_prune(
+                interval,
+                frontmatter.clone(),
+                ConsolidationFailure::MalformedRequest,
+                0,
+                axum::http::StatusCode::NO_CONTENT,
+            )
+            .await;
+            assert_eq!(after.state, "failed", "{interval} {frontmatter}");
+            assert!(after.body.contains(KEPT_PAGE), "{interval} {frontmatter}");
+        }
+        // The worker completes a job over an agent page without a provider
+        // call, so the rule is checked where it is applied.
+        let (_tmp, mut store, wiki, ws, proj, session) = session_with_written_page(
+            serde_json::json!({"consolidated": true, "consolidated_by": "agent"}),
+        )
+        .await;
+        store
+            .writer
+            .set_resummary_policy(ai_memory_store::ResummaryPolicy::new(
+                Duration::from_secs(3600),
+                1,
+            ));
+        let written = ai_memory_hooks::write_session_page_before_final_failure(
+            &store.reader,
+            &store.writer,
+            &wiki,
+            (ws, proj),
+            session,
+        )
+        .await
+        .unwrap();
+        assert!(!written);
+    }
+
+    /// The page write is refused: the job is not settled, so pruning keeps the
+    /// raw observations, and a later attempt still writes the page.
+    #[tokio::test]
+    async fn a_final_failure_without_its_page_keeps_the_observations() {
+        let after = final_failure_then_prune(
+            3600,
+            serde_json::json!({"consolidated": true}),
+            ConsolidationFailure::MalformedRequest,
+            0,
+            axum::http::StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(after.state, "pending");
+        assert!(after.last_error.is_some(), "status shows the failure");
+        assert_eq!(after.pruned, 0, "the only copy was pruned");
+        assert!(after.body.contains(KEPT_PAGE), "{}", after.body);
+
+        let (ws, proj, session) = after.ids;
+        set_test_job_due(&after.store, session);
+        let body = run_worker_once(
+            &after.store,
+            after.wiki,
+            Arc::new(SuccessfulConsolidationLlm),
+            ws,
+            proj,
+            session,
+        )
+        .await;
+        assert!(body.contains("Durable worker completed"), "{body}");
+    }
+
+    /// The real `run` with a real config file: the settings reach the queue.
+    mod slow_consolidation_wiring {
+        use super::*;
+        use reqwest::StatusCode;
+
+        /// Serve with a consolidation provider that answers `status`, end one
+        /// session `ends` times, and return the queue rows as `(state, last error,
+        /// seconds from the request to the due time)` once `settled` accepts them.
+        async fn consolidation_queue(
+            keys: &str,
+            status: StatusCode,
+            ends: usize,
+            settled: impl Fn(&[(String, Option<String>, i64)]) -> bool,
+        ) -> Vec<(String, Option<String>, i64)> {
+            let page = serde_json::json!({
+                "title": "Session", "body_markdown": "Summary.", "tags": [], "relations": {}
+            });
+            let answer = serde_json::json!({
+                "id": "1", "object": "chat.completion", "created": 0, "model": "fixture",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": page.to_string() }
+                }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+            });
+            // A bare 503 is replayed only after a fixed minute. Asking for a retry
+            // in one second first gets the same final 503 without that wait.
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let app = axum::Router::new().fallback(move || {
+                let first = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                let status = if first && status == StatusCode::SERVICE_UNAVAILABLE {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    status
+                };
+                let answer = answer.clone();
+                async move { (status, [("retry-after", "1")], axum::Json(answer)) }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+            let root = TempDir::new().unwrap();
+            let data = root.path().join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(root.path().join("key"), "fixture").unwrap();
+            // Released before `run` binds it; a lost race fails the bind loudly.
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let file = data.join("config.toml");
+            std::fs::write(
+                &file,
+                format!(
+                    "bind = \"127.0.0.1:{port}\"\nconsolidate_on_session_end = true\n\
+                 backfill_on_start = false\nembedding_provider = \"none\"\n\
+                 llm_provider = \"openai-compat\"\nllm_model = \"fixture\"\n\
+                 llm_base_url = \"http://{provider}/v1\"\nllm_api_key_file = {:?}\n\
+                 [maintenance]\nenabled = false\n\
+                 [auto_improve.scheduler]\nenabled = false\n\
+                 [consolidation]\n{keys}",
+                    root.path().join("key"),
+                ),
+            )
+            .unwrap();
+            let mut config = Config::load(Some(&file), Some(data.clone())).unwrap();
+            config.home_dir = None;
+            let cli = <crate::cli::Cli as clap::Parser>::try_parse_from([
+                "ai-memory",
+                "serve",
+                "--transport",
+                "http",
+                "--no-watcher",
+            ])
+            .unwrap();
+            let crate::cli::Command::Serve(args) = cli.command else {
+                panic!("serve was parsed as another command");
+            };
+            let origin = format!("http://127.0.0.1:{port}");
+            tokio::select! {
+                stopped = run(&config, args) => panic!("serve stopped: {stopped:?}"),
+                rows = drive_queue(&data, &origin, ends, settled) => rows,
+            }
+        }
+
+        /// The client side of [`consolidation_queue`].
+        async fn drive_queue(
+            data: &Path,
+            origin: &str,
+            ends: usize,
+            settled: impl Fn(&[(String, Option<String>, i64)]) -> bool,
+        ) -> Vec<(String, Option<String>, i64)> {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+            while client
+                .get(format!("{origin}/healthz"))
+                .send()
+                .await
+                .is_err()
+            {
+                assert!(std::time::Instant::now() < deadline, "serve never answered");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let db = data.join("db/memory.sqlite");
+            let rows = || -> Vec<(String, Option<String>, i64)> {
+                let db = rusqlite::Connection::open(&db).unwrap();
+                db.busy_timeout(Duration::from_secs(5)).unwrap();
+                db.prepare(
+                    "SELECT state, last_error, (next_attempt_at - requested_at) / 1000000 \
+                 FROM session_consolidation_jobs ORDER BY generation",
+                )
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+            };
+            for end in 1..=ends {
+                for event in ["user-prompt-submit", "session-end"] {
+                    client
+                        .post(format!(
+                            "{origin}/hook?event={event}&agent=claude-code&workspace=w&project=p"
+                        ))
+                        .json(&serde_json::json!({
+                            "session_id": "5e551011-0000-4000-8000-000000000001",
+                            "prompt": format!("work of round {end}"),
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                        .error_for_status()
+                        .unwrap();
+                    // `/hook` acknowledges before it stores: keep the order.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                loop {
+                    let rows = rows();
+                    let done = rows.len() == end && (end == ends || rows[end - 1].0 == "completed");
+                    if done && (end < ends || settled(&rows)) {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "queue after end {end}: {rows:?}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            rows()
+        }
+
+        /// The configured interval reaches the queue: the second summary of a
+        /// resumed session waits. Control: by default it runs at once.
+        #[tokio::test]
+        async fn serve_applies_the_configured_interval_between_summaries() {
+            let on = "min_resummary_interval_secs = 3600\nmin_resummary_observations = 1\n";
+            let (waiting, default) = tokio::join!(
+                consolidation_queue(on, StatusCode::OK, 2, |rows| rows[1].0 == "pending"),
+                consolidation_queue("", StatusCode::OK, 2, |rows| rows[1].0 == "completed"),
+            );
+            assert!((3500..=3600).contains(&waiting[1].2), "{waiting:?}");
+            assert_eq!(default[1].2, 0, "{default:?}");
+        }
+
+        /// The configured outage pause reaches the worker, which retries the job
+        /// after twice the pause. Control: 60 seconds by default.
+        #[tokio::test]
+        async fn serve_applies_the_configured_outage_pause() {
+            let failed = |rows: &[(String, Option<String>, i64)]| {
+                rows[0].0 == "pending" && rows[0].1.is_some()
+            };
+            let long = "outage_pause_initial_secs = 900\noutage_pause_max_secs = 900\n";
+            let down = StatusCode::SERVICE_UNAVAILABLE;
+            let (configured, default) = tokio::join!(
+                consolidation_queue(long, down, 1, failed),
+                consolidation_queue("", down, 1, failed),
+            );
+            assert!((1800..1900).contains(&configured[0].2), "{configured:?}");
+            assert!((120..220).contains(&default[0].2), "{default:?}");
+        }
     }
 
     /// A provider that writes a session page version while the worker's

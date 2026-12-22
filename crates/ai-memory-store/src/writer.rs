@@ -391,7 +391,9 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     ReconcileSessionConsolidationCompleted {
+        resummary: ResummaryPolicy,
         session_id: SessionId,
+        covered: i64,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     RequeueTransportFailedSessionConsolidations {
@@ -2284,15 +2286,21 @@ impl WriterHandle {
     }
 
     /// Reconcile a session's durable consolidation job row to `completed` after
-    /// a manual `memory_consolidate` produced the page out-of-band. Never
-    /// touches a `running` lease. Returns the number of rows updated.
+    /// a manual `memory_consolidate` produced the page out-of-band. `covered`
+    /// is the session's observation count from before that page was built
+    /// ([`crate::ReaderPool::whole_session_observation_count`]); a job queued
+    /// for a later generation stays. Never touches a `running` lease. Returns
+    /// the number of rows settled.
     pub async fn reconcile_session_consolidation_completed(
         &self,
         session_id: SessionId,
+        covered: i64,
     ) -> StoreResult<usize> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReconcileSessionConsolidationCompleted {
+            resummary: self.resummary,
             session_id,
+            covered,
             reply: tx,
         })
         .await?;
@@ -5629,10 +5637,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = crate::session_consolidation::defer(&mut conn, &job, &error, retry_at);
                 send_or_warn(reply, result, "defer_session_consolidation");
             }
-            WriteCmd::ReconcileSessionConsolidationCompleted { session_id, reply } => {
+            WriteCmd::ReconcileSessionConsolidationCompleted {
+                resummary,
+                session_id,
+                covered,
+                reply,
+            } => {
                 let result =
                     crate::session_consolidation::reconcile_session_consolidation_completed(
-                        &mut conn, session_id,
+                        &mut conn, resummary, session_id, covered,
                     );
                 send_or_warn(reply, result, "reconcile_session_consolidation_completed");
             }

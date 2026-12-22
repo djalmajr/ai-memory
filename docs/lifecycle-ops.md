@@ -1566,13 +1566,25 @@ The waiting job is an ordinary queue row. It survives a restart, and when it
 runs it covers every observation the session has by then. Until then the
 session page keeps the previous LLM summary instead of the rule-based one; the
 handoff is still built from the new work. A page that is not an LLM summary is
-refreshed as usual. `memory_consolidate` runs at once and settles the waiting
-job.
+refreshed as usual.
+
+`memory_consolidate` runs at once and settles the waiting job when the session
+gained nothing meanwhile. If the session ended or reached a checkpoint after
+that run began, the newer job stays and is due one interval after the run.
+
+If the waiting job fails for good, the worker writes the rule-based page over
+the older LLM summary before it marks the job as failed, so the page contains
+the new work. If that page cannot be written, the job stays queued and is tried
+again after an hour; until then observation pruning keeps the session's raw
+observations. A page the agent wrote is never replaced.
 
 Status counts a waiting job as pending, so the oldest pending request can be as
 old as the interval. Observation pruning and `move-session` treat the session
 as having pending work for the same time. Setting the interval back to `0`
-affects only jobs queued afterwards.
+changes the due time only of jobs queued afterwards. While it is `0`, a job that
+was already waiting and then fails for good leaves the older LLM summary in
+place; run `memory_consolidate` for that session before observation retention
+removes its raw observations.
 
 ### Map-reduce consolidation (opt-in)
 

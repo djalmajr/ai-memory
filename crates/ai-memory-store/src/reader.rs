@@ -6750,6 +6750,67 @@ impl ReaderPool {
         .await
     }
 
+    /// How many observations a session holds, whatever project each landed in:
+    /// the measure a consolidation job's `generation` is counted in. An unknown
+    /// session counts as zero.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn whole_session_observation_count(&self, session_id: SessionId) -> StoreResult<i64> {
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                params![session_id.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Whether the queue already finished a job numbered like the session's
+    /// current observation count, but for other observations. Pruning lowers
+    /// the count, so a resumed session can climb back to a used generation, and
+    /// queueing it again inserts nothing. A completed job requested after the
+    /// newest observation did cover them all and does not count.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_generation_was_reused(&self, session_id: SessionId) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_consolidation_jobs \
+                 WHERE session_id = ?1 AND state NOT IN ('pending', 'running') \
+                   AND generation = (SELECT COUNT(*) FROM observations WHERE session_id = ?1) \
+                   AND NOT (state = 'completed' AND requested_at >= ( \
+                         SELECT MAX(created_at) FROM observations WHERE session_id = ?1)))",
+                params![session_id.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Whether a queued job (waiting or running) covers every observation the
+    /// session holds now.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_consolidation_is_queued(
+        &self,
+        session_id: SessionId,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM session_consolidation_jobs \
+                 WHERE session_id = ?1 AND state IN ('pending', 'running') \
+                   AND generation >= (SELECT COUNT(*) FROM observations WHERE session_id = ?1))",
+                params![session_id.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+    }
+
     /// Whether `policy` holds back the session's next LLM summary, so the
     /// summary already on `sessions/<id>.md` should stay there meanwhile.
     ///

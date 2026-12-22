@@ -172,6 +172,31 @@ impl SessionConsolidationJob {
     pub const fn attempt_spent(&self) -> bool {
         self.attempt_spent
     }
+
+    /// Whether [`fail`] with these arguments ends the job as `failed` instead
+    /// of scheduling a retry. The worker asks before settling, because the
+    /// session page has to hold the work before the row stops protecting the
+    /// raw observations from pruning.
+    #[must_use]
+    pub fn failure_is_final(&self, error: &str, retry_at: Option<i64>) -> bool {
+        let max_attempts = if matches!(
+            truncate_error(error).as_str(),
+            TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR
+                | FALLBACK_TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR
+        ) {
+            TRANSPORT_RECOVERY_MAX_ATTEMPTS
+        } else {
+            SESSION_CONSOLIDATION_MAX_ATTEMPTS
+        };
+        self.attempts >= max_attempts || retry_at.is_none()
+    }
+
+    /// Whether [`defer`] ends the job as `failed`: the claim has no attempt to
+    /// return and the row is already at the hard cap.
+    #[must_use]
+    pub const fn deferral_is_final(&self) -> bool {
+        !self.attempt_spent && self.attempts >= TRANSPORT_RECOVERY_MAX_ATTEMPTS
+    }
 }
 
 /// Whether the session must already have ended, or may be in any state.
@@ -485,8 +510,7 @@ pub fn claim_next(
 ///
 /// A newer generation queued while this round ran could not see its completion
 /// time, so the interval of `policy` is applied to it here, in the same
-/// transaction. A row that already spent an attempt or recorded an error keeps
-/// its retry time.
+/// transaction (`delay_newer_jobs`).
 pub fn complete(
     conn: &mut Connection,
     policy: ResummaryPolicy,
@@ -507,15 +531,29 @@ pub fn complete(
         ],
     )?;
     require_claim_update(changed)?;
-    if let Some(earliest) = policy.earliest_after(generation_i64(job), now) {
+    delay_newer_jobs(&tx, policy, job.session_id, generation_i64(job), now)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Apply the interval of `policy`, counted from a round of `generation`
+/// observations completed at `now`, to the newer jobs already queued. A row
+/// that spent an attempt or recorded an error keeps its retry time.
+fn delay_newer_jobs(
+    tx: &Transaction<'_>,
+    policy: ResummaryPolicy,
+    session_id: SessionId,
+    generation: i64,
+    now: i64,
+) -> StoreResult<()> {
+    if let Some(earliest) = policy.earliest_after(generation, now) {
         tx.execute(
             "UPDATE session_consolidation_jobs SET next_attempt_at = ?1 \
              WHERE session_id = ?2 AND generation > ?3 AND state = 'pending' \
                AND attempts = 0 AND last_error IS NULL",
-            params![earliest, job.session_id.as_bytes(), generation_i64(job)],
+            params![earliest, session_id.as_bytes(), generation],
         )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -529,16 +567,7 @@ pub fn fail(
 ) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
     let error = truncate_error(error);
-    let max_attempts = if matches!(
-        error.as_str(),
-        TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR
-            | FALLBACK_TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR
-    ) {
-        TRANSPORT_RECOVERY_MAX_ATTEMPTS
-    } else {
-        SESSION_CONSOLIDATION_MAX_ATTEMPTS
-    };
-    if job.attempts >= max_attempts || retry_at.is_none() {
+    if job.failure_is_final(&error, retry_at) {
         end_failed(conn, job, &error)?;
         Ok(true)
     } else {
@@ -624,7 +653,7 @@ pub fn defer(
     retry_at: i64,
 ) -> StoreResult<bool> {
     let error = truncate_error(error);
-    if !job.attempt_spent && job.attempts >= TRANSPORT_RECOVERY_MAX_ATTEMPTS {
+    if job.deferral_is_final() {
         end_failed(conn, job, &error)?;
         return Ok(true);
     }
@@ -657,6 +686,15 @@ pub fn defer(
 /// consolidated — a two-sources-of-truth inconsistency the operator sees. This
 /// flips those rows to `completed`.
 ///
+/// `covered` is the session's observation count (whatever project each row
+/// landed in, as `generation` counts them) from before the page was built. Only
+/// generations up to it are settled. A newer one was queued while the page was
+/// being built, holds work the page does not, and stays in the queue; when it
+/// is still waiting for its first attempt, `policy` counts its interval from
+/// this round, as [`complete`] does for the worker's own. A `failed` row above
+/// `covered` is settled only when it is also above the session's current count:
+/// pruning removed part of what it counted, so no later run can reach it.
+///
 /// It deliberately never touches a `running` row: that state is an active
 /// worker lease, and stomping it would violate the single-writer/collaboration
 /// invariants (a live automatic attempt must finish and settle its own row
@@ -668,15 +706,23 @@ pub fn defer(
 /// row was already `completed` or `running`).
 pub fn reconcile_session_consolidation_completed(
     conn: &mut Connection,
+    policy: ResummaryPolicy,
     session_id: SessionId,
+    covered: i64,
 ) -> StoreResult<usize> {
     let now = Timestamp::now().as_microsecond();
-    let changed = conn.execute(
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
         "UPDATE session_consolidation_jobs \
          SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
-         WHERE session_id = ?2 AND state IN ('failed', 'pending', 'superseded')",
-        params![now, session_id.as_bytes()],
+         WHERE session_id = ?2 \
+           AND ((state IN ('failed', 'pending', 'superseded') AND generation <= ?3) \
+             OR (state = 'failed' AND generation > ( \
+                   SELECT COUNT(*) FROM observations WHERE session_id = ?2)))",
+        params![now, session_id.as_bytes(), covered],
     )?;
+    delay_newer_jobs(&tx, policy, session_id, covered, now)?;
+    tx.commit()?;
     Ok(changed)
 }
 
@@ -1222,6 +1268,81 @@ mod tests {
             .unwrap()
             .expect("the job is due");
         assert_eq!(job.generation(), 3, "it covers the whole session");
+    }
+
+    /// A manual round settles the generations it read and nothing newer. The
+    /// newer job waits from that round's completion when the interval is on.
+    #[tokio::test]
+    async fn a_manual_round_settles_only_the_generations_it_covered() {
+        for (policy, delayed) in [
+            (ResummaryPolicy::default(), false),
+            (ResummaryPolicy::new(HOUR, 2), true),
+            (ResummaryPolicy::new(HOUR, 3), false),
+        ] {
+            let (tmp, store, ws, proj, session) = summarized_session(policy).await;
+            // The long-ago worker round no longer holds anything back.
+            raw(&tmp)
+                .execute("UPDATE session_consolidation_jobs SET completed_at = 1", [])
+                .unwrap();
+            resume_and_end(&store, ws, proj, session).await;
+            let before = rows(&tmp);
+            assert_eq!(before[1].next_attempt_at, before[1].requested_at);
+            let settled = store
+                .writer
+                .reconcile_session_consolidation_completed(session, 2)
+                .await
+                .unwrap();
+            assert_eq!(settled, 0, "generation 3 was not covered");
+            let after = rows(&tmp);
+            assert_eq!(after[1].state, "pending");
+            if delayed {
+                let waited = after[1].next_attempt_at - before[1].requested_at;
+                assert!((HOUR_MICROS..HOUR_MICROS + 60_000_000).contains(&waited));
+            } else {
+                assert_eq!(after[1].next_attempt_at, before[1].next_attempt_at);
+            }
+
+            // Control: a round that read all three observations settles it.
+            let settled = store
+                .writer
+                .reconcile_session_consolidation_completed(session, 3)
+                .await
+                .unwrap();
+            assert_eq!(settled, 1);
+            assert_eq!(rows(&tmp)[1].state, "completed");
+        }
+    }
+
+    /// A failed generation the manual round did not read stays failed, unless
+    /// pruning removed part of what it counted: then no later round can reach
+    /// its number, and the operator's rerun still clears it.
+    #[tokio::test]
+    async fn a_manual_round_clears_an_uncovered_failure_only_after_pruning() {
+        let (tmp, store, ws, proj, session) = summarized_session(ResummaryPolicy::default()).await;
+        resume_and_end(&store, ws, proj, session).await;
+        raw(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs SET state = 'failed', last_error = 'x' \
+                 WHERE generation = 3",
+                [],
+            )
+            .unwrap();
+        for (pruned, expected) in [(false, "failed"), (true, "completed")] {
+            if pruned {
+                raw(&tmp)
+                    .execute(
+                        "DELETE FROM observations WHERE id = (SELECT MIN(id) FROM observations)",
+                        [],
+                    )
+                    .unwrap();
+            }
+            store
+                .writer
+                .reconcile_session_consolidation_completed(session, 2)
+                .await
+                .unwrap();
+            assert_eq!(rows(&tmp)[1].state, expected);
+        }
     }
 
     /// What the page writers ask before they replace an LLM summary.
@@ -1994,7 +2115,7 @@ mod tests {
         // The manual reconcile flips the terminal row to `completed`.
         let updated = store
             .writer
-            .reconcile_session_consolidation_completed(session_id)
+            .reconcile_session_consolidation_completed(session_id, 1)
             .await
             .unwrap();
         assert_eq!(updated, 1, "the failed job row must be reconciled");
@@ -2033,7 +2154,7 @@ mod tests {
         // touch the `running` row.
         let updated = store
             .writer
-            .reconcile_session_consolidation_completed(session_id)
+            .reconcile_session_consolidation_completed(session_id, 1)
             .await
             .unwrap();
         assert_eq!(

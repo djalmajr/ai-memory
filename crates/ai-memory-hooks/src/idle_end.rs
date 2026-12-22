@@ -48,7 +48,10 @@ use ai_memory_store::{
 use ai_memory_wiki::{ConditionalWrite, Wiki, WritePageRequest};
 use tracing::{debug, info, warn};
 
-use crate::router::{llm_page_waits_for_resummary, stored_session_identity};
+use crate::router::{
+    RULE_BASED_PAGE_WRITE_ATTEMPTS, llm_page_waits_for_resummary, session_page_is_llm_summary,
+    stored_session_identity,
+};
 use crate::synth::{SessionDigest, synthesize_session_page};
 
 /// Bounded per-tick selection: one tick ends at most this many sessions; the
@@ -342,6 +345,11 @@ async fn summary_page_decision(
             true,
         )
         .await?
+        // The end would queue nothing, so the page must take the work now.
+        && !input
+            .reader
+            .session_generation_was_reused(session.session_id)
+            .await?
     {
         let observation_count = input
             .reader
@@ -437,6 +445,75 @@ pub async fn backfill_ended_session_summary(
             .await?,
         ConditionalWrite::Written(_)
     ))
+}
+
+/// Write the rule-based page over the LLM summary that
+/// `[consolidation] min_resummary_interval_secs` kept, because the job that
+/// would have replaced it is about to fail for good. Returns whether a page
+/// was written.
+///
+/// The caller settles the job only after this returns `Ok`: until then its row
+/// is `running`, which keeps the raw observations from being pruned while no
+/// page holds the session's last work.
+///
+/// Does nothing with the interval off, where the session's end already wrote
+/// this page, and leaves any page that is not the server's LLM summary (the
+/// agent's own, or an already rule-based one). The write is conditional on the
+/// version that was checked, so an agent page landing meanwhile is kept.
+///
+/// # Errors
+/// Propagates store, wiki, or stored-identity errors, and fails when the page
+/// keeps changing under the write. The job must then stay in the queue.
+pub async fn write_session_page_before_final_failure(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: &Wiki,
+    (workspace_id, project_id): (ai_memory_core::WorkspaceId, ai_memory_core::ProjectId),
+    session_id: SessionId,
+) -> anyhow::Result<bool> {
+    if !writer.resummary_policy().is_enabled() {
+        return Ok(false);
+    }
+    for _ in 0..RULE_BASED_PAGE_WRITE_ATTEMPTS {
+        // The version first, the check second: a page landing between the two
+        // is either seen by the check or fails the conditional write.
+        let Some(seen) = reader
+            .latest_page_id_by_ids(workspace_id, project_id, session_page_path(session_id))
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id)? {
+            return Ok(false);
+        }
+        let agent_kind = reader
+            .session_agent_kind(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("session {session_id} no longer exists"))?;
+        let actor_user = reader.session_actor_user(session_id).await?;
+        let digest = SessionDigest::load(reader, workspace_id, project_id, session_id).await?;
+        let request = summary_page_request(
+            reader,
+            (workspace_id, project_id),
+            session_id,
+            agent_kind,
+            actor_user,
+            &digest,
+        )
+        .await?;
+        if let ConditionalWrite::Written(_) = wiki
+            .write_page_if(request, PagePrecondition::Latest(seen))
+            .await?
+        {
+            if let Err(error) = wiki.commit_all(&format!(
+                "session {session_id}: rule-based page after a failed summary"
+            )) {
+                warn!(session = %session_id, %error, "rule-based session page auto-commit failed");
+            }
+            return Ok(true);
+        }
+    }
+    anyhow::bail!("session {session_id} page kept changing")
 }
 
 async fn summary_page_request(
