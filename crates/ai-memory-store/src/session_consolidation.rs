@@ -242,7 +242,10 @@ fn enqueue_eligible_in_tx(
     Ok(inserted == 1)
 }
 
-/// Claim the oldest due job, including a running job whose lease expired.
+/// Claim the job that has been due the longest, including a running job whose
+/// lease expired. A new job is due from the moment it is requested; a job that
+/// failed is due from its retry time, so it goes behind the jobs that were
+/// waiting before that.
 pub fn claim_next(
     conn: &mut Connection,
     now: i64,
@@ -258,7 +261,7 @@ pub fn claim_next(
              WHERE (state = 'pending' AND next_attempt_at <= ?2 \
                     AND (attempts < ?1 OR (attempts = ?1 AND last_error IS NULL))) \
                 OR (state = 'running' AND attempts <= ?1 AND started_at <= ?3) \
-             ORDER BY requested_at ASC, generation ASC \
+             ORDER BY next_attempt_at ASC, requested_at ASC, generation ASC \
              LIMIT 1",
             params![
                 i64::from(TRANSPORT_RECOVERY_MAX_ATTEMPTS),
@@ -357,12 +360,13 @@ pub fn complete(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreRe
 }
 
 /// Record a provider failure and either schedule another attempt or terminate.
+/// Returns `true` when the job ended as `failed`.
 pub fn fail(
     conn: &mut Connection,
     job: &SessionConsolidationJob,
     error: &str,
     retry_at: Option<i64>,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
     let error = truncate_error(error);
     let max_attempts = if matches!(
@@ -375,20 +379,8 @@ pub fn fail(
         SESSION_CONSOLIDATION_MAX_ATTEMPTS
     };
     if job.attempts >= max_attempts || retry_at.is_none() {
-        let changed = conn.execute(
-            "UPDATE session_consolidation_jobs \
-             SET state = 'failed', completed_at = ?1, claim_id = NULL, last_error = ?2 \
-             WHERE session_id = ?3 AND generation = ?4 \
-               AND state = 'running' AND claim_id = ?5",
-            params![
-                now,
-                error,
-                job.session_id.as_bytes(),
-                generation_i64(job),
-                job.claim_id.as_bytes(),
-            ],
-        )?;
-        require_claim_update(changed)
+        end_failed(conn, job, &error)?;
+        Ok(true)
     } else {
         let retry_at = retry_at.unwrap_or(now);
         let changed = conn.execute(
@@ -405,23 +397,48 @@ pub fn fail(
                 job.claim_id.as_bytes(),
             ],
         )?;
-        require_claim_update(changed)
+        require_claim_update(changed)?;
+        Ok(false)
     }
 }
 
-/// Release an in-flight claim during graceful shutdown without spending an
-/// attempt. The next server process can claim it immediately.
-pub fn release(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
+/// End a claimed job as `failed`. The claim id guard makes a stale claim a
+/// no-op.
+fn end_failed(
+    conn: &mut Connection,
+    job: &SessionConsolidationJob,
+    error: &str,
+) -> StoreResult<()> {
     let now = Timestamp::now().as_microsecond();
     let changed = conn.execute(
         "UPDATE session_consolidation_jobs \
-         SET state = 'pending', next_attempt_at = ?1, started_at = NULL, \
-             attempts = CASE WHEN ?2 = 1 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
-             claim_id = NULL \
+         SET state = 'failed', completed_at = ?1, claim_id = NULL, last_error = ?2 \
          WHERE session_id = ?3 AND generation = ?4 \
            AND state = 'running' AND claim_id = ?5",
         params![
             now,
+            error,
+            job.session_id.as_bytes(),
+            generation_i64(job),
+            job.claim_id.as_bytes(),
+        ],
+    )?;
+    require_claim_update(changed)
+}
+
+/// Release an in-flight claim during graceful shutdown without spending an
+/// attempt. The job keeps its due time, which had already passed when it was
+/// claimed, so the next server process can claim it at once and ahead of newer
+/// jobs.
+pub fn release(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreResult<()> {
+    let changed = conn.execute(
+        "UPDATE session_consolidation_jobs \
+         SET state = 'pending', started_at = NULL, \
+             attempts = CASE WHEN ?1 = 1 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
+             claim_id = NULL \
+         WHERE session_id = ?2 AND generation = ?3 \
+           AND state = 'running' AND claim_id = ?4",
+        params![
             i64::from(job.attempt_spent),
             job.session_id.as_bytes(),
             generation_i64(job),
@@ -435,13 +452,22 @@ pub fn release(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreRes
 /// streak. Like [`release`], this returns a claim-spent attempt to the row;
 /// unlike [`release`], it also records the redacted error and the deferred
 /// due time. The claim id guard makes a stale claim a no-op.
+///
+/// A claim with no attempt to return (a recovered lease, or a released final
+/// attempt) that is already at [`TRANSPORT_RECOVERY_MAX_ATTEMPTS`] ends as
+/// `failed` instead: a pending row at that cap with an error can never be
+/// claimed again. Returns `true` when the job ended that way.
 pub fn defer(
     conn: &mut Connection,
     job: &SessionConsolidationJob,
     error: &str,
     retry_at: i64,
-) -> StoreResult<()> {
+) -> StoreResult<bool> {
     let error = truncate_error(error);
+    if !job.attempt_spent && job.attempts >= TRANSPORT_RECOVERY_MAX_ATTEMPTS {
+        end_failed(conn, job, &error)?;
+        return Ok(true);
+    }
     let changed = conn.execute(
         "UPDATE session_consolidation_jobs \
          SET state = 'pending', next_attempt_at = ?1, started_at = NULL, \
@@ -458,7 +484,8 @@ pub fn defer(
             job.claim_id.as_bytes(),
         ],
     )?;
-    require_claim_update(changed)
+    require_claim_update(changed)?;
+    Ok(false)
 }
 
 /// Reconcile the durable job row after a manual `memory_consolidate` produced
@@ -937,6 +964,269 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(reclaimed.attempts(), 2);
+    }
+
+    /// Two ended sessions, queued in the returned order.
+    async fn two_queued_sessions() -> (tempfile::TempDir, Store, SessionId, SessionId) {
+        let (tmp, store, workspace_id, project_id, first) = ended_session().await;
+        store
+            .writer
+            .enqueue_session_consolidation(workspace_id, project_id, first)
+            .await
+            .unwrap();
+        let second = add_ended_session(&store, workspace_id, project_id).await;
+        store
+            .writer
+            .enqueue_session_consolidation(workspace_id, project_id, second)
+            .await
+            .unwrap();
+        (tmp, store, first, second)
+    }
+
+    async fn claim_at(store: &Store, now: i64) -> SessionConsolidationJob {
+        store
+            .writer
+            .claim_session_consolidation(now, now - 1_000_000)
+            .await
+            .unwrap()
+            .expect("a job is due")
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_waits_behind_the_jobs_not_tried_yet() {
+        let (_tmp, store, first, second) = two_queued_sessions().await;
+        let now = Timestamp::now().as_microsecond();
+        let job = claim_at(&store, now).await;
+        assert_eq!(job.session_id(), first, "new jobs keep their request order");
+        store
+            .writer
+            .fail_session_consolidation(job, "retry".into(), Some(now + 100))
+            .await
+            .unwrap();
+        assert_eq!(claim_at(&store, now + 200).await.session_id(), second);
+        assert_eq!(claim_at(&store, now + 200).await.session_id(), first);
+    }
+
+    #[tokio::test]
+    async fn jobs_due_at_the_same_time_keep_their_request_order() {
+        let (_tmp, store, first, second) = two_queued_sessions().await;
+        let now = Timestamp::now().as_microsecond();
+        let older = claim_at(&store, now).await;
+        let newer = claim_at(&store, now).await;
+        for job in [newer, older] {
+            store
+                .writer
+                .fail_session_consolidation(job, "retry".into(), Some(now + 100))
+                .await
+                .unwrap();
+        }
+        assert_eq!(claim_at(&store, now + 200).await.session_id(), first);
+        assert_eq!(claim_at(&store, now + 200).await.session_id(), second);
+    }
+
+    #[tokio::test]
+    async fn a_released_job_is_claimed_again_before_newer_jobs() {
+        let (_tmp, store, first, _second) = two_queued_sessions().await;
+        let (_, _, queued_due) = job_state_and_attempts(&store, first);
+        let now = Timestamp::now().as_microsecond();
+        let job = claim_at(&store, now).await;
+        assert_eq!(job.session_id(), first);
+        store
+            .writer
+            .release_session_consolidation(job)
+            .await
+            .unwrap();
+        assert_eq!(
+            job_state_and_attempts(&store, first),
+            ("pending".into(), 0, queued_due)
+        );
+        let now = Timestamp::now().as_microsecond();
+        assert_eq!(claim_at(&store, now).await.session_id(), first);
+    }
+
+    #[tokio::test]
+    async fn an_outage_settlement_reports_whether_the_job_ended() {
+        let (_tmp, store, workspace_id, project_id, session_id) = ended_session().await;
+        store
+            .writer
+            .enqueue_session_consolidation(workspace_id, project_id, session_id)
+            .await
+            .unwrap();
+        let now = Timestamp::now().as_microsecond();
+        let job = claim_at(&store, now).await;
+        let ended = store
+            .writer
+            .defer_session_consolidation(job, "outage".into(), now)
+            .await
+            .unwrap();
+        assert!(!ended, "a deferred job stays queued");
+        for attempt in 1..=SESSION_CONSOLIDATION_MAX_ATTEMPTS {
+            let job = claim_at(&store, now).await;
+            assert_eq!(job.attempts(), attempt);
+            let ended = store
+                .writer
+                .fail_session_consolidation(job, "outage".into(), Some(now))
+                .await
+                .unwrap();
+            assert_eq!(ended, attempt == SESSION_CONSOLIDATION_MAX_ATTEMPTS);
+        }
+        assert_eq!(job_state_and_attempts(&store, session_id).0, "failed");
+    }
+
+    /// The row after `defer`: state, attempts, completed, claimed, last error.
+    fn settled_row(
+        store: &Store,
+        session_id: SessionId,
+    ) -> (String, u32, bool, bool, Option<String>) {
+        let db = Connection::open(store.db_path()).unwrap();
+        db.query_row(
+            "SELECT state, attempts, completed_at IS NOT NULL, claim_id IS NOT NULL, last_error \
+             FROM session_consolidation_jobs WHERE session_id = ?1",
+            params![session_id.as_bytes()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap()
+    }
+
+    /// One session with `spent` transport failures behind it, and the time it
+    /// is due.
+    async fn session_with_transport_failures(
+        spent: u32,
+    ) -> (tempfile::TempDir, Store, SessionId, i64) {
+        let (tmp, store, workspace_id, project_id, session_id) = ended_session().await;
+        store
+            .writer
+            .enqueue_session_consolidation(workspace_id, project_id, session_id)
+            .await
+            .unwrap();
+        // Read after the enqueue, however long the setup took.
+        let now = Timestamp::now().as_microsecond();
+        for _ in 0..spent {
+            let job = claim_at(&store, now).await;
+            store
+                .writer
+                .fail_session_consolidation(
+                    job,
+                    TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR.into(),
+                    Some(now),
+                )
+                .await
+                .unwrap();
+        }
+        (tmp, store, session_id, now)
+    }
+
+    #[tokio::test]
+    async fn defer_ends_a_recovered_lease_at_the_hard_cap() {
+        let cap = TRANSPORT_RECOVERY_MAX_ATTEMPTS;
+        let (_tmp, store, session_id, now) = session_with_transport_failures(cap - 1).await;
+        // The last attempt's lease expires twice without a settlement.
+        claim_at(&store, now).await;
+        let stale = claim_at(&store, now + 2_000_000).await;
+        let current = claim_at(&store, now + 4_000_000).await;
+        assert_eq!((current.attempts(), current.attempt_spent()), (cap, false));
+
+        store
+            .writer
+            .defer_session_consolidation(stale, "outage".into(), now)
+            .await
+            .expect_err("a stale claim must not end the job");
+        assert_eq!(
+            settled_row(&store, session_id),
+            ("running".into(), cap, false, true, None)
+        );
+
+        let ended = store
+            .writer
+            .defer_session_consolidation(current, "outage".into(), now)
+            .await
+            .unwrap();
+        assert!(ended);
+        assert_eq!(
+            settled_row(&store, session_id),
+            ("failed".into(), cap, true, false, Some("outage".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn defer_ends_a_released_final_attempt_at_the_hard_cap() {
+        let cap = TRANSPORT_RECOVERY_MAX_ATTEMPTS;
+        let (_tmp, store, session_id, now) = session_with_transport_failures(cap - 1).await;
+        claim_at(&store, now).await;
+        let recovered = claim_at(&store, now + 2_000_000).await;
+        store
+            .writer
+            .release_session_consolidation(recovered)
+            .await
+            .unwrap();
+        let resumed = claim_at(&store, now).await;
+        assert!(!resumed.attempt_spent());
+        let ended = store
+            .writer
+            .defer_session_consolidation(resumed, "outage".into(), now)
+            .await
+            .unwrap();
+        assert!(ended);
+        assert_eq!(settled_row(&store, session_id).0, "failed");
+    }
+
+    #[tokio::test]
+    async fn defer_returns_the_attempt_of_a_claim_that_spent_the_last_one() {
+        let cap = TRANSPORT_RECOVERY_MAX_ATTEMPTS;
+        let (_tmp, store, session_id, now) = session_with_transport_failures(cap - 1).await;
+        let last = claim_at(&store, now).await;
+        assert_eq!((last.attempts(), last.attempt_spent()), (cap, true));
+        let ended = store
+            .writer
+            .defer_session_consolidation(last, "outage".into(), now)
+            .await
+            .unwrap();
+        assert!(!ended);
+        assert_eq!(
+            settled_row(&store, session_id),
+            (
+                "pending".into(),
+                cap - 1,
+                false,
+                false,
+                Some("outage".into())
+            )
+        );
+        assert_eq!(claim_at(&store, now).await.attempts(), cap);
+    }
+
+    #[tokio::test]
+    async fn defer_keeps_a_recovered_lease_below_the_hard_cap_claimable() {
+        let cap = TRANSPORT_RECOVERY_MAX_ATTEMPTS;
+        let (_tmp, store, session_id, now) = session_with_transport_failures(cap - 2).await;
+        claim_at(&store, now).await;
+        let recovered = claim_at(&store, now + 2_000_000).await;
+        assert!(!recovered.attempt_spent());
+        let ended = store
+            .writer
+            .defer_session_consolidation(recovered, "outage".into(), now)
+            .await
+            .unwrap();
+        assert!(!ended);
+        assert_eq!(
+            settled_row(&store, session_id),
+            (
+                "pending".into(),
+                cap - 1,
+                false,
+                false,
+                Some("outage".into())
+            )
+        );
+        assert_eq!(claim_at(&store, now).await.attempts(), cap);
     }
 
     #[tokio::test]

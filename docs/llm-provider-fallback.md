@@ -239,10 +239,10 @@ route. The server persists the pause in its data directory. New and existing
 jobs stay queued without spending attempts, and existing heuristic pages remain
 available. A working fallback can finish a job without pausing the queue.
 
-While the server is running, the worker resumes with the oldest due job when
-the first candidate is eligible. After a restart, the worker waits for the
-latest known deadline on the route so it honors each provider's retry hint
-after the individual circuits have reset. This can delay an earlier
+While the server is running, the worker resumes with the job that has been due
+the longest when the first candidate is eligible. After a restart, the worker
+waits for the latest known deadline on the route so it honors each provider's
+retry hint after the individual circuits have reset. This can delay an earlier
 candidate until the later deadline. A real queued success clears the pause.
 
 Changing the consolidation route on restart also allows the worker to resume.
@@ -250,6 +250,19 @@ Replacing a credential under the same name may leave the pause in effect
 until its deadline. If the route is still exhausted when work resumes, the
 worker pauses again and charges only that job's actual attempt against its
 retry limit. Recovery always uses a real queued job.
+
+The queue also pauses when the provider answers HTTP 503 and reports no
+exhausted quota. The pause is 60 seconds, then 120, 240, 480 and 600 seconds
+for each further 503 in a row. A longer provider retry hint replaces the step,
+up to 600 seconds. A written page, or a model answer that is truncated, empty
+or unreadable, ends the run of 503s. A fallback chain that reports every
+candidate as failed does not count as this outage.
+
+Only the first 503 of a run charges the job an attempt. Later ones return it to
+the queue without a charge. The failed session is due again after twice the
+pause, so sessions that were already waiting go first. A session ends as failed
+after 5 charged attempts, and its heuristic page remains. The pause is kept in
+memory, so a restarted server probes at once.
 
 Example, Anthropic as primary with OpenAI taking over when the Anthropic
 balance runs out:

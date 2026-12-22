@@ -294,7 +294,7 @@ version in [`docs/changelog/`](docs/changelog/):
   active, missing, self and last-root deletions with the appropriate status.
   Open sessions are ended by the normal idle auto-end without an owner; the
   exact deletion marker is recognized instead of being rejected as malformed.
-- Fixed SessionEnd consolidation during provider-wide HTTP 503 outages: the worker now pauses the whole queue with bounded 60/120/240/480/600-second backoff, preserves pending jobs, and charges only the first attempt of each outage streak. Other failures and the persisted billing cooldown behavior remain unchanged. (#64)
+- Fixed SessionEnd consolidation during provider-wide HTTP 503 outages: the worker now pauses the whole queue with bounded 60/120/240/480/600-second backoff, preserves pending jobs, and charges only the first attempt of each outage streak. The queue now takes jobs in the order they became due, so a retried job waits behind those already queued, and a job interrupted by a shutdown keeps its place. The persisted billing cooldown is unchanged. (#64)
 
 ### Security
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to

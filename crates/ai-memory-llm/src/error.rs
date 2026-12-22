@@ -265,11 +265,19 @@ impl LlmError {
     /// Whether the provider is unavailable as a whole rather than refusing
     /// this prompt deterministically. HTTP 503 covers direct provider,
     /// capacity and ambiguous-retry failures; exhausted quota keeps its own
-    /// billing semantics. Other 5xx statuses and transport timeouts do not
+    /// billing semantics, including one reported only by the replay of an
+    /// ambiguous request. Other 5xx statuses and transport timeouts do not
     /// prove a route-wide outage.
     #[must_use]
     pub fn is_provider_unavailable(&self) -> bool {
-        self.http_status() == Some(503) && !self.is_quota_exhausted()
+        let quota_on_replay = matches!(
+            self,
+            Self::AmbiguousRetryExhausted {
+                class: "quota-exhausted",
+                ..
+            }
+        );
+        self.http_status() == Some(503) && !self.is_quota_exhausted() && !quota_on_replay
     }
 
     /// Whether an ordered fallback chain should try its next candidate:
@@ -672,6 +680,13 @@ mod tests {
             assert!(!provider(status, "failed").is_provider_unavailable());
         }
         assert!(!LlmError::Auth("expired".into()).is_provider_unavailable());
+        assert!(
+            !LlmError::AmbiguousRetryExhausted {
+                class: "quota-exhausted",
+                status: Some(503),
+            }
+            .is_provider_unavailable()
+        );
         assert!(
             !provider(503, r#"{"error":{"code":"insufficient_quota"}}"#).is_provider_unavailable()
         );

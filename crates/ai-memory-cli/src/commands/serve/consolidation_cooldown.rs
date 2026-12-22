@@ -268,6 +268,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn remaining_is_the_later_of_the_billing_and_outage_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cooldown =
+            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let billing = Duration::from_secs(300);
+        cooldown.pause(0, billing, billing);
+        let error = LlmError::AmbiguousRetryExhausted {
+            class: "provider",
+            status: Some(503),
+        };
+        let (outage, _) = cooldown.outage_pause(&error).unwrap();
+        assert_eq!(outage, Duration::from_secs(60));
+        assert_eq!(cooldown.remaining(0), Some(billing));
+
+        let short = Duration::from_secs(30);
+        cooldown.pause(0, short, short);
+        assert_eq!(cooldown.remaining(0), Some(outage));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn provider_outage_honors_retry_hint_and_is_not_persisted() {
         let dir = tempfile::tempdir().unwrap();
         let mut cooldown =
