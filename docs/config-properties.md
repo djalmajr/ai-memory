@@ -238,6 +238,7 @@ The defaults come from `ai_memory_store::RetrievalTuning::default()`.
 | `min_resummary_observations` | `500` | `AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_OBSERVATIONS` | The interval applies only when the last completed summary covered at least this many observations. No effect while the interval is `0`. |
 | `outage_pause_initial_secs` | `60` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_INITIAL_SECS` | First pause of the consolidation queue when the provider is unavailable (HTTP 503); it doubles for each further 503 in a row. At least `1`. |
 | `outage_pause_max_secs` | `600` | `AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_MAX_SECS` | Longest such pause, and the cap on the provider's retry hint. At least `outage_pause_initial_secs`, at most `31536000`. |
+| `map_result_retention_days` | `0` (off) | `AI_MEMORY_CONSOLIDATION__MAP_RESULT_RETENTION_DAYS` | Keep the map results a published map-reduce page was built from, so the next summary of a session that grew asks the model only about its new or changed blocks. The forget sweep deletes results no page has used for this many days. At most `365`. No reuse while `chunk_input_tokens` is `0`. |
 
 ## `[auto_improve]`
 

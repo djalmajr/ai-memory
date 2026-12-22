@@ -3748,13 +3748,20 @@ async fn prune_before(
 /// publishes text built from the observations that are gone.
 #[tokio::test]
 async fn a_prune_during_the_round_keeps_no_map_result() {
-    for (cutoff, deleted, kept) in [(3_500_000, 4, 0), (0, 0, 4)] {
+    // A block that was split keeps one row per half, not its own.
+    let split = always_splitting as fn() -> Arc<StagedLlm>;
+    for (llm, calls, cutoff, deleted, kept) in [
+        (staged as fn() -> Arc<StagedLlm>, 4, 3_500_000, 4, 0),
+        (staged, 4, 0, 0, 4),
+        (split, 24, 3_500_000, 4, 0),
+        (split, 24, 0, 0, 14),
+    ] {
         let s = GrowingSession::new().await;
         s.round(true, Entry::Manual, &staged()).await;
         // A late row in block one makes the round map the oldest rows again.
         s.add_at(1_500_000).await;
         s.add(11..=13).await;
-        let llm = staged();
+        let llm = llm();
         let (writer, db, ws, proj) = (
             s.store.writer.clone(),
             s.store.db_path().to_owned(),
@@ -3765,7 +3772,7 @@ async fn a_prune_during_the_round_keeps_no_map_result() {
             assert_eq!(prune_before(writer, db, ws, proj, cutoff).await, deleted);
         }));
         s.try_round(true, &llm).await.unwrap();
-        assert_eq!(llm.calls(), (4, 0, 1));
+        assert_eq!(llm.calls(), (calls, 0, 1));
         assert_eq!(s.rows().await.len(), kept, "{deleted} deleted");
 
         s.add(14..=14).await;

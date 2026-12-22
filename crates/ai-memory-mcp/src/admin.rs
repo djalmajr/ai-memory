@@ -116,6 +116,7 @@ struct SweepTuning {
     breadth_weight: f64,
     retention: ObservationRetention,
     token_call_tool_retention_days: i64,
+    map_result_retention_days: u32,
     /// Opt-in age bound for the hook event ledgers (disabled by default).
     ledger_retention: LedgerRetention,
     /// A2 opt-in: compact cold episodic pages instead of evicting them.
@@ -760,6 +761,28 @@ pub fn admin_router_with_token_tool_retention(
     token_call_tool_retention_days: i64,
     compact_cold_episodic: bool,
 ) -> Router {
+    admin_router_with_map_result_retention(
+        state,
+        breadth_weight,
+        retention,
+        ledger_retention,
+        token_call_tool_retention_days,
+        0,
+        compact_cold_episodic,
+    )
+}
+
+/// Build the admin router with every sweep knob, the opt-in age limit of kept
+/// map-reduce results included (`0` = the sweep leaves them alone).
+pub fn admin_router_with_map_result_retention(
+    state: AdminState,
+    breadth_weight: f64,
+    retention: ObservationRetention,
+    ledger_retention: LedgerRetention,
+    token_call_tool_retention_days: i64,
+    map_result_retention_days: u32,
+    compact_cold_episodic: bool,
+) -> Router {
     let state = Arc::new(state);
     let operational = Router::new()
         .route("/admin/backup", post(handle_backup))
@@ -897,6 +920,7 @@ pub fn admin_router_with_token_tool_retention(
             retention,
             ledger_retention,
             token_call_tool_retention_days,
+            map_result_retention_days,
             compact_cold_episodic,
         }))
 }
@@ -4281,7 +4305,7 @@ async fn handle_forget_sweep(
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     let (ws, proj) = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
 
-    ai_memory_consolidate::run_sweep_with_token_tool_retention(
+    ai_memory_consolidate::run_sweep_with_map_result_retention(
         &state.reader,
         &state.writer,
         Some(&state.wiki),
@@ -4294,6 +4318,7 @@ async fn handle_forget_sweep(
         ColdClusterDedup::default(),
         tuning.ledger_retention,
         tuning.token_call_tool_retention_days,
+        tuning.map_result_retention_days,
         req.dry_run,
     )
     .await

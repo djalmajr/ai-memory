@@ -1880,12 +1880,23 @@ pub struct ConsolidationSettings {
     /// Longest such pause, and the cap on the provider's own retry hint. At
     /// most one year.
     pub outage_pause_max_secs: u64,
+    /// Days to keep the map results a published map-reduce page was built from
+    /// (`0` = off, every one is deleted after publishing). While they are kept,
+    /// the next summary of a session that grew asks the model only about its
+    /// new or changed blocks. The forget sweep deletes results that no page has
+    /// used for this many days. At most one year. No effect on new summaries
+    /// while [`Self::chunk_input_tokens`] is `0`. Env:
+    /// `AI_MEMORY_CONSOLIDATION__MAP_RESULT_RETENTION_DAYS`.
+    pub map_result_retention_days: u32,
 }
 
 impl ConsolidationSettings {
     /// Longest wait the seconds-valued keys accept, the same year as
     /// `sessions.idle_end_after_hours`: a typo cannot park a summary for good.
     const MAX_WAIT_SECS: u64 = 365 * 24 * 60 * 60;
+
+    /// The same year, for the key counted in days.
+    const MAX_MAP_RESULT_RETENTION_DAYS: u32 = 365;
 
     /// The store's form of the two `min_resummary_*` keys.
     #[must_use]
@@ -1896,8 +1907,9 @@ impl ConsolidationSettings {
         )
     }
 
-    /// Refuse waits that would never end or never start.
-    fn validate_waits(&self) -> anyhow::Result<()> {
+    /// Refuse waits that would never end or never start, and a retention
+    /// beyond the same year.
+    fn validate_times(&self) -> anyhow::Result<()> {
         if self.min_resummary_interval_secs > Self::MAX_WAIT_SECS {
             anyhow::bail!(
                 "consolidation.min_resummary_interval_secs must be 0 (off) or at most {} \
@@ -1924,6 +1936,14 @@ impl ConsolidationSettings {
                 self.outage_pause_max_secs
             );
         }
+        if self.map_result_retention_days > Self::MAX_MAP_RESULT_RETENTION_DAYS {
+            anyhow::bail!(
+                "consolidation.map_result_retention_days must be 0 (off) or at most {} \
+                 days (one year); got {}",
+                Self::MAX_MAP_RESULT_RETENTION_DAYS,
+                self.map_result_retention_days
+            );
+        }
         Ok(())
     }
 }
@@ -1942,6 +1962,7 @@ impl Default for ConsolidationSettings {
             min_resummary_observations: 500,
             outage_pause_initial_secs: 60,
             outage_pause_max_secs: 600,
+            map_result_retention_days: 0,
         }
     }
 }
@@ -3489,7 +3510,7 @@ impl Config {
                 );
             }
         }
-        config.consolidation.validate_waits()?;
+        config.consolidation.validate_times()?;
         let min_output_tokens = ai_memory_consolidate::MIN_CONSOLIDATION_MAX_OUTPUT_TOKENS;
         if config.consolidation.max_output_tokens < min_output_tokens {
             anyhow::bail!(
@@ -7200,6 +7221,11 @@ mod tests {
             "min_resummary_interval_secs = 31536000\noutage_pause_initial_secs = 600",
         )
         .expect("the bounds themselves are accepted");
+        assert_eq!(defaults.map_result_retention_days, 0);
+        for days in [0, 1, 365] {
+            let set = load_consolidation(&format!("map_result_retention_days = {days}")).unwrap();
+            assert_eq!(set.consolidation.map_result_retention_days, days);
+        }
     }
 
     #[test]
@@ -7236,6 +7262,14 @@ mod tests {
             (
                 "outage_pause_max_secs = 31536001",
                 "consolidation.outage_pause_max_secs",
+            ),
+            (
+                "map_result_retention_days = 366",
+                "consolidation.map_result_retention_days",
+            ),
+            (
+                "map_result_retention_days = -1",
+                "consolidation.map_result_retention_days",
             ),
         ] {
             let error = load_consolidation(body).expect_err(body);
@@ -7376,6 +7410,7 @@ max_input_tokens = {tokens}
             assert_eq!(cfg.consolidation.min_resummary_observations, 200);
             assert_eq!(cfg.consolidation.outage_pause_initial_secs, 30);
             assert_eq!(cfg.consolidation.outage_pause_max_secs, 1_800);
+            assert_eq!(cfg.consolidation.map_result_retention_days, 30);
             assert_eq!(cfg.sessions.idle_end_after_hours, 24);
             assert!(cfg.llm_tokenizer_path.is_none());
             assert_eq!(
@@ -7400,6 +7435,7 @@ max_input_tokens = {tokens}
                 .env("AI_MEMORY_CONSOLIDATION__MIN_RESUMMARY_OBSERVATIONS", "200")
                 .env("AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_INITIAL_SECS", "30")
                 .env("AI_MEMORY_CONSOLIDATION__OUTAGE_PAUSE_MAX_SECS", "1800")
+                .env("AI_MEMORY_CONSOLIDATION__MAP_RESULT_RETENTION_DAYS", "30")
                 .env("AI_MEMORY_LLM_REASONING_EFFORT", "medium")
                 .env("AI_MEMORY_LLM_BASE_URL", "http://127.0.0.1:9/v1")
                 .env("AI_MEMORY_LLM_MODEL", "test-model")

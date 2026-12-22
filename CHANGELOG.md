@@ -130,6 +130,14 @@ version in [`docs/changelog/`](docs/changelog/):
   `outage_pause_max_secs` (default `600`), which set the pause of the
   consolidation queue while the provider answers HTTP 503. The defaults keep the
   previous schedule. (#66)
+- Added `[consolidation] map_result_retention_days` (env
+  `AI_MEMORY_CONSOLIDATION__MAP_RESULT_RETENTION_DAYS`, default `0` = off). It
+  keeps the map results a published map-reduce page was built from, so the next
+  summary of a session that grew asks the model only about its new or changed
+  blocks. The forget sweep deletes results no page has used for that many days
+  and reports them in `map_results_prunable`, `map_results_pruned` and
+  `map_result_prune_batches`. The kept rows hold text derived from the session
+  and are included in backups. Sessions summarized in a single call gain nothing.
 
 ### Changed
 - Made upstream's `provider_error` the only parser of provider retry hints
@@ -313,6 +321,14 @@ version in [`docs/changelog/`](docs/changelog/):
   pinned, keeps the job. A job that fails for good while the page is an LLM
   summary that does not cite the session's last work now writes the rule-based
   page first. (#66)
+- Fixed `reorg` leaving a session's map-reduce checkpoints under the old project.
+  They now move with the session, so a resumed run reuses them.
+- Fixed observation pruning leaving map-reduce checkpoints behind. Text derived
+  from pruned observations is now deleted in the same transaction, and a summary
+  that was running during the prune does not keep it after publishing its page.
+- Fixed a session end that failed halfway and was delivered again, or replaced by
+  the idle end, more than `min_resummary_interval_secs` later: the rule-based
+  page no longer replaces the LLM summary that already covers the session.
 
 ### Security
 - Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706.

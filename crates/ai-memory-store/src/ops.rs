@@ -9134,6 +9134,46 @@ pub fn clear_consolidation_chunks(
     Ok(())
 }
 
+/// Which of a project's map-reduce checkpoints the age sweep deletes, shared by
+/// the delete and its dry-run count (`ReaderPool::expired_consolidation_chunk_count`)
+/// so a dry run reports exactly what a real run would delete. `?1` and `?2` name
+/// the project, `?3` the age limit. A job the worker can still claim (see
+/// [`OBSERVATION_PRUNE_SESSION_GUARD_SQL`]) will reuse its session's rows,
+/// in whichever project they are.
+pub(crate) const EXPIRED_CHECKPOINTS_SQL: &str = "FROM consolidation_chunk_progress c \
+     WHERE c.workspace_id = ?1 AND c.project_id = ?2 AND c.created_at < ?3 \
+       AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs j \
+                       WHERE j.session_id = c.session_id \
+                         AND j.state IN ('pending', 'running'))";
+
+/// Delete one bounded batch of a project's map-reduce checkpoints that no
+/// published page has used since `cutoff_us`, oldest first. Returns how many
+/// rows went. A manual round that is running has no job to protect its rows;
+/// losing one costs it a repeated map call, never part of the page.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn prune_expired_consolidation_chunks(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    cutoff_us: i64,
+    batch: usize,
+) -> StoreResult<usize> {
+    Ok(conn.execute(
+        &format!(
+            "DELETE FROM consolidation_chunk_progress WHERE rowid IN \
+             (SELECT c.rowid {EXPIRED_CHECKPOINTS_SQL} ORDER BY c.created_at LIMIT ?4)"
+        ),
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            cutoff_us,
+            i64::try_from(batch).unwrap_or(i64::MAX),
+        ],
+    )?)
+}
+
 /// Whether one observation is still in the scope its checkpoints belong to.
 const OBSERVATION_IN_SCOPE_SQL: &str = "SELECT 1 FROM observations \
      WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 AND session_id = ?4";
@@ -12204,6 +12244,92 @@ pub(crate) mod tests {
             let got = plan(sql, params);
             println!("SQLite {}: {got}", rusqlite::version());
             assert_eq!(got, expected);
+        }
+    }
+
+    /// The age sweep takes a project's old rows only, oldest first and one
+    /// batch at a time. A session with a job the worker can still claim keeps
+    /// its rows, in whichever project they are.
+    #[test]
+    fn the_age_sweep_takes_only_old_rows_nothing_will_reuse() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let mut left_alone = Vec::new();
+        let mut taken = Vec::new();
+        for (state, goes) in [
+            (None, true),
+            (Some("completed"), true),
+            (Some("failed"), true),
+            (Some("superseded"), true),
+            (Some("pending"), false),
+            (Some("running"), false),
+        ] {
+            let sid = SessionId::new();
+            begin_session(&mut conn, &hook_session(sid, ws, proj, None)).unwrap();
+            if let Some(state) = state {
+                conn.execute(
+                    "INSERT INTO session_consolidation_jobs \
+                     (session_id, workspace_id, project_id, generation, state, requested_at, \
+                      next_attempt_at) VALUES (?1, ?2, ?3, 1, ?4, 1, 1)",
+                    params![sid.as_bytes(), ws.as_bytes(), proj.as_bytes(), state],
+                )
+                .unwrap();
+            }
+            for (w, p, fp, at) in [
+                (ws, proj, "oldest", 1),
+                (ws, proj, "old", 99),
+                (ws, proj, "at-the-limit", 100),
+                (ws, other, "old", 1),
+                (ws_other, proj, "old", 1),
+            ] {
+                record_consolidation_chunk(&conn, &w, &p, &sid, fp, "text").unwrap();
+                conn.execute(
+                    "UPDATE consolidation_chunk_progress SET created_at = ?1 \
+                     WHERE workspace_id = ?2 AND project_id = ?3 AND session_id = ?4 \
+                       AND chunk_fingerprint = ?5",
+                    params![at, w.as_bytes(), p.as_bytes(), sid.as_bytes(), fp],
+                )
+                .unwrap();
+            }
+            if goes {
+                taken.push(sid);
+            } else {
+                left_alone.push(sid);
+            }
+        }
+        let named = |conn: &Connection, sid: &SessionId| -> Vec<String> {
+            checkpoint_rows(conn, &ws, &proj, sid)
+                .into_iter()
+                .map(|row| row.0)
+                .collect()
+        };
+
+        let sweep = |conn: &Connection, batch| {
+            prune_expired_consolidation_chunks(conn, ws, proj, 100, batch).unwrap()
+        };
+        assert_eq!(sweep(&conn, 4), 4);
+        for sid in &taken {
+            assert_eq!(named(&conn, sid), ["at-the-limit", "old"], "oldest first");
+        }
+        assert_eq!(sweep(&conn, 100), 4);
+        assert_eq!(sweep(&conn, 100), 0);
+        for sid in &taken {
+            assert_eq!(named(&conn, sid), ["at-the-limit"]);
+        }
+        for sid in &left_alone {
+            assert_eq!(named(&conn, sid), ["at-the-limit", "old", "oldest"]);
+        }
+        for sid in taken.iter().chain(&left_alone) {
+            assert_eq!(checkpoint_rows(&conn, &ws, &other, sid).len(), 1);
+            assert_eq!(checkpoint_rows(&conn, &ws_other, &proj, sid).len(), 1);
+        }
+
+        // The jobs above belong to `proj`; they protect these rows as well.
+        let deleted = prune_expired_consolidation_chunks(&conn, ws, other, 100, 100).unwrap();
+        assert_eq!(deleted, taken.len());
+        for sid in &left_alone {
+            assert_eq!(checkpoint_rows(&conn, &ws, &other, sid).len(), 1);
         }
     }
 

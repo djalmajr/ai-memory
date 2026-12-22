@@ -34,6 +34,11 @@
 //! hard-deleted by the passes above keeps its raw capture, because that capture
 //! is now the only surviving copy.
 //!
+//! Map result pass (opt-in, disabled unless `map_result_retention_days > 0`)
+//! deletes map-reduce checkpoints that no published page has used for that many
+//! days, except in sessions with a consolidation job the worker can still
+//! claim.
+//!
 //! Event ledger pass (opt-in, disabled unless `LedgerRetention::months > 0`)
 //! deletes old hook event ledgers (`log-YYYY-MM.md`, one per project per
 //! month) once their month ended at least that many whole calendar months ago.
@@ -246,6 +251,13 @@ pub struct SweepReport {
     pub token_call_tools_pruned: usize,
     /// Number of bounded token-call-tool prune transactions.
     pub token_call_tool_prune_batches: usize,
+    /// Kept map-reduce results past their retention age at sweep start.
+    /// Reported in both modes; `0` when map results are not kept (the default).
+    pub map_results_prunable: usize,
+    /// Kept map-reduce results deleted in this sweep (zero on dry-run).
+    pub map_results_pruned: usize,
+    /// Number of bounded map-result prune transactions.
+    pub map_result_prune_batches: usize,
     /// Old hook event ledgers (`log-YYYY-MM.md`) the ledger pass matched.
     /// Reported in both modes; `0` when ledger retention is disabled (the
     /// default) or the caller has no wiki handle.
@@ -590,6 +602,50 @@ pub async fn run_sweep_with_ledgers(
         dedup,
         ledgers,
         0,
+        0,
+        Timestamp::now(),
+        dry_run,
+    )
+    .await
+}
+
+/// Run a sweep with everything [`run_sweep_with_token_tool_retention`] does
+/// plus the opt-in age limit on kept map-reduce results. `0` days (the default
+/// everywhere) leaves every checkpoint row alone.
+///
+/// # Errors
+/// Same as [`run_sweep_with_token_tool_retention`].
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sweep_with_map_result_retention(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: Option<&Wiki>,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    params: &DecayParams,
+    breadth_weight: f64,
+    retention: ObservationRetention,
+    compact_cold_episodic: bool,
+    dedup: ColdClusterDedup,
+    ledgers: LedgerRetention,
+    token_call_tool_retention_days: i64,
+    map_result_retention_days: u32,
+    dry_run: bool,
+) -> Result<SweepReport, SweepError> {
+    run_sweep_at(
+        reader,
+        writer,
+        wiki,
+        workspace_id,
+        project_id,
+        params,
+        breadth_weight,
+        retention,
+        compact_cold_episodic,
+        dedup,
+        ledgers,
+        token_call_tool_retention_days,
+        map_result_retention_days,
         Timestamp::now(),
         dry_run,
     )
@@ -616,7 +672,7 @@ pub async fn run_sweep_with_token_tool_retention(
     token_call_tool_retention_days: i64,
     dry_run: bool,
 ) -> Result<SweepReport, SweepError> {
-    run_sweep_at(
+    run_sweep_with_map_result_retention(
         reader,
         writer,
         wiki,
@@ -629,7 +685,7 @@ pub async fn run_sweep_with_token_tool_retention(
         dedup,
         ledgers,
         token_call_tool_retention_days,
-        Timestamp::now(),
+        0,
         dry_run,
     )
     .await
@@ -642,7 +698,7 @@ pub async fn run_sweep_with_token_tool_retention(
 /// `Timestamp::now()`, because it has to sit after this run's own eviction
 /// stamps — see the inline note.)
 ///
-/// Production callers go through [`run_sweep_with_ledgers`] (which passes
+/// Production callers go through [`run_sweep_with_map_result_retention`] (which passes
 /// `Timestamp::now()`), so this changes no production behaviour. The seam
 /// exists so the integration tests can hold the pass at a fixed UTC instant,
 /// away from the real month boundary a wall-clock run could cross mid-test.
@@ -663,6 +719,7 @@ pub(crate) async fn run_sweep_at(
     dedup: ColdClusterDedup,
     ledgers: LedgerRetention,
     token_call_tool_retention_days: i64,
+    map_result_retention_days: u32,
     now: Timestamp,
     dry_run: bool,
 ) -> Result<SweepReport, SweepError> {
@@ -1038,6 +1095,34 @@ pub(crate) async fn run_sweep_at(
         }
     }
 
+    let mut map_results_prunable = 0;
+    let mut map_results_pruned = 0;
+    let mut map_result_prune_batches = 0;
+    if map_result_retention_days > 0 && retention.batch > 0 {
+        let cutoff = now_us
+            .saturating_sub(i64::from(map_result_retention_days).saturating_mul(US_PER_DAY_I64));
+        map_results_prunable = reader
+            .expired_consolidation_chunk_count(workspace_id, project_id, cutoff)
+            .await?;
+        if !dry_run {
+            loop {
+                let n = writer
+                    .prune_expired_consolidation_chunks(
+                        workspace_id,
+                        project_id,
+                        cutoff,
+                        retention.batch,
+                    )
+                    .await?;
+                map_results_pruned += n;
+                map_result_prune_batches += 1;
+                if n < retention.batch {
+                    break;
+                }
+            }
+        }
+    }
+
     // Event ledger pass, last: files, not pages, so nothing above depends on it
     // and it depends on nothing above. Both modes list; only a real run deletes.
     let ledger_outcome = match wiki {
@@ -1071,6 +1156,9 @@ pub(crate) async fn run_sweep_at(
         token_call_tools_prunable,
         token_call_tools_pruned,
         token_call_tool_prune_batches,
+        map_results_prunable,
+        map_results_pruned,
+        map_result_prune_batches,
         ledgers_prunable: ledger_outcome.matched,
         ledger_bytes_prunable: ledger_outcome.matched_bytes,
         ledgers_pruned: ledger_outcome.deleted,

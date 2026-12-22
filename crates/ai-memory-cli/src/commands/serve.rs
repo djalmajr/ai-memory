@@ -1785,6 +1785,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         .with_decay_breadth_weight(config.decay.breadth_weight)
         .with_observation_retention(config.decay.observation_retention())
         .with_token_call_tool_retention_days(config.decay.token_call_tool_retention_days)
+        .with_map_result_retention_days(config.consolidation.map_result_retention_days)
         .with_ledger_retention(config.decay.ledger_retention())
         .with_compact_cold_episodic(config.decay.compact_cold_episodic)
         .with_contradiction_band(config.contradiction_band_min, config.contradiction_band_max)
@@ -1844,6 +1845,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         config.consolidate_on_session_end,
         consolidator.is_some(),
         config.consolidation.output_language.clone(),
+        config.consolidation.map_result_retention_days,
         serve_lock.is_some(),
     )
     .await;
@@ -2070,7 +2072,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 home_dir: config.home_dir.clone(),
                 trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
             });
-            let admin = ai_memory_mcp::admin::admin_router_with_token_tool_retention(
+            let admin = ai_memory_mcp::admin::admin_router_with_map_result_retention(
                 AdminState {
                     compact_jobs: Default::default(),
                     ingest_metrics: ingest_metrics.clone(),
@@ -2116,6 +2118,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 config.decay.observation_retention(),
                 config.decay.ledger_retention(),
                 config.decay.token_call_tool_retention_days,
+                config.consolidation.map_result_retention_days,
                 config.decay.compact_cold_episodic,
             );
             // Multi-rung auth assembly:
@@ -2592,6 +2595,7 @@ async fn start_maintenance_scheduler(
     consolidate_on_session_end: bool,
     has_session_consolidator: bool,
     output_language: Option<String>,
+    map_result_retention_days: u32,
     has_serve_lock: bool,
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let maintenance_enabled = settings.enabled;
@@ -2666,6 +2670,7 @@ async fn start_maintenance_scheduler(
                             decay.observation_retention(),
                             decay.ledger_retention(),
                             decay.token_call_tool_retention_days,
+                            map_result_retention_days,
                             decay.compact_cold_episodic,
                             decay.cold_cluster_dedup(dedup_embedding),
                             !idle_end_enabled,
@@ -2686,6 +2691,7 @@ async fn start_maintenance_scheduler(
                             hard_deleted = outcome.hard_deleted,
                             observations_pruned = outcome.observations_pruned,
                             token_call_tools_pruned = outcome.token_call_tools_pruned,
+                            map_results_pruned = outcome.map_results_pruned,
                             abandoned_sessions_closed = outcome.abandoned_sessions_closed,
                             ledgers_pruned = outcome.ledgers_pruned,
                             ledger_bytes_pruned = outcome.ledger_bytes_pruned,
@@ -3252,6 +3258,7 @@ struct ScheduledSweepTickOutcome {
     hard_deleted: usize,
     observations_pruned: usize,
     token_call_tools_pruned: usize,
+    map_results_pruned: usize,
     ledgers_pruned: usize,
     ledger_bytes_pruned: u64,
     ledgers_undeleted: usize,
@@ -3271,6 +3278,7 @@ async fn run_scheduled_sweep_tick(
     retention: ObservationRetention,
     ledgers: ai_memory_consolidate::LedgerRetention,
     token_call_tool_retention_days: i64,
+    map_result_retention_days: u32,
     compact_cold_episodic: bool,
     dedup: ai_memory_consolidate::ColdClusterDedup,
     close_abandoned_sessions: bool,
@@ -3282,7 +3290,7 @@ async fn run_scheduled_sweep_tick(
     };
 
     for scope in scopes {
-        match ai_memory_consolidate::run_sweep_with_token_tool_retention(
+        match ai_memory_consolidate::run_sweep_with_map_result_retention(
             reader,
             writer,
             Some(wiki),
@@ -3295,6 +3303,7 @@ async fn run_scheduled_sweep_tick(
             dedup.clone(),
             ledgers,
             token_call_tool_retention_days,
+            map_result_retention_days,
             false,
         )
         .await
@@ -3311,6 +3320,7 @@ async fn run_scheduled_sweep_tick(
                 outcome.hard_deleted += report.hard_deleted;
                 outcome.observations_pruned += report.observations_pruned;
                 outcome.token_call_tools_pruned += report.token_call_tools_pruned;
+                outcome.map_results_pruned += report.map_results_pruned;
                 outcome.ledgers_pruned += report.ledgers_pruned;
                 outcome.ledger_bytes_pruned += report.ledger_bytes_pruned;
                 outcome.ledgers_undeleted += report.ledgers_undeleted;
@@ -3803,7 +3813,8 @@ fn configure_consolidator(
             .with_chunking(
                 config.consolidation.chunk_input_tokens,
                 config.consolidation.input_token_safety_margin,
-            ),
+            )
+            .with_keep_map_results(config.consolidation.map_result_retention_days > 0),
         )
     });
     if let Some(consolidator) = &consolidator {
@@ -5283,6 +5294,7 @@ mod tests {
             false,
             false,
             None,
+            0,
             true,
         )
         .await;
@@ -5340,6 +5352,7 @@ mod tests {
                 false,
                 false,
                 None,
+                0,
                 true,
             )
             .await;
@@ -5497,6 +5510,7 @@ mod tests {
             false,
             false,
             None,
+            0,
             false,
         )
         .await;
@@ -5535,6 +5549,7 @@ mod tests {
             false,
             false,
             None,
+            0,
             true,
         )
         .await;
@@ -5617,6 +5632,7 @@ mod tests {
                 false,
                 false,
                 None,
+                0,
                 true,
             )
             .await;
@@ -5660,6 +5676,7 @@ mod tests {
             false,
             false,
             None,
+            0,
             true,
         )
         .await;
@@ -5689,6 +5706,7 @@ mod tests {
             false,
             false,
             None,
+            0,
             true,
         )
         .await;
@@ -5721,6 +5739,7 @@ mod tests {
             true,
             true,
             None,
+            0,
             true,
         )
         .await;
@@ -5800,6 +5819,7 @@ mod tests {
             true,
             true,
             None,
+            0,
             true,
         )
         .await;
@@ -9653,9 +9673,28 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
             let root = TempDir::new().unwrap();
-            let data = root.path().join("data");
+            serve_while(
+                root.path(),
+                provider,
+                "enabled = false",
+                keys,
+                async |data, origin| drive_queue(data, origin, ends, settled).await,
+            )
+            .await
+        }
+
+        /// The real `run` over `root/data`, configured with the `[maintenance]`
+        /// and `[consolidation]` keys given, for as long as `drive` takes.
+        async fn serve_while<T>(
+            root: &Path,
+            provider: std::net::SocketAddr,
+            maintenance: &str,
+            keys: &str,
+            drive: impl AsyncFnOnce(&Path, &str) -> T,
+        ) -> T {
+            let data = root.join("data");
             std::fs::create_dir_all(&data).unwrap();
-            std::fs::write(root.path().join("key"), "fixture").unwrap();
+            std::fs::write(root.join("key"), "fixture").unwrap();
             // Released before `run` binds it; a lost race fails the bind loudly.
             let port = std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
@@ -9670,10 +9709,10 @@ mod tests {
                  backfill_on_start = false\nembedding_provider = \"none\"\n\
                  llm_provider = \"openai-compat\"\nllm_model = \"fixture\"\n\
                  llm_base_url = \"http://{provider}/v1\"\nllm_api_key_file = {:?}\n\
-                 [maintenance]\nenabled = false\n\
+                 [maintenance]\n{maintenance}\n\
                  [auto_improve.scheduler]\nenabled = false\n\
                  [consolidation]\n{keys}",
-                    root.path().join("key"),
+                    root.join("key"),
                 ),
             )
             .unwrap();
@@ -9693,7 +9732,24 @@ mod tests {
             let origin = format!("http://127.0.0.1:{port}");
             tokio::select! {
                 stopped = run(&config, args) => panic!("serve stopped: {stopped:?}"),
-                rows = drive_queue(&data, &origin, ends, settled) => rows,
+                driven = async {
+                    wait_until_serving(&origin).await;
+                    drive(&data, &origin).await
+                } => driven,
+            }
+        }
+
+        async fn wait_until_serving(origin: &str) {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+            while client
+                .get(format!("{origin}/healthz"))
+                .send()
+                .await
+                .is_err()
+            {
+                assert!(std::time::Instant::now() < deadline, "serve never answered");
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
 
@@ -9706,15 +9762,6 @@ mod tests {
         ) -> Vec<(String, Option<String>, i64)> {
             let client = reqwest::Client::builder().no_proxy().build().unwrap();
             let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
-            while client
-                .get(format!("{origin}/healthz"))
-                .send()
-                .await
-                .is_err()
-            {
-                assert!(std::time::Instant::now() < deadline, "serve never answered");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
             let db = data.join("db/memory.sqlite");
             let rows = || -> Vec<(String, Option<String>, i64)> {
                 let db = rusqlite::Connection::open(&db).unwrap();
@@ -9791,6 +9838,288 @@ mod tests {
             );
             assert!((1800..1900).contains(&configured[0].2), "{configured:?}");
             assert!((120..220).contains(&default[0].2), "{default:?}");
+        }
+
+        fn open_db(data: &Path) -> rusqlite::Connection {
+            let db = rusqlite::Connection::open(data.join("db/memory.sqlite")).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            db
+        }
+
+        fn number(data: &Path, sql: &str) -> i64 {
+            open_db(data).query_row(sql, [], |row| row.get(0)).unwrap()
+        }
+
+        async fn wait_for(what: &str, ready: impl Fn() -> bool) {
+            let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+            while !ready() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "never happened: {what}"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn post(url: String, body: serde_json::Value) -> serde_json::Value {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let request = client
+                .post(url)
+                .header("accept", "application/json, text/event-stream")
+                .json(&body);
+            let answer = request.send().await.unwrap().error_for_status().unwrap();
+            answer.json().await.unwrap_or_default()
+        }
+
+        /// A tool call through the server's own `/mcp`, as an agent makes it.
+        async fn call_tool(origin: &str, name: &str, args: serde_json::Value) -> serde_json::Value {
+            let call = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": name, "arguments": args },
+            });
+            let answer = post(format!("{origin}/mcp"), call).await;
+            let result = &answer["result"];
+            assert_ne!(result["isError"], true, "{answer}");
+            let text = result["content"][0]["text"]
+                .as_str()
+                .expect("a tool result");
+            serde_json::from_str(text).unwrap()
+        }
+
+        /// Observation ids of every map request, in order.
+        type MapRequests = Arc<std::sync::Mutex<Vec<Vec<String>>>>;
+
+        /// A provider that answers every map stage in full and records it.
+        async fn map_reduce_provider() -> (std::net::SocketAddr, MapRequests) {
+            let requests = MapRequests::default();
+            let seen = requests.clone();
+            let app = axum::Router::new().fallback(move |body: axum::Json<serde_json::Value>| {
+                let messages = &body["messages"];
+                let system = messages[0]["content"].as_str().unwrap();
+                let content = if system.contains("map stage") {
+                    let ids: Vec<String> = messages[1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .split("--- observation ")
+                        .skip(1)
+                        .map(|part| part[..36].to_owned())
+                        .collect();
+                    seen.lock().unwrap().push(ids.clone());
+                    serde_json::json!({
+                        "extractions": [{
+                            "observation_ids": ids, "kind": "fact", "title": "t", "summary": "s",
+                            "body_markdown": "b", "tags": [], "entities": [], "confidence": 0.9,
+                        }],
+                        "rationale": "", "no_durable_fact_ids": [],
+                    })
+                } else {
+                    serde_json::json!({
+                        "title": "Session", "body_markdown": "Summary.", "tags": [], "relations": {}
+                    })
+                };
+                let answer = serde_json::json!({
+                    "id": "1", "object": "chat.completion", "created": 0, "model": "fixture",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": { "role": "assistant", "content": content.to_string() }
+                    }],
+                    "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 }
+                });
+                async move { axum::Json(answer) }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (provider, requests)
+        }
+
+        const KEPT_ROWS: &str = "SELECT COUNT(*) FROM consolidation_chunk_progress";
+
+        /// Four rounds over one session that grows by three prompts each time: two
+        /// through the queue worker, then two through `memory_consolidate`.
+        /// Returns each round's map requests and the checkpoints left after it.
+        async fn four_rounds(key: &str) -> Vec<(Vec<Vec<String>>, i64)> {
+            const SESSION: &str = "5e551011-0000-4000-8000-000000000002";
+            let (provider, requests) = map_reduce_provider().await;
+            let root = TempDir::new().unwrap();
+            let keys = format!("max_input_tokens = 9000\nchunk_input_tokens = 6000\n{key}");
+            let maintenance = "enabled = false";
+            serve_while(
+                root.path(),
+                provider,
+                maintenance,
+                &keys,
+                async |data, origin| {
+                    let mut captured = 0;
+                    let mut send = async |event: &str, prompt: String| {
+                        let url = format!(
+                            "{origin}/hook?event={event}&agent=claude-code&workspace=w&project=p"
+                        );
+                        let body = serde_json::json!({ "session_id": SESSION, "prompt": prompt });
+                        post(url, body).await;
+                        captured += 1;
+                        wait_for("the event is stored", || {
+                            number(data, "SELECT COUNT(*) FROM observations") == captured
+                        })
+                        .await;
+                    };
+                    let mut rounds = Vec::new();
+                    for (round, prompts) in [(1, 1..=10), (2, 11..=13), (3, 14..=16), (4, 17..=19)]
+                    {
+                        for n in prompts {
+                            send(
+                                "user-prompt-submit",
+                                format!("{n} {}", "growing ".repeat(350)),
+                            )
+                            .await;
+                        }
+                        if round < 3 {
+                            send("session-end", String::new()).await;
+                            let done = "SELECT COUNT(*) FROM session_consolidation_jobs \
+                                    WHERE state = 'completed'";
+                            wait_for("the queued round", || number(data, done) == round).await;
+                        } else {
+                            let args = serde_json::json!({
+                                "session_id": SESSION, "workspace": "w", "project": "p",
+                                "multi_page": false,
+                            });
+                            call_tool(origin, "memory_consolidate", args).await;
+                        }
+                        let asked = std::mem::take(&mut *requests.lock().unwrap());
+                        rounds.push((asked, number(data, KEPT_ROWS)));
+                    }
+                    rounds
+                },
+            )
+            .await
+        }
+
+        /// The one key reaches both ways a round starts. With it, no round asks
+        /// again about a block an earlier round already mapped. Without it, or at
+        /// `0`, every round maps the session from the start and leaves no row.
+        #[tokio::test]
+        async fn serve_reuses_map_results_in_the_worker_and_the_mcp_tool() {
+            let (on, absent, zero) = tokio::join!(
+                four_rounds("map_result_retention_days = 30\n"),
+                four_rounds(""),
+                four_rounds("map_result_retention_days = 0\n"),
+            );
+            let calls = |rounds: &[(Vec<Vec<String>>, i64)]| -> Vec<(usize, i64)> {
+                rounds
+                    .iter()
+                    .map(|(asked, rows)| (asked.len(), *rows))
+                    .collect()
+            };
+            println!("on={:?} absent={:?}", calls(&on), calls(&absent));
+            assert_eq!(calls(&absent), calls(&zero));
+            for off in [&absent, &zero] {
+                for pair in off.windows(2) {
+                    let (before, after) = (&pair[0].0, &pair[1].0);
+                    let full = &before[..before.len() - 1];
+                    assert_eq!(&after[..full.len()], full, "every full block again");
+                }
+                assert!(off.iter().all(|(_, rows)| *rows == 0));
+            }
+            for round in 1..4 {
+                let asked = &on[round].0;
+                assert!(!asked.is_empty(), "round {round} had new work");
+                for block in asked {
+                    let before = on[..round].iter().any(|(old, _)| old.contains(block));
+                    assert!(!before, "round {round} asked again: {block:?}");
+                }
+                assert!(asked.len() < absent[round].0.len());
+            }
+            for round in 0..4 {
+                let blocks = i64::try_from(absent[round].0.len()).unwrap();
+                assert_eq!(on[round].1, blocks, "round {round} keeps one row per block");
+            }
+        }
+
+        /// The key reaches every way a sweep starts: the scheduler, the admin
+        /// route behind `ai-memory forget-sweep`, and `memory_forget_sweep`.
+        #[tokio::test]
+        async fn serve_ages_out_map_results_only_when_configured() {
+            let swept = async |key: &str| {
+                let (provider, _) = map_reduce_provider().await;
+                let root = TempDir::new().unwrap();
+                let data = root.path().join("data");
+                std::fs::create_dir_all(&data).unwrap();
+                let store = Store::open(&data).unwrap();
+                let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+                let proj = store
+                    .writer
+                    .get_or_create_project(ws, "p", None)
+                    .await
+                    .unwrap();
+                let session = SessionId::new();
+                store
+                    .writer
+                    .begin_session(NewSession {
+                        occurred_at: None,
+                        id: session,
+                        workspace_id: ws,
+                        project_id: proj,
+                        agent_kind: AgentKind::Codex,
+                        cwd: None,
+                        actor_user: None,
+                        origin: None,
+                    })
+                    .await
+                    .unwrap();
+                for fingerprint in ["fresh", "old"] {
+                    store
+                        .writer
+                        .record_consolidation_chunk(
+                            ws,
+                            proj,
+                            session,
+                            fingerprint.into(),
+                            "{}".into(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                drop(store);
+                let age = "UPDATE consolidation_chunk_progress \
+                           SET created_at = created_at - 2 * 86400000000 \
+                           WHERE chunk_fingerprint = 'old'";
+                assert_eq!(open_db(&data).execute(age, []).unwrap(), 1);
+
+                // The first scheduled sweep waits one interval, at most a minute.
+                let maintenance = "enabled = true\nforget_sweep_interval_secs = 10\n\
+                                   lint_interval_secs = 0\nembedding_backfill_interval_secs = 0";
+                serve_while(root.path(), provider, maintenance, key, async |data, origin| {
+                    let ran = "SELECT COUNT(*) FROM maintenance_scheduler_state \
+                               WHERE job = 'forget_sweep'";
+                    wait_for("the scheduled sweep", || number(data, ran) == 1).await;
+                    let scheduled = number(data, KEPT_ROWS);
+
+                    let again = "INSERT INTO consolidation_chunk_progress \
+                                 SELECT workspace_id, project_id, session_id, 'again', '{}', 1 \
+                                 FROM consolidation_chunk_progress \
+                                 WHERE chunk_fingerprint = 'fresh'";
+                    assert_eq!(open_db(data).execute(again, []).unwrap(), 1);
+                    let scope = |dry_run: bool| {
+                        serde_json::json!({ "workspace": "w", "project": "p", "dry_run": dry_run })
+                    };
+                    let admin = format!("{origin}/admin/forget-sweep");
+                    let reports = [
+                        post(admin.clone(), scope(true)).await,
+                        call_tool(origin, "memory_forget_sweep", scope(true)).await,
+                        post(admin, scope(false)).await,
+                    ]
+                    .map(|report| {
+                        ["map_results_prunable", "map_results_pruned"]
+                            .map(|field| report[field].as_u64().expect(field))
+                    });
+                    (scheduled, reports, number(data, KEPT_ROWS))
+                })
+                .await
+            };
+            let (on, absent) = tokio::join!(swept("map_result_retention_days = 1\n"), swept(""));
+            assert_eq!(on, (1, [[1, 0], [1, 0], [1, 1]], 1));
+            assert_eq!(absent, (2, [[0, 0]; 3], 3));
         }
     }
 
@@ -10282,6 +10611,7 @@ mod tests {
             ObservationRetention::default(),
             ai_memory_consolidate::LedgerRetention::default(),
             0,
+            0,
             false,
             ai_memory_consolidate::ColdClusterDedup::default(),
             true,
@@ -10354,6 +10684,7 @@ mod tests {
                 false,
                 false,
                 None,
+                0,
                 true,
             )
             .await;
@@ -10628,6 +10959,7 @@ mod tests {
                 false,
                 false,
                 None,
+                0,
                 true,
             )
         };

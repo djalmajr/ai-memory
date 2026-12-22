@@ -22,6 +22,7 @@ on a homelab box where mistakes are harder to undo.
 | `backup --to` | ✅ yes | no | n/a | Streams a gzipped tarball from the server's online `sqlite3 .backup` plus the wiki tree. Safe alongside the live writer. |
 | `forget-sweep` event-ledger pass (`[decay] ledger_retention_months`) | ✅ yes | old hook event ledger *files* (`log-YYYY-MM.md`) from disk, nothing in the database | no ai-memory command restores a ledger (`restore-page` restores pages only); the content stays in the wiki's git history when a checkpoint captured it, recoverable with plain git until the repository is compacted | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `ledgers_prunable` and `ledger_bytes_prunable`. Online through the admin API. Only a file whose name is `log-YYYY-MM.md` **and** whose content opens with a ledger hook entry qualifies; `log.md`, the current month and the previous month are never deleted, whatever the setting. Each removal consults the blocking admission chain (`delete_event_ledger` op); a `reject`-policy webhook keeps the file and the report counts it in `ledgers_undeleted`. |
 | `forget-sweep` token-call tool pass (`[decay] token_call_tool_retention_days`) | ✅ yes | tool reference rows (`token_call_tools`) of old calls in closed sessions; `token_calls` and `session_usage` totals stay intact | no | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `token_call_tools_prunable`. Prunes only closed sessions in the selected workspace/project in bounded `observation_prune_batch` transactions. |
+| `forget-sweep` map-result pass (`[consolidation] map_result_retention_days`) | ✅ yes | map-reduce results (`consolidation_chunk_progress`) no published page has used for that many days; pages and observations stay intact | no, but the next summary of that session computes them again | **Off by default** (`0`). Runs inside the forget sweep, so `--dry-run` previews it: the report lists `map_results_prunable`. Skips sessions with a pending or running consolidation job, and deletes in bounded `observation_prune_batch` transactions. |
 | `reclaim-ledger-versions` | ✅ yes | superseded pre-#660 ledger page *versions* only | no (the latest page version stays) | Dry-run by default; needs `--confirm` to delete. Online through the writer actor, safe alongside the live writer. Content-gated: only non-latest, non-decay `log.md`/`log-YYYY-MM.md` versions whose body opens with a ledger hook entry are removed; a real page that merely shares the name is untouched. `--compact` additionally rebuilds FTS and `VACUUM`s to reclaim the freed bytes. |
 | `checkpoints` | ✅ yes | no | n/a | Lists recent wiki git checkpoints. Read-only. |
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ yes | overwrites one markdown page version | yes (restore another retained version) | Restores one page from wiki git history or a retained SQLite page version, reindexes it, and writes a post-restore checkpoint. `--page-id` reaches source history preserved by `merge-project`; it does not restore other DB state. |
@@ -1664,7 +1665,7 @@ Completed stages live in `consolidation_chunk_progress`, keyed by
 from content (prompt versions, model, observation text and ids, stage position,
 and for a re-mapped half the split marker — for a half of a reduce group, the
 split marker and the half's position in the split), never from a timestamp;
-rows are pruned after publication. A re-mapped half checkpoints under its own
+rows are pruned after publication, unless map results are kept (next section). A re-mapped half checkpoints under its own
 fingerprint, which never aliases a plain block's, and the block that failed
 coverage — or whose reply was discarded for grounding — records none, so a
 resume reuses finished sub-blocks without another LLM call. A block cut off at
@@ -1676,6 +1677,58 @@ under its own fingerprint, and the group that failed records none. A checkpoint 
 another scope is invisible to a resume. The key must not exceed
 `max_input_tokens`, and a positive value must leave room for one minimal map
 part plus the fixed stage prompts at the configured safety margin.
+
+### Keeping map results between summaries (opt-in)
+
+A long session that is resumed is summarized again from its first observation,
+and by default every map call is paid again. `[consolidation]
+map_result_retention_days` (env
+`AI_MEMORY_CONSOLIDATION__MAP_RESULT_RETENTION_DAYS`) is `0` by default: the
+results are deleted after each published page. A value from `1` to `365` keeps
+the map results the page was built from. The next summary then asks the model
+only about blocks that are new or changed, and still covers the whole session.
+A block that had to be split goes straight to its halves. A kept result that
+can no longer be read is asked for again, with a warning in the log.
+
+It helps only sessions that go through map-reduce. One that is summarized in a
+single call, because it fits, because `chunk_input_tokens` is `0` or because
+planning refused it, reuses nothing. A different model or a new prompt version
+also starts over.
+
+**What is stored.** The rows in `consolidation_chunk_progress` hold text the
+model derived from the session: titles, summaries and extracted facts. They stay
+in the database between summaries, and every backup taken meanwhile contains
+them. They are deleted when:
+
+- the session's next page is published, for the results that page did not use;
+- the agent writes the session page itself, once the next summary finds it;
+- observation pruning deletes any of the session's observations in that project;
+- the session, its project or its workspace is purged or deleted;
+- the forget sweep runs and no published page has used them for the configured
+  number of days. Each published page restarts that count.
+
+As with any other row, a backup taken earlier still holds them, and the freed
+bytes stay in the database file until it is compacted.
+
+The sweep skips a session with a pending or running consolidation job and works
+in `observation_prune_batch` transactions. It also removes stages left by a run
+that never published, once they are that old. It runs on the `[maintenance]`
+schedule, through `ai-memory forget-sweep` and through `memory_forget_sweep`; if
+the schedule is off, nothing ages out until one of the other two runs. The
+report counts `map_results_prunable`, `map_results_pruned` and
+`map_result_prune_batches`; a dry run deletes nothing.
+
+With `[decay] observation_retention_days` on, a sweep that prunes a session also
+deletes its kept results, so the next summary maps everything that is left. A
+session that loses observations every day therefore loses the reuse for one
+summary a day, and gains nothing if it is summarized only once a day.
+
+**Turning it off.** With the key back at `0`, the sweep no longer touches these
+rows. A session that publishes another map-reduce page drops its own; the rows of
+the others stay. To remove them, purge the session or project, or run one sweep
+with the key at `1` before setting it to `0`. That sweep keeps results used in
+the last day. Until its rows are gone, a session with an unreadable kept result
+fails to consolidate instead of asking again, as it does whenever the key is `0`.
 
 ## Operator workflows
 

@@ -240,6 +240,10 @@ a partir dos caminhos de hooks.
    `[decay] token_call_tool_retention_days` em sessões encerradas do escopo
    selecionado, usando transações do tamanho de lote de observações. As chamadas e
    `session_usage` são mantidos. O dry-run conta sem excluir. Zero desativa a passagem.
+   Outra passagem opcional exclui resultados do map-reduce que nenhuma página publicada
+   usou em `[consolidation] map_result_retention_days` dias, exceto em sessões com job de
+   consolidação pendente ou em execução
+   ([lifecycle-ops.md](lifecycle-ops.md#manter-resultados-do-map-entre-resumos-opcional)).
 7. A varredura de esquecimento executa sob demanda e no cronograma de `[maintenance]`
    do servidor: páginas além do TTL de seu frontmatter `expires_at:` são
    excluídas permanentemente pela camada da wiki (arquivo + linhas, fixadas ou não);
@@ -872,7 +876,7 @@ entrada de longa duração ali é o comportamento esperado da política, não um
 | `memory_write_pages_batch` | destrutiva | Grava de 1 a 100 versões completas de páginas atomicamente em um projeto existente, selecionado por `workspace` + `project` ou `project_id` estável. Toda entrada é condicional (`create_only` ou `expected_page_id`), caminhos duplicados são recusados, cada corpo é limitado a 1 MiB e o total a 8 MiB. Admissão, sanitização, atribuição, atualizações de índice e reversão usam a mesma fronteira `Wiki::apply_batch_if`; uma incompatibilidade retorna seu índice de requisição/id atual e não grava nada. Destinado a importações de companheiros limitadas, não para notas rotineiras de agentes. |
 | `memory_delete_page` | destrutiva | Exclui uma única página pelo `path` exato; `scope: "profile"` exclui do perfil entre projetos do chamador. Dispara a cadeia de admissão (op=delete); idempotente. `expected_page_id` opcional exclui apenas se essa ainda for a versão mais recente; caso contrário, nada é excluído e a chamada retorna `reason: "precondition_failed"`. |
 | `memory_restore_page` | destrutiva | Somente Admin, assim como `/admin/restore-page`. Sem `rev`, lista os checkpoints git que alteraram `path`. Com `rev`, grava essa versão (corpo e metadados de frontmatter) de volta pelo caminho `memory_write_page` (sanitizador, admissão, slots, substituição), incluindo uma página excluída. Resumos de sessão expurgados são recusados antes da escrita. Páginas de projeto apenas, não `scope: "profile"`. |
-| `memory_forget_sweep` | destrutiva | Passagem de retenção: exclui permanentemente páginas com TTL expirado, despeja páginas frias através da camada da wiki, expurga ancestralidade de lápides antigas e, quando habilitado, poda observações brutas de sessões consolidadas (`observation_retention_days`), livros-razão antigos de eventos de hooks (`ledger_retention_months`) e o contexto de ferramentas de chamadas de token antigas em sessões encerradas (`token_call_tool_retention_days`; chamadas e totais da sessão são mantidos). `dry_run=true` para pré-visualização. |
+| `memory_forget_sweep` | destrutiva | Passagem de retenção: exclui permanentemente páginas com TTL expirado, despeja páginas frias através da camada da wiki, expurga ancestralidade de lápides antigas e, quando habilitado, poda observações brutas de sessões consolidadas (`observation_retention_days`), livros-razão antigos de eventos de hooks (`ledger_retention_months`), o contexto de ferramentas de chamadas de token antigas em sessões encerradas (`token_call_tool_retention_days`; chamadas e totais da sessão são mantidos) e resultados do map-reduce sem uso (`map_result_retention_days`). `dry_run=true` para pré-visualização. |
 | `memory_lint` | destrutiva | Constatações de contradição baseadas em regras + LLM → `wiki/_lint/`. Também executa um **detector de candidatos de similaridade sem LLM** (design-memory-aging.md A5): páginas semânticas/procedurais frias cujos embeddings já armazenados estejam na faixa de similaridade de cosseno de `contradiction_band_min`–`contradiction_band_max` (padrão 0.4–0.75; "mesmo tópico, não uma quase duplicata"; no/acima do máximo é desduplicação A3, abaixo do mínimo não relacionado) recebem uma constatação consultiva `similarity_candidate`. Similaridade por si só nunca alega contradição ou substituição; arestas explícitas de `contradicts` ainda emitem `contradiction`. A varredura é limitada (uma carga de embeddings sobre o conjunto frio limitado, constatações limitadas, determinística), uma operação sem efeito limpa quando nenhum embedder estiver configurado e apenas consultiva (nunca exclui/edita/substitui uma página e não persiste arestas, invariantes #13, #16, #2), não necessitando de migração. Em um armazenamento de idioma único ou domínio único, a similaridade de fundo entre páginas não relacionadas pode ficar acima do piso padrão; eleve `contradiction_band_min` (`config.toml` ou `AI_MEMORY_CONTRADICTION_BAND_MIN`) para reduzir essa fila de revisão. |
 | `memory_install_self_routing` | somente leitura | Retorna o trecho canônico e enxuto de roteamento mais os payloads de Agent Skills gerenciadas e dicas de destino para instalações em CLAUDE.md / AGENTS.md. |
 
@@ -1422,6 +1426,9 @@ max_output_tokens = 32000          # provider generation limit; min 1000
                                    # leave headroom for tokenizer variance
 input_token_safety_margin = 0.8    # scales the char budget, (0.0, 1.0]; the
                                    # 0.8 default buys pt-BR/code headroom
+map_result_retention_days = 0      # keep map results for the next summary of a
+                                   # session that grew, this many days after the
+                                   # last page that used them; 0 = off
 
 [auto_improve]                     # default-available learning reviewer
 require_approval = false           # true leaves proposals pending for review

@@ -579,6 +579,13 @@ pub(crate) enum WriteCmd {
         batch: usize,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
+    PruneExpiredConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
+        reply: oneshot::Sender<StoreResult<usize>>,
+    },
     PruneConsolidatedObservations {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -3132,6 +3139,31 @@ impl WriterHandle {
     ) -> StoreResult<usize> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::PruneTokenCallTools {
+            workspace_id,
+            project_id,
+            cutoff_us,
+            batch,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete one bounded batch of a project's map-reduce checkpoints older
+    /// than `cutoff_us`, skipping sessions with a job the worker can still
+    /// claim.
+    ///
+    /// # Errors
+    /// Returns a writer or database error.
+    pub async fn prune_expired_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
+    ) -> StoreResult<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PruneExpiredConsolidationChunks {
             workspace_id,
             project_id,
             cutoff_us,
@@ -6073,6 +6105,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     batch,
                 );
                 send_or_warn(reply, result, "prune_token_call_tools");
+            }
+            WriteCmd::PruneExpiredConsolidationChunks {
+                workspace_id,
+                project_id,
+                cutoff_us,
+                batch,
+                reply,
+            } => {
+                let result = ops::prune_expired_consolidation_chunks(
+                    &conn,
+                    workspace_id,
+                    project_id,
+                    cutoff_us,
+                    batch,
+                );
+                send_or_warn(reply, result, "prune_expired_consolidation_chunks");
             }
             WriteCmd::PruneConsolidatedObservations {
                 workspace_id,

@@ -7267,8 +7267,10 @@ pub(crate) fn session_page_is_llm_summary(
 }
 
 /// Whether `sessions/<id>.md` is the server's LLM summary
-/// ([`session_page_is_llm_summary`]) and `policy` holds back the one that will
-/// replace it. A page that cannot be read is replaced, with a warning.
+/// ([`session_page_is_llm_summary`]) and either a job already summarized the
+/// session as it stands or `policy` holds back the one that will replace it.
+/// Always `false` while `policy` is off. A page that cannot be read is replaced,
+/// with a warning.
 pub(crate) async fn llm_page_waits_for_resummary(
     wiki: &Wiki,
     reader: &ai_memory_store::ReaderPool,
@@ -7291,6 +7293,17 @@ pub(crate) async fn llm_page_waits_for_resummary(
             return Ok(false);
         }
     };
+    // The job this end would queue already ran, or is running: an earlier
+    // delivery queued it and then failed before stamping the session. Its page
+    // covers the session and no other summary will come, however late this is.
+    if by_llm
+        && reader
+            .session_generation_consolidating_or_done(session_id)
+            .await?
+        && !reader.session_generation_was_reused(session_id).await?
+    {
+        return Ok(true);
+    }
     if !by_llm
         || !reader
             .session_resummary_waits(session_id, policy, queues_job)
@@ -11019,6 +11032,101 @@ pub(crate) mod tests {
         assert_eq!(after.jobs[1].1, "completed");
     }
 
+    /// The same, but the second end arrives after the interval has passed, so
+    /// nothing waits any more: the same end again, or the idle end instead.
+    /// Control: with work captured after that summary, the page takes it and a
+    /// new job follows.
+    #[tokio::test]
+    async fn a_late_second_end_keeps_the_summary_its_job_wrote() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c081";
+        for idle in [false, true] {
+            for new_work in [false, true] {
+                let case = format!("idle={idle} new_work={new_work}");
+                let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+                let end = || {
+                    let mut end = resummary_envelope("session-end", sid, "");
+                    end.ingest_key = Some("the-same-end".into());
+                    end
+                };
+                queue_db(&tmp)
+                    .execute_batch(
+                        "CREATE TRIGGER die_at_end BEFORE UPDATE OF ended_at ON sessions \
+                         BEGIN SELECT RAISE(ABORT, 'killed'); END",
+                    )
+                    .unwrap();
+                process(&state, end(), None, Vec::new()).await.unwrap_err();
+                queue_db(&tmp)
+                    .execute_batch("DROP TRIGGER die_at_end")
+                    .unwrap();
+
+                let due = Timestamp::now().as_microsecond() + 7_200_000_000;
+                let job = state
+                    .writer
+                    .claim_session_consolidation(due, 0)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                write_session_page_as(
+                    &state.wiki,
+                    (state.workspace_id, state.project_id),
+                    sid,
+                    llm_frontmatter(),
+                    "Fresh summary.",
+                )
+                .await;
+                state
+                    .writer
+                    .complete_session_consolidation(job)
+                    .await
+                    .unwrap();
+                // Every completed summary is now two intervals old.
+                queue_db(&tmp)
+                    .execute(
+                        "UPDATE session_consolidation_jobs \
+                         SET completed_at = completed_at - 7200000000",
+                        [],
+                    )
+                    .unwrap();
+                if new_work {
+                    let prompt = resummary_envelope("user-prompt-submit", sid, "work after it");
+                    process(&state, prompt, None, Vec::new()).await.unwrap();
+                }
+
+                if idle {
+                    let now_us = Timestamp::now().as_microsecond();
+                    let sessions = state
+                        .reader
+                        .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                        .await
+                        .unwrap();
+                    let tick = crate::idle_end::IdleEndTickInput {
+                        writer: &state.writer,
+                        reader: &state.reader,
+                        wiki: &state.wiki,
+                        sessions,
+                        now_us,
+                        consolidate_on_session_end: true,
+                        has_consolidator: true,
+                    };
+                    let outcome = crate::idle_end::run_idle_end_tick(&tick).await.unwrap();
+                    assert_eq!(outcome.ended, 1, "{case}");
+                } else {
+                    process(&state, end(), None, Vec::new()).await.unwrap();
+                }
+                let after = resumed_session_outcome(&tmp, &state, sid).await;
+                assert_eq!(after.body.contains("Fresh summary."), !new_work, "{case}");
+                assert_eq!(after.body.contains("work after it"), new_work, "{case}");
+                let states: Vec<_> = after.jobs.iter().map(|job| job.1.as_str()).collect();
+                let expected: &[&str] = if new_work {
+                    &["completed", "completed", "pending"]
+                } else {
+                    &["completed", "completed"]
+                };
+                assert_eq!(states, expected, "{case}");
+            }
+        }
+    }
+
     /// The same redelivery while that job still waits: the kept page stays.
     #[tokio::test]
     async fn a_redelivered_end_keeps_the_page_while_its_job_waits() {
@@ -11112,25 +11220,31 @@ pub(crate) mod tests {
     }
 
     /// Pruning lowers the observation count, so a resumed session can reach a
-    /// generation the queue already completed. That end queues nothing, so the
-    /// page must take the new work now.
+    /// generation the queue already completed. That end queues nothing, and
+    /// neither does a turn checkpoint, so the page must take the new work now.
     #[tokio::test]
     async fn an_end_whose_generation_was_already_used_writes_the_page() {
         let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07a";
-        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
-        // The end adds one observation of its own.
-        queue_db(&tmp)
-            .execute(
-                "UPDATE session_consolidation_jobs \
-                 SET generation = (SELECT COUNT(*) + 1 FROM observations)",
-                [],
-            )
-            .unwrap();
-        let end = resummary_envelope("session-end", sid, "");
-        process(&state, end, None, Vec::new()).await.unwrap();
-        let after = resumed_session_outcome(&tmp, &state, sid).await;
-        assert_eq!(after.jobs.len(), 1, "{:?}", after.jobs);
-        assert!(after.body.contains(RESUMED_PROMPT), "{}", after.body);
+        for event in ["session-end", "stop"] {
+            let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+            // The event adds one observation of its own.
+            queue_db(&tmp)
+                .execute(
+                    "UPDATE session_consolidation_jobs \
+                     SET generation = (SELECT COUNT(*) + 1 FROM observations)",
+                    [],
+                )
+                .unwrap();
+            let envelope = resummary_envelope(event, sid, "");
+            process(&state, envelope, None, Vec::new()).await.unwrap();
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(after.jobs.len(), 1, "{event}: {:?}", after.jobs);
+            assert!(
+                after.body.contains(RESUMED_PROMPT),
+                "{event}: {}",
+                after.body
+            );
+        }
     }
 
     /// Keeping the page must not skip the policy the write answers to: a
