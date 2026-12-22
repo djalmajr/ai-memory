@@ -373,11 +373,17 @@ pub(crate) enum WriteCmd {
         job: SessionConsolidationJob,
         error: String,
         retry_at: Option<i64>,
-        reply: oneshot::Sender<StoreResult<()>>,
+        reply: oneshot::Sender<StoreResult<bool>>,
     },
     ReleaseSessionConsolidation {
         job: SessionConsolidationJob,
         reply: oneshot::Sender<StoreResult<()>>,
+    },
+    DeferSessionConsolidation {
+        job: SessionConsolidationJob,
+        error: String,
+        retry_at: i64,
+        reply: oneshot::Sender<StoreResult<bool>>,
     },
     ReconcileSessionConsolidationCompleted {
         session_id: SessionId,
@@ -2170,8 +2176,8 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Atomically claim the oldest due session consolidation job (SessionEnd
-    /// or checkpoint).
+    /// Atomically claim the session consolidation job (SessionEnd or
+    /// checkpoint) that has been due the longest.
     pub async fn claim_session_consolidation(
         &self,
         now: i64,
@@ -2198,13 +2204,14 @@ impl WriterHandle {
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
-    /// Record a failed SessionEnd consolidation attempt.
+    /// Record a failed SessionEnd consolidation attempt. Returns `true` when
+    /// the job ended as `failed`.
     pub async fn fail_session_consolidation(
         &self,
         job: SessionConsolidationJob,
         error: String,
         retry_at: Option<i64>,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::FailSessionConsolidation {
             job,
@@ -2224,6 +2231,26 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReleaseSessionConsolidation { job, reply: tx })
             .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Defer a claimed SessionEnd consolidation job without charging another
+    /// attempt when the claim already spent one. Returns `true` when the job
+    /// ended as `failed` instead, having no attempt left.
+    pub async fn defer_session_consolidation(
+        &self,
+        job: SessionConsolidationJob,
+        error: String,
+        retry_at: i64,
+    ) -> StoreResult<bool> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::DeferSessionConsolidation {
+            job,
+            error,
+            retry_at,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -5547,6 +5574,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::ReleaseSessionConsolidation { job, reply } => {
                 let result = crate::session_consolidation::release(&mut conn, &job);
                 send_or_warn(reply, result, "release_session_consolidation");
+            }
+            WriteCmd::DeferSessionConsolidation {
+                job,
+                error,
+                retry_at,
+                reply,
+            } => {
+                let result = crate::session_consolidation::defer(&mut conn, &job, &error, retry_at);
+                send_or_warn(reply, result, "defer_session_consolidation");
             }
             WriteCmd::ReconcileSessionConsolidationCompleted { session_id, reply } => {
                 let result =

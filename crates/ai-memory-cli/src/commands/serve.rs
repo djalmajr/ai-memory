@@ -897,14 +897,18 @@ fn is_transport_unreachable_session_consolidation_error(
 /// malformed-request `4xx` — reproduces on identical inputs, so the job goes
 /// terminal and the heuristic page the SessionEnd hook already wrote remains.
 /// Exhausted credit or quota pauses the queue until the route is eligible
-/// again. A fallback chain exhausted solely by transport failures also
-/// stays on the durable queue's backoff.
+/// again. A non-quota HTTP 503 instead pauses the whole queue as a provider
+/// outage: the first failure of a streak spends its attempt, while later
+/// failures in that streak defer without charging another one. A fallback
+/// chain exhausted solely by transport failures also stays on the durable
+/// queue's backoff.
 ///
 /// The admission guard's errors follow the same split. Its pre-send input
 /// limit (`InputLimit`) never fits, and for ambiguous deliveries (a timeout,
 /// 499, or 5xx after send) the admission provider already made its one
 /// delayed replay before surfacing `AmbiguousRetryExhausted`; a queue retry
-/// would be a third send of the same prompt. A full admission queue
+/// would be a third send of the same prompt, except that a non-quota 503 is
+/// handled as a route-wide outage above. A full admission queue
 /// (`AdmissionFull`) never reached the model and keeps the queue's retry.
 ///
 /// A `ConsolidatorError::Serde` is not an `LlmError`: it is this crate's own
@@ -919,7 +923,10 @@ fn is_terminal_session_consolidation_error(
         // Exhausted credit or quota keeps the job pending until the route
         // cooldown allows another attempt.
         ai_memory_consolidate::ConsolidatorError::Llm(llm) => {
-            !llm.is_transient() && !llm.is_quota_exhausted() && !llm.is_transport_unreachable()
+            !llm.is_transient()
+                && !llm.is_provider_unavailable()
+                && !llm.is_quota_exhausted()
+                && !llm.is_transport_unreachable()
         }
         ai_memory_consolidate::ConsolidatorError::Serde(_) => true,
         // Map-reduce validation is deterministic on unchanged input: a
@@ -1141,67 +1148,135 @@ async fn run_session_consolidation_worker(
         };
 
         match result {
-            Ok(consolidated) => match writer.complete_session_consolidation(job).await {
-                Ok(()) => {
-                    match consolidated {
-                        SessionPageConsolidation::Consolidated(outcome)
-                            if outcome.page_id.is_some() =>
-                        {
-                            billing_cooldown.clear(jiff::Timestamp::now().as_microsecond());
-                            info!(
-                                operation = "session_end_consolidation",
-                                result = "completed",
+            Ok(consolidated) => {
+                if matches!(
+                    &consolidated,
+                    SessionPageConsolidation::Consolidated(outcome)
+                        if outcome.page_id.is_some()
+                ) {
+                    // The provider wrote a page, so any earlier outage streak
+                    // is over even if the queue completion write fails.
+                    billing_cooldown.clear_outage();
+                }
+                match writer.complete_session_consolidation(job).await {
+                    Ok(()) => {
+                        match consolidated {
+                            SessionPageConsolidation::Consolidated(outcome)
+                                if outcome.page_id.is_some() =>
+                            {
+                                billing_cooldown.clear(jiff::Timestamp::now().as_microsecond());
+                                info!(
+                                    operation = "session_end_consolidation",
+                                    result = "completed",
+                                    session = %session_id,
+                                    generation,
+                                    attempts,
+                                    path = %outcome.path,
+                                    "queued LLM consolidation written",
+                                );
+                                // A real provider call just succeeded: passively
+                                // requeue a bounded batch of transport-failed or
+                                // outage-backed-off jobs with zero active probing.
+                                let requeue_now = jiff::Timestamp::now().as_microsecond();
+                                match writer
+                                    .requeue_transport_failed_session_consolidations(
+                                        requeue_now,
+                                        TRANSPORT_RECOVERY_REQUEUE_LIMIT,
+                                    )
+                                    .await
+                                {
+                                    Ok(requeued) if requeued > 0 => info!(
+                                        requeued,
+                                        "requeued transport-failed session consolidation jobs after provider recovery",
+                                    ),
+                                    Ok(_) => {}
+                                    Err(error) => tracing::warn!(
+                                        %error,
+                                        "failed to requeue transport-failed session consolidation jobs",
+                                    ),
+                                }
+                            }
+                            SessionPageConsolidation::Consolidated(_) => info!(
                                 session = %session_id,
                                 generation,
-                                attempts,
-                                path = %outcome.path,
-                                "queued LLM consolidation written",
-                            );
-                            // A real provider call just succeeded: passively
-                            // requeue a bounded batch of transport-failed or
-                            // outage-backed-off jobs with zero active probing.
-                            let requeue_now = jiff::Timestamp::now().as_microsecond();
-                            match writer
-                                .requeue_transport_failed_session_consolidations(
-                                    requeue_now,
-                                    TRANSPORT_RECOVERY_REQUEUE_LIMIT,
-                                )
-                                .await
-                            {
-                                Ok(requeued) if requeued > 0 => info!(
-                                    requeued,
-                                    "requeued transport-failed session consolidation jobs after provider recovery",
-                                ),
-                                Ok(_) => {}
-                                Err(error) => tracing::warn!(
-                                    %error,
-                                    "failed to requeue transport-failed session consolidation jobs",
-                                ),
-                            }
+                                "queued consolidation reconciled a prior publication",
+                            ),
+                            SessionPageConsolidation::AgentPageKept => info!(
+                                session = %session_id,
+                                generation,
+                                "session page was written by the agent; queued consolidation skipped",
+                            ),
                         }
-                        SessionPageConsolidation::Consolidated(_) => info!(
-                            session = %session_id,
-                            generation,
-                            "queued consolidation reconciled a prior publication",
-                        ),
-                        SessionPageConsolidation::AgentPageKept => info!(
-                            session = %session_id,
-                            generation,
-                            "session page was written by the agent; queued consolidation skipped",
-                        ),
+                        #[cfg(test)]
+                        completed.notify_one();
                     }
-                    #[cfg(test)]
-                    completed.notify_one();
+                    Err(error) => tracing::warn!(
+                        %error,
+                        session = %session_id,
+                        generation,
+                        "session consolidation succeeded but queue completion failed",
+                    ),
                 }
-                Err(error) => tracing::warn!(
-                    %error,
-                    session = %session_id,
-                    generation,
-                    "session consolidation succeeded but queue completion failed",
-                ),
-            },
+            }
             Err(error) => {
                 let now = jiff::Timestamp::now().as_microsecond();
+                if let ai_memory_consolidate::ConsolidatorError::Llm(llm) = &error {
+                    if matches!(
+                        llm,
+                        ai_memory_llm::LlmError::TruncatedResponse { .. }
+                            | ai_memory_llm::LlmError::EmptyContent { .. }
+                            | ai_memory_llm::LlmError::UnexpectedShape(_)
+                            | ai_memory_llm::LlmError::Serde(_)
+                    ) {
+                        billing_cooldown.clear_outage();
+                    }
+                    if let Some((delay, streak)) = billing_cooldown.outage_pause(llm) {
+                        let first_in_streak = streak == 1;
+                        let attempt_spent = first_in_streak && job.attempt_spent();
+                        let retry_delay = delay.saturating_mul(2);
+                        let retry_at = now.saturating_add(
+                            i64::try_from(retry_delay.as_micros()).unwrap_or(i64::MAX),
+                        );
+                        let summary = ai_memory_consolidate::redacted_error_summary(&error);
+                        let settled = if first_in_streak {
+                            writer
+                                .fail_session_consolidation(job, summary, Some(retry_at))
+                                .await
+                        } else {
+                            writer
+                                .defer_session_consolidation(job, summary, retry_at)
+                                .await
+                        };
+                        match settled {
+                            Ok(ended) => {
+                                tracing::warn!(
+                                    cooldown_secs = delay.as_secs(),
+                                    streak,
+                                    session = %session_id,
+                                    generation,
+                                    attempt_spent,
+                                    "provider outage paused queued session consolidation",
+                                );
+                                if ended {
+                                    tracing::error!(
+                                        error_summary = %ai_memory_consolidate::redacted_error_summary(&error),
+                                        session = %session_id,
+                                        generation,
+                                        attempts,
+                                        "queued LLM consolidation exhausted retries; heuristic page remains",
+                                    );
+                                }
+                            }
+                            Err(store_error) => tracing::warn!(
+                                error = %store_error,
+                                session = %session_id,
+                                generation,
+                                "failed to persist provider-outage queue settlement",
+                            ),
+                        }
+                        continue;
+                    }
+                }
                 let billing_delays = match &error {
                     ai_memory_consolidate::ConsolidatorError::Llm(llm) => {
                         billing_cooldown.billing_delays(llm)
@@ -5859,6 +5934,8 @@ mod tests {
         /// A timeout/5xx after send survived the admission provider's one
         /// delayed replay — the worker must not add a third send.
         AmbiguousRetryExhausted,
+        /// The admission provider's delayed replay ended with HTTP 503.
+        ProviderUnavailable,
         /// The configured credential is rejected or expired: the same key
         /// fails identically on every later attempt (deterministic).
         ExpiredAuth,
@@ -5934,6 +6011,12 @@ mod tests {
                             status: Some(502),
                         }
                     }
+                    ConsolidationFailure::ProviderUnavailable => {
+                        LlmError::AmbiguousRetryExhausted {
+                            class: "provider",
+                            status: Some(503),
+                        }
+                    }
                     ConsolidationFailure::ExpiredAuth => LlmError::Auth("api key expired".into()),
                     ConsolidationFailure::MalformedRequest => LlmError::Provider {
                         status: 400,
@@ -5953,6 +6036,148 @@ mod tests {
                     },
                 };
                 Err(error)
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum OutageStep {
+        Outage,
+        Success,
+        Truncated,
+        Empty,
+        Shape,
+        Serde,
+        Auth,
+    }
+
+    #[derive(Clone)]
+    enum OutageFixture {
+        /// Fail only the request containing this session's id.
+        FailSession(SessionId),
+        /// Fail or succeed according to the call index; missing entries succeed.
+        Script(&'static [bool]),
+        /// Return a specific fixture error according to the call index.
+        ErrorScript(&'static [OutageStep]),
+        /// Always fail the first `bad` of `sessions`, and record for each call
+        /// the position of its session in that list.
+        Poisoned {
+            sessions: Arc<[SessionId]>,
+            bad: usize,
+            asked: Arc<std::sync::Mutex<Vec<Option<usize>>>>,
+        },
+    }
+
+    /// A structured-output fixture for outage ordering and recovery tests.
+    struct OutageConsolidationLlm {
+        fixture: OutageFixture,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LlmProvider for OutageConsolidationLlm {
+        fn name(&self) -> &'static str {
+            "outage-consolidation"
+        }
+
+        fn model(&self) -> &str {
+            "test"
+        }
+
+        fn complete<'life0, 'async_trait>(
+            &'life0 self,
+            _request: ChatRequest,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<ChatResponse>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { panic!("session consolidation uses structured output") })
+        }
+
+        fn complete_structured_raw<'life0, 'async_trait>(
+            &'life0 self,
+            request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> Pin<Box<dyn Future<Output = LlmResult<serde_json::Value>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let calls = self.calls.clone();
+            let fixture = self.fixture.clone();
+            Box::pin(async move {
+                let call = calls.fetch_add(1, Ordering::SeqCst);
+                let error = match fixture {
+                    OutageFixture::FailSession(session) => {
+                        let id = session.to_string();
+                        request
+                            .messages
+                            .iter()
+                            .any(|message| message.content.contains(&id))
+                            .then(|| LlmError::AmbiguousRetryExhausted {
+                                class: "provider",
+                                status: Some(503),
+                            })
+                    }
+                    OutageFixture::Script(script) => {
+                        script.get(call).copied().unwrap_or(false).then(|| {
+                            LlmError::AmbiguousRetryExhausted {
+                                class: "provider",
+                                status: Some(503),
+                            }
+                        })
+                    }
+                    OutageFixture::ErrorScript(script) => {
+                        match script.get(call).copied().unwrap_or(OutageStep::Success) {
+                            OutageStep::Outage => Some(LlmError::AmbiguousRetryExhausted {
+                                class: "provider",
+                                status: Some(503),
+                            }),
+                            OutageStep::Success => None,
+                            OutageStep::Truncated => Some(LlmError::TruncatedResponse {
+                                model: "test-model".into(),
+                                completion_tokens: Some(8000),
+                            }),
+                            OutageStep::Empty => Some(LlmError::EmptyContent {
+                                model: "test-model".into(),
+                            }),
+                            OutageStep::Shape => {
+                                Some(LlmError::UnexpectedShape("no tool block".into()))
+                            }
+                            OutageStep::Serde => Some(LlmError::Serde("missing `title`".into())),
+                            OutageStep::Auth => Some(LlmError::Auth("expired".into())),
+                        }
+                    }
+                    OutageFixture::Poisoned {
+                        sessions,
+                        bad,
+                        asked,
+                    } => {
+                        let position = sessions.iter().position(|session| {
+                            let id = session.to_string();
+                            request
+                                .messages
+                                .iter()
+                                .any(|message| message.content.contains(&id))
+                        });
+                        asked.lock().unwrap().push(position);
+                        position.is_some_and(|position| position < bad).then(|| {
+                            LlmError::AmbiguousRetryExhausted {
+                                class: "provider",
+                                status: Some(503),
+                            }
+                        })
+                    }
+                };
+                if let Some(error) = error {
+                    Err(error)
+                } else {
+                    Ok(serde_json::json!({
+                        "title": "Compiled session",
+                        "body_markdown": "Durable worker completed this session.",
+                        "tags": ["test"]
+                    }))
+                }
             })
         }
     }
@@ -5985,6 +6210,11 @@ mod tests {
             }),
             ConsolidatorError::Llm(LlmError::EmptyContent {
                 model: "test-model".into(),
+            }),
+            // Quota reported by the admission replay is not an outage.
+            ConsolidatorError::Llm(LlmError::AmbiguousRetryExhausted {
+                class: "quota-exhausted",
+                status: Some(503),
             }),
             // Deterministic provider-side failures the queue must not re-send
             // either: the credential, the missing configuration, the derived
@@ -7357,6 +7587,167 @@ mod tests {
         )
     }
 
+    /// Real-clock bound for waits on the worker and the writer thread, wide
+    /// enough for a loaded machine.
+    const TEST_REAL_DEADLINE: Duration = Duration::from_secs(60);
+
+    /// The redacted error a queued job records for a replayed HTTP 503.
+    const TEST_OUTAGE_ERROR: &str =
+        "consolidation failed: class=ambiguous_retry_exhausted status=503";
+
+    /// Stop the paused Tokio clock from advancing by itself while the writer
+    /// thread works: only `advance` moves time until the guard is dropped.
+    fn hold_test_clock() -> std::sync::mpsc::Sender<()> {
+        let (guard, held) = std::sync::mpsc::channel::<()>();
+        drop(tokio::task::spawn_blocking(move || held.recv()));
+        guard
+    }
+
+    /// Move the queue's wall-clock columns and the paused Tokio clock forward
+    /// together. Rows enqueued later stay later than every row moved here.
+    /// The wake-up covers a claim that was in flight during the move: its
+    /// poll sleep would otherwise never end on a held clock.
+    async fn advance_test_queue_time(
+        store: &Store,
+        notify: &tokio::sync::Notify,
+        duration: Duration,
+    ) {
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE session_consolidation_jobs \
+                 SET requested_at = requested_at - ?1, next_attempt_at = next_attempt_at - ?1",
+                rusqlite::params![i64::try_from(duration.as_micros()).unwrap()],
+            )
+            .unwrap();
+        tokio::time::advance(duration).await;
+        notify.notify_one();
+    }
+
+    /// State, attempts, due time and last error of a session's queue row.
+    fn test_job_row(store: &Store, session: SessionId) -> (String, u32, i64, Option<String>) {
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .query_row(
+                "SELECT state, attempts, next_attempt_at, last_error \
+                 FROM session_consolidation_jobs WHERE session_id = ?1",
+                rusqlite::params![session.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    /// Wait until the provider was called `expected` times and no claim is
+    /// still unsettled.
+    async fn wait_for_test_settled(store: &Store, calls: &AtomicUsize, expected: usize) {
+        wait_for_test_calls(calls, expected).await;
+        let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        while db
+            .query_row(
+                "SELECT COUNT(*) FROM session_consolidation_jobs WHERE state = 'running'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+            != 0
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a claimed job was never settled"
+            );
+            real_test_sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The row is back in the queue with `attempts` spent and the outage
+    /// recorded, due `retry_secs` after a settlement made since `before`.
+    fn assert_test_job_waits(
+        store: &Store,
+        session: SessionId,
+        attempts: u32,
+        before: i64,
+        retry_secs: i64,
+    ) {
+        let after = jiff::Timestamp::now().as_microsecond();
+        let (state, spent, due, last_error) = test_job_row(store, session);
+        assert_eq!((state.as_str(), spent), ("pending", attempts));
+        assert_eq!(last_error.as_deref(), Some(TEST_OUTAGE_ERROR));
+        let window = before + retry_secs * 1_000_000..=after + retry_secs * 1_000_000;
+        assert!(
+            window.contains(&due),
+            "the job must be due {retry_secs}s after it was settled: {window:?}, got {due}"
+        );
+    }
+
+    /// Cancel the worker and wait for it on the real clock.
+    async fn stop_test_worker(cancel: CancellationToken, worker: tokio::task::JoinHandle<()>) {
+        cancel.cancel();
+        let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+        while !worker.is_finished() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancellation must end the worker"
+            );
+            real_test_sleep(Duration::from_millis(5)).await;
+        }
+        worker.await.unwrap();
+    }
+
+    async fn real_test_sleep(duration: Duration) {
+        tokio::task::spawn_blocking(move || std::thread::sleep(duration))
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_test_row(
+        store: &Store,
+        session: SessionId,
+        expected_state: &str,
+        expected_attempts: u32,
+    ) {
+        let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+        loop {
+            let db = rusqlite::Connection::open(store.db_path()).unwrap();
+            let row: (String, u32) = db
+                .query_row(
+                    "SELECT state, attempts FROM session_consolidation_jobs WHERE session_id = ?1",
+                    rusqlite::params![session.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            if row == (expected_state.to_owned(), expected_attempts) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queue row did not reach {expected_state}/{expected_attempts}: {row:?}"
+            );
+            real_test_sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn wait_for_test_calls(calls: &AtomicUsize, expected: usize) {
+        let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+        while calls.load(Ordering::SeqCst) < expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "provider call count did not reach {expected}"
+            );
+            real_test_sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn set_test_job_due(store: &Store, session: SessionId) {
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE session_consolidation_jobs SET next_attempt_at = 0 WHERE session_id = ?1",
+                rusqlite::params![session.as_bytes()],
+            )
+            .unwrap();
+    }
+
     async fn enqueue_test_session(
         store: &Store,
         workspace_id: WorkspaceId,
@@ -7389,7 +7780,7 @@ mod tests {
                     extension: None,
                     source_event: None,
                     title: "finish".into(),
-                    body: "complete the durable job".into(),
+                    body: format!("complete the durable job {session_id}"),
                     importance: 8,
                     file_path: None,
                     trust_class: None,
@@ -7498,17 +7889,17 @@ mod tests {
                 .unwrap()
         };
         let db_path = store.db_path().to_owned();
-        let wait_for_retry = |expected_attempts| {
+        let wait_for_retry = |session: SessionId, expected_attempts| {
             let db_path = db_path.clone();
             async move {
                 let db = rusqlite::Connection::open(db_path).unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::time::timeout(TEST_REAL_DEADLINE, async {
                     loop {
                         let pending: bool = db
                             .query_row(
                                 "SELECT EXISTS(SELECT 1 FROM session_consolidation_jobs \
                                  WHERE session_id = ?1 AND state = 'pending' AND attempts = ?2)",
-                                rusqlite::params![first.as_bytes(), expected_attempts],
+                                rusqlite::params![session.as_bytes(), expected_attempts],
                                 |row| row.get(0),
                             )
                             .unwrap();
@@ -7519,7 +7910,7 @@ mod tests {
                     }
                 })
                 .await
-                .expect("the first job should settle for retry");
+                .expect("the probed job should settle for retry");
             }
         };
         let requests_per_attempt = if routed { 2 } else { 1 };
@@ -7529,7 +7920,7 @@ mod tests {
             exhausted_route(),
             test_consolidation_cooldown(&store),
         );
-        wait_for_retry(1).await;
+        wait_for_retry(first, 1).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
         cancel.cancel();
         worker.await.unwrap();
@@ -7591,11 +7982,14 @@ mod tests {
             exhausted_route(),
             test_consolidation_cooldown(&store),
         );
-        wait_for_retry(2).await;
+        // The job that already failed is due from that failure, so the next
+        // probe is the one not tried yet.
+        wait_for_retry(second, 1).await;
         cancel.cancel();
         worker.await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), requests_per_attempt * 2);
-        assert_eq!(row(&store, second), ("pending".to_owned(), 0));
+        assert_eq!(row(&store, first), ("pending".to_owned(), 1));
+        assert_eq!(row(&store, second), ("pending".to_owned(), 1));
 
         let cooldown = if routed {
             // Changing the configured route can also resume pending work.
@@ -7617,7 +8011,7 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(TEST_REAL_DEADLINE, async {
             while store
                 .reader
                 .session_consolidation_queue()
@@ -7633,7 +8027,7 @@ mod tests {
         .expect("real queued work should drain after recovery");
         cancel.cancel();
         worker.await.unwrap();
-        for (session, attempts) in [(first, 3), (second, 1), (third, 1), (fourth, 1)] {
+        for (session, attempts) in [(first, 2), (second, 2), (third, 1), (fourth, 1)] {
             assert_eq!(row(&store, session), ("completed".to_owned(), attempts));
         }
         assert_eq!(
@@ -7641,6 +8035,546 @@ mod tests {
             requests_per_attempt * 2 + usize::from(routed),
             "a healthy fallback should drain queued work after one primary billing failure"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_provider_503_pauses_queue_and_cancellation() {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let first = enqueue_test_session(&store, workspace, project).await;
+        let second = enqueue_test_session(&store, workspace, project).await;
+        let first_page = format!("sessions/{first}.md");
+        write_test_page(
+            &Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            workspace,
+            project,
+            &first_page,
+            "heuristic",
+            Tier::Episodic,
+        )
+        .await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(FailingConsolidationLlm {
+                failure: ConsolidationFailure::ProviderUnavailable,
+                calls: calls.clone(),
+            }),
+            workspace,
+            project,
+        ));
+        let before = jiff::Timestamp::now().as_microsecond();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        wait_for_test_settled(&store, &calls, 1).await;
+        assert_test_job_waits(&store, first, 1, before, 120);
+
+        // Most of the 60s pause passes: the other due session is not touched.
+        advance_test_queue_time(&store, &notify, Duration::from_secs(59)).await;
+        let watch = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < watch && calls.load(Ordering::SeqCst) == 1 {
+            real_test_sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no call may be made during the pause"
+        );
+        let (state, attempts, _, last_error) = test_job_row(&store, second);
+        assert_eq!((state.as_str(), attempts, last_error), ("pending", 0, None));
+
+        // The pause ends and the other session is the probe.
+        let before = jiff::Timestamp::now().as_microsecond();
+        advance_test_queue_time(&store, &notify, Duration::from_secs(1)).await;
+        wait_for_test_settled(&store, &calls, 2).await;
+        assert_test_job_waits(&store, second, 0, before, 240);
+
+        // The clock is held, so only the cancellation can end this pause.
+        stop_test_worker(cancel, worker).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let (state, attempts, _, _) = test_job_row(&store, first);
+        assert_eq!((state.as_str(), attempts), ("pending", 1));
+        let (state, attempts, _, _) = test_job_row(&store, second);
+        assert_eq!((state.as_str(), attempts), ("pending", 0));
+        assert!(
+            store
+                .reader
+                .page_body_by_ids(workspace, project, &first_page)
+                .await
+                .unwrap()
+                .is_some_and(|page| page.body.contains("heuristic"))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_later_outage_defers_without_charging_attempt() {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let session = enqueue_test_session(&store, workspace, project).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(FailingConsolidationLlm {
+                failure: ConsolidationFailure::ProviderUnavailable,
+                calls: calls.clone(),
+            }),
+            workspace,
+            project,
+        ));
+        let mut before = jiff::Timestamp::now().as_microsecond();
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        // Twice each pause of 60, 120, 240, 480, 600 and 600 seconds.
+        for (call, retry_secs) in [120, 240, 480, 960, 1200, 1200].into_iter().enumerate() {
+            wait_for_test_settled(&store, &calls, call + 1).await;
+            assert_test_job_waits(&store, session, 1, before, retry_secs);
+            before = jiff::Timestamp::now().as_microsecond();
+            let retry = Duration::from_secs(u64::try_from(retry_secs).unwrap());
+            advance_test_queue_time(&store, &notify, retry).await;
+        }
+        wait_for_test_settled(&store, &calls, 7).await;
+        stop_test_worker(cancel, worker).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+
+    /// Sessions that always get 503 are older than two healthy ones.
+    async fn exercise_session_end_poisoned_queue(bad: usize) {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let mut sessions = Vec::new();
+        for _ in 0..bad + 2 {
+            sessions.push(enqueue_test_session(&store, workspace, project).await);
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(OutageConsolidationLlm {
+                fixture: OutageFixture::Poisoned {
+                    sessions: sessions.clone().into(),
+                    bad,
+                    asked: asked.clone(),
+                },
+                calls: calls.clone(),
+            }),
+            workspace,
+            project,
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+
+        // Each bad session fails once and lets exactly its own pause pass.
+        for (call, pause) in [60, 120, 240].into_iter().take(bad).enumerate() {
+            wait_for_test_settled(&store, &calls, call + 1).await;
+            advance_test_queue_time(&store, &notify, Duration::from_secs(pause)).await;
+        }
+        for healthy in &sessions[bad..] {
+            wait_for_test_row(&store, *healthy, "completed", 1).await;
+        }
+        let in_order: Vec<_> = (0..bad + 2).map(Some).collect();
+        assert_eq!(asked.lock().unwrap()[..bad + 2], in_order[..]);
+
+        // While new sessions keep succeeding, each bad one reaches the cap.
+        let mut healthy = sessions[bad..].to_vec();
+        for _ in 0..100 {
+            if sessions[..bad]
+                .iter()
+                .all(|session| test_job_row(&store, *session).0 == "failed")
+            {
+                break;
+            }
+            if healthy
+                .iter()
+                .all(|session| test_job_row(&store, *session).0 == "completed")
+            {
+                healthy.push(enqueue_test_session(&store, workspace, project).await);
+            }
+            let seen = calls.load(Ordering::SeqCst);
+            advance_test_queue_time(&store, &notify, Duration::from_secs(600)).await;
+            wait_for_test_settled(&store, &calls, seen + 1).await;
+        }
+        for session in &sessions[..bad] {
+            let (state, attempts, _, last_error) = test_job_row(&store, *session);
+            assert_eq!((state.as_str(), attempts), ("failed", 5));
+            assert_eq!(last_error.as_deref(), Some(TEST_OUTAGE_ERROR));
+        }
+        advance_test_queue_time(&store, &notify, Duration::from_secs(600)).await;
+        for session in healthy {
+            wait_for_test_row(&store, session, "completed", 1).await;
+        }
+        stop_test_worker(cancel, worker).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_two_persistent_503_sessions_do_not_hold_the_queue() {
+        exercise_session_end_poisoned_queue(2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_three_persistent_503_sessions_do_not_hold_the_queue() {
+        exercise_session_end_poisoned_queue(3).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_outage_recovers_with_another_session_first() {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let first = enqueue_test_session(&store, workspace, project).await;
+        let second = enqueue_test_session(&store, workspace, project).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(OutageConsolidationLlm {
+                fixture: OutageFixture::Script(&[true, false, true, false]),
+                calls: calls.clone(),
+            }),
+            workspace,
+            project,
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        wait_for_test_row(&store, first, "pending", 1).await;
+        wait_for_test_calls(&calls, 1).await;
+        for _ in 0..4 {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+            real_test_sleep(Duration::from_millis(5)).await;
+            if calls.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+        }
+        wait_for_test_row(&store, second, "completed", 1).await;
+        wait_for_test_calls(&calls, 2).await;
+        wait_for_test_row(&store, first, "pending", 1).await;
+
+        // The second session proved the route alive. Force the deferred first
+        // session due: its next 503 must be a new, charged first outage.
+        set_test_job_due(&store, first);
+        notify.notify_one();
+        wait_for_test_row(&store, first, "pending", 2).await;
+        wait_for_test_calls(&calls, 3).await;
+
+        set_test_job_due(&store, first);
+        for _ in 0..4 {
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::advance(Duration::from_secs(60)).await;
+            real_test_sleep(Duration::from_millis(5)).await;
+            if calls.load(Ordering::SeqCst) >= 4 {
+                break;
+            }
+        }
+        wait_for_test_row(&store, first, "completed", 3).await;
+        wait_for_test_calls(&calls, 4).await;
+        stop_test_worker(cancel, worker).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    /// A 503, then `step` from the next session, then a 503 for the first
+    /// session again. `attempts` and `retry_secs` tell whether the last one
+    /// opened a new run of outages or continued the old one.
+    async fn exercise_session_end_streak_error(
+        script: &'static [OutageStep],
+        attempts: u32,
+        retry_secs: i64,
+    ) {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let first = enqueue_test_session(&store, workspace, project).await;
+        let second = enqueue_test_session(&store, workspace, project).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(OutageConsolidationLlm {
+                fixture: OutageFixture::ErrorScript(script),
+                calls: calls.clone(),
+            }),
+            workspace,
+            project,
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        wait_for_test_settled(&store, &calls, 1).await;
+        advance_test_queue_time(&store, &notify, Duration::from_secs(60)).await;
+        wait_for_test_settled(&store, &calls, 2).await;
+        let (state, spent, _, _) = test_job_row(&store, second);
+        assert_eq!((state.as_str(), spent), ("failed", 1));
+
+        let before = jiff::Timestamp::now().as_microsecond();
+        advance_test_queue_time(&store, &notify, Duration::from_secs(60)).await;
+        wait_for_test_settled(&store, &calls, 3).await;
+        assert_test_job_waits(&store, first, attempts, before, retry_secs);
+        stop_test_worker(cancel, worker).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_truncated_response_clears_outage_streak() {
+        const SCRIPT: &[OutageStep] = &[
+            OutageStep::Outage,
+            OutageStep::Truncated,
+            OutageStep::Outage,
+        ];
+        exercise_session_end_streak_error(SCRIPT, 2, 120).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_empty_content_clears_outage_streak() {
+        const SCRIPT: &[OutageStep] = &[OutageStep::Outage, OutageStep::Empty, OutageStep::Outage];
+        exercise_session_end_streak_error(SCRIPT, 2, 120).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_unexpected_shape_clears_outage_streak() {
+        const SCRIPT: &[OutageStep] = &[OutageStep::Outage, OutageStep::Shape, OutageStep::Outage];
+        exercise_session_end_streak_error(SCRIPT, 2, 120).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_undecodable_response_clears_outage_streak() {
+        const SCRIPT: &[OutageStep] = &[OutageStep::Outage, OutageStep::Serde, OutageStep::Outage];
+        exercise_session_end_streak_error(SCRIPT, 2, 120).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_auth_does_not_clear_outage_streak() {
+        const SCRIPT: &[OutageStep] = &[OutageStep::Outage, OutageStep::Auth, OutageStep::Outage];
+        exercise_session_end_streak_error(SCRIPT, 1, 240).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_persistent_prompt_503_stops_after_five_charged_attempts() {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let bad = enqueue_test_session(&store, workspace, project).await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(OutageConsolidationLlm {
+                fixture: OutageFixture::FailSession(bad),
+                calls: calls.clone(),
+            }),
+            workspace,
+            project,
+        ));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        wait_for_test_row(&store, bad, "pending", 1).await;
+        let mut healthy = Vec::new();
+        for attempt in 1..=ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS {
+            let good = enqueue_test_session(&store, workspace, project).await;
+            healthy.push(good);
+            for _ in 0..4 {
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::advance(Duration::from_secs(60)).await;
+                real_test_sleep(Duration::from_millis(5)).await;
+            }
+            wait_for_test_row(&store, good, "completed", 1).await;
+            if attempt < ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS {
+                set_test_job_due(&store, bad);
+                notify.notify_one();
+                let next_state =
+                    if attempt + 1 == ai_memory_store::SESSION_CONSOLIDATION_MAX_ATTEMPTS {
+                        "failed"
+                    } else {
+                        "pending"
+                    };
+                wait_for_test_row(&store, bad, next_state, attempt + 1).await;
+            }
+        }
+        wait_for_test_row(&store, bad, "failed", 5).await;
+        for good in healthy {
+            wait_for_test_row(&store, good, "completed", 1).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 10);
+        stop_test_worker(cancel, worker).await;
+    }
+
+    #[tokio::test]
+    async fn session_end_worker_leaves_legacy_503_failure_untouched_after_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let old = enqueue_test_session(&store, workspace, project).await;
+        let now = jiff::Timestamp::now().as_microsecond();
+        let old_job = store
+            .writer
+            .claim_session_consolidation(now, now - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let old_error = "consolidation failed: class=ambiguous_retry_exhausted status=503";
+        store
+            .writer
+            .fail_session_consolidation(old_job, old_error.into(), None)
+            .await
+            .unwrap();
+        let healthy = enqueue_test_session(&store, workspace, project).await;
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let body = run_worker_once(
+            &store,
+            wiki,
+            Arc::new(SuccessfulConsolidationLlm),
+            workspace,
+            project,
+            healthy,
+        )
+        .await;
+        assert!(body.contains("Durable worker completed"));
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let row: (String, u32, String) = db
+            .query_row(
+                "SELECT state, attempts, last_error FROM session_consolidation_jobs WHERE session_id = ?1",
+                rusqlite::params![old.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(row, ("failed".into(), 1, old_error.into()));
     }
 
     #[tokio::test]
