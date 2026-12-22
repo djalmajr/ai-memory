@@ -262,6 +262,16 @@ impl LlmError {
         self.failover_class() == FailoverClass::QuotaExhausted
     }
 
+    /// Whether the provider is unavailable as a whole rather than refusing
+    /// this prompt deterministically. HTTP 503 covers direct provider,
+    /// capacity and ambiguous-retry failures; exhausted quota keeps its own
+    /// billing semantics. Other 5xx statuses and transport timeouts do not
+    /// prove a route-wide outage.
+    #[must_use]
+    pub fn is_provider_unavailable(&self) -> bool {
+        self.http_status() == Some(503) && !self.is_quota_exhausted()
+    }
+
     /// Whether an ordered fallback chain should try its next candidate:
     /// a pre-send connection failure, explicit capacity, or exhausted credit/quota.
     #[must_use]
@@ -639,6 +649,39 @@ mod tests {
             assert!(!err.is_transient(), "{err}");
             assert_eq!(err.class(), "quota-exhausted");
         }
+    }
+
+    #[test]
+    fn provider_unavailable_is_only_a_non_quota_503() {
+        assert!(provider(503, "overloaded").is_provider_unavailable());
+        assert!(
+            LlmError::Capacity {
+                body: "overloaded".into(),
+                retry_after_secs: 30,
+            }
+            .is_provider_unavailable()
+        );
+        assert!(
+            LlmError::AmbiguousRetryExhausted {
+                class: "provider",
+                status: Some(503),
+            }
+            .is_provider_unavailable()
+        );
+        for status in [500, 502, 504, 520, 524] {
+            assert!(!provider(status, "failed").is_provider_unavailable());
+        }
+        assert!(!LlmError::Auth("expired".into()).is_provider_unavailable());
+        assert!(
+            !provider(503, r#"{"error":{"code":"insufficient_quota"}}"#).is_provider_unavailable()
+        );
+        assert!(
+            !LlmError::Capacity {
+                body: r#"{"error":{"code":"insufficient_quota"}}"#.into(),
+                retry_after_secs: 30,
+            }
+            .is_provider_unavailable()
+        );
     }
 
     #[test]

@@ -65,6 +65,13 @@ impl SessionConsolidationJob {
     pub const fn attempts(&self) -> u32 {
         self.attempts
     }
+
+    /// Whether claiming this job charged a new attempt instead of recovering
+    /// an attempt already spent by an expired lease.
+    #[must_use]
+    pub const fn attempt_spent(&self) -> bool {
+        self.attempt_spent
+    }
 }
 
 /// Whether the session must already have ended, or may be in any state.
@@ -416,6 +423,36 @@ pub fn release(conn: &mut Connection, job: &SessionConsolidationJob) -> StoreRes
         params![
             now,
             i64::from(job.attempt_spent),
+            job.session_id.as_bytes(),
+            generation_i64(job),
+            job.claim_id.as_bytes(),
+        ],
+    )?;
+    require_claim_update(changed)
+}
+
+/// Defer a claimed job after a later outage in the same provider-outage
+/// streak. Like [`release`], this returns a claim-spent attempt to the row;
+/// unlike [`release`], it also records the redacted error and the deferred
+/// due time. The claim id guard makes a stale claim a no-op.
+pub fn defer(
+    conn: &mut Connection,
+    job: &SessionConsolidationJob,
+    error: &str,
+    retry_at: i64,
+) -> StoreResult<()> {
+    let error = truncate_error(error);
+    let changed = conn.execute(
+        "UPDATE session_consolidation_jobs \
+         SET state = 'pending', next_attempt_at = ?1, started_at = NULL, \
+             attempts = CASE WHEN ?2 = 1 AND attempts > 0 THEN attempts - 1 ELSE attempts END, \
+             claim_id = NULL, last_error = ?3 \
+         WHERE session_id = ?4 AND generation = ?5 \
+           AND state = 'running' AND claim_id = ?6",
+        params![
+            retry_at,
+            i64::from(job.attempt_spent),
+            error,
             job.session_id.as_bytes(),
             generation_i64(job),
             job.claim_id.as_bytes(),
@@ -993,6 +1030,66 @@ mod tests {
             .complete_session_consolidation(reclaimed)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn defer_is_claim_guarded_and_returns_only_a_claim_spent_attempt() {
+        let (_tmp, store, workspace_id, project_id, session_id) = ended_session().await;
+        store
+            .writer
+            .enqueue_session_consolidation(workspace_id, project_id, session_id)
+            .await
+            .unwrap();
+        let now = Timestamp::now().as_microsecond();
+        let first = store
+            .writer
+            .claim_session_consolidation(now, now - 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first.attempt_spent());
+        let second = store
+            .writer
+            .claim_session_consolidation(now + 100, now)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!second.attempt_spent());
+
+        let defer_error = store
+            .writer
+            .defer_session_consolidation(first.clone(), "provider unavailable".into(), now + 200)
+            .await
+            .unwrap_err();
+        let release_error = store
+            .writer
+            .release_session_consolidation(first)
+            .await
+            .unwrap_err();
+        assert_eq!(defer_error.to_string(), release_error.to_string());
+        let db = Connection::open(store.db_path()).unwrap();
+        let (state, attempts, claim_id): (String, u32, Option<Vec<u8>>) = db
+            .query_row(
+                "SELECT state, attempts, claim_id FROM session_consolidation_jobs WHERE session_id = ?1",
+                params![session_id.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "running");
+        assert_eq!(attempts, 1);
+        assert!(
+            claim_id.is_some(),
+            "the stale defer must not clear the replacement lease"
+        );
+
+        store
+            .writer
+            .defer_session_consolidation(second, "provider unavailable".into(), now + 200)
+            .await
+            .unwrap();
+        let (state, attempts, due) = job_state_and_attempts(&store, session_id);
+        assert_eq!((state.as_str(), attempts), ("pending", 1));
+        assert_eq!(due, now + 200);
     }
 
     #[tokio::test]

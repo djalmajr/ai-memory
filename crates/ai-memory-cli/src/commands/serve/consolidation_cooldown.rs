@@ -1,4 +1,5 @@
-//! Persistent pause for the HTTP server's session-consolidation worker.
+//! Persistent billing pause and in-memory provider-outage pause for the
+//! HTTP server's session-consolidation worker.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,6 +24,8 @@ pub(super) struct ConsolidationCooldown {
     retry_at: i64,
     restart_retry_at: i64,
     quota_cooldown: Duration,
+    outage_retry_at: Option<tokio::time::Instant>,
+    outage_streak: u32,
 }
 
 impl ConsolidationCooldown {
@@ -51,6 +54,8 @@ impl ConsolidationCooldown {
             retry_at: restart_retry_at,
             restart_retry_at,
             quota_cooldown,
+            outage_retry_at: None,
+            outage_streak: 0,
         }
     }
 
@@ -74,8 +79,18 @@ impl ConsolidationCooldown {
     }
 
     pub(super) fn remaining(&self, now: i64) -> Option<Duration> {
-        let micros = u64::try_from(self.retry_at.checked_sub(now)?).ok()?;
-        (micros != 0).then(|| Duration::from_micros(micros))
+        let billing_micros = self
+            .retry_at
+            .checked_sub(now)
+            .and_then(|micros| u64::try_from(micros).ok().filter(|micros| *micros != 0));
+        let billing_delay = billing_micros
+            .map(Duration::from_micros)
+            .unwrap_or_default();
+        let outage_delay = self.outage_retry_at.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(tokio::time::Instant::now())
+        });
+        let delay = billing_delay.max(outage_delay);
+        (!delay.is_zero()).then_some(delay)
     }
 
     pub(super) fn pause(&mut self, now: i64, delay: Duration, restart_delay: Duration) {
@@ -88,6 +103,35 @@ impl ConsolidationCooldown {
         self.retry_at = deadline(delay);
         self.restart_retry_at = self.restart_retry_at.max(deadline(restart_delay));
         self.persist();
+    }
+
+    /// Pause the whole queue for a route-wide provider outage. The returned
+    /// streak is one for the first outage and grows for each consecutive one.
+    /// This deadline is deliberately process-local: a restart must probe the
+    /// provider immediately instead of inheriting an outage deadline.
+    pub(super) fn outage_pause(&mut self, error: &LlmError) -> Option<(Duration, u32)> {
+        if !error.is_provider_unavailable() {
+            return None;
+        }
+        const DELAYS: [u64; 5] = [60, 120, 240, 480, 600];
+        let index = usize::try_from(self.outage_streak.min(4)).unwrap_or(4);
+        let delay = Duration::from_secs(DELAYS[index])
+            .max(error.retry_after().unwrap_or_default())
+            .min(Duration::from_secs(600));
+        self.outage_streak = self.outage_streak.saturating_add(1);
+        self.outage_retry_at = Some(tokio::time::Instant::now() + delay);
+        Some((delay, self.outage_streak))
+    }
+
+    /// A written page or an HTTP 2xx response proves the route is alive again.
+    pub(super) fn clear_outage(&mut self) {
+        self.outage_retry_at = None;
+        self.outage_streak = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn outage_streak(&self) -> u32 {
+        self.outage_streak
     }
 
     pub(super) fn clear(&mut self, now: i64) {
@@ -198,6 +242,60 @@ mod tests {
 
         live.clear(20_000_000);
         assert_eq!(open().remaining(20_000_000), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_outage_pause_uses_the_bounded_streak_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cooldown =
+            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let error = LlmError::AmbiguousRetryExhausted {
+            class: "provider",
+            status: Some(503),
+        };
+        for (index, expected) in [60, 120, 240, 480, 600, 600].into_iter().enumerate() {
+            let (delay, streak) = cooldown.outage_pause(&error).unwrap();
+            assert_eq!(delay, Duration::from_secs(expected));
+            assert_eq!(streak, u32::try_from(index).unwrap() + 1);
+            assert_eq!(
+                cooldown.remaining(1_000),
+                Some(Duration::from_secs(expected))
+            );
+        }
+        cooldown.clear_outage();
+        assert_eq!(cooldown.outage_streak(), 0);
+        assert_eq!(cooldown.remaining(1_000), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_outage_honors_retry_hint_and_is_not_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cooldown =
+            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15));
+        let error = LlmError::Provider {
+            status: 503,
+            body: "overloaded".into(),
+            retry_after: Some(Duration::from_secs(90)),
+        };
+        let (delay, streak) = cooldown.outage_pause(&error).unwrap();
+        assert_eq!(delay, Duration::from_secs(90));
+        assert_eq!(streak, 1);
+        assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(90)));
+        assert_eq!(
+            ConsolidationCooldown::open(dir.path(), [0; 32], Duration::from_secs(15)).remaining(0),
+            None
+        );
+
+        let mut capped = ConsolidationCooldown::open(dir.path(), [1; 32], Duration::from_secs(15));
+        let huge = LlmError::Provider {
+            status: 503,
+            body: "overloaded".into(),
+            retry_after: Some(Duration::from_secs(3600)),
+        };
+        assert_eq!(
+            capped.outage_pause(&huge).unwrap().0,
+            Duration::from_secs(600)
+        );
     }
 
     #[test]

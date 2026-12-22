@@ -379,6 +379,12 @@ pub(crate) enum WriteCmd {
         job: SessionConsolidationJob,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    DeferSessionConsolidation {
+        job: SessionConsolidationJob,
+        error: String,
+        retry_at: i64,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     ReconcileSessionConsolidationCompleted {
         session_id: SessionId,
         reply: oneshot::Sender<StoreResult<usize>>,
@@ -2224,6 +2230,25 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReleaseSessionConsolidation { job, reply: tx })
             .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Defer a claimed SessionEnd consolidation job without charging another
+    /// attempt when the claim already spent one.
+    pub async fn defer_session_consolidation(
+        &self,
+        job: SessionConsolidationJob,
+        error: String,
+        retry_at: i64,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::DeferSessionConsolidation {
+            job,
+            error,
+            retry_at,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -5547,6 +5572,15 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::ReleaseSessionConsolidation { job, reply } => {
                 let result = crate::session_consolidation::release(&mut conn, &job);
                 send_or_warn(reply, result, "release_session_consolidation");
+            }
+            WriteCmd::DeferSessionConsolidation {
+                job,
+                error,
+                retry_at,
+                reply,
+            } => {
+                let result = crate::session_consolidation::defer(&mut conn, &job, &error, retry_at);
+                send_or_warn(reply, result, "defer_session_consolidation");
             }
             WriteCmd::ReconcileSessionConsolidationCompleted { session_id, reply } => {
                 let result =
