@@ -297,6 +297,7 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed SessionEnd consolidation during provider-wide HTTP 503 outages: the worker now pauses the whole queue with bounded 60/120/240/480/600-second backoff, preserves pending jobs, and charges only the first attempt of each outage streak. The queue now takes jobs in the order they became due, so a retried job waits behind those already queued, and a job interrupted by a shutdown keeps its place. The persisted billing cooldown is unchanged. (#64)
 
 ### Security
+- Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706.
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to
   3.9.0: the Streamable HTTP client that `mcp-bridge` uses against
   `--server-url` buffered non-streaming JSON and non-2xx response bodies
