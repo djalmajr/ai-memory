@@ -205,6 +205,7 @@ pub(crate) enum WriteCmd {
         project_id: ProjectId,
         session_id: SessionId,
         keep: Vec<String>,
+        observations: Vec<ObservationId>,
         reply: oneshot::Sender<StoreResult<()>>,
     },
     UpsertPage {
@@ -1792,7 +1793,8 @@ impl WriterHandle {
     }
 
     /// Delete one session scope's map-reduce stages outside `keep` and refresh
-    /// the ones that stay, in one transaction. See
+    /// the ones that stay, in one transaction. Nothing stays unless every one of
+    /// `observations`, the rows' sources, still exists in that scope. See
     /// [`crate::ops::retain_consolidation_chunks`].
     ///
     /// # Errors
@@ -1803,6 +1805,7 @@ impl WriterHandle {
         project_id: ProjectId,
         session_id: SessionId,
         keep: Vec<String>,
+        observations: Vec<ObservationId>,
     ) -> StoreResult<()> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::RetainConsolidationChunks {
@@ -1810,6 +1813,7 @@ impl WriterHandle {
             project_id,
             session_id,
             keep,
+            observations,
             reply: tx,
         })
         .await?;
@@ -5318,6 +5322,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 project_id,
                 session_id,
                 keep,
+                observations,
                 reply,
             } => {
                 let result = ops::retain_consolidation_chunks(
@@ -5326,6 +5331,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     &project_id,
                     &session_id,
                     &keep,
+                    &observations,
                 );
                 send_or_warn(reply, result, "retain_consolidation_chunks");
             }

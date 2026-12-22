@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{AgentKind, Observation, PagePath, ProjectId, SessionId, Tier, WorkspaceId};
+use ai_memory_core::{
+    AgentKind, Observation, ObservationId, PagePath, ProjectId, SessionId, Tier, WorkspaceId,
+};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, Role,
     complete_structured_with_operation_id,
@@ -177,7 +179,7 @@ struct PreparedSessionPage {
     chunked: bool,
     /// The map checkpoints this page was built from, which outlive that prune
     /// ([`Consolidator::with_keep_map_results`]). Empty when they are not kept.
-    kept_map_rows: Vec<String>,
+    kept_map_rows: Box<KeptMapRows>,
 }
 
 impl PreparedSessionPage {
@@ -397,7 +399,8 @@ impl Consolidator {
     /// Kept results live across rounds, so two more rules apply while it is
     /// on: a block that was split before goes straight to its halves, and a
     /// map checkpoint that no longer parses or validates is mapped again
-    /// instead of failing the session.
+    /// instead of failing the session. A result whose coverage had to be
+    /// repaired is not kept, so the next round asks for it again.
     #[must_use]
     pub fn with_keep_map_results(mut self, enabled: bool) -> Self {
         self.keep_map_results = enabled;
@@ -508,7 +511,7 @@ impl Consolidator {
         let id = self.wiki.write_page(request).await?;
         let outcome = self.finish_session_page(session_id, prepared, id);
         if chunked {
-            self.chunked_prune_published(workspace_id, project_id, session_id, kept)
+            self.chunked_prune_published(workspace_id, project_id, session_id, *kept)
                 .await;
         }
         Ok(outcome)
@@ -591,7 +594,7 @@ impl Consolidator {
                     let kept = prepared.kept_map_rows.clone();
                     let outcome = self.finish_session_page(session_id, prepared, id);
                     if chunked {
-                        self.chunked_prune_published(ws, proj, session_id, kept)
+                        self.chunked_prune_published(ws, proj, session_id, *kept)
                             .await;
                     }
                     return Ok(SessionPageConsolidation::Consolidated(outcome));
@@ -865,7 +868,7 @@ impl Consolidator {
             frontmatter,
             source_ids,
             chunked: marker.is_some(),
-            kept_map_rows: Vec::new(),
+            kept_map_rows: Box::default(),
         })
     }
 
@@ -1776,25 +1779,48 @@ impl Consolidator {
         .unwrap_or_default();
         let kept = self.chunked_kept_map_rows(run, &blocks).await?;
         self.writer
-            .retain_consolidation_chunks(run.ws, run.proj, run.session, kept)
+            .retain_consolidation_chunks(
+                run.ws,
+                run.proj,
+                run.session,
+                kept.fingerprints,
+                kept.observations,
+            )
             .await?;
         Ok(())
     }
 
-    /// Fingerprints of the recorded map results `blocks` resolve to: a block's
-    /// own row, or the rows of its halves at any depth.
+    /// The recorded map results `blocks` resolve to and the observations behind
+    /// them: a block's own row, or the rows of its halves at any depth.
     async fn chunked_kept_map_rows(
         &self,
         run: &ChunkedRun,
         blocks: &[MapBlock],
-    ) -> ConsolidatorResult<Vec<String>> {
+    ) -> ConsolidatorResult<KeptMapRows> {
         let cfg = self.chunking_config()?;
         let checkpoints = self.chunked_load_checkpoints(run).await?;
-        let mut kept = Vec::new();
+        let mut fingerprints = Vec::new();
+        let mut sources = HashSet::new();
         for block in blocks {
-            collect_map_rows(cfg, &checkpoints, &block.parts, false, &mut kept);
+            collect_map_rows(
+                cfg,
+                &checkpoints,
+                &block.parts,
+                false,
+                &mut fingerprints,
+                &mut sources,
+            );
         }
-        Ok(kept)
+        let observations = run
+            .observations
+            .iter()
+            .map(|obs| obs.id)
+            .filter(|id| sources.contains(&id.to_string()))
+            .collect();
+        Ok(KeptMapRows {
+            fingerprints,
+            observations,
+        })
     }
 
     /// Load this scope's checkpoints, keyed only by fingerprint. Rows from
@@ -1933,7 +1959,8 @@ impl Consolidator {
             }
         }
         // A failed parent leaves no row, but its halves do: asking for the
-        // whole block again would most likely fail the same way.
+        // whole block would most likely fail the same way, or, when the block
+        // grew since, ask again for the halves already on record.
         if self.keep_map_results && split_on_record(cfg, checkpoints, parts) {
             debug!(
                 session = %run.session,
@@ -2006,6 +2033,7 @@ impl Consolidator {
                 return Err(err.into());
             }
         };
+        let mut coverage_repaired = false;
         if let Err(err) = validate_extraction_result(&result, &allowed) {
             match err {
                 ConsolidatorError::IncompleteCoverage(_) if parts.len() >= 2 => {
@@ -2082,6 +2110,7 @@ impl Consolidator {
                     // One part: no smaller unit to re-map, so the unaccounted
                     // ids count as without a durable fact and the session
                     // keeps its page. Counts only — never observation text.
+                    coverage_repaired = !names_every_id(&result, &allowed);
                     let adjusted = normalize_coverage(&mut result, &allowed);
                     validate_extraction_result(&result, &allowed)?;
                     warn!(
@@ -2096,14 +2125,18 @@ impl Consolidator {
                 err => return Err(err),
             }
         }
+        // The mark only decides what is kept, so rows stay as they always were
+        // while nothing is.
+        let row = if coverage_repaired && self.keep_map_results {
+            serde_json::to_string(&RepairedMapRow {
+                result: &result,
+                coverage_repaired,
+            })?
+        } else {
+            serde_json::to_string(&result)?
+        };
         self.writer
-            .record_consolidation_chunk(
-                run.ws,
-                run.proj,
-                run.session,
-                fingerprint,
-                serde_json::to_string(&result)?,
-            )
+            .record_consolidation_chunk(run.ws, run.proj, run.session, fingerprint, row)
             .await?;
         Ok(result.extractions)
     }
@@ -2552,20 +2585,21 @@ impl Consolidator {
 
     /// Prune after this run's own publish. Drops the same rows as
     /// [`Self::chunked_prune`] unless map results are kept: then `kept` stays,
-    /// dated now, and everything else goes. A failure is as non-fatal.
+    /// dated now, and everything else goes; nothing stays if an observation
+    /// behind it was deleted meanwhile. A failure is as non-fatal.
     async fn chunked_prune_published(
         &self,
         ws: WorkspaceId,
         proj: ProjectId,
         session: SessionId,
-        kept: Vec<String>,
+        kept: KeptMapRows,
     ) {
         if !self.keep_map_results {
             return self.chunked_prune(ws, proj, session).await;
         }
         if let Err(err) = self
             .writer
-            .retain_consolidation_chunks(ws, proj, session, kept)
+            .retain_consolidation_chunks(ws, proj, session, kept.fingerprints, kept.observations)
             .await
         {
             warn!(
@@ -2634,7 +2668,7 @@ impl Consolidator {
         let kept_map_rows = if self.keep_map_results {
             self.chunked_kept_map_rows(&run, &blocks).await?
         } else {
-            Vec::new()
+            KeptMapRows::default()
         };
         let extractions = self
             .chunked_reduce_extractions(
@@ -2668,7 +2702,7 @@ impl Consolidator {
         .await
         .map(|prepared| {
             ChunkedOutcome::Plan(Box::new(SessionPagePlan::Write(PreparedSessionPage {
-                kept_map_rows,
+                kept_map_rows: Box::new(kept_map_rows),
                 ..prepared
             })))
         })
@@ -2700,6 +2734,33 @@ struct ChunkPart {
     part_index: u32,
     part_total: u32,
     text: String,
+}
+
+/// The map checkpoints a published page leaves for the next round.
+#[derive(Debug, Clone, Default)]
+struct KeptMapRows {
+    fingerprints: Vec<String>,
+    /// Every observation those rows were built from.
+    observations: Vec<ObservationId>,
+}
+
+/// A stored map result the model did not fully give: it left an observation
+/// unaccounted and [`normalize_coverage`] filed it as without a durable fact.
+/// The mark is a key beside the result's own, which readers of the plain
+/// [`ExtractionResult`] ignore, older binaries included. It is not a field of
+/// that type because the type is the reply schema sent to the model.
+#[derive(serde::Serialize)]
+struct RepairedMapRow<'a> {
+    #[serde(flatten)]
+    result: &'a ExtractionResult,
+    coverage_repaired: bool,
+}
+
+/// The mark of a [`RepairedMapRow`]; a row without it is a normal answer.
+#[derive(serde::Deserialize)]
+struct MapRowMark {
+    #[serde(default)]
+    coverage_repaired: bool,
 }
 
 /// A greedy map block. The checkpoint fingerprint is derived from `parts`
@@ -3040,8 +3101,10 @@ fn map_subblock_fingerprint(cfg: &ChunkingConfig, parts: &[ChunkPart]) -> String
     sha256_hex(&payload.to_string())
 }
 
-/// Whether a half of `parts`, or any half below it, has a recorded result:
-/// only a block that was split leaves one.
+/// Whether a half of `parts`, or any half below it, has a recorded result.
+/// Usually `parts` itself was split before. It can also be a block that was
+/// never asked: a tail that was split and then grew shares halves with the old
+/// one. Going to the halves covers the same parts either way.
 fn split_on_record(
     cfg: &ChunkingConfig,
     checkpoints: &HashMap<String, String>,
@@ -3061,13 +3124,15 @@ fn split_on_record(
 /// [`Consolidator::map_block_with_coverage_recovery`] looks them up: the
 /// block's own usable row, otherwise those of its halves. An unusable row is
 /// never collected, so a block that had to be split after one leaves only its
-/// halves behind.
+/// halves behind. Neither is a repaired one ([`RepairedMapRow`]): the round
+/// that recorded it may reuse it, but the next round asks the model again.
 fn collect_map_rows(
     cfg: &ChunkingConfig,
     checkpoints: &HashMap<String, String>,
     parts: &[ChunkPart],
     split: bool,
     rows: &mut Vec<String>,
+    sources: &mut HashSet<String>,
 ) {
     let fingerprint = if split {
         map_subblock_fingerprint(cfg, parts)
@@ -3075,16 +3140,19 @@ fn collect_map_rows(
         map_block_fingerprint(cfg, parts)
     };
     let allowed: HashSet<String> = parts.iter().map(|p| p.observation_id.clone()).collect();
-    let usable = checkpoints
-        .get(&fingerprint)
-        .and_then(|json| serde_json::from_str::<ExtractionResult>(json).ok())
-        .is_some_and(|result| validate_extraction_result(&result, &allowed).is_ok());
-    if usable {
-        rows.push(fingerprint);
+    let usable = checkpoints.get(&fingerprint).filter(|json| {
+        serde_json::from_str::<ExtractionResult>(json)
+            .is_ok_and(|result| validate_extraction_result(&result, &allowed).is_ok())
+    });
+    if let Some(json) = usable {
+        if serde_json::from_str::<MapRowMark>(json).is_ok_and(|mark| !mark.coverage_repaired) {
+            rows.push(fingerprint);
+            sources.extend(allowed);
+        }
     } else if parts.len() >= 2 {
         let (first, second) = parts.split_at(parts.len() / 2);
         for half in [first, second] {
-            collect_map_rows(cfg, checkpoints, half, true, rows);
+            collect_map_rows(cfg, checkpoints, half, true, rows, sources);
         }
     }
 }
@@ -3390,6 +3458,19 @@ fn validate_extraction_result(
         )));
     }
     Ok(())
+}
+
+/// Whether the reply itself says something about every input id: cited by an
+/// extraction, or listed as without a durable fact. A reply that only lists an
+/// id twice, or an extra one, is still an answer.
+fn names_every_id(result: &ExtractionResult, allowed_ids: &HashSet<String>) -> bool {
+    let named: HashSet<&String> = result
+        .extractions
+        .iter()
+        .flat_map(|ex| &ex.observation_ids)
+        .chain(&result.no_durable_fact_ids)
+        .collect();
+    allowed_ids.iter().all(|id| named.contains(id))
 }
 
 /// Coverage-only repair of a stage result whose extractions already passed

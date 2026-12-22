@@ -372,11 +372,20 @@ struct StagedLlm {
     /// The next reduce call accounts for all but one of the ids its request
     /// cited. Consumed once.
     incomplete_reduce: AtomicBool,
+    /// Every map reply lists all its ids as without a durable fact: the whole
+    /// answer, except that a one-observation reply names its id twice.
+    no_durable_always: AtomicBool,
+    /// Map replies never account for this observation id.
+    omit_id: std::sync::Mutex<Option<String>>,
+    /// Runs inside the next map call, before it replies. Consumed once.
+    during_map: std::sync::Mutex<Option<DuringMap>>,
     /// Observation ids per map call, in request order.
     map_request_ids: std::sync::Mutex<Vec<Vec<String>>>,
     final_user: std::sync::Mutex<String>,
     agent_page_on_final: std::sync::Mutex<Option<(Wiki, WorkspaceId, ProjectId, PagePath)>>,
 }
+
+type DuringMap = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 impl StagedLlm {
     fn new() -> Self {
@@ -399,6 +408,9 @@ impl StagedLlm {
             bad_map_always: AtomicBool::new(false),
             weird_no_durable_map: AtomicBool::new(false),
             incomplete_reduce: AtomicBool::new(false),
+            no_durable_always: AtomicBool::new(false),
+            omit_id: std::sync::Mutex::new(None),
+            during_map: std::sync::Mutex::new(None),
             map_request_ids: std::sync::Mutex::new(Vec::new()),
             final_user: std::sync::Mutex::new(String::new()),
             agent_page_on_final: std::sync::Mutex::new(None),
@@ -446,6 +458,10 @@ impl LlmProvider for StagedLlm {
             let call_no = self.map_calls.fetch_add(1, Ordering::SeqCst) + 1;
             let ids = observation_ids_in_map_request(&user);
             self.map_request_ids.lock().unwrap().push(ids.clone());
+            let during_map = self.during_map.lock().unwrap().take();
+            if let Some(during_map) = during_map {
+                during_map.await;
+            }
             let trunc_at = self.truncate_map_call.load(Ordering::SeqCst);
             let trunc_at_b = self.truncate_map_call_b.load(Ordering::SeqCst);
             if (trunc_at > 0 && call_no == trunc_at) || (trunc_at_b > 0 && call_no == trunc_at_b) {
@@ -475,6 +491,25 @@ impl LlmProvider for StagedLlm {
             let floor = self.incomplete_when_ids_at_least.load(Ordering::SeqCst);
             if floor > 0 && ids.len() >= floor {
                 return Ok(incomplete_coverage_reply(ids));
+            }
+            if self.no_durable_always.load(Ordering::SeqCst) {
+                let mut no_durable = ids.clone();
+                if ids.len() == 1 {
+                    no_durable.extend(ids);
+                }
+                return Ok(serde_json::json!({
+                    "extractions": [],
+                    "rationale": "",
+                    "no_durable_fact_ids": no_durable,
+                }));
+            }
+            let omitted = self.omit_id.lock().unwrap().clone();
+            if let Some(at) = omitted.and_then(|omit| ids.iter().position(|id| *id == omit)) {
+                // The incomplete shape leaves out the last id.
+                let mut omitted_last = ids;
+                let last = omitted_last.len() - 1;
+                omitted_last.swap(at, last);
+                return Ok(incomplete_coverage_reply(omitted_last));
             }
             if self.big_body.load(Ordering::SeqCst) {
                 return Ok(big_body_json(ids));
@@ -3187,6 +3222,24 @@ fn always_splitting() -> Arc<StagedLlm> {
     Arc::new(llm)
 }
 
+/// Every reply misses one id, so every block is halved down to single
+/// observations and those are left unaccounted too.
+fn never_accounting() -> Arc<StagedLlm> {
+    let llm = StagedLlm::new();
+    llm.incomplete_when_ids_at_least.store(1, Ordering::SeqCst);
+    Arc::new(llm)
+}
+
+/// The exact row a one-observation reply that names nothing leaves.
+fn repaired_row(id: &str, marked: bool) -> String {
+    let mark = if marked {
+        r#","coverage_repaired":true"#
+    } else {
+        ""
+    };
+    format!(r#"{{"extractions":[],"rationale":"","no_durable_fact_ids":["{id}"]{mark}}}"#)
+}
+
 /// Collects the text of every warning, message and fields.
 #[derive(Clone, Default)]
 struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
@@ -3465,8 +3518,14 @@ async fn an_unusable_kept_row_is_mapped_again_and_replaced() {
         s.try_round(false, &off).await.unwrap_err();
         assert_eq!(off.calls(), (0, 0, 0), "{damage}");
 
+        // tracing caches for the whole process whether a `warn!` has a
+        // listener, and the next test reaches the same one without any. A
+        // second live dispatch stops it from being cached as `never`, and the
+        // rebuild heals a callsite already cached.
+        let _second = tracing::Dispatch::new(Warnings::default());
         let warnings = Warnings::default();
         let guard = tracing::subscriber::set_default(warnings.clone());
+        tracing::callsite::rebuild_interest_cache();
         let second = staged();
         assert_eq!(
             s.round(true, Entry::Manual, &second).await,
@@ -3522,6 +3581,273 @@ async fn an_unusable_row_whose_block_now_splits_leaves_only_the_halves() {
     let third = staged();
     assert_eq!(s.round(true, Entry::Manual, &third).await, (1, 1));
     assert_eq!(third.map_requests(), [&s.ids().await[12..]]);
+}
+
+/// The model never said these observations were empty, so the next round asks
+/// for them again and the page recovers them.
+#[tokio::test]
+async fn a_repaired_answer_is_asked_again_in_the_next_round() {
+    let s = GrowingSession::new().await;
+    let bad = never_accounting();
+    let outcome = s.try_round(true, &bad).await.unwrap();
+    assert_eq!(bad.calls(), (17, 0, 1));
+    assert!(page_source_ids(&s.store, outcome.page_id.unwrap()).is_empty());
+    assert!(s.rows().await.is_empty());
+
+    s.add(11..=13).await;
+    assert_eq!(s.round(true, Entry::Manual, &staged()).await, (4, 1));
+    s.add(14..=17).await;
+    // Healthy answers are kept as usual: the filled tail and a new block.
+    assert_eq!(s.round(true, Entry::Manual, &staged()).await, (2, 1));
+}
+
+#[tokio::test]
+async fn only_the_repaired_half_is_asked_again() {
+    let s = GrowingSession::new().await;
+    let ids = s.ids().await;
+    let bad = staged();
+    *bad.omit_id.lock().unwrap() = Some(ids[0].clone());
+    s.try_round(true, &bad).await.unwrap();
+    assert_eq!(
+        bad.map_requests(),
+        [
+            &ids[..4],
+            &ids[..2],
+            &ids[..1],
+            &ids[1..2],
+            &ids[2..4],
+            &ids[4..8],
+            &ids[8..]
+        ]
+    );
+    let rows = s.rows().await;
+    assert_eq!(rows.len(), 4, "[2], [3, 4], [5..8] and the tail");
+    assert!(rows.values().all(|json| !json.contains(&ids[0])));
+
+    s.add(11..=13).await;
+    let ids = s.ids().await;
+    let second = staged();
+    assert_eq!(s.round(true, Entry::Manual, &second).await, (3, 1));
+    assert_eq!(second.map_requests(), [&ids[..1], &ids[8..12], &ids[12..]]);
+}
+
+/// The mark is in the row, so it outlives the process that wrote it: the
+/// resumed round reuses the row, publishes, and still does not keep it.
+#[tokio::test]
+async fn a_repaired_answer_stays_marked_through_an_interrupted_round() {
+    let s = GrowingSession::new().await;
+    let bad = never_accounting();
+    bad.fail_final.store(true, Ordering::SeqCst);
+    s.try_round(true, &bad).await.unwrap_err();
+    let mut recorded: Vec<String> = s.rows().await.into_values().collect();
+    recorded.sort();
+    let mut expected: Vec<String> = s
+        .ids()
+        .await
+        .iter()
+        .map(|id| repaired_row(id, true))
+        .collect();
+    expected.sort();
+    assert_eq!(recorded, expected);
+
+    // Interrupted twice, so a row that was reused is read once more.
+    for fail in [true, false] {
+        let resumed = staged();
+        resumed.fail_final.store(fail, Ordering::SeqCst);
+        assert_eq!(s.try_round(true, &resumed).await.is_err(), fail);
+        assert_eq!(resumed.calls(), (0, 0, 1), "reused within the round");
+    }
+    assert!(s.rows().await.is_empty());
+
+    s.add(11..=13).await;
+    assert_eq!(s.round(true, Entry::Manual, &staged()).await, (4, 1));
+}
+
+/// "No durable fact" said by the model is an answer, also when the reply
+/// needed a repair for naming an id twice.
+#[tokio::test]
+async fn an_explicit_no_durable_fact_answer_is_kept() {
+    // Whole blocks; then blocks halved down to single observations.
+    for (split_from, first, second) in [(0, 3, 2), (2, 17, 4)] {
+        let s = GrowingSession::new().await;
+        let empty = staged();
+        empty.no_durable_always.store(true, Ordering::SeqCst);
+        empty
+            .incomplete_when_ids_at_least
+            .store(split_from, Ordering::SeqCst);
+        s.try_round(true, &empty).await.unwrap();
+        assert_eq!(empty.calls(), (first, 0, 1));
+        let kept = s.rows().await;
+        assert_eq!(kept.len(), if split_from == 0 { 3 } else { 10 });
+        assert!(
+            kept.values()
+                .all(|json| !json.contains("coverage_repaired"))
+        );
+
+        s.add(11..=13).await;
+        let grown = staged();
+        grown
+            .incomplete_when_ids_at_least
+            .store(split_from, Ordering::SeqCst);
+        s.try_round(true, &grown).await.unwrap();
+        assert_eq!(grown.calls(), (second, 0, 1));
+    }
+}
+
+/// With the switch off a repaired row has no mark, and a marked one left by a
+/// round with it on reads as the plain result. An older binary reads it with
+/// this same parser.
+#[tokio::test]
+async fn without_keeping_a_repaired_row_is_plain_and_a_marked_one_still_reads() {
+    let s = GrowingSession::new().await;
+    let bad = never_accounting();
+    bad.fail_final.store(true, Ordering::SeqCst);
+    s.try_round(false, &bad).await.unwrap_err();
+    let ids = s.ids().await;
+    let rows = s.rows().await;
+    assert_eq!(rows.len(), ids.len());
+    for (fingerprint, json) in rows {
+        let id = ids.iter().find(|id| json.contains(*id)).unwrap();
+        assert_eq!(json, repaired_row(id, false));
+        s.record(&fingerprint, &repaired_row(id, true)).await;
+    }
+
+    // Seven parents are asked; every single observation is on record.
+    let resumed = always_splitting();
+    s.try_round(false, &resumed).await.unwrap();
+    assert_eq!(resumed.calls(), (7, 0, 1));
+    assert!(s.rows().await.is_empty());
+}
+
+/// The real observation prune, up to `cutoff` microseconds into the session,
+/// once the session looks finished to its guard. Returns how many it deleted.
+async fn prune_before(
+    writer: ai_memory_store::WriterHandle,
+    db: std::path::PathBuf,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    cutoff: i64,
+) -> usize {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "UPDATE sessions SET ended_at = 1, ended_observation_count = 99, \
+             summary_page_id = (SELECT id FROM pages WHERE is_latest = 1 \
+                                AND path LIKE 'sessions/%')",
+            [],
+        )
+        .unwrap();
+    writer
+        .prune_consolidated_observations(ws, proj, 1_700_000_000_000_000 + cutoff, 100)
+        .await
+        .unwrap()
+        .deleted
+}
+
+/// The prune deletes the session's rows, then the round in flight records and
+/// publishes text built from the observations that are gone.
+#[tokio::test]
+async fn a_prune_during_the_round_keeps_no_map_result() {
+    for (cutoff, deleted, kept) in [(3_500_000, 4, 0), (0, 0, 4)] {
+        let s = GrowingSession::new().await;
+        s.round(true, Entry::Manual, &staged()).await;
+        // A late row in block one makes the round map the oldest rows again.
+        s.add_at(1_500_000).await;
+        s.add(11..=13).await;
+        let llm = staged();
+        let (writer, db, ws, proj) = (
+            s.store.writer.clone(),
+            s.store.db_path().to_owned(),
+            s.ws,
+            s.proj,
+        );
+        *llm.during_map.lock().unwrap() = Some(Box::pin(async move {
+            assert_eq!(prune_before(writer, db, ws, proj, cutoff).await, deleted);
+        }));
+        s.try_round(true, &llm).await.unwrap();
+        assert_eq!(llm.calls(), (4, 0, 1));
+        assert_eq!(s.rows().await.len(), kept, "{deleted} deleted");
+
+        s.add(14..=14).await;
+        s.round(true, Entry::Manual, &staged()).await;
+    }
+}
+
+/// The reconcile loaded the session, then a prune ran, then an overlapping
+/// round recorded the same blocks again.
+#[tokio::test]
+async fn a_prune_during_the_reconcile_keeps_no_map_result() {
+    for (cutoff, deleted, kept) in [(3_500_000, 3, 0), (0, 0, 3)] {
+        let s = GrowingSession::new().await;
+        s.round(true, Entry::Manual, &staged()).await;
+        let rows = s.rows().await;
+        let run = ChunkedRun {
+            ws: s.ws,
+            proj: s.proj,
+            session: s.session,
+            observations: s
+                .store
+                .reader
+                .observations_for_session_in_scope(s.ws, s.proj, s.session)
+                .await
+                .unwrap(),
+            operation_id: LlmOperationId::for_workload(ai_memory_llm::LlmWorkload::Consolidation),
+        };
+        let db = s.store.db_path().to_owned();
+        assert_eq!(
+            prune_before(s.store.writer.clone(), db, s.ws, s.proj, cutoff).await,
+            deleted
+        );
+        for (fingerprint, json) in &rows {
+            s.record(fingerprint, json).await;
+        }
+        s.consolidator(true, &staged())
+            .chunked_reconcile_prune(&run)
+            .await
+            .unwrap();
+        assert_eq!(s.rows().await.len(), kept, "{deleted} deleted");
+    }
+}
+
+/// The settings changed since the publish and no longer fit one observation:
+/// no later round can plan these blocks, so no row is worth keeping.
+#[tokio::test]
+async fn the_marker_reconcile_keeps_nothing_when_planning_is_refused() {
+    let s = GrowingSession::new().await;
+    s.round(true, Entry::Manual, &staged()).await;
+    assert_eq!(s.rows().await.len(), 3, "control: rows were kept");
+    let llm = staged();
+    let smaller = s
+        .consolidator(true, &llm)
+        .with_prompt_limits(1_000, 32_000, 0.8);
+    let observations = s
+        .store
+        .reader
+        .observations_for_session_in_scope(s.ws, s.proj, s.session)
+        .await
+        .unwrap();
+    assert!(matches!(
+        plan_map_blocks(
+            s.session,
+            &observations,
+            smaller.chunking_config().unwrap(),
+            smaller.budgets.max_input_chars,
+        ),
+        Err(MapBlockPlanningRefusal::PartDoesNotFit { .. })
+    ));
+    let outcome = smaller
+        .consolidate_session(
+            s.session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.page_id.is_none(), "reconciled, not written again");
+    assert_eq!(llm.calls(), (0, 0, 0));
+    assert!(s.rows().await.is_empty());
 }
 
 /// Kept map results are reused by fingerprint, and the fingerprint carries
