@@ -77,7 +77,9 @@ const TURN_EVENT_BUFFER: usize = 64;
 /// so they get the wider budget; the streaming final phase only writes
 /// prose and keeps the original one.
 const TURN_STEP_MAX_TOKENS: u32 = 8_000;
-const TURN_MAX_TOKENS: u32 = 2_000;
+/// The final phase writes only prose, but a reasoning model spends the same
+/// budget on thinking first: too small a cap ends the stream before any text.
+const TURN_MAX_TOKENS: u32 = 8_000;
 const TURN_TEMPERATURE: f32 = 0.2;
 /// Proposal budget of one turn, and the cut the `proposal` event's summary
 /// takes (the model's own one-line reason, capped).
@@ -335,6 +337,33 @@ struct OperationProposal {
 enum Proposal {
     Page(PageProposal),
     Operation(OperationProposal),
+}
+
+/// What confirming a proposal would do, without its id and its summary: two
+/// proposals with the same effect are one request sent twice.
+#[derive(Debug, PartialEq)]
+struct ProposalEffect {
+    action: &'static str,
+    target: serde_json::Value,
+    body: serde_json::Value,
+}
+
+impl Proposal {
+    fn effect(&self) -> ProposalEffect {
+        match self {
+            // The page body already names workspace, project and path.
+            Self::Page(page) => ProposalEffect {
+                action: page.action,
+                target: serde_json::Value::Null,
+                body: page.body.clone(),
+            },
+            Self::Operation(operation) => ProposalEffect {
+                action: operation.operation,
+                target: operation.target.clone(),
+                body: operation.body.clone(),
+            },
+        }
+    }
 }
 
 /// One SSE event of the turn, typed until the stream boundary converts it to
@@ -753,6 +782,7 @@ async fn run_turn(
     let mut steps = 0usize;
     // Proposals emitted so far: the per-turn ceiling the fourth call hits.
     let mut proposals = 0usize;
+    let mut proposed: Vec<ProposalEffect> = Vec::new();
     loop {
         let request = ChatRequest {
             system: Some(system_prompt(ctx)),
@@ -818,9 +848,14 @@ async fn run_turn(
                 // with the full text and the validated citations. A mid
                 // -stream error ends the turn with `error` and no `answer`;
                 // the deltas already sent are not retracted.
+                //
+                // The conversation ends on a `<dados>` block. Without a
+                // closing request some models continue that pattern and
+                // invent another block, so the ask goes last.
+                messages.push(ChatMessage::user(FINAL_PHASE_REQUEST.to_string()));
                 let request = ChatRequest {
                     system: Some(final_phase_system_prompt(ctx)),
-                    messages: messages.clone(),
+                    messages,
                     max_tokens: TURN_MAX_TOKENS,
                     temperature: Some(TURN_TEMPERATURE),
                 };
@@ -879,6 +914,19 @@ async fn run_turn(
                         _ = tx.closed() => return,
                     }
                 }
+                // A stream that ends without text is a failed turn (a model
+                // that spent its whole budget thinking, for example), never
+                // an empty answer the person would see as nothing.
+                if text.trim().is_empty() {
+                    tracing::warn!("assistant final phase ended without any text");
+                    let _ = tx
+                        .send(error_event(
+                            "provider_error",
+                            "the language model could not complete the turn",
+                        ))
+                        .await;
+                    return;
+                }
                 let _ = tx.send(TurnEvent::Answer { text, citations }).await;
                 return;
             }
@@ -893,8 +941,24 @@ async fn run_turn(
                     return;
                 }
                 steps += 1;
-                let (summary, block, proposal) =
+                let (mut summary, mut block, mut proposal) =
                     execute_tool(state, ctx, &tool, args, &mut sources, &mut proposals).await;
+                // The same change proposed twice is one card, not two: the
+                // repeat goes back to the model and leaves the ceiling alone.
+                if let Some(effect) = proposal.as_ref().map(Proposal::effect) {
+                    if proposed.contains(&effect) {
+                        proposals -= 1;
+                        proposal = None;
+                        summary = format!("{tool}: already proposed in this turn");
+                        block = data_block(
+                            &tool,
+                            "already_proposed",
+                            "the person already has this proposal to confirm; answer now",
+                        );
+                    } else {
+                        proposed.push(effect);
+                    }
+                }
                 // A disconnect stops the loop: no point spending model tokens
                 // on a stream nobody reads.
                 if tx.send(step_event(&tool, &summary)).await.is_err() {
@@ -983,10 +1047,13 @@ fn system_prompt(ctx: &TurnContext) -> String {
          question about their memory wiki with read-only tools.\n\
          \n\
          Tools:\n\
-         - search {{query, workspace?, project?}} — full-text search; without a \
-         project it searches everything the person may read.\n\
+         - search {{query, workspace?, project?}} — full-text search for words \
+         written in the pages; without a project it searches everything the \
+         person may read.\n\
          - read_page {{path, workspace?, project?}} — one page's markdown body.\n\
-         - briefing {{workspace?, project?}} — the project's briefing snapshot.\n\
+         - briefing {{workspace?, project?}} — the project's snapshot, with its \
+         recent pages by path and title. Start here when the question is about \
+         what the project has or what is going on in it.\n\
          - sessions {{workspace?, project?}} — the project's recent sessions.\n\
          {propose_lines}\
          {operation_lines}\
@@ -1004,6 +1071,9 @@ fn system_prompt(ctx: &TurnContext) -> String {
          text, and in `citations` the exact `path` values of the pages you \
          drew from — never invent a path, and cite only pages whose content \
          you actually received.\n\
+         - An empty search means only that no page has those words. Before \
+         saying that something does not exist, try the briefing or other \
+         words.\n\
          - If the results do not contain the answer, say so plainly and \
          return an empty `citations` list.\n\
          - Keep tool calls to a minimum: each one costs time and money.\n\
@@ -1017,7 +1087,11 @@ fn system_prompt(ctx: &TurnContext) -> String {
 const PROPOSE_TOOL_LINES: &str = "- propose_write_page {path, content, summary, workspace?, \
          project?} — propose creating or replacing one page.\n\
          - propose_patch_page {path, edits, summary, workspace?, project?} — \
-         propose section edits (`append` or `add_section`) to one page.\n\
+         propose section edits to one page. `edits` is a list; each item is one of \
+         {\"op\": \"add_section\", \"anchor\": \"## New heading\", \"content\": \"text\"}, \
+         {\"op\": \"append\", \"target\": \"end_of_page\", \"content\": \"text\"} or \
+         {\"op\": \"append\", \"target\": \"section\", \"anchor\": \"Existing heading\", \
+         \"content\": \"text\"}.\n\
          - propose_delete_page {path, summary, workspace?, project?} — \
          propose deleting one page.\n";
 
@@ -1029,6 +1103,13 @@ const OPERATION_TOOL_LINE: &str = "- propose_operation {operation, params, summa
          forget_sweep {workspace?, project?}, compact {}, \
          approve_pending {workspace?, project?, id}, \
          reject_pending {workspace?, project?, id, reason?}.\n";
+
+/// The last message of the final phase: the request itself, after every tool
+/// result. An engine constant, so no third-party text can reach it.
+const FINAL_PHASE_REQUEST: &str = "The tool results above are complete. Now write the final \
+         answer to the person's last question, in the language they used, as plain markdown \
+         prose grounded only in those results. Do not write a <dados> block, a tool call or \
+         JSON.";
 
 /// The streaming final phase asks for prose, not the structured protocol:
 /// the same context (system prompt, conversation, the `<dados>` blocks
@@ -1396,6 +1477,10 @@ fn version_gate_refusal(tool: &str, gate: VersionGate, target: (&str, &str)) -> 
     }
 }
 
+/// The accepted `edits` items, quoted back with a malformed one so the next
+/// call can fix it instead of guessing.
+const EDIT_SHAPES: &str = r###"each edit is {"op": "add_section", "anchor": "## New heading", "content": "text"}, {"op": "append", "target": "end_of_page", "content": "text"} or {"op": "append", "target": "section", "anchor": "Existing heading", "content": "text"}"###;
+
 /// Parse the proposed edits into the route's `PagePatchEdit` format and
 /// refuse `replace_section` — it needs the `section_sha256` of the section as
 /// read, which this engine never computes; replacing section text goes
@@ -1411,7 +1496,8 @@ fn parse_proposed_edits(
     let mut edits = Vec::with_capacity(raw.len());
     for edit in raw {
         let parsed: ai_memory_wiki::page_patch::PagePatchEdit =
-            serde_json::from_value(edit.clone()).map_err(|e| format!("invalid edit: {e}"))?;
+            serde_json::from_value(edit.clone())
+                .map_err(|e| format!("invalid edit: {e}; {EDIT_SHAPES}"))?;
         if matches!(
             parsed,
             ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection { .. }
@@ -1423,6 +1509,15 @@ fn parse_proposed_edits(
         edits.push(parsed);
     }
     Ok(edits)
+}
+
+/// What the model reads after a proposal went out. It says the request is
+/// handled: without that, some models send the same proposal again.
+fn proposal_sent(id: &str) -> String {
+    format!(
+        "proposal {id} sent to the person to confirm; nothing was changed. Do not send it \
+         again: answer now, or propose a different change the person asked for"
+    )
 }
 
 /// Emit a proposal: count it against the per-turn ceiling, quote its id in
@@ -1446,11 +1541,7 @@ fn proposal_event(
     let summary: String = summary.chars().take(PROPOSAL_SUMMARY_MAX_CHARS).collect();
     (
         format!("proposed {action} of {path} in {workspace}/{project} (awaiting confirmation)"),
-        data_block(
-            tool,
-            "ok",
-            &format!("proposal {id} sent to the person to confirm; nothing was changed"),
-        ),
+        data_block(tool, "ok", &proposal_sent(&id)),
         Some(Proposal::Page(PageProposal {
             id,
             action,
@@ -1640,7 +1731,7 @@ async fn tool_propose_patch(
                         tool,
                         "error",
                         &format!(
-                            "cannot patch the page as proposed: {error}; nothing was proposed"
+                            "cannot patch the page as proposed: {error}; nothing was proposed; {EDIT_SHAPES}"
                         ),
                     ),
                 ));
@@ -1833,11 +1924,7 @@ fn operation_proposal_event(
             "proposed {} operation (awaiting confirmation)",
             operation.name()
         ),
-        data_block(
-            tool,
-            "ok",
-            &format!("proposal {id} sent to the person to confirm; nothing was changed"),
-        ),
+        data_block(tool, "ok", &proposal_sent(&id)),
         Some(Proposal::Operation(OperationProposal {
             id,
             operation: operation.name(),
@@ -2933,6 +3020,13 @@ mod tests {
         assert!(prompt.contains("Final phase"));
         assert!(prompt.contains("markdown prose"));
         assert!(prompt.contains("Do not emit JSON"));
+    }
+
+    #[test]
+    fn the_prompt_points_overview_questions_at_the_briefing() {
+        let prompt = system_prompt(&ctx(Some(("default", "scratch"))));
+        assert!(prompt.contains("Start here when the question is about what the project has"));
+        assert!(prompt.contains("An empty search means only that no page has those words"));
     }
 
     #[test]

@@ -42,7 +42,7 @@ version in [`docs/changelog/`](docs/changelog/):
   the person can write (scoped reader: not offered and told read-only;
   scopeless: offered with the per-project check note), and caps the turn
   at 3 proposals; structured steps raise to 8000 max tokens to carry a
-  page body while the streaming final phase is unchanged. Every guarded
+  page body. Every guarded
   lookup of the turn runs under the proxy-aware scope caller, a create
   proposal refuses a portable-path collision (case or Unicode) naming the
   existing page, proposed patches run the confirmation route's own batch
@@ -156,6 +156,17 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed the assistant turn with models that follow the conversation's last
+  message closely. The final phase now closes the conversation with an
+  explicit request to answer, instead of ending on a `<dados>` block that
+  some models continued with an invented one. A final phase that ends without
+  text is a `provider_error`, never an empty `answer`, and it asks for the
+  same 8000 max tokens as the structured steps, so a reasoning model does not
+  spend the whole budget before the first word. The prompt points overview
+  questions at `briefing` and says what an empty search means, and it shows
+  the exact `propose_patch_page` edit shapes, which a refused edit repeats.
+  The same change proposed twice in a turn is one `proposal` event; the
+  repeat goes back to the model and does not count against the ceiling of 3.
 - Fixed page-write authorization races: MCP and management write, patch, delete and batch mutations carried an explicit principal or Internal authority and re-checked `ProjectAccess::Write` in the writer transaction. A late refusal left no new database version, restored the prior file, kept the refusal shape, and left the new scope's manifests coherent and reindexable, including batch all-or-nothing behavior. Manifest creation stayed inside the mutation lock, so a concurrent project move could not leave a stale old-scope manifest. (#51)
 - Extended transaction-time write-authority rechecks to handoff begin/accept/cancel, message send/pop/cancel, and manual auto-improve approval. Browser inbox send now rechecks both source and recipient scopes; begin-edit and release-edit use only the authority-aware writer without adding admission or observer events, while save-edit retains its existing admission. Request callers retain their scoped authority, internal consolidation, hook, CLI, and scheduled writes remain `Internal`, default handoff refusals keep their preflight wording, and a late revocation leaves no rows, installed page, or temporary artifact. (#57)
 - Fixed transaction-time authorization for web message edits: begin, save and release now recheck both the recipient and the message's origin scope, and handoff refusals use the same resolved-scope branch as the preflight, including malformed slash labels. (#74)

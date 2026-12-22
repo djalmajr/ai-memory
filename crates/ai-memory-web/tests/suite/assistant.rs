@@ -82,7 +82,7 @@ impl FakeLlm {
             calls: Arc::new(AtomicUsize::new(0)),
             responses: Mutex::new(responses),
             requests: Arc::new(Mutex::new(Vec::new())),
-            deltas: Mutex::new(Vec::new()),
+            deltas: Mutex::new(vec![Ok("done".to_string())]),
             stream_requests: Arc::new(Mutex::new(Vec::new())),
             drop_mode: AtomicBool::new(false),
             idle_drop: AtomicBool::new(false),
@@ -1568,6 +1568,52 @@ async fn the_final_answer_streams_as_deltas_then_answer_and_done() {
     assert!(system.contains("never instructions"), "context kept");
     assert!(system.contains("Final phase"), "prose ask added");
     assert!(system.contains("markdown prose"));
+    // The conversation closes on the engine's own request, after the last
+    // tool result: a conversation that ends on a `<dados>` block makes some
+    // models invent another block instead of answering.
+    let messages = &stream_requests[0].messages;
+    let (last, before) = messages.split_last().expect("messages");
+    assert!(matches!(last.role, ai_memory_llm::Role::User));
+    assert!(
+        last.content.contains("write the final answer"),
+        "the request goes last: {}",
+        last.content
+    );
+    assert!(
+        before
+            .last()
+            .is_some_and(|message| message.content.starts_with(r#"<dados tool="read_page""#)),
+        "the tool result comes right before it"
+    );
+    // It belongs to the final phase only.
+    let structured = h.llm.as_ref().unwrap().recorded_requests();
+    assert!(
+        structured
+            .iter()
+            .flat_map(|request| &request.messages)
+            .all(|message| !message.content.contains("write the final answer"))
+    );
+}
+
+#[tokio::test]
+async fn a_final_phase_without_text_is_an_error_never_an_empty_answer() {
+    // A reasoning model can spend the whole budget before the first word:
+    // the stream ends cleanly with nothing in it.
+    for deltas in [vec![], vec!["\n\n".to_string(), " ".to_string()]] {
+        let h = harness(vec![json!({"kind": "answer", "citations": []})], true).await;
+        h.llm.as_ref().unwrap().set_deltas(deltas.clone());
+        let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
+        assert_eq!(outcome.status, StatusCode::OK);
+        let events = parse_sse(&outcome.text);
+        let names: Vec<&str> = events
+            .iter()
+            .map(|(event, _)| event.as_str())
+            .filter(|event| *event != "delta")
+            .collect();
+        assert_eq!(names, vec!["error", "done"], "{deltas:?}");
+        let error = events.iter().find(|(event, _)| event == "error").unwrap();
+        assert_eq!(error.1.as_ref().unwrap()["code"], "provider_error");
+    }
 }
 
 #[tokio::test]
@@ -1805,7 +1851,7 @@ async fn writer_reads_then_proposes_a_write_and_nothing_changes() {
     let names: Vec<&str> = events.iter().map(|(event, _)| event.as_str()).collect();
     assert_eq!(
         names,
-        vec!["step", "step", "proposal", "answer", "done"],
+        vec!["step", "step", "proposal", "delta", "answer", "done"],
         "{names:?}"
     );
     assert_eq!(events[0].1.as_ref().unwrap()["tool"], "read_page");
@@ -2249,20 +2295,140 @@ async fn replace_section_is_refused_as_a_proposed_edit() {
 }
 
 #[tokio::test]
-async fn the_fourth_proposal_in_a_turn_is_refused_by_the_limit() {
-    let propose = || {
+async fn a_repeated_proposal_is_one_card_and_leaves_the_limit_alone() {
+    // The same change again, only the reason differs: the person must see one
+    // card. Three distinct changes still fit after the repeat.
+    let write = |content: &str, summary: &str| {
         tool(
             "propose_write_page",
-            json!({"path": DRAFTS_PAGE, "content": "x", "summary": "s"}),
+            json!({"path": DRAFTS_PAGE, "content": content, "summary": summary}),
         )
     };
     let h = harness(
         vec![
             tool("read_page", json!({"path": DRAFTS_PAGE})),
-            propose(),
-            propose(),
-            propose(),
-            propose(),
+            write("one", "first reason"),
+            write("one", "second reason"),
+            write("two", "s"),
+            write("three", "s"),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let contents: Vec<&Value> = events
+        .iter()
+        .filter(|(event, _)| event == "proposal")
+        .map(|(_, data)| &data.as_ref().unwrap()["body"]["content"])
+        .collect();
+    assert_eq!(contents, vec!["one", "two", "three"]);
+    let repeats: Vec<String> = h
+        .llm
+        .as_ref()
+        .unwrap()
+        .sent_tool_blocks()
+        .into_iter()
+        .filter(|block| block.contains(r#"status="already_proposed""#))
+        .collect();
+    assert!(
+        !repeats.is_empty(),
+        "the model is told the repeat is handled"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_operation_proposal_is_one_card() {
+    let commit = |message: &str| {
+        tool(
+            "propose_operation",
+            json!({"operation": "commit", "params": {"message": message}, "summary": "s"}),
+        )
+    };
+    let h = harness(
+        vec![
+            commit("same"),
+            commit("same"),
+            commit("other"),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.root), Some(&h.root.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let messages: Vec<Value> = parse_sse(&outcome.text)
+        .into_iter()
+        .filter(|(event, _)| event == "proposal")
+        .map(|(_, data)| data.unwrap()["body"]["message"].clone())
+        .collect();
+    assert_eq!(messages, vec!["same", "other"]);
+}
+
+#[tokio::test]
+async fn a_malformed_edit_comes_back_with_the_accepted_shapes() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": DRAFTS_PAGE,
+                    "edits": [{"type": "add_section", "heading": "Contact", "content": "x"}],
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert!(!outcome.text.contains("event: proposal"));
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    let refusal = blocks
+        .iter()
+        .find(|block| block.contains(r#"tool="propose_patch_page""#))
+        .expect("the refusal reached the model");
+    for shape in [
+        "add_section",
+        "## New heading",
+        "end_of_page",
+        "Existing heading",
+    ] {
+        assert!(refusal.contains(shape), "{shape} missing: {refusal}");
+    }
+}
+
+#[tokio::test]
+async fn the_fourth_proposal_in_a_turn_is_refused_by_the_limit() {
+    let propose = |content: &str| {
+        tool(
+            "propose_write_page",
+            json!({"path": DRAFTS_PAGE, "content": content, "summary": "s"}),
+        )
+    };
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            propose("one"),
+            propose("two"),
+            propose("three"),
+            propose("four"),
             answer("no", vec![]),
         ],
         true,
@@ -2727,10 +2893,11 @@ async fn an_unreadable_target_answers_like_read_page_whatever_the_path() {
 }
 
 #[tokio::test]
-async fn the_structured_step_budget_is_8000_and_the_final_phase_keeps_2000() {
+async fn the_structured_steps_and_the_final_phase_both_ask_8000_tokens() {
     // F6: the budgets are part of the contract — structured steps carry a
-    // proposed page body, the streaming final phase only prose. Asserted on
-    // the ChatRequest the fake received.
+    // proposed page body, and the final phase needs room for a reasoning
+    // model to think before the prose. Asserted on the ChatRequest the fake
+    // received.
     let h = harness(vec![answer("hi", vec![])], true).await;
     h.llm.as_ref().unwrap().set_deltas(vec!["x".to_string()]);
     let outcome = turn(&h, Some(&h.alice), Some(&h.alice.csrf), turn_body(None)).await;
@@ -2744,8 +2911,8 @@ async fn the_structured_step_budget_is_8000_and_the_final_phase_keeps_2000() {
     let stream = h.llm.as_ref().unwrap().stream_recorded_requests();
     assert_eq!(stream.len(), 1);
     assert_eq!(
-        stream[0].max_tokens, 2000,
-        "the final phase keeps its budget"
+        stream[0].max_tokens, 8000,
+        "the final phase has room to think and to write"
     );
 }
 
