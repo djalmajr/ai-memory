@@ -605,6 +605,22 @@ max_output_tokens = 32000
 # dominant language of the input. Evidence quotes, code, identifiers and paths
 # always stay verbatim. A short single-line language name, at most 40 characters.
 # output_language = "English"
+#
+# Minimum seconds between two LLM summaries of the same long session. A resumed
+# session is summarized from the start again every time it ends, so each round
+# replaces the one before. With an interval (21600 = 6 hours), the next summary
+# waits until the last one is that old and then covers the whole session; the
+# previous LLM page stays in place meanwhile. 0 (default) summarizes at every
+# end. At most 31536000 (one year). It applies only when the last summary
+# covered at least min_resummary_observations observations.
+# min_resummary_interval_secs = 0
+# min_resummary_observations = 500
+#
+# Pause of the consolidation queue while the provider answers HTTP 503: the
+# first pause, doubled for each further 503 in a row up to the maximum. The
+# maximum also caps the provider's own retry hint.
+# outage_pause_initial_secs = 60
+# outage_pause_max_secs = 600
 
 # Optional hard pre-send ceiling for every chat job, including consolidation,
 # review, bootstrap, lint, dream and LLM reranking. Requires the exact

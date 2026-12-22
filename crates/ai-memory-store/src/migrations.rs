@@ -1792,8 +1792,14 @@ mod tests {
             "V35 must baseline existing ended sessions without catch-up work"
         );
         assert!(
-            crate::session_consolidation::enqueue(&mut conn, workspace_id, project_id, session_id,)
-                .unwrap()
+            crate::session_consolidation::enqueue(
+                &mut conn,
+                crate::ResummaryPolicy::default(),
+                workspace_id,
+                project_id,
+                session_id,
+            )
+            .unwrap()
         );
     }
 

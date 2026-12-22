@@ -22,10 +22,11 @@ use ai_memory_core::{
 };
 use ai_memory_store::{
     HookSessionAdmission, IngestObservationOutcome, InterruptedSessionCandidate, ObservationOrder,
-    ObservationPage, ObservationRecord, StoreError, WriterHandle, lookup_existing_workspace,
+    ObservationPage, ObservationRecord, PagePrecondition, ResummaryPolicy, StoreError,
+    WriterHandle, lookup_existing_workspace,
 };
 
-use ai_memory_wiki::{AdmissionContext, AdmissionOp, Wiki};
+use ai_memory_wiki::{AdmissionContext, AdmissionOp, ConditionalWrite, Wiki};
 use axum::body::{Body, to_bytes};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, Request, StatusCode};
@@ -6345,9 +6346,10 @@ async fn process_authorized(
         {
             Some(page_id) => page_id,
             None => {
-                state
-                    .wiki
-                    .write_page(ai_memory_wiki::WritePageRequest {
+                write_rule_based_page(
+                    state,
+                    session_id,
+                    ai_memory_wiki::WritePageRequest {
                         workspace_id: new_page.workspace_id,
                         project_id: new_page.project_id,
                         path: new_page.path.clone(),
@@ -6367,8 +6369,16 @@ async fn process_authorized(
                         actor: session_actor.clone(),
                         evidence: Vec::new(),
                         trust_class: new_page.trust_class,
-                    })
-                    .await?
+                    },
+                    // A turn checkpoint queues nothing, so only a job already
+                    // waiting can hold the LLM page there.
+                    if turn_checkpoint {
+                        NextSummary::AlreadyQueued
+                    } else {
+                        NextSummary::QueuedByEnd
+                    },
+                )
+                .await?
             }
         };
         if track_page_write && previous_page_id != Some(page_id) {
@@ -7018,7 +7028,8 @@ struct HookCheckpoint {
 /// The provider is never called here: its rewrite takes far longer than the
 /// client's hook drain, which cancelled it on every delivery (#1229). The
 /// caller queues that rewrite on the durable worker instead. Returns `true`
-/// when a page was written, `false` when the agent owns the page or the
+/// when a page was written, or the LLM page was kept because that rewrite has
+/// to wait ([`write_rule_based_page`]); `false` when the agent owns the page or the
 /// session has nothing to checkpoint; neither case has a rewrite to queue.
 async fn write_checkpoint_page(
     state: &HookState,
@@ -7076,9 +7087,10 @@ async fn write_checkpoint_page(
     // used to: a policy refusing consolidation for this actor or scope fails
     // closed here, before the page lands and before the rewrite is queued.
     // A zero-LLM install keeps the plain rule-based write, as SessionEnd does.
-    let page_id = state
-        .wiki
-        .write_page(ai_memory_wiki::WritePageRequest {
+    let page_id = write_rule_based_page(
+        state,
+        session_id,
+        ai_memory_wiki::WritePageRequest {
             workspace_id: new_page.workspace_id,
             project_id: new_page.project_id,
             path: new_page.path,
@@ -7096,8 +7108,10 @@ async fn write_checkpoint_page(
             actor,
             evidence: Vec::new(),
             trust_class: new_page.trust_class,
-        })
-        .await?;
+        },
+        NextSummary::QueuedByCheckpoint,
+    )
+    .await?;
     if checkpoint.track_page_write && previous_page_id != Some(page_id) {
         state.ingest_metrics.record_persisted(now_unix_ms());
     }
@@ -7114,6 +7128,180 @@ async fn write_checkpoint_page(
             e
         });
     debug!(session = %session_id, "{}: rule-based checkpoint written", checkpoint_label);
+    Ok(true)
+}
+
+/// Where the LLM summary that will replace a rule-based page comes from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextSummary {
+    /// This SessionEnd queues it.
+    QueuedByEnd,
+    /// This compaction checkpoint queues it.
+    QueuedByCheckpoint,
+    /// The caller queues nothing; a job may already be waiting.
+    AlreadyQueued,
+}
+
+/// Conditional attempts before the rule-based page is written regardless, so
+/// a page that keeps moving cannot fail the session's end.
+pub(crate) const RULE_BASED_PAGE_WRITE_ATTEMPTS: usize = 4;
+
+/// Write the rule-based session page, unless `[consolidation]
+/// min_resummary_interval_secs` holds back the session's next LLM summary and
+/// the current page is the previous one: that page stays, because the
+/// rule-based one would replace it for as long as the job waits. Returns the
+/// id of the page left in place.
+///
+/// With the interval off this is a plain [`Wiki::write_page`]. With it on, the
+/// write is conditional on the version the decision looked at: the queue worker
+/// may publish the LLM page between the two, and that page must not be lost.
+async fn write_rule_based_page(
+    state: &HookState,
+    session_id: SessionId,
+    request: ai_memory_wiki::WritePageRequest,
+    next: NextSummary,
+) -> anyhow::Result<PageId> {
+    let will_run = state.consolidator.is_some()
+        && state.session_consolidation_notify.is_some()
+        && (next != NextSummary::QueuedByEnd || state.consolidate_on_session_end);
+    if !will_run || !state.writer.resummary_policy().is_enabled() {
+        return Ok(state.wiki.write_page(request).await?);
+    }
+    let (ws, proj) = (request.workspace_id, request.project_id);
+    for _ in 0..RULE_BASED_PAGE_WRITE_ATTEMPTS {
+        let seen = state
+            .reader
+            .latest_page_id_by_ids(ws, proj, request.path.as_str().to_owned())
+            .await?;
+        if let Some(page_id) = seen
+            && llm_page_waits_for_resummary(
+                &state.wiki,
+                &state.reader,
+                state.writer.resummary_policy(),
+                (ws, proj),
+                session_id,
+                next != NextSummary::AlreadyQueued,
+            )
+            .await?
+        {
+            // Keeping the page skips the write, not the policy it answers to:
+            // a refused `consolidate` must still stop the rewrite.
+            if let Some(ctx) = &request.admission_ctx {
+                state
+                    .wiki
+                    .preflight_admission(ws, proj, &request.path, ctx.op, ctx.actor.clone())
+                    .await?;
+            }
+            // A session end queues the rewrite before it stamps the session,
+            // not only after: an ended session whose page lacks its last work
+            // must never be without a job, or pruning could delete the only
+            // copy after a crash in between. A generation the queue has seen
+            // before (pruning lowers the count) inserts nothing; then no
+            // rewrite will come and the page is written now.
+            if next != NextSummary::QueuedByEnd
+                || state
+                    .writer
+                    .enqueue_session_checkpoint(ws, proj, session_id)
+                    .await?
+                || !state
+                    .reader
+                    .session_generation_was_reused(session_id)
+                    .await?
+            {
+                return Ok(page_id);
+            }
+        }
+        let precondition = seen.map_or(PagePrecondition::Absent, PagePrecondition::Latest);
+        if let ConditionalWrite::Written(page_id) = state
+            .wiki
+            .write_page_if(request.clone(), precondition)
+            .await?
+        {
+            return Ok(page_id);
+        }
+        // The version that won may be the agent's own page.
+        if let Some(page_id) = agent_session_page_id(
+            &state.wiki,
+            &state.reader,
+            ws,
+            proj,
+            session_id,
+            &request.path,
+        )
+        .await?
+        {
+            return Ok(page_id);
+        }
+    }
+    warn!(
+        session = %session_id,
+        "the session page kept changing; writing the rule-based summary over it",
+    );
+    Ok(state.wiki.write_page(request).await?)
+}
+
+/// Whether `sessions/<id>.md` is the server's LLM summary. The LLM writers
+/// stamp `consolidated: true`, which the rule-based page never carries; the
+/// agent's own page adds `consolidated_by: agent` and has its own rule
+/// ([`agent_session_page_id`]). A missing page is not one.
+pub(crate) fn session_page_is_llm_summary(
+    wiki: &Wiki,
+    (workspace_id, project_id): (WorkspaceId, ProjectId),
+    session_id: SessionId,
+) -> anyhow::Result<bool> {
+    let path = PagePath::new(format!("sessions/{session_id}.md"))?;
+    let frontmatter = match wiki.read_page(workspace_id, project_id, &path) {
+        Ok(page) => page.frontmatter,
+        Err(ai_memory_wiki::WikiError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(error.into()),
+    };
+    Ok(frontmatter
+        .get("consolidated")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+        && frontmatter.get("consolidated_by").is_none())
+}
+
+/// Whether `sessions/<id>.md` is the server's LLM summary
+/// ([`session_page_is_llm_summary`]) and `policy` holds back the one that will
+/// replace it. A page that cannot be read is replaced, with a warning.
+pub(crate) async fn llm_page_waits_for_resummary(
+    wiki: &Wiki,
+    reader: &ai_memory_store::ReaderPool,
+    policy: ResummaryPolicy,
+    (workspace_id, project_id): (WorkspaceId, ProjectId),
+    session_id: SessionId,
+    queues_job: bool,
+) -> anyhow::Result<bool> {
+    if !policy.is_enabled() {
+        return Ok(false);
+    }
+    let by_llm = match session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id) {
+        Ok(by_llm) => by_llm,
+        Err(error) => {
+            warn!(
+                session = %session_id,
+                %error,
+                "could not read the session page; writing the rule-based summary",
+            );
+            return Ok(false);
+        }
+    };
+    if !by_llm
+        || !reader
+            .session_resummary_waits(session_id, policy, queues_job)
+            .await?
+    {
+        return Ok(false);
+    }
+    debug!(
+        session = %session_id,
+        "keeping the LLM session page until its delayed summary is due",
+    );
     Ok(true)
 }
 
@@ -10160,6 +10348,834 @@ pub(crate) mod tests {
             body.contains("Written by the consolidation worker"),
             "{body}"
         );
+    }
+
+    /// Everything a resumed long session leaves behind: the session page, its
+    /// queue rows as `(generation, state)`, and the latest handoff text.
+    struct ResumedSession {
+        body: String,
+        jobs: Vec<(i64, String)>,
+        handoff: Option<String>,
+    }
+
+    const LLM_PAGE: &str = "Compiled by the server's model.";
+    const RESUMED_PROMPT: &str = "resumed work on the frobnicator";
+
+    fn resummary_envelope(event: &str, sid: &str, prompt: &str) -> HookEnvelope {
+        HookEnvelope::from_query_and_body(
+            HookQuery {
+                event: event.into(),
+                agent: Some("opencode".into()),
+                ..Default::default()
+            },
+            serde_json::json!({
+                "session_id": sid, "prompt": prompt, "turn_checkpoint": true,
+            }),
+        )
+    }
+
+    async fn write_session_page_as(
+        wiki: &Wiki,
+        ids: (WorkspaceId, ProjectId),
+        sid: &str,
+        frontmatter: serde_json::Value,
+        body: &str,
+    ) {
+        write_session_page_from(wiki, ids, sid, frontmatter, body, Vec::new()).await;
+    }
+
+    /// An LLM page that cites everything the session holds now, or only its
+    /// first observation, as a map-reduce page does when the rest held no
+    /// durable fact.
+    async fn write_citing_page(state: &HookState, tmp: &TempDir, sid: &str, all: bool, body: &str) {
+        let first: Vec<u8> = queue_db(tmp)
+            .query_row(
+                "SELECT id FROM observations ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let evidence = vec![ai_memory_core::PageEvidence {
+            kind: ai_memory_core::PageEvidenceKind::Session,
+            source_id: SessionId::from_native(sid).to_string(),
+            observations: if all {
+                ai_memory_core::SourceObservations::WholeSession
+            } else {
+                ai_memory_core::SourceObservations::Listed(vec![
+                    ai_memory_core::ObservationId::from_slice(&first).unwrap(),
+                ])
+            },
+        }];
+        let ids = (state.workspace_id, state.project_id);
+        write_session_page_from(&state.wiki, ids, sid, llm_frontmatter(), body, evidence).await;
+    }
+
+    async fn write_session_page_from(
+        wiki: &Wiki,
+        ids: (WorkspaceId, ProjectId),
+        sid: &str,
+        frontmatter: serde_json::Value,
+        body: &str,
+        evidence: Vec<ai_memory_core::PageEvidence>,
+    ) {
+        wiki.write_page(ai_memory_wiki::WritePageRequest {
+            workspace_id: ids.0,
+            project_id: ids.1,
+            path: PagePath::new(format!("sessions/{sid}.md")).unwrap(),
+            frontmatter,
+            body: format!("# Session\n\n{body}"),
+            tier: ai_memory_core::Tier::Episodic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence,
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    fn queue_db(tmp: &TempDir) -> rusqlite::Connection {
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db
+    }
+
+    async fn resumed_session_outcome(
+        tmp: &TempDir,
+        state: &HookState,
+        sid: &str,
+    ) -> ResumedSession {
+        let db = queue_db(tmp);
+        let jobs = db
+            .prepare("SELECT generation, state FROM session_consolidation_jobs ORDER BY generation")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        ResumedSession {
+            body: state
+                .reader
+                .page_body_by_ids(
+                    state.workspace_id,
+                    state.project_id,
+                    &format!("sessions/{sid}.md"),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .body,
+            jobs,
+            handoff: rusqlite::OptionalExtension::optional(db.query_row(
+                "SELECT summary || char(10) || open_questions || char(10) || next_steps \
+                 FROM handoffs ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            ))
+            .unwrap(),
+        }
+    }
+
+    /// A session whose first compaction checkpoint was already summarized by
+    /// the LLM, then resumed with one more prompt. The session never ended, so
+    /// every kind of later event applies to it.
+    async fn summarized_then_resumed(
+        policy: ResummaryPolicy,
+        frontmatter: serde_json::Value,
+        sid: &str,
+    ) -> (TempDir, HookState) {
+        let tmp = TempDir::new().unwrap();
+        let mut state = make_state(&tmp).await;
+        with_hook_consolidator(&mut state);
+        state.consolidate_on_session_end = true;
+        state.writer.set_resummary_policy(policy);
+        for (event, prompt) in [
+            ("user-prompt-submit", "first round of work"),
+            ("pre-compact", ""),
+        ] {
+            process(
+                &state,
+                resummary_envelope(event, sid, prompt),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let now = Timestamp::now().as_microsecond();
+        let job = state
+            .writer
+            .claim_session_consolidation(now, now - 1)
+            .await
+            .unwrap()
+            .expect("the first round is due at once");
+        write_session_page_as(
+            &state.wiki,
+            (state.workspace_id, state.project_id),
+            sid,
+            frontmatter,
+            LLM_PAGE,
+        )
+        .await;
+        state
+            .writer
+            .complete_session_consolidation(job)
+            .await
+            .unwrap();
+        process(
+            &state,
+            resummary_envelope("user-prompt-submit", sid, RESUMED_PROMPT),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        (tmp, state)
+    }
+
+    fn hourly() -> ResummaryPolicy {
+        ResummaryPolicy::new(Duration::from_secs(3600), 1)
+    }
+
+    fn llm_frontmatter() -> serde_json::Value {
+        serde_json::json!({ "consolidated": true })
+    }
+
+    /// The next summary waits, so SessionEnd and a compaction checkpoint leave
+    /// the LLM page and still queue the job. With the interval off, or below
+    /// the threshold, the rule-based page is written as before. The handoff is
+    /// the same either way and carries the resumed work.
+    #[tokio::test]
+    async fn a_delayed_summary_keeps_the_llm_page_and_not_the_old_handoff() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c070";
+        for closing in ["session-end", "pre-compact"] {
+            let mut handoffs = Vec::new();
+            for (policy, kept) in [
+                (hourly(), true),
+                (ResummaryPolicy::default(), false),
+                (
+                    ResummaryPolicy::new(Duration::from_secs(3600), 1_000),
+                    false,
+                ),
+            ] {
+                let (tmp, state) = summarized_then_resumed(policy, llm_frontmatter(), sid).await;
+                process(
+                    &state,
+                    resummary_envelope(closing, sid, ""),
+                    None,
+                    Vec::new(),
+                )
+                .await
+                .unwrap();
+                let after = resumed_session_outcome(&tmp, &state, sid).await;
+                assert_eq!(
+                    after.body.contains(LLM_PAGE),
+                    kept,
+                    "{closing} {policy:?}: {}",
+                    after.body
+                );
+                assert_eq!(
+                    after.body.contains(RESUMED_PROMPT),
+                    !kept,
+                    "{closing} {policy:?}: {}",
+                    after.body
+                );
+                assert_eq!(after.jobs.len(), 2, "{closing}: {:?}", after.jobs);
+                assert_eq!(after.jobs[1].1, "pending", "{closing}");
+                assert_eq!(checkpoint_job_queued(&state).await, !kept, "{closing}");
+                handoffs.push(after.handoff);
+            }
+            if closing == "session-end" {
+                let handoff = handoffs[0].as_deref().expect("SessionEnd leaves a handoff");
+                assert!(handoff.contains(RESUMED_PROMPT), "{handoff}");
+            }
+            assert!(handoffs.iter().all(|h| *h == handoffs[0]), "{handoffs:?}");
+        }
+    }
+
+    /// Only an LLM summary is worth keeping: a rule-based page is refreshed
+    /// even though its rewrite waits.
+    #[tokio::test]
+    async fn a_delayed_summary_still_refreshes_a_rule_based_page() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c071";
+        let (tmp, state) = summarized_then_resumed(hourly(), serde_json::json!({}), sid).await;
+        process(
+            &state,
+            resummary_envelope("session-end", sid, ""),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(after.body.contains(RESUMED_PROMPT), "{}", after.body);
+        assert!(!checkpoint_job_queued(&state).await, "the job waits");
+    }
+
+    /// No job will follow when SessionEnd consolidation is off, so nothing
+    /// would ever refresh a kept page: the rule-based one is written.
+    #[tokio::test]
+    async fn an_end_that_queues_nothing_writes_the_rule_based_page() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c072";
+        let (tmp, mut state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        state.consolidate_on_session_end = false;
+        process(
+            &state,
+            resummary_envelope("session-end", sid, ""),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(after.body.contains(RESUMED_PROMPT), "{}", after.body);
+        assert_eq!(after.jobs.len(), 1);
+    }
+
+    /// A turn checkpoint queues nothing itself. It keeps the LLM page while a
+    /// delayed job waits, and writes the rule-based page when none does.
+    #[tokio::test]
+    async fn a_turn_checkpoint_keeps_the_llm_page_only_while_a_job_waits() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c073";
+        for waiting in [true, false] {
+            let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+            let events: &[&str] = if waiting {
+                &["pre-compact", "stop"]
+            } else {
+                &["stop"]
+            };
+            for event in events {
+                process(&state, resummary_envelope(event, sid, ""), None, Vec::new())
+                    .await
+                    .unwrap();
+            }
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(after.body.contains(LLM_PAGE), waiting, "{}", after.body);
+        }
+    }
+
+    /// The idle end follows the same rule as the SessionEnd it stands in for.
+    #[tokio::test]
+    async fn an_idle_end_keeps_the_llm_page_while_its_job_waits() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c074";
+        for (policy, has_consolidator, kept) in [
+            (hourly(), true, true),
+            (ResummaryPolicy::default(), true, false),
+            (hourly(), false, false),
+        ] {
+            let (tmp, state) = summarized_then_resumed(policy, llm_frontmatter(), sid).await;
+            let now_us = Timestamp::now().as_microsecond();
+            let sessions = state
+                .reader
+                .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                .await
+                .unwrap();
+            assert_eq!(sessions.len(), 1);
+            let outcome = crate::idle_end::run_idle_end_tick(&crate::idle_end::IdleEndTickInput {
+                writer: &state.writer,
+                reader: &state.reader,
+                wiki: &state.wiki,
+                sessions,
+                now_us,
+                consolidate_on_session_end: true,
+                has_consolidator,
+            })
+            .await
+            .unwrap();
+            assert_eq!(outcome.ended, 1);
+            assert_eq!(outcome.pages_written, usize::from(!kept));
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(after.body.contains(LLM_PAGE), kept, "{}", after.body);
+            assert_eq!(after.jobs.len(), 1 + usize::from(has_consolidator));
+            assert_eq!(
+                checkpoint_job_queued(&state).await,
+                has_consolidator && !kept,
+                "the job of a kept page is not due yet"
+            );
+        }
+    }
+
+    /// The running round publishes its LLM page after SessionEnd decided to
+    /// write the rule-based one and before that write lands. The conditional
+    /// write backs off, and the page just published stays.
+    #[tokio::test]
+    async fn a_page_published_during_the_session_end_write_is_not_lost() {
+        type Publish = Arc<tokio::sync::Mutex<Option<(Wiki, WorkspaceId, ProjectId)>>>;
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c075";
+        let publish: Publish = Arc::default();
+        let app = axum::Router::new().route(
+            "/admission",
+            axum::routing::post({
+                let publish = publish.clone();
+                move || {
+                    let publish = publish.clone();
+                    async move {
+                        if let Some((wiki, ws, proj)) = publish.lock().await.take() {
+                            write_session_page_as(
+                                &wiki,
+                                (ws, proj),
+                                sid,
+                                llm_frontmatter(),
+                                "Published by the running round.",
+                            )
+                            .await;
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (tmp, mut state) = summarized_then_resumed(hourly(), serde_json::json!({}), sid).await;
+        // A second round is running; its page is not there yet.
+        queue_db(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs SET state = 'running', completed_at = NULL",
+                [],
+            )
+            .unwrap();
+        *publish.lock().await = Some((state.wiki.clone(), state.workspace_id, state.project_id));
+        let chain = ai_memory_wiki::AdmissionChain::new(vec![ai_memory_wiki::WebhookConfig {
+            name: "publishes-mid-write".into(),
+            url: format!("http://{addr}/admission"),
+            timeout_ms: 5_000,
+            failure_policy: ai_memory_wiki::FailurePolicy::Ignore,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        state.wiki = state.wiki.clone().with_admission_chain(chain);
+        process(
+            &state,
+            resummary_envelope("session-end", sid, ""),
+            None,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        assert!(publish.lock().await.is_none(), "the race must have run");
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(
+            after.body.contains("Published by the running round."),
+            "{}",
+            after.body
+        );
+    }
+
+    /// Replace the session page behind every guarded write of `state`'s wiki,
+    /// as long as `page` returns one for that write (counted from zero).
+    async fn move_page_during_writes(
+        state: &mut HookState,
+        sid: &'static str,
+        page: impl Fn(usize) -> Option<(serde_json::Value, String)> + Clone + Send + Sync + 'static,
+    ) -> Arc<AtomicUsize> {
+        let writes = Arc::new(AtomicUsize::new(0));
+        let (wiki, ids) = (state.wiki.clone(), (state.workspace_id, state.project_id));
+        let app = axum::Router::new().route(
+            "/admission",
+            axum::routing::post({
+                let writes = writes.clone();
+                move || {
+                    let (writes, wiki, page) = (writes.clone(), wiki.clone(), page.clone());
+                    async move {
+                        if let Some((frontmatter, body)) =
+                            page(writes.fetch_add(1, Ordering::SeqCst))
+                        {
+                            write_session_page_as(&wiki, ids, sid, frontmatter, &body).await;
+                        }
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let chain = ai_memory_wiki::AdmissionChain::new(vec![ai_memory_wiki::WebhookConfig {
+            name: "moves-the-page".into(),
+            url: format!("http://{addr}/admission"),
+            timeout_ms: 5_000,
+            failure_policy: ai_memory_wiki::FailurePolicy::Reject,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        state.wiki = state.wiki.clone().with_admission_chain(chain);
+        writes
+    }
+
+    /// The agent saves its own page while SessionEnd writes the rule-based one:
+    /// the conditional write backs off and the next attempt leaves that page.
+    #[tokio::test]
+    async fn an_agent_page_written_during_the_session_end_write_is_kept() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c077";
+        let (tmp, mut state) = summarized_then_resumed(hourly(), serde_json::json!({}), sid).await;
+        let writes = move_page_during_writes(&mut state, sid, |write| {
+            (write == 0).then(|| {
+                (
+                    serde_json::json!({ "consolidated": true, "consolidated_by": "agent" }),
+                    "Written by the agent.".to_owned(),
+                )
+            })
+        })
+        .await;
+        let end = resummary_envelope("session-end", sid, "");
+        process(&state, end, None, Vec::new()).await.unwrap();
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(
+            after.body.contains("Written by the agent."),
+            "{}",
+            after.body
+        );
+    }
+
+    /// The idle end meets a reused generation too. Control: a job of that
+    /// number that was requested after the newest work covered it all.
+    #[tokio::test]
+    async fn an_idle_end_whose_generation_was_already_used_writes_the_page() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07c";
+        for (covered_all, written) in [(false, 1), (true, 0)] {
+            let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+            queue_db(&tmp)
+                .execute(
+                    "UPDATE session_consolidation_jobs \
+                     SET generation = (SELECT COUNT(*) FROM observations), \
+                         requested_at = requested_at + ?1",
+                    [if covered_all { 60_000_000 } else { -60_000_000 }],
+                )
+                .unwrap();
+            let now_us = Timestamp::now().as_microsecond();
+            let sessions = state
+                .reader
+                .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                .await
+                .unwrap();
+            let outcome = crate::idle_end::run_idle_end_tick(&crate::idle_end::IdleEndTickInput {
+                writer: &state.writer,
+                reader: &state.reader,
+                wiki: &state.wiki,
+                sessions,
+                now_us,
+                consolidate_on_session_end: true,
+                has_consolidator: true,
+            })
+            .await
+            .unwrap();
+            assert_eq!((outcome.ended, outcome.pages_written), (1, written));
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(after.jobs.len(), 1, "{:?}", after.jobs);
+            assert_eq!(after.body.contains(RESUMED_PROMPT), !covered_all);
+        }
+    }
+
+    /// The same race when a job is about to fail for good: the page written for
+    /// it backs off, and the agent's stays.
+    #[tokio::test]
+    async fn an_agent_page_written_before_a_final_failure_is_kept() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07b";
+        let (tmp, mut state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        let writes = move_page_during_writes(&mut state, sid, |write| {
+            (write == 0).then(|| {
+                (
+                    serde_json::json!({ "consolidated": true, "consolidated_by": "agent" }),
+                    "Written by the agent.".to_owned(),
+                )
+            })
+        })
+        .await;
+        let written = crate::idle_end::write_session_page_before_final_failure(
+            &state.reader,
+            &state.wiki,
+            (state.workspace_id, state.project_id),
+            SessionId::from_native(sid),
+        )
+        .await
+        .unwrap();
+        assert!(!written);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(
+            after.body.contains("Written by the agent."),
+            "{}",
+            after.body
+        );
+    }
+
+    /// A page that changes under every conditional attempt cannot fail the
+    /// session's end: the rule-based page is written over it at last.
+    #[tokio::test]
+    async fn a_page_that_keeps_changing_does_not_fail_the_session_end() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c078";
+        let (tmp, mut state) = summarized_then_resumed(hourly(), serde_json::json!({}), sid).await;
+        let writes = move_page_during_writes(&mut state, sid, |write| {
+            Some((serde_json::json!({}), format!("Version {write}.")))
+        })
+        .await;
+        let end = resummary_envelope("session-end", sid, "");
+        process(&state, end, None, Vec::new()).await.unwrap();
+        assert_eq!(
+            writes.load(Ordering::SeqCst),
+            5,
+            "four conflicts, one write"
+        );
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(after.body.contains(RESUMED_PROMPT), "{}", after.body);
+        assert_eq!(after.jobs.len(), 2, "the end still queued its job");
+    }
+
+    /// The server dies between keeping the page and stamping the end: the job
+    /// is already queued, so the observations are neither forgotten nor prunable.
+    #[tokio::test]
+    async fn a_kept_page_has_its_job_before_the_session_is_ended() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c079";
+        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        queue_db(&tmp)
+            .execute_batch(
+                "CREATE TRIGGER die_at_end BEFORE UPDATE OF ended_at ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'killed'); END",
+            )
+            .unwrap();
+        let end = resummary_envelope("session-end", sid, "");
+        process(&state, end, None, Vec::new()).await.unwrap_err();
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert!(after.body.contains(LLM_PAGE), "{}", after.body);
+        assert_eq!(after.jobs.len(), 2, "{:?}", after.jobs);
+        assert_eq!(after.jobs[1].1, "pending");
+    }
+
+    /// End the session, but die at the end stamp; the harness then delivers the
+    /// same end again after `meanwhile`.
+    async fn redeliver_end_after<F: Future<Output = ()>>(
+        tmp: &TempDir,
+        state: &HookState,
+        sid: &str,
+        meanwhile: impl FnOnce() -> F,
+    ) -> ResumedSession {
+        let end = || {
+            let mut end = resummary_envelope("session-end", sid, "");
+            end.ingest_key = Some("the-same-end".into());
+            end
+        };
+        queue_db(tmp)
+            .execute_batch(
+                "CREATE TRIGGER die_at_end BEFORE UPDATE OF ended_at ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'killed'); END",
+            )
+            .unwrap();
+        process(state, end(), None, Vec::new()).await.unwrap_err();
+        queue_db(tmp)
+            .execute_batch("DROP TRIGGER die_at_end")
+            .unwrap();
+        meanwhile().await;
+        process(state, end(), None, Vec::new()).await.unwrap();
+        resumed_session_outcome(tmp, state, sid).await
+    }
+
+    /// The job queued before the failed stamp ran, so the page is a fresh
+    /// summary and no other one will come: the redelivered end leaves it.
+    #[tokio::test]
+    async fn a_redelivered_end_keeps_the_summary_its_job_wrote() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07d";
+        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        let after = redeliver_end_after(&tmp, &state, sid, || async {
+            let due = Timestamp::now().as_microsecond() + 7_200_000_000;
+            let job = state
+                .writer
+                .claim_session_consolidation(due, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            // Without recorded sources, only the queue knows it is current.
+            write_session_page_as(
+                &state.wiki,
+                (state.workspace_id, state.project_id),
+                sid,
+                llm_frontmatter(),
+                "Fresh summary.",
+            )
+            .await;
+            state
+                .writer
+                .complete_session_consolidation(job)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(after.body.contains("Fresh summary."), "{}", after.body);
+        assert_eq!(after.jobs.len(), 2, "{:?}", after.jobs);
+        assert_eq!(after.jobs[1].1, "completed");
+    }
+
+    /// The same redelivery while that job still waits: the kept page stays.
+    #[tokio::test]
+    async fn a_redelivered_end_keeps_the_page_while_its_job_waits() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07e";
+        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        let after = redeliver_end_after(&tmp, &state, sid, || async {}).await;
+        assert!(after.body.contains(LLM_PAGE), "{}", after.body);
+        assert_eq!(after.jobs.len(), 2, "{:?}", after.jobs);
+        assert_eq!(after.jobs[1].1, "pending");
+    }
+
+    /// What the live page cites decides nothing at a session end or an idle end:
+    /// a map-reduce page that left the last work uncited gets the same page and
+    /// the same queue as one that cites it all. Only a waiting summary keeps it.
+    #[tokio::test]
+    async fn an_uncited_tail_changes_neither_the_page_nor_the_queue_at_the_end() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07f";
+        let nothing_waits = ResummaryPolicy::new(Duration::from_secs(3600), 1_000);
+        for idle in [false, true] {
+            for (policy, kept) in [
+                (hourly(), true),
+                (nothing_waits, false),
+                (ResummaryPolicy::default(), false),
+            ] {
+                for cites_all in [true, false] {
+                    let (tmp, state) =
+                        summarized_then_resumed(policy, llm_frontmatter(), sid).await;
+                    write_citing_page(&state, &tmp, sid, cites_all, LLM_PAGE).await;
+                    if idle {
+                        let now_us = Timestamp::now().as_microsecond();
+                        let sessions = state
+                            .reader
+                            .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                            .await
+                            .unwrap();
+                        let tick = crate::idle_end::IdleEndTickInput {
+                            writer: &state.writer,
+                            reader: &state.reader,
+                            wiki: &state.wiki,
+                            sessions,
+                            now_us,
+                            consolidate_on_session_end: true,
+                            has_consolidator: true,
+                        };
+                        let outcome = crate::idle_end::run_idle_end_tick(&tick).await.unwrap();
+                        assert_eq!(outcome.ended, 1);
+                    } else {
+                        let end = resummary_envelope("session-end", sid, "");
+                        process(&state, end, None, Vec::new()).await.unwrap();
+                    }
+                    let after = resumed_session_outcome(&tmp, &state, sid).await;
+                    let case = format!("idle={idle} {policy:?} cites_all={cites_all}");
+                    assert_eq!(after.body.contains(LLM_PAGE), kept, "{case}");
+                    assert_eq!(after.body.contains(RESUMED_PROMPT), !kept, "{case}");
+                    let states: Vec<_> = after.jobs.iter().map(|job| job.1.as_str()).collect();
+                    assert_eq!(states, ["completed", "pending"], "{case}");
+                    assert_eq!(checkpoint_job_queued(&state).await, !kept, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A round that began before the session's last end can publish after it.
+    /// Its time says nothing about what it read, so before a final failure only
+    /// a page that cites the last work stays.
+    #[tokio::test]
+    async fn a_final_failure_does_not_trust_a_page_for_being_newer_than_the_end() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c080";
+        for cites_all in [false, true] {
+            let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+            let end = resummary_envelope("session-end", sid, "");
+            process(&state, end, None, Vec::new()).await.unwrap();
+            write_citing_page(&state, &tmp, sid, cites_all, "Published after the end.").await;
+            let written = crate::idle_end::write_session_page_before_final_failure(
+                &state.reader,
+                &state.wiki,
+                (state.workspace_id, state.project_id),
+                SessionId::from_native(sid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(written, !cites_all);
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(
+                after.body.contains(RESUMED_PROMPT),
+                !cites_all,
+                "{}",
+                after.body
+            );
+        }
+    }
+
+    /// Pruning lowers the observation count, so a resumed session can reach a
+    /// generation the queue already completed. That end queues nothing, so the
+    /// page must take the new work now.
+    #[tokio::test]
+    async fn an_end_whose_generation_was_already_used_writes_the_page() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07a";
+        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        // The end adds one observation of its own.
+        queue_db(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs \
+                 SET generation = (SELECT COUNT(*) + 1 FROM observations)",
+                [],
+            )
+            .unwrap();
+        let end = resummary_envelope("session-end", sid, "");
+        process(&state, end, None, Vec::new()).await.unwrap();
+        let after = resumed_session_outcome(&tmp, &state, sid).await;
+        assert_eq!(after.jobs.len(), 1, "{:?}", after.jobs);
+        assert!(after.body.contains(RESUMED_PROMPT), "{}", after.body);
+    }
+
+    /// Keeping the page must not skip the policy the write answers to: a
+    /// refused `consolidate` still stops the rewrite from being queued.
+    #[tokio::test]
+    async fn a_kept_page_still_runs_consolidate_admission() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c076";
+        for (status, queued) in [
+            (StatusCode::FORBIDDEN, false),
+            (StatusCode::NO_CONTENT, true),
+        ] {
+            let app = axum::Router::new().route(
+                "/admission",
+                axum::routing::post(move || async move { status }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            let (tmp, mut state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+            let chain = ai_memory_wiki::AdmissionChain::new(vec![ai_memory_wiki::WebhookConfig {
+                name: "consolidation-policy".into(),
+                url: format!("http://{addr}/admission"),
+                timeout_ms: 5_000,
+                failure_policy: ai_memory_wiki::FailurePolicy::Reject,
+                events: vec![AdmissionOp::Consolidate],
+                blocking: true,
+                projects: Vec::new(),
+                headers: Vec::new(),
+            }])
+            .unwrap();
+            state.wiki = state.wiki.clone().with_admission_chain(chain);
+            process(
+                &state,
+                resummary_envelope("pre-compact", sid, ""),
+                None,
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(after.jobs.len(), 1 + usize::from(queued), "{status}");
+            assert!(after.body.contains(LLM_PAGE), "{}", after.body);
+        }
     }
 
     #[test]

@@ -886,6 +886,12 @@ impl Consolidator {
         &self.writer
     }
 
+    /// Borrow the wiki this consolidator writes session pages to.
+    #[must_use]
+    pub fn wiki(&self) -> &Wiki {
+        &self.wiki
+    }
+
     /// Borrow the underlying LLM provider. Used by lightweight LLM
     /// callers (`memory_explore`) that want to issue a one-shot
     /// completion without going through the full consolidate

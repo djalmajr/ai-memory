@@ -1452,6 +1452,14 @@ max_output_tokens = 32000          # provider generation limit; min 1000
                                    # leave headroom for tokenizer variance
 input_token_safety_margin = 0.8    # scales the char budget, (0.0, 1.0]; the
                                    # 0.8 default buys pt-BR/code headroom
+min_resummary_interval_secs = 0    # minimum time between two LLM summaries of
+                                   # the same long session; 0 = off
+min_resummary_observations = 500   # the interval applies only after a summary
+                                   # that covered at least this many observations
+outage_pause_initial_secs = 60     # first queue pause on a provider HTTP 503;
+                                   # doubles for each further 503 in a row
+outage_pause_max_secs = 600        # longest such pause, and the cap on the
+                                   # provider's retry hint
 
 [auto_improve]                     # default-available learning reviewer
 require_approval = false           # true leaves proposals pending for review

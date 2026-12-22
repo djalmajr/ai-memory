@@ -254,15 +254,19 @@ retry limit. Recovery always uses a real queued job.
 The queue also pauses when the provider answers HTTP 503 and reports no
 exhausted quota. The pause is 60 seconds, then 120, 240, 480 and 600 seconds
 for each further 503 in a row. A longer provider retry hint replaces the step,
-up to 600 seconds. A written page, or a model answer that is truncated, empty
+up to 600 seconds. `[consolidation] outage_pause_initial_secs` (default `60`)
+sets the first pause and `outage_pause_max_secs` (default `600`) sets both
+limits; the pause doubles from one to the other. A written page, or a model answer that is truncated, empty
 or unreadable, ends the run of 503s. A fallback chain that reports every
 candidate as failed does not count as this outage.
 
 Only the first 503 of a run charges the job an attempt. Later ones return it to
 the queue without a charge. The failed session is due again after twice the
 pause, so sessions that were already waiting go first. A session ends as failed
-after 5 charged attempts, and its heuristic page remains. The pause is kept in
-memory, so a restarted server probes at once.
+after 5 charged attempts. Its rule-based page remains, or replaces an older LLM
+summary that does not cite the session's last work; an LLM summary that cites
+it, or a page the agent wrote, stays. The pause is kept in memory, so a
+restarted server probes at once.
 
 Example, Anthropic as primary with OpenAI taking over when the Anthropic
 balance runs out:

@@ -120,6 +120,16 @@ version in [`docs/changelog/`](docs/changelog/):
   chain shares the same admission as the default chain. The cap requires
   `llm_tokenizer_path` and rejects fallback and `[llm.<task>]` chains until
   their tokenizers can be checked independently. (#2)
+- Added `[consolidation] min_resummary_interval_secs` (default `0`, off) and
+  `min_resummary_observations` (default `500`): a minimum time between two LLM
+  summaries of the same long session. A session that is resumed and ended again
+  keeps one pending job, due when its last summary is that old, and that job
+  covers the whole session. The previous LLM page stays in place while the job
+  waits, and handoffs still carry the new work. (#66)
+- Added `[consolidation] outage_pause_initial_secs` (default `60`) and
+  `outage_pause_max_secs` (default `600`), which set the pause of the
+  consolidation queue while the provider answers HTTP 503. The defaults keep the
+  previous schedule. (#66)
 
 ### Changed
 - Made upstream's `provider_error` the only parser of provider retry hints
@@ -295,6 +305,14 @@ version in [`docs/changelog/`](docs/changelog/):
   Open sessions are ended by the normal idle auto-end without an owner; the
   exact deletion marker is recognized instead of being rejected as malformed.
 - Fixed SessionEnd consolidation during provider-wide HTTP 503 outages: the worker now pauses the whole queue with bounded 60/120/240/480/600-second backoff, preserves pending jobs, and charges only the first attempt of each outage streak. The queue now takes jobs in the order they became due, so a retried job waits behind those already queued, and a job interrupted by a shutdown keeps its place. The persisted billing cooldown is unchanged. (#64)
+- Fixed session consolidation jobs that were settled although the session page
+  did not hold their work, after which observation retention could delete the
+  only copy. `memory_consolidate` and `memory_write_page` now settle a job only
+  when they stored `sessions/<id>.md`, and only for work captured before they
+  started; a multi-page run that leaves that page out, or skips it because it is
+  pinned, keeps the job. A job that fails for good while the page is an LLM
+  summary that does not cite the session's last work now writes the rule-based
+  page first. (#66)
 
 ### Security
 - Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706.

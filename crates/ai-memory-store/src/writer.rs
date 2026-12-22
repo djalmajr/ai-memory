@@ -33,7 +33,7 @@ use crate::ops::{
     MergeProjectPage, MergeProjectSummary, MoveSessionSummary, MoveSummary,
     ObservationPruneOutcome, PagesMode, PurgeSummary, ReorgSummary,
 };
-use crate::session_consolidation::SessionConsolidationJob;
+use crate::session_consolidation::{ResummaryPolicy, SessionConsolidationJob};
 use crate::users::{self, TOKEN_HASH_LEN};
 use crate::web_sessions::{self, WebSession};
 use crate::workstream::{
@@ -281,6 +281,7 @@ pub(crate) enum WriteCmd {
     EndIdleSessions {
         candidates: Vec<IdleEndCandidate>,
         enqueue_consolidation: bool,
+        resummary: ResummaryPolicy,
         reply: oneshot::Sender<StoreResult<Vec<IdleEndResult>>>,
     },
     /// Test-only: [`WriteCmd::EndIdleSessions`] with a pre-stamp hook that
@@ -291,6 +292,7 @@ pub(crate) enum WriteCmd {
     EndIdleSessionsPreStamp {
         candidates: Vec<IdleEndCandidate>,
         enqueue_consolidation: bool,
+        resummary: ResummaryPolicy,
         pre_stamp: Box<dyn FnMut(&mut Connection) + Send>,
         reply: oneshot::Sender<StoreResult<Vec<IdleEndResult>>>,
     },
@@ -349,12 +351,14 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     EnqueueSessionConsolidation {
+        resummary: ResummaryPolicy,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         session_id: SessionId,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     EnqueueSessionCheckpoint {
+        resummary: ResummaryPolicy,
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         session_id: SessionId,
@@ -366,6 +370,7 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<Option<SessionConsolidationJob>>>,
     },
     CompleteSessionConsolidation {
+        resummary: ResummaryPolicy,
         job: SessionConsolidationJob,
         reply: oneshot::Sender<StoreResult<()>>,
     },
@@ -386,7 +391,10 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     ReconcileSessionConsolidationCompleted {
+        resummary: ResummaryPolicy,
         session_id: SessionId,
+        mark: crate::SessionReadMark,
+        written: Vec<PageId>,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     RequeueTransportFailedSessionConsolidations {
@@ -1063,6 +1071,7 @@ pub(crate) enum WriteCmd {
 #[derive(Clone)]
 pub struct WriterHandle {
     inner: Arc<WriterInner>,
+    resummary: ResummaryPolicy,
 }
 
 struct WriterInner {
@@ -1094,7 +1103,22 @@ impl WriterHandle {
                 #[cfg(any(test, debug_assertions))]
                 message_edit_race: Mutex::new(None),
             }),
+            resummary: ResummaryPolicy::default(),
         }
+    }
+
+    /// Set the minimum interval between two LLM summaries of a long session.
+    ///
+    /// Handles cloned from this one inherit it, so the server sets it once,
+    /// right after opening the store.
+    pub fn set_resummary_policy(&mut self, policy: ResummaryPolicy) {
+        self.resummary = policy;
+    }
+
+    /// The policy jobs queued through this handle follow.
+    #[must_use]
+    pub const fn resummary_policy(&self) -> ResummaryPolicy {
+        self.resummary
     }
 
     /// Resolve a workspace by name, creating it atomically if missing.
@@ -1876,6 +1900,7 @@ impl WriterHandle {
     ) -> StoreResult<Vec<IdleEndResult>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndIdleSessions {
+            resummary: self.resummary,
             candidates,
             enqueue_consolidation,
             reply: tx,
@@ -1898,6 +1923,7 @@ impl WriterHandle {
     ) -> StoreResult<Vec<IdleEndResult>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndIdleSessionsPreStamp {
+            resummary: self.resummary,
             candidates,
             enqueue_consolidation,
             pre_stamp,
@@ -2146,6 +2172,7 @@ impl WriterHandle {
     ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EnqueueSessionConsolidation {
+            resummary: self.resummary,
             workspace_id,
             project_id,
             session_id,
@@ -2167,6 +2194,7 @@ impl WriterHandle {
     ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EnqueueSessionCheckpoint {
+            resummary: self.resummary,
             workspace_id,
             project_id,
             session_id,
@@ -2199,8 +2227,12 @@ impl WriterHandle {
         job: SessionConsolidationJob,
     ) -> StoreResult<()> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::CompleteSessionConsolidation { job, reply: tx })
-            .await?;
+        self.send(WriteCmd::CompleteSessionConsolidation {
+            resummary: self.resummary,
+            job,
+            reply: tx,
+        })
+        .await?;
         rx.await.map_err(|_| StoreError::WriterClosed)?
     }
 
@@ -2255,15 +2287,24 @@ impl WriterHandle {
     }
 
     /// Reconcile a session's durable consolidation job row to `completed` after
-    /// a manual `memory_consolidate` produced the page out-of-band. Never
-    /// touches a `running` lease. Returns the number of rows updated.
+    /// a manual `memory_consolidate` produced the page out-of-band. `mark` was
+    /// taken before that page was built
+    /// ([`crate::ReaderPool::session_read_mark`]); a job queued later stays.
+    /// `written` are the page versions the caller stored: unless one of them is
+    /// `sessions/<id>.md`, every job stays. Never touches a `running` lease.
+    /// Returns the number of rows settled.
     pub async fn reconcile_session_consolidation_completed(
         &self,
         session_id: SessionId,
+        mark: crate::SessionReadMark,
+        written: Vec<PageId>,
     ) -> StoreResult<usize> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReconcileSessionConsolidationCompleted {
+            resummary: self.resummary,
             session_id,
+            mark,
+            written,
             reply: tx,
         })
         .await?;
@@ -5397,15 +5438,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 send_or_warn(reply, result, "end_lifecycle_only_session");
             }
             WriteCmd::EndIdleSessions {
+                resummary,
                 candidates,
                 enqueue_consolidation,
                 reply,
             } => {
-                let result = ops::idle_end_sessions(&mut conn, &candidates, enqueue_consolidation);
+                let result = ops::idle_end_sessions(
+                    &mut conn,
+                    &candidates,
+                    enqueue_consolidation,
+                    resummary,
+                );
                 send_or_warn(reply, result, "idle_end_sessions");
             }
             #[cfg(test)]
             WriteCmd::EndIdleSessionsPreStamp {
+                resummary,
                 candidates,
                 enqueue_consolidation,
                 pre_stamp,
@@ -5416,6 +5464,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     &mut conn,
                     &candidates,
                     enqueue_consolidation,
+                    resummary,
                     &mut pre_stamp,
                 );
                 send_or_warn(reply, result, "idle_end_sessions_pre_stamp");
@@ -5523,6 +5572,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 send_or_warn(reply, result, "complete_observation_ingest_if_claimed");
             }
             WriteCmd::EnqueueSessionConsolidation {
+                resummary,
                 workspace_id,
                 project_id,
                 session_id,
@@ -5530,6 +5580,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = crate::session_consolidation::enqueue(
                     &mut conn,
+                    resummary,
                     workspace_id,
                     project_id,
                     session_id,
@@ -5537,6 +5588,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 send_or_warn(reply, result, "enqueue_session_consolidation");
             }
             WriteCmd::EnqueueSessionCheckpoint {
+                resummary,
                 workspace_id,
                 project_id,
                 session_id,
@@ -5544,6 +5596,7 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             } => {
                 let result = crate::session_consolidation::enqueue_checkpoint(
                     &mut conn,
+                    resummary,
                     workspace_id,
                     project_id,
                     session_id,
@@ -5558,8 +5611,12 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = crate::session_consolidation::claim_next(&mut conn, now, stale_before);
                 send_or_warn(reply, result, "claim_session_consolidation");
             }
-            WriteCmd::CompleteSessionConsolidation { job, reply } => {
-                let result = crate::session_consolidation::complete(&mut conn, &job);
+            WriteCmd::CompleteSessionConsolidation {
+                resummary,
+                job,
+                reply,
+            } => {
+                let result = crate::session_consolidation::complete(&mut conn, resummary, &job);
                 send_or_warn(reply, result, "complete_session_consolidation");
             }
             WriteCmd::FailSessionConsolidation {
@@ -5584,10 +5641,16 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                 let result = crate::session_consolidation::defer(&mut conn, &job, &error, retry_at);
                 send_or_warn(reply, result, "defer_session_consolidation");
             }
-            WriteCmd::ReconcileSessionConsolidationCompleted { session_id, reply } => {
+            WriteCmd::ReconcileSessionConsolidationCompleted {
+                resummary,
+                session_id,
+                mark,
+                written,
+                reply,
+            } => {
                 let result =
                     crate::session_consolidation::reconcile_session_consolidation_completed(
-                        &mut conn, session_id,
+                        &mut conn, resummary, session_id, mark, &written,
                     );
                 send_or_warn(reply, result, "reconcile_session_consolidation_completed");
             }
@@ -7347,6 +7410,7 @@ mod tests {
                         },
                     }],
                     enqueue_consolidation: false,
+                    resummary: ResummaryPolicy::default(),
                     pre_stamp: Box::new(move |_| {
                         entered_tx.send(()).unwrap();
                         resume_rx.recv().unwrap();

@@ -229,6 +229,13 @@ janela o tenta de novo: se ele responder, volta a assumir e seu circuito fecha;
 se ainda estiver esgotado, essa chamada custa uma requisição rejeitada e a
 janela recomeça. Nada sonda em segundo plano, e um reinício limpa o estado.
 
+A fila de consolidação também pausa quando o provedor responde HTTP 503 sem
+informar cota esgotada. A pausa é de 60 segundos e dobra a cada novo 503
+seguido, até 600 segundos. Uma dica de nova tentativa mais longa do provedor
+substitui o passo, até o mesmo máximo. `[consolidation]
+outage_pause_initial_secs` (padrão `60`) define a primeira pausa e
+`outage_pause_max_secs` (padrão `600`) define o máximo.
+
 Exemplo, Anthropic como primário com a OpenAI assumindo quando o saldo da
 Anthropic acaba:
 

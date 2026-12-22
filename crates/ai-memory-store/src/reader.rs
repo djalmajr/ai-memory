@@ -6750,6 +6750,113 @@ impl ReaderPool {
         .await
     }
 
+    /// What the session holds now, whatever project each observation landed in.
+    /// Taken before a page is built outside the queue, it tells
+    /// [`crate::WriterHandle::reconcile_session_consolidation_completed`] which
+    /// jobs that page can settle. An unknown session holds nothing.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_read_mark(
+        &self,
+        session_id: SessionId,
+    ) -> StoreResult<crate::SessionReadMark> {
+        self.with_conn(move |conn| crate::session_consolidation::read_mark(conn, session_id))
+            .await
+    }
+
+    /// Whether the page version `page_id` was compiled from the session's
+    /// newest work in its project, going by the sources recorded with it. A
+    /// version that recorded none covers no work.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_covers_session(
+        &self,
+        page_id: PageId,
+        session_id: SessionId,
+    ) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            crate::session_consolidation::page_covers_session(conn, page_id, session_id)
+        })
+        .await
+    }
+
+    /// Whether the queue already finished a job numbered like the session's
+    /// current observation count, but for other observations. Pruning lowers
+    /// the count, so a resumed session can climb back to a used generation, and
+    /// queueing it again inserts nothing. A completed job requested after the
+    /// last observation arrived did cover them all and does not count. Arrival
+    /// is read from the observation's id (a UUIDv7 minted on insert), because
+    /// `created_at` can come from the client and predate the job.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_generation_was_reused(&self, session_id: SessionId) -> StoreResult<bool> {
+        self.with_conn(move |conn| {
+            let used: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT state, requested_at FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 AND state NOT IN ('pending', 'running') \
+                       AND generation = (SELECT COUNT(*) FROM observations WHERE session_id = ?1)",
+                    params![session_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, requested_at)) = used else {
+                return Ok(false);
+            };
+            let newest: Option<(Vec<u8>, i64)> = conn
+                .query_row(
+                    "SELECT id, created_at FROM observations WHERE session_id = ?1 \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![session_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, created_at)) = newest else {
+                return Ok(true);
+            };
+            let arrived_at = uuid::Uuid::from_slice(&id)
+                .ok()
+                .and_then(|id| id.get_timestamp())
+                .map_or(created_at, |arrived| {
+                    let (seconds, nanos) = arrived.to_unix();
+                    i64::try_from(seconds)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1_000_000)
+                        .saturating_add(i64::from(nanos / 1_000))
+                });
+            Ok(state != "completed" || requested_at < arrived_at)
+        })
+        .await
+    }
+
+    /// Whether `policy` holds back the session's next LLM summary, so the
+    /// summary already on `sessions/<id>.md` should stay there meanwhile.
+    ///
+    /// `queues_job` says the caller is about to queue a job; without it only a
+    /// job already waiting for its due time counts. Always `false` with the
+    /// policy off.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn session_resummary_waits(
+        &self,
+        session_id: SessionId,
+        policy: crate::ResummaryPolicy,
+        queues_job: bool,
+    ) -> StoreResult<bool> {
+        if !policy.is_enabled() {
+            return Ok(false);
+        }
+        self.with_conn(move |conn| {
+            let now = jiff::Timestamp::now().as_microsecond();
+            crate::session_consolidation::resummary_waits(conn, session_id, policy, now, queues_job)
+        })
+        .await
+    }
+
     /// The `(workspace_id, project_id, cwd)` a session was created under,
     /// or `None` when no such session exists. The hook router uses this for
     /// session-sticky attribution: mid-session events inherit the session's

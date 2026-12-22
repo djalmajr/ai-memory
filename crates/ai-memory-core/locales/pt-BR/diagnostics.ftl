@@ -750,6 +750,10 @@ diag-consolidation-max-input-tokens-must-leave-at = consolidation.max_input_toke
 diag-consolidation-max-output-tokens-must-be-at = consolidation.max_output_tokens precisa ser pelo menos { $min_output_tokens } (recebido { $value0 }); abaixo disso, uma resposta estruturada de consolidação dificilmente cabe
 diag-consolidation-chunk-input-tokens-cannot-exceed = consolidation.chunk_input_tokens ({ $chunk }) não pode exceder consolidation.max_input_tokens ({ $max })
 diag-consolidation-chunk-input-tokens-must-leave-at = consolidation.chunk_input_tokens precisa deixar pelo menos { $minimum } caracteres para um estágio do map ({ $chunk } tokens com input_token_safety_margin = { $margin } dão { $chars }); aumente chunk_input_tokens ou input_token_safety_margin
+diag-consolidation-min-resummary-interval-secs-must-be = consolidation.min_resummary_interval_secs precisa ser 0 (desligado) ou no máximo { $value0 } segundos (um ano); recebido { $value1 }
+diag-consolidation-outage-pause-initial-secs-must-be = consolidation.outage_pause_initial_secs precisa ser pelo menos 1 segundo
+diag-consolidation-outage-pause-max-secs-must-be-at-least = consolidation.outage_pause_max_secs ({ $value0 }) precisa ser pelo menos consolidation.outage_pause_initial_secs ({ $value1 })
+diag-consolidation-outage-pause-max-secs-must-be-at-most = consolidation.outage_pause_max_secs precisa ser no máximo { $value0 } segundos (um ano); recebido { $value1 }
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS é lido em segundos
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs precisa estar entre { $min } e { $max } segundos (recebido { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS é lido em segundos
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs precisa ser pelo menos 1 segundo (recebido { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS é lido em segundos
