@@ -1054,7 +1054,8 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - briefing {{workspace?, project?}} — the project's snapshot, with its \
          recent pages by path and title. Start here when the question is about \
          what the project has or what is going on in it.\n\
-         - sessions {{workspace?, project?}} — the project's recent sessions.\n\
+         - sessions {{workspace?, project?}} — the project's recent sessions: \
+         which agents worked there, for whom and when.\n\
          {propose_lines}\
          {operation_lines}\
          {scope_line}\n\
