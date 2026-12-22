@@ -7296,6 +7296,43 @@ pub fn begin_message_edit(
     begin_message_edit_with_authority(conn, to_workspace_id, to_project_id, id, &None)
 }
 
+/// Recheck the sender scope of the row being edited inside the same transaction.
+/// The state predicate keeps foreign, collected and already-released rows on
+/// their existing no-op path instead of turning them into authorization errors.
+fn authorize_message_edit_origin(
+    tx: &Transaction<'_>,
+    to_workspace_id: &WorkspaceId,
+    to_project_id: &ProjectId,
+    id: MessageId,
+    state: &str,
+    authority: &crate::project_authz::WriteAuthority,
+) -> StoreResult<()> {
+    let origin: Option<(Vec<u8>, Vec<u8>)> = tx
+        .query_row(
+            "SELECT from_workspace_id, from_project_id FROM agent_messages \
+             WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 AND state = ?4",
+            params![
+                id.as_bytes(),
+                to_workspace_id.as_bytes(),
+                to_project_id.as_bytes(),
+                state
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((from_workspace, from_project)) = origin {
+        let from_workspace_id = WorkspaceId::from_slice(&from_workspace)?;
+        let from_project_id = ProjectId::from_slice(&from_project)?;
+        crate::project_authz::authorize_page_write(
+            tx,
+            from_workspace_id,
+            from_project_id,
+            authority,
+        )?;
+    }
+    Ok(())
+}
+
 pub(crate) fn begin_message_edit_with_authority(
     conn: &mut Connection,
     to_workspace_id: &WorkspaceId,
@@ -7306,6 +7343,14 @@ pub(crate) fn begin_message_edit_with_authority(
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;
+    authorize_message_edit_origin(
+        &tx,
+        to_workspace_id,
+        to_project_id,
+        id,
+        "pending",
+        authority,
+    )?;
     let changed = tx.execute(
         "UPDATE agent_messages SET state = 'editing' \
          WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 \
@@ -7366,6 +7411,14 @@ pub(crate) fn finish_message_edit_with_authority(
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
     crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;
+    authorize_message_edit_origin(
+        &tx,
+        to_workspace_id,
+        to_project_id,
+        id,
+        "editing",
+        authority,
+    )?;
     let changed = match replacement {
         Some((subject, body)) => tx.execute(
             "UPDATE agent_messages \

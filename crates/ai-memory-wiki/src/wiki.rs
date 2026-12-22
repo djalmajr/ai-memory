@@ -1461,6 +1461,11 @@ impl Wiki {
                 return;
             }
         };
+        #[cfg(test)]
+        if let Some((write_paused, write_release, _, _)) = &self.manifest_race_barriers {
+            write_paused.wait().await;
+            write_release.wait().await;
+        }
         let ws_dir = match workspace_path(&self.root, workspace_id, Prepare::Directory) {
             Ok(path) => path,
             Err(error) => {
@@ -4294,11 +4299,6 @@ impl Wiki {
                 }
             }
         };
-        #[cfg(test)]
-        if let Some((write_paused, write_release, _, _)) = &self.manifest_race_barriers {
-            write_paused.wait().await;
-            write_release.wait().await;
-        }
         // Embed if configured. We do this on the caller's task so the
         // tool reply still happens "indexes commit in the same
         // transaction" (basic-memory #763 lesson): no fire-and-forget
@@ -5945,15 +5945,19 @@ mod tests {
                 .await
         });
         finish_lock_test(write_paused.wait()).await;
+        assert!(
+            wiki.mutation_lock.try_write().is_err(),
+            "manifest creation must hold the mutation lock"
+        );
         let move_wiki = wiki.clone();
         let move_task =
             tokio::spawn(
                 async move { move_wiki.move_project_workspace(proj, from, to, None).await },
             );
-        finish_lock_test(move_paused.wait()).await;
         finish_lock_test(write_release.wait()).await;
         let write_result =
             tokio::time::timeout(std::time::Duration::from_secs(5), write_task).await;
+        finish_lock_test(move_paused.wait()).await;
         let old_project = tmp
             .path()
             .join("wiki")

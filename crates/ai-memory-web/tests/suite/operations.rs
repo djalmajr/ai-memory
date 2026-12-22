@@ -2110,6 +2110,33 @@ async fn revoke_web_grant(
         .expect("web release barrier");
 }
 
+async fn revoke_web_write_grant_to_read(
+    store: &Store,
+    user: ai_memory_core::UserId,
+    project: ai_memory_core::ProjectId,
+    entered: &tokio::sync::Barrier,
+    release: &tokio::sync::Barrier,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.wait())
+        .await
+        .expect("web admission barrier");
+    assert!(
+        store
+            .writer
+            .revoke_memory(user, project, None)
+            .await
+            .unwrap()
+    );
+    store
+        .writer
+        .grant_memory(user, project, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), release.wait())
+        .await
+        .expect("web release barrier");
+}
+
 async fn revoke_web_grant_pair(
     store: &Store,
     user: ai_memory_core::UserId,
@@ -2177,22 +2204,23 @@ async fn seed_web_recipient(
     recipient
 }
 
-async fn seed_web_message(
+async fn seed_web_message_between(
     store: &Store,
     ws: ai_memory_core::WorkspaceId,
-    project: ai_memory_core::ProjectId,
+    from_project: ai_memory_core::ProjectId,
+    to_project: ai_memory_core::ProjectId,
     editing: bool,
 ) -> ai_memory_core::MessageId {
     let id = store
         .writer
         .insert_message(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
-            from_project_id: project,
+            from_project_id: from_project,
             from_agent: AgentKind::Other,
             from_session_id: None,
             from_owner_user: None,
             to_workspace_id: ws,
-            to_project_id: project,
+            to_project_id: to_project,
             to_agent: Some(AgentKind::Codex),
             subject: Some("original".into()),
             body: "original body".into(),
@@ -2204,7 +2232,7 @@ async fn seed_web_message(
     if editing {
         store
             .writer
-            .begin_message_edit(ws, project, id)
+            .begin_message_edit(ws, to_project, id)
             .await
             .unwrap();
     }
@@ -2226,10 +2254,15 @@ fn web_send_request_between(
         .unwrap()
 }
 
-fn web_edit_request(id: &str, action: &str, user: ai_memory_core::UserId) -> Request<Body> {
+fn web_edit_request_in_project(
+    id: &str,
+    action: &str,
+    user: ai_memory_core::UserId,
+    project: &str,
+) -> Request<Body> {
     let payload = json!({
         "workspace": "team",
-        "project": "app",
+        "project": project,
         "subject": "updated",
         "body": "updated body"
     });
@@ -2371,60 +2404,47 @@ async fn web_send_rechecks_both_revoked_scopes_with_source_refusal() {
 #[tokio::test]
 async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
     let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
-    let id = seed_web_message(&store, ws, project, false).await;
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let id = seed_web_message_between(&store, ws, project, recipient, false).await;
     store
         .writer
         .set_message_edit_race(entered.clone(), release.clone());
-    let race = revoke_web_grant(&store, user, project, &entered, &release);
-    let (response, _) = tokio::join!(
-        app.clone()
-            .oneshot(web_edit_request(&id.to_string(), "edit", user)),
-        race
-    );
+    let race = revoke_web_grant(&store, user, recipient, &entered, &release);
+    let request = || web_edit_request_in_project(&id.to_string(), "edit", user, "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
     let body = text(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         store
             .reader
-            .pending_message_count(ws, project)
+            .pending_message_count(ws, recipient)
             .await
             .unwrap(),
         1
     );
-    let control = app
-        .clone()
-        .oneshot(web_edit_request(&id.to_string(), "edit", user))
-        .await
-        .unwrap();
+    let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
     assert_eq!(text(control).await, body);
     store
         .writer
-        .grant_memory(user, project, GrantLevel::Write, None)
+        .grant_memory(user, recipient, GrantLevel::Write, None)
         .await
         .unwrap();
     assert_eq!(
-        app.clone()
-            .oneshot(web_edit_request(&id.to_string(), "edit", user))
-            .await
-            .unwrap()
-            .status(),
+        app.clone().oneshot(request()).await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(
         store
             .reader
-            .pending_message_count(ws, project)
+            .pending_message_count(ws, recipient)
             .await
             .unwrap(),
         0
     );
-    let noop = app
-        .clone()
-        .oneshot(web_edit_request(&id.to_string(), "edit", user))
-        .await
-        .unwrap();
+    let noop = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(noop.status(), StatusCode::CONFLICT);
     assert!(
         _server.1.lock().unwrap().is_empty(),
@@ -2435,48 +2455,39 @@ async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
 #[tokio::test]
 async fn web_save_edit_rechecks_revoked_grant_without_editing() {
     let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
-    let id = seed_web_message(&store, ws, project, true).await;
-    let race = revoke_web_grant(&store, user, project, &entered, &release);
-    let (response, _) = tokio::join!(
-        app.clone()
-            .oneshot(web_edit_request(&id.to_string(), "save", user)),
-        race
-    );
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let id = seed_web_message_between(&store, ws, project, recipient, true).await;
+    let race = revoke_web_grant(&store, user, recipient, &entered, &release);
+    let request = || web_edit_request_in_project(&id.to_string(), "save", user, "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
     let body = text(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let held = store
         .reader
-        .message_in_mailbox(ws, project, id)
+        .message_in_mailbox(ws, recipient, id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(held.state, ai_memory_core::MessageState::Editing);
     assert_eq!(held.body, "original body");
-    let control = app
-        .clone()
-        .oneshot(web_edit_request(&id.to_string(), "save", user))
-        .await
-        .unwrap();
+    let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
     assert_eq!(text(control).await, body);
     store
         .writer
-        .grant_memory(user, project, GrantLevel::Write, None)
+        .grant_memory(user, recipient, GrantLevel::Write, None)
         .await
         .unwrap();
     assert_eq!(
-        app.clone()
-            .oneshot(web_edit_request(&id.to_string(), "save", user))
-            .await
-            .unwrap()
-            .status(),
+        app.clone().oneshot(request()).await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(
         store
             .reader
-            .pending_message_count(ws, project)
+            .pending_message_count(ws, recipient)
             .await
             .unwrap(),
         1
@@ -2486,61 +2497,116 @@ async fn web_save_edit_rechecks_revoked_grant_without_editing() {
 #[tokio::test]
 async fn web_release_edit_rechecks_revoked_grant_without_releasing() {
     let (_tmp, store, app, ws, project, user, entered, release, _server) = web_race_fixture().await;
-    let id = seed_web_message(&store, ws, project, true).await;
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let id = seed_web_message_between(&store, ws, project, recipient, true).await;
     store
         .writer
         .set_message_edit_race(entered.clone(), release.clone());
-    let race = revoke_web_grant(&store, user, project, &entered, &release);
-    let (response, _) = tokio::join!(
-        app.clone()
-            .oneshot(web_edit_request(&id.to_string(), "release", user)),
-        race
-    );
+    let race = revoke_web_grant(&store, user, recipient, &entered, &release);
+    let request = || web_edit_request_in_project(&id.to_string(), "release", user, "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
     let body = text(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let held = store
         .reader
-        .message_in_mailbox(ws, project, id)
+        .message_in_mailbox(ws, recipient, id)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(held.state, ai_memory_core::MessageState::Editing);
-    let control = app
-        .clone()
-        .oneshot(web_edit_request(&id.to_string(), "release", user))
-        .await
-        .unwrap();
+    let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
     assert_eq!(text(control).await, body);
     store
         .writer
-        .grant_memory(user, project, GrantLevel::Write, None)
+        .grant_memory(user, recipient, GrantLevel::Write, None)
         .await
         .unwrap();
     assert_eq!(
-        app.clone()
-            .oneshot(web_edit_request(&id.to_string(), "release", user))
-            .await
-            .unwrap()
-            .status(),
+        app.clone().oneshot(request()).await.unwrap().status(),
         StatusCode::OK
     );
     assert_eq!(
         store
             .reader
-            .pending_message_count(ws, project)
+            .pending_message_count(ws, recipient)
             .await
             .unwrap(),
         1
     );
-    let noop = app
-        .oneshot(web_edit_request(&id.to_string(), "release", user))
-        .await
-        .unwrap();
+    let noop = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(noop.status(), StatusCode::CONFLICT);
     assert!(
         _server.1.lock().unwrap().is_empty(),
         "release-edit must not run admission or observer hooks"
     );
+}
+
+async fn assert_web_edit_rechecks_revoked_source(action: &str) {
+    let (_tmp, store, app, ws, source, user, entered, release, _server) = web_race_fixture().await;
+    let recipient = seed_web_recipient(&store, ws, user).await;
+    let id = seed_web_message_between(&store, ws, source, recipient, action != "edit").await;
+    if action != "save" {
+        store
+            .writer
+            .set_message_edit_race(entered.clone(), release.clone());
+    }
+    let race = revoke_web_write_grant_to_read(&store, user, source, &entered, &release);
+    let request = || web_edit_request_in_project(&id.to_string(), action, user, "recipient");
+    let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
+    let response = response.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+    let body = text(response).await;
+    let held = store
+        .reader
+        .message_in_mailbox(ws, recipient, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected_state = if action == "edit" {
+        ai_memory_core::MessageState::Pending
+    } else {
+        ai_memory_core::MessageState::Editing
+    };
+    assert_eq!(held.state, expected_state, "{action}");
+    assert_eq!(held.body, "original body", "{action}");
+    let control = app.clone().oneshot(request()).await.unwrap();
+    assert_eq!(control.status(), StatusCode::FORBIDDEN, "{action}");
+    assert_eq!(text(control).await, body, "{action}");
+    store
+        .writer
+        .grant_memory(user, source, GrantLevel::Write, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK,
+        "{action}"
+    );
+    assert_eq!(
+        store
+            .reader
+            .pending_message_count(ws, recipient)
+            .await
+            .unwrap(),
+        if action == "edit" { 0 } else { 1 },
+        "{action}"
+    );
+}
+
+#[tokio::test]
+async fn web_begin_edit_rechecks_revoked_source_grant_without_holding() {
+    assert_web_edit_rechecks_revoked_source("edit").await;
+}
+
+#[tokio::test]
+async fn web_save_edit_rechecks_revoked_source_grant_without_editing() {
+    assert_web_edit_rechecks_revoked_source("save").await;
+}
+
+#[tokio::test]
+async fn web_release_edit_rechecks_revoked_source_grant_without_releasing() {
+    assert_web_edit_rechecks_revoked_source("release").await;
 }
