@@ -296,6 +296,7 @@ version in [`docs/changelog/`](docs/changelog/):
   exact deletion marker is recognized instead of being rejected as malformed.
 
 ### Security
+- Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706.
 - Fixed RUSTSEC-2026-0462 (GHSA-c9f9-cp8h-jcj5) by upgrading `rmcp` from 3.8.0 to
   3.9.0: the Streamable HTTP client that `mcp-bridge` uses against
   `--server-url` buffered non-streaming JSON and non-2xx response bodies
