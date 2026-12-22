@@ -9341,6 +9341,209 @@ mod tests {
         }
     }
 
+    /// A map-reduce provider that finds a durable fact only in the session's
+    /// first observation, so the page never cites the newest ones. With
+    /// `ends_mid_round`, the session ends once the round has read it.
+    struct CitesOnlyTheFirst {
+        writer: WriterHandle,
+        scope: (WorkspaceId, ProjectId, SessionId),
+        first: String,
+        ends_mid_round: bool,
+        maps: AtomicUsize,
+        pages: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CitesOnlyTheFirst {
+        fn name(&self) -> &'static str {
+            "cites-only-the-first"
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            unreachable!("consolidation asks for structured output")
+        }
+        async fn complete_structured_raw(
+            &self,
+            request: ChatRequest,
+            schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            if !schema.to_string().contains("no_durable_fact_ids") {
+                self.pages.fetch_add(1, Ordering::SeqCst);
+                return Ok(serde_json::json!({
+                    "title": "Map-reduce page", "body_markdown": "Grounded.", "tags": [],
+                }));
+            }
+            if self.maps.fetch_add(1, Ordering::SeqCst) == 0 && self.ends_mid_round {
+                end_without_a_job(&self.writer, self.scope).await;
+            }
+            let (cited, rest): (Vec<_>, Vec<_>) = request.messages[0]
+                .content
+                .split("--- observation ")
+                .skip(1)
+                .map(|part| part[..36].to_owned())
+                .partition(|id| *id == self.first);
+            let extractions: Vec<_> = cited
+                .into_iter()
+                .take(1)
+                .map(|id| {
+                    serde_json::json!({
+                        "observation_ids": [id], "kind": "fact", "title": "t", "summary": "s",
+                        "body_markdown": "b", "tags": [], "entities": [], "confidence": 0.9,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "extractions": extractions, "rationale": "", "no_durable_fact_ids": rest,
+            }))
+        }
+    }
+
+    async fn capture(
+        writer: &WriterHandle,
+        (workspace_id, project_id, session_id): (WorkspaceId, ProjectId, SessionId),
+        kind: ObservationKind,
+        body: String,
+    ) -> String {
+        writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id,
+                    project_id,
+                    kind,
+                    extension: None,
+                    source_event: None,
+                    title: "t".into(),
+                    body,
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    /// What SessionEnd stores with `consolidate_on_session_end` off: its own
+    /// observation and the end, no job.
+    async fn end_without_a_job(writer: &WriterHandle, scope: (WorkspaceId, ProjectId, SessionId)) {
+        capture(writer, scope, ObservationKind::SessionEnd, String::new()).await;
+        writer.end_session(scope.2, None).await.unwrap();
+    }
+
+    /// An open session too large for one prompt, with the job of a compaction
+    /// checkpoint waiting. Returns the id of its first observation.
+    async fn large_checkpointed_session(
+        store: &Store,
+        (ws, proj): (WorkspaceId, ProjectId),
+    ) -> (SessionId, String) {
+        let session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let scope = (ws, proj, session);
+        let prompt = ObservationKind::UserPrompt;
+        let first = capture(&store.writer, scope, prompt, "real work ".repeat(2_500)).await;
+        for body in ["more of it ".repeat(2_500), "ok thanks".to_owned()] {
+            capture(&store.writer, scope, prompt, body).await;
+        }
+        let queued = store.writer.enqueue_session_checkpoint(ws, proj, session);
+        assert!(queued.await.unwrap());
+        (session, first)
+    }
+
+    /// A map-reduce page cites only what held a durable fact, so it looks older
+    /// than the session it read. The worker still runs one round, whether the
+    /// session ends before the job is claimed or while the round runs.
+    #[tokio::test]
+    async fn a_map_reduce_round_with_an_uncited_tail_is_not_repeated() {
+        for interval in [0, 3600] {
+            for ends_mid_round in [false, true] {
+                let case = format!("interval={interval} ends_mid_round={ends_mid_round}");
+                let tmp = TempDir::new().unwrap();
+                let mut store = Store::open(tmp.path()).unwrap();
+                store
+                    .writer
+                    .set_resummary_policy(ai_memory_store::ResummaryPolicy::new(
+                        Duration::from_secs(interval),
+                        1,
+                    ));
+                let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+                let proj = store
+                    .writer
+                    .get_or_create_project(ws, "p", None)
+                    .await
+                    .unwrap();
+                let (session, first) = large_checkpointed_session(&store, (ws, proj)).await;
+                let scope = (ws, proj, session);
+                if !ends_mid_round {
+                    end_without_a_job(&store.writer, scope).await;
+                }
+                let llm = Arc::new(CitesOnlyTheFirst {
+                    writer: store.writer.clone(),
+                    scope,
+                    first,
+                    ends_mid_round,
+                    maps: AtomicUsize::new(0),
+                    pages: AtomicUsize::new(0),
+                });
+                let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+                let (reader, writer) = (store.reader.clone(), store.writer.clone());
+                let consolidator = Consolidator::new(reader, writer, wiki, llm.clone(), ws, proj)
+                    .with_prompt_limits(9_000, 32_000, 0.8)
+                    .with_chunking(6_000, 0.8);
+                let cancel = CancellationToken::new();
+                let worker = tokio::spawn(run_session_consolidation_worker(
+                    store.writer.clone(),
+                    store.reader.clone(),
+                    Arc::new(consolidator),
+                    test_consolidation_cooldown(&store),
+                    Arc::new(tokio::sync::Notify::new()),
+                    cancel.child_token(),
+                    Arc::new(tokio::sync::Notify::new()),
+                ));
+                wait_for_test_settled(&store, &llm.pages, 1).await;
+                stop_test_worker(cancel, worker).await;
+                assert!(
+                    llm.maps.load(Ordering::SeqCst) > 0,
+                    "{case}: not map-reduce"
+                );
+                let page = store
+                    .reader
+                    .latest_page_id_by_ids(ws, proj, format!("sessions/{session}.md"))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let cited = store.reader.page_covers_session(page, session).await;
+                assert!(!cited.unwrap(), "{case}: the tail must be uncited");
+
+                let much_later = jiff::Timestamp::now().as_microsecond() + 7_200_000_000;
+                let next = store
+                    .writer
+                    .claim_session_consolidation(much_later, 0)
+                    .await;
+                assert_eq!(next.unwrap(), None, "{case}: a second round is queued");
+                assert_eq!(llm.pages.load(Ordering::SeqCst), 1, "{case}");
+            }
+        }
+    }
+
     /// Only an LLM summary that misses work is replaced: the rule-based page
     /// that every end writes with the interval off stays, and so does the
     /// agent's page.

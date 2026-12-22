@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use ai_memory_core::{ObservationId, PageId, ProjectId, SessionId, WorkspaceId};
+use ai_memory_core::{PageId, ProjectId, SessionId, WorkspaceId};
 use jiff::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
@@ -129,8 +129,6 @@ pub(crate) fn resummary_waits(
 pub struct SessionReadMark {
     /// Observations of the whole session, as job generations count them.
     observations: i64,
-    /// The observation that arrived last. Its id is a UUIDv7 minted on insert.
-    newest: Option<ObservationId>,
     /// When the mark was taken, in microseconds.
     taken_at: i64,
 }
@@ -138,16 +136,13 @@ pub struct SessionReadMark {
 /// Take a [`SessionReadMark`] now.
 pub(crate) fn read_mark(conn: &Connection, session_id: SessionId) -> StoreResult<SessionReadMark> {
     let taken_at = Timestamp::now().as_microsecond();
-    let (observations, newest) = conn.query_row(
-        "SELECT COUNT(*), MAX(id) FROM observations WHERE session_id = ?1",
+    let observations = conn.query_row(
+        "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
         params![session_id.as_bytes()],
-        |row| Ok((row.get(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+        |row| row.get(0),
     )?;
     Ok(SessionReadMark {
         observations,
-        newest: newest
-            .map(|id| ObservationId::from_slice(&id))
-            .transpose()?,
         taken_at,
     })
 }
@@ -158,6 +153,10 @@ pub(crate) fn read_mark(conn: &Connection, session_id: SessionId) -> StoreResult
 /// newest of them. Arrival is `rowid` order, because `created_at` can come from
 /// the client. Session boundaries and empty stops hold no work. A version
 /// without a recorded source covers no work.
+///
+/// `false` does not prove that the round missed work: a map-reduce page records
+/// only the observations it cites. Use it to decide whether a page may be
+/// replaced, never to decide whether a session needs another summary.
 ///
 /// The version's own time would not do: work captured while the page was being
 /// written is older than the page and not in it.
@@ -184,78 +183,6 @@ pub(crate) fn page_covers_session(
         params![page_id.as_bytes(), session_id.as_bytes(), newest_source],
         |row| row.get(0),
     )?)
-}
-
-/// The live `sessions/<id>.md` in the session's own project when it is the
-/// server's LLM summary, not the agent's page or a rule-based one.
-fn live_llm_page(conn: &Connection, session_id: SessionId) -> StoreResult<Option<PageId>> {
-    conn.query_row(
-        "SELECT p.id FROM sessions s \
-         JOIN pages p ON p.workspace_id = s.workspace_id AND p.project_id = s.project_id \
-         WHERE s.id = ?1 AND p.path = ?2 AND p.is_latest = 1 \
-           AND json_extract(p.frontmatter_json, '$.consolidated') = 1 \
-           AND json_extract(p.frontmatter_json, '$.consolidated_by') IS NULL",
-        params![session_id.as_bytes(), session_page_path(session_id)],
-        |row| row.get::<_, Vec<u8>>(0),
-    )
-    .optional()?
-    .map(|id| PageId::from_slice(&id).map_err(StoreError::from))
-    .transpose()
-}
-
-fn session_page_path(session_id: SessionId) -> String {
-    format!("sessions/{session_id}.md")
-}
-
-/// Queue an ended session again when its live LLM page misses work and no job
-/// is left to add it.
-///
-/// Two rounds of one session can overlap (the worker's and a manual one), and
-/// the one that read less may publish last. The newer job may be settled by
-/// then, or may never have been inserted because pruning lowered the count onto
-/// a used generation. An open or resumed session needs nothing: its next end
-/// queues it, and pruning leaves it alone until then.
-fn requeue_uncovered_session(
-    tx: &Transaction<'_>,
-    policy: ResummaryPolicy,
-    session_id: SessionId,
-    now: i64,
-) -> StoreResult<()> {
-    let ended_and_unqueued: bool = tx.query_row(
-        "SELECT EXISTS ( \
-             SELECT 1 FROM sessions s WHERE s.id = ?1 AND s.ended_at IS NOT NULL \
-               AND s.ended_observation_count >= ( \
-                   SELECT COUNT(*) FROM observations WHERE session_id = ?1)) \
-           AND NOT EXISTS ( \
-             SELECT 1 FROM session_consolidation_jobs \
-             WHERE session_id = ?1 AND state IN ('pending', 'running'))",
-        params![session_id.as_bytes()],
-        |row| row.get(0),
-    )?;
-    if !ended_and_unqueued {
-        return Ok(());
-    }
-    let Some(page_id) = live_llm_page(tx, session_id)? else {
-        return Ok(());
-    };
-    if page_covers_session(tx, page_id, session_id)? {
-        return Ok(());
-    }
-    let next_attempt_at = due_at(tx, session_id, policy, now)?;
-    tx.execute(
-        "INSERT INTO session_consolidation_jobs \
-         (session_id, workspace_id, project_id, generation, state, requested_at, \
-          next_attempt_at, started_at, completed_at, attempts, claim_id, last_error) \
-         SELECT s.id, s.workspace_id, s.project_id, s.ended_observation_count, \
-                'pending', ?2, ?3, NULL, NULL, 0, NULL, NULL \
-         FROM sessions s WHERE s.id = ?1 AND s.ended_observation_count > 0 \
-         ON CONFLICT(session_id, generation) DO UPDATE SET \
-             state = 'pending', requested_at = excluded.requested_at, \
-             next_attempt_at = excluded.next_attempt_at, started_at = NULL, \
-             completed_at = NULL, attempts = 0, claim_id = NULL, last_error = NULL",
-        params![session_id.as_bytes(), now, next_attempt_at],
-    )?;
-    Ok(())
 }
 
 /// One atomically claimed session-consolidation job.
@@ -645,9 +572,7 @@ pub fn claim_next(
 ///
 /// A newer generation queued while this round ran could not see its completion
 /// time, so the interval of `policy` is applied to it here, in the same
-/// transaction (`delay_newer_jobs`). When the session grew past this job, the
-/// page misses that work and nothing is queued for it, it is queued again
-/// (`requeue_uncovered_session`).
+/// transaction (`delay_newer_jobs`).
 pub fn complete(
     conn: &mut Connection,
     policy: ResummaryPolicy,
@@ -669,16 +594,6 @@ pub fn complete(
     )?;
     require_claim_update(changed)?;
     delay_newer_jobs(&tx, policy, job.session_id, generation_i64(job), now)?;
-    // Only for work newer than this job, so a round whose prompt had no room
-    // for the newest observation cannot queue itself again.
-    let grew: bool = tx.query_row(
-        "SELECT COUNT(*) > ?2 FROM observations WHERE session_id = ?1",
-        params![job.session_id.as_bytes(), generation_i64(job)],
-        |row| row.get(0),
-    )?;
-    if grew {
-        requeue_uncovered_session(&tx, policy, job.session_id, now)?;
-    }
     tx.commit()?;
     Ok(())
 }
@@ -847,9 +762,6 @@ pub fn defer(
 /// the session's current count: pruning removed part of what it counted, so no
 /// later run can reach it.
 ///
-/// Work the live page misses with no job left for it is queued again
-/// (`requeue_uncovered_session`).
-///
 /// It deliberately never touches a `running` row: that state is an active
 /// worker lease, and stomping it would violate the single-writer/collaboration
 /// invariants (a live automatic attempt must finish and settle its own row
@@ -868,20 +780,18 @@ pub fn reconcile_session_consolidation_completed(
 ) -> StoreResult<usize> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    let path = session_page_path(session_id);
-    let mut session_page = None;
+    let path = format!("sessions/{session_id}.md");
+    let mut wrote_session_page = false;
     for page_id in written {
-        if tx.query_row(
+        wrote_session_page |= tx.query_row(
             "SELECT EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND path = ?2)",
             params![page_id.as_bytes(), path],
-            |row| row.get(0),
-        )? {
-            session_page = Some(*page_id);
-        }
+            |row| row.get::<_, bool>(0),
+        )?;
     }
-    let Some(session_page) = session_page else {
+    if !wrote_session_page {
         return Ok(0);
-    };
+    }
     let changed = tx.execute(
         "UPDATE session_consolidation_jobs \
          SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
@@ -892,22 +802,6 @@ pub fn reconcile_session_consolidation_completed(
         params![now, session_id.as_bytes(), mark.observations, mark.taken_at],
     )?;
     delay_newer_jobs(&tx, policy, session_id, mark.observations, now)?;
-    // Another round replaced the page, or more work arrived. Either can leave
-    // work whose job is already settled.
-    let overtaken: bool = tx.query_row(
-        "SELECT NOT EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND is_latest = 1) \
-             OR EXISTS (SELECT 1 FROM observations WHERE session_id = ?2 \
-                        AND (?3 IS NULL OR id > ?3))",
-        params![
-            session_page.as_bytes(),
-            session_id.as_bytes(),
-            mark.newest.as_ref().map(|id| id.as_bytes())
-        ],
-        |row| row.get(0),
-    )?;
-    if overtaken {
-        requeue_uncovered_session(&tx, policy, session_id, now)?;
-    }
     tx.commit()?;
     Ok(changed)
 }
@@ -1021,8 +915,8 @@ fn parse_project_id(bytes: &[u8]) -> StoreResult<ProjectId> {
 #[cfg(test)]
 mod tests {
     use ai_memory_core::{
-        AgentKind, NewObservation, NewPage, NewSession, ObservationKind, PageEvidence,
-        PageEvidenceKind, PagePath, Sanitized, Sanitizer, SourceObservations, Tier,
+        AgentKind, NewObservation, NewPage, NewSession, ObservationId, ObservationKind,
+        PageEvidence, PageEvidenceKind, PagePath, Sanitized, Sanitizer, SourceObservations, Tier,
     };
 
     use super::*;
@@ -1511,17 +1405,12 @@ mod tests {
         }
     }
 
-    /// A failed generation the manual round did not read stays failed while the
-    /// page holds its work, and is queued again when the page does not. Once
+    /// A failed generation the manual round did not read stays failed. Once
     /// pruning removed part of what it counted, no later round can reach its
     /// number, and the operator's rerun still clears it.
     #[tokio::test]
     async fn a_manual_round_clears_an_uncovered_failure_only_after_pruning() {
-        for (pruned, page_has_it, expected) in [
-            (false, true, "failed"),
-            (false, false, "pending"),
-            (true, true, "completed"),
-        ] {
+        for (pruned, expected) in [(false, "failed"), (true, "completed")] {
             let (tmp, store, ws, proj, session) =
                 summarized_session(ResummaryPolicy::default()).await;
             let read = observation_ids(&tmp);
@@ -1532,11 +1421,7 @@ mod tests {
                 taken_at: Timestamp::now().as_microsecond(),
                 ..before
             };
-            let sources = if page_has_it {
-                SourceObservations::WholeSession
-            } else {
-                SourceObservations::Listed(read)
-            };
+            let sources = SourceObservations::Listed(read);
             let path = format!("sessions/{session}.md");
             let page = write_page(&store, (ws, proj, session), &path, llm(), sources).await;
             raw(&tmp)
@@ -1559,7 +1444,7 @@ mod tests {
                 .reconcile_session_consolidation_completed(session, mark, vec![page])
                 .await
                 .unwrap();
-            assert_eq!(rows(&tmp)[1].state, expected, "{pruned} {page_has_it}");
+            assert_eq!(rows(&tmp)[1].state, expected, "{pruned}");
         }
     }
 
@@ -1705,11 +1590,11 @@ mod tests {
 
     /// Retention prunes the session, it is resumed and it ends again, all while
     /// a manual round waits for its provider. The new end has a lower number
-    /// than the round read, whether unused or used before: its job must be
-    /// there either way. So must the job of a checkpoint that comes instead.
+    /// than the round read, and its job must stay. So must the job of a
+    /// checkpoint that comes instead.
     #[tokio::test]
     async fn an_end_after_pruning_during_a_manual_round_keeps_its_job() {
-        for (resumed_with, ends) in [(1, true), (2, true), (1, false)] {
+        for ends in [true, false] {
             let (tmp, store, ws, proj, session) =
                 summarized_session(ResummaryPolicy::default()).await;
             let ids = (ws, proj, session);
@@ -1726,9 +1611,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(pruned.deleted, 2);
-            for _ in 0..resumed_with {
-                insert_observation(&store, ws, proj, session).await;
-            }
+            insert_observation(&store, ws, proj, session).await;
             let queued = if ends {
                 store.writer.end_session(session, Some(page)).await.unwrap();
                 let writer = &store.writer;
@@ -1742,7 +1625,7 @@ mod tests {
                     .await
             }
             .unwrap();
-            assert_eq!(queued, resumed_with == 1, "generation 2 was used");
+            assert!(queued);
             let manual =
                 write_page(&store, ids, &path, llm(), SourceObservations::Listed(read)).await;
             store
@@ -1750,7 +1633,7 @@ mod tests {
                 .reconcile_session_consolidation_completed(session, mark, vec![manual])
                 .await
                 .unwrap();
-            assert_eq!(claim(&store).await.generation(), resumed_with);
+            assert_eq!(claim(&store).await.generation(), 1);
             let pruned = store
                 .writer
                 .prune_consolidated_observations(ws, proj, later, 100)
@@ -1758,115 +1641,6 @@ mod tests {
                 .unwrap();
             assert_eq!(pruned.deleted, 0, "the only copy was pruned");
         }
-    }
-
-    /// A manual round covers the newer end and settles its job while the worker
-    /// still runs the older one. The worker publishes last, so its page misses
-    /// the newer work and the job comes back. Controls: a page that covers it,
-    /// the agent's page, a rule-based page and a resumed session need no job.
-    #[tokio::test]
-    async fn an_older_worker_round_that_publishes_last_queues_the_rest_again() {
-        for case in ["older", "covers", "agent", "rule-based", "resumed"] {
-            let (tmp, store, ws, proj, session) = ended_session().await;
-            let ids = (ws, proj, session);
-            let path = format!("sessions/{session}.md");
-            store
-                .writer
-                .enqueue_session_consolidation(ws, proj, session)
-                .await
-                .unwrap();
-            let read = SourceObservations::Listed(observation_ids(&tmp));
-            let running = claim(&store).await;
-            resume_and_end(&store, ws, proj, session).await;
-            let mark = store.reader.session_read_mark(session).await.unwrap();
-            let manual = write_llm_page(&store, ids, &path).await;
-            store
-                .writer
-                .reconcile_session_consolidation_completed(session, mark, vec![manual])
-                .await
-                .unwrap();
-            assert_eq!(states(&tmp)[1], (2, "completed".to_owned()));
-
-            let (frontmatter, sources) = match case {
-                "covers" => (llm(), SourceObservations::WholeSession),
-                "agent" => (
-                    serde_json::json!({ "consolidated": true, "consolidated_by": "agent" }),
-                    read,
-                ),
-                "rule-based" => (serde_json::json!({}), read),
-                _ => (llm(), read),
-            };
-            write_page(&store, ids, &path, frontmatter, sources).await;
-            if case == "resumed" {
-                insert_observation(&store, ws, proj, session).await;
-            }
-            store
-                .writer
-                .complete_session_consolidation(running)
-                .await
-                .unwrap();
-            let expected = if case == "older" {
-                "pending"
-            } else {
-                "completed"
-            };
-            assert_eq!(
-                states(&tmp),
-                [(1, "completed".to_owned()), (2, expected.to_owned())],
-                "{case}"
-            );
-        }
-    }
-
-    /// The same overlap the other way round: the worker finished the newer job
-    /// and the manual round, which read less, publishes last.
-    #[tokio::test]
-    async fn an_older_manual_round_that_publishes_last_queues_the_rest_again() {
-        let (tmp, store, ws, proj, session) = ended_session().await;
-        let ids = (ws, proj, session);
-        let path = format!("sessions/{session}.md");
-        let mark = store.reader.session_read_mark(session).await.unwrap();
-        let read = SourceObservations::Listed(observation_ids(&tmp));
-        resume_and_end(&store, ws, proj, session).await;
-        let running = claim(&store).await;
-        write_llm_page(&store, ids, &path).await;
-        store
-            .writer
-            .complete_session_consolidation(running)
-            .await
-            .unwrap();
-        let manual = write_page(&store, ids, &path, llm(), read).await;
-        store
-            .writer
-            .reconcile_session_consolidation_completed(session, mark, vec![manual])
-            .await
-            .unwrap();
-        assert_eq!(states(&tmp), [(2, "pending".to_owned())]);
-    }
-
-    /// A prompt may have no room for the newest observation. Such a round must
-    /// not queue itself again, or it would call the provider forever.
-    #[tokio::test]
-    async fn a_round_that_left_out_the_newest_observation_is_not_repeated() {
-        let (tmp, store, ws, proj, session) = open_session().await;
-        let first = SourceObservations::Listed(observation_ids(&tmp));
-        resume_and_end(&store, ws, proj, session).await;
-        let path = format!("sessions/{session}.md");
-        let running = claim(&store).await;
-        let mark = store.reader.session_read_mark(session).await.unwrap();
-        let page = write_page(&store, (ws, proj, session), &path, llm(), first).await;
-        store
-            .writer
-            .complete_session_consolidation(running)
-            .await
-            .unwrap();
-        assert_eq!(states(&tmp), [(2, "completed".to_owned())]);
-        store
-            .writer
-            .reconcile_session_consolidation_completed(session, mark, vec![page])
-            .await
-            .unwrap();
-        assert_eq!(states(&tmp), [(2, "completed".to_owned())]);
     }
 
     /// Events delivered late carry their original time. They bring the count

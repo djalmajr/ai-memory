@@ -125,11 +125,11 @@ version in [`docs/changelog/`](docs/changelog/):
   summaries of the same long session. A session that is resumed and ended again
   keeps one pending job, due when its last summary is that old, and that job
   covers the whole session. The previous LLM page stays in place while the job
-  waits, and handoffs still carry the new work.
+  waits, and handoffs still carry the new work. (#66)
 - Added `[consolidation] outage_pause_initial_secs` (default `60`) and
   `outage_pause_max_secs` (default `600`), which set the pause of the
   consolidation queue while the provider answers HTTP 503. The defaults keep the
-  previous schedule.
+  previous schedule. (#66)
 
 ### Changed
 - Made upstream's `provider_error` the only parser of provider retry hints
@@ -310,10 +310,9 @@ version in [`docs/changelog/`](docs/changelog/):
   only copy. `memory_consolidate` and `memory_write_page` now settle a job only
   when they stored `sessions/<id>.md`, and only for work captured before they
   started; a multi-page run that leaves that page out, or skips it because it is
-  pinned, keeps the job. When two runs of an ended session overlap and the one
-  that read less publishes last, the session is queued again. A job that fails
-  for good while the page is an LLM summary without the session's last work now
-  writes the rule-based page first.
+  pinned, keeps the job. A job that fails for good while the page is an LLM
+  summary that does not cite the session's last work now writes the rule-based
+  page first. (#66)
 
 ### Security
 - Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706.

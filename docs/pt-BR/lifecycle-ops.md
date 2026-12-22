@@ -1463,26 +1463,24 @@ página da sessão mantém o resumo anterior do LLM em vez do resumo por regras;
 handoff continua sendo montado com o trabalho novo. Uma página que não é resumo
 do LLM é atualizada como sempre.
 
-Um resumo do LLM que já cobre o trabalho mais novo da sessão também permanece no
-fim dela, haja ou não outro resumo previsto. O servidor compara as observações
-registradas como fontes da página com as que chegaram depois; uma página sem
-fontes registradas conta como se não as cobrisse.
-
 `memory_consolidate` roda na hora e encerra o job em espera quando gravou a
 página da sessão e a sessão não ganhou nada nesse meio-tempo. Uma execução com
 `multi_page` que deixa a página da sessão de fora, ou que a pula por estar
 fixada, não encerra nada. Se a sessão terminou ou passou por um checkpoint
 depois que essa execução começou, o job mais novo continua na fila e vence um
-intervalo depois da execução. Se duas execuções de uma sessão encerrada se
-sobrepõem e a que leu menos publica por último, a sessão volta para a fila.
-Essas regras de encerramento de jobs valem também com o intervalo desligado.
+intervalo depois da execução. Essas regras de encerramento de jobs valem também
+com o intervalo desligado. Se duas execuções da mesma sessão se sobrepõem e a
+que leu menos publica por último, a página dela fica até o próximo resumo da
+sessão, e a poda pode apagar nesse meio-tempo observações que ela não leu.
 
-Se um job falhar em definitivo enquanto a página for um resumo do LLM sem o
-último trabalho da sessão, o worker grava a página por regras sobre ele antes de
-marcar o job como falho. Isso vale mesmo que o intervalo tenha voltado para `0`
-durante a espera. Se não for possível gravar essa página, o job continua
-na fila e é tentado de novo depois de uma hora; até lá, a poda preserva as
-observações brutas da sessão. Uma página escrita pelo agente nunca é
+Se um job falhar em definitivo enquanto a página for um resumo do LLM que não
+cita o último trabalho da sessão, o worker grava a página por regras sobre ele
+antes de marcar o job como falho. Um resumo map-reduce cita apenas o que trazia
+um fato durável; por isso, um que leu o último trabalho sem citá-lo também é
+substituído, e continua no histórico da página. Isso vale mesmo que o intervalo
+tenha voltado para `0` durante a espera. Se não for possível gravar essa página,
+o job continua na fila e é tentado de novo depois de uma hora; até lá, a poda
+preserva as observações brutas da sessão. Uma página escrita pelo agente nunca é
 substituída.
 
 O status conta o job em espera como pendente, então o pedido pendente mais

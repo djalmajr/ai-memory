@@ -7147,10 +7147,10 @@ enum NextSummary {
 pub(crate) const RULE_BASED_PAGE_WRITE_ATTEMPTS: usize = 4;
 
 /// Write the rule-based session page, unless `[consolidation]
-/// min_resummary_interval_secs` is on and the current page is an LLM summary
-/// that has to stay ([`llm_page_to_keep`]): it already covers the session, or
-/// the rule-based one would replace it for as long as the next summary waits.
-/// Returns the id of the page left in place.
+/// min_resummary_interval_secs` holds back the session's next LLM summary and
+/// the current page is the previous one: that page stays, because the
+/// rule-based one would replace it for as long as the job waits. Returns the
+/// id of the page left in place.
 ///
 /// With the interval off this is a plain [`Wiki::write_page`]. With it on, the
 /// write is conditional on the version the decision looked at: the queue worker
@@ -7173,21 +7173,17 @@ async fn write_rule_based_page(
             .reader
             .latest_page_id_by_ids(ws, proj, request.path.as_str().to_owned())
             .await?;
-        let kept = match seen {
-            Some(page_id) => llm_page_to_keep(
+        if let Some(page_id) = seen
+            && llm_page_waits_for_resummary(
                 &state.wiki,
                 &state.reader,
                 state.writer.resummary_policy(),
                 (ws, proj),
                 session_id,
-                page_id,
                 next != NextSummary::AlreadyQueued,
             )
             .await?
-            .map(|kept| (page_id, kept)),
-            None => None,
-        };
-        if let Some((page_id, kept)) = kept {
+        {
             // Keeping the page skips the write, not the policy it answers to:
             // a refused `consolidate` must still stop the rewrite.
             if let Some(ctx) = &request.admission_ctx {
@@ -7201,10 +7197,8 @@ async fn write_rule_based_page(
             // must never be without a job, or pruning could delete the only
             // copy after a crash in between. A generation the queue has seen
             // before (pruning lowers the count) inserts nothing; then no
-            // rewrite will come and the page is written now. A page that
-            // already holds the work needs no job.
-            if kept == KeptLlmPage::CoversSession
-                || next != NextSummary::QueuedByEnd
+            // rewrite will come and the page is written now.
+            if next != NextSummary::QueuedByEnd
                 || state
                     .writer
                     .enqueue_session_checkpoint(ws, proj, session_id)
@@ -7272,55 +7266,43 @@ pub(crate) fn session_page_is_llm_summary(
         && frontmatter.get("consolidated_by").is_none())
 }
 
-/// Why the server's LLM page stays in place of a rule-based one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KeptLlmPage {
-    /// It was compiled from the session's newest work already.
-    CoversSession,
-    /// It misses work, and the summary that will add it is held back.
-    WaitsForResummary,
-}
-
-/// Whether `page_id`, the live `sessions/<id>.md`, is the server's LLM summary
-/// ([`session_page_is_llm_summary`]) and has to stay: it covers the session
-/// already, or `policy` holds back the one that will replace it. Always `None`
-/// with the policy off. A page that cannot be read is replaced, with a warning.
-pub(crate) async fn llm_page_to_keep(
+/// Whether `sessions/<id>.md` is the server's LLM summary
+/// ([`session_page_is_llm_summary`]) and `policy` holds back the one that will
+/// replace it. A page that cannot be read is replaced, with a warning.
+pub(crate) async fn llm_page_waits_for_resummary(
     wiki: &Wiki,
     reader: &ai_memory_store::ReaderPool,
     policy: ResummaryPolicy,
     (workspace_id, project_id): (WorkspaceId, ProjectId),
     session_id: SessionId,
-    page_id: PageId,
     queues_job: bool,
-) -> anyhow::Result<Option<KeptLlmPage>> {
+) -> anyhow::Result<bool> {
     if !policy.is_enabled() {
-        return Ok(None);
+        return Ok(false);
     }
-    match session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
+    let by_llm = match session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id) {
+        Ok(by_llm) => by_llm,
         Err(error) => {
             warn!(
                 session = %session_id,
                 %error,
                 "could not read the session page; writing the rule-based summary",
             );
-            return Ok(None);
+            return Ok(false);
         }
-    }
-    let kept = if reader.page_covers_session(page_id, session_id).await? {
-        KeptLlmPage::CoversSession
-    } else if reader
-        .session_resummary_waits(session_id, policy, queues_job)
-        .await?
-    {
-        KeptLlmPage::WaitsForResummary
-    } else {
-        return Ok(None);
     };
-    debug!(session = %session_id, ?kept, "keeping the LLM session page");
-    Ok(Some(kept))
+    if !by_llm
+        || !reader
+            .session_resummary_waits(session_id, policy, queues_job)
+            .await?
+    {
+        return Ok(false);
+    }
+    debug!(
+        session = %session_id,
+        "keeping the LLM session page until its delayed summary is due",
+    );
+    Ok(true)
 }
 
 /// The id of `sessions/<id>.md` when the agent wrote it itself through
@@ -10402,12 +10384,27 @@ pub(crate) mod tests {
         write_session_page_from(wiki, ids, sid, frontmatter, body, Vec::new()).await;
     }
 
-    /// An LLM page compiled from everything the session holds now.
-    async fn write_covering_page(state: &HookState, sid: &str, body: &str) {
+    /// An LLM page that cites everything the session holds now, or only its
+    /// first observation, as a map-reduce page does when the rest held no
+    /// durable fact.
+    async fn write_citing_page(state: &HookState, tmp: &TempDir, sid: &str, all: bool, body: &str) {
+        let first: Vec<u8> = queue_db(tmp)
+            .query_row(
+                "SELECT id FROM observations ORDER BY rowid LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
         let evidence = vec![ai_memory_core::PageEvidence {
             kind: ai_memory_core::PageEvidenceKind::Session,
             source_id: SessionId::from_native(sid).to_string(),
-            observations: ai_memory_core::SourceObservations::WholeSession,
+            observations: if all {
+                ai_memory_core::SourceObservations::WholeSession
+            } else {
+                ai_memory_core::SourceObservations::Listed(vec![
+                    ai_memory_core::ObservationId::from_slice(&first).unwrap(),
+                ])
+            },
         }];
         let ids = (state.workspace_id, state.project_id);
         write_session_page_from(&state.wiki, ids, sid, llm_frontmatter(), body, evidence).await;
@@ -11033,32 +11030,31 @@ pub(crate) mod tests {
         assert_eq!(after.jobs[1].1, "pending");
     }
 
-    /// An LLM page that holds the session's newest work survives the session's
-    /// end and the idle end even when no interval is running. Controls: a page
-    /// that misses the work, and the interval off, get the rule-based page.
+    /// What the live page cites decides nothing at a session end or an idle end:
+    /// a map-reduce page that left the last work uncited gets the same page and
+    /// the same queue as one that cites it all. Only a waiting summary keeps it.
     #[tokio::test]
-    async fn a_page_that_covers_the_session_survives_its_end() {
+    async fn an_uncited_tail_changes_neither_the_page_nor_the_queue_at_the_end() {
         let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07f";
         let nothing_waits = ResummaryPolicy::new(Duration::from_secs(3600), 1_000);
         for idle in [false, true] {
-            for (policy, covers, kept) in [
-                (nothing_waits, true, true),
-                (nothing_waits, false, false),
-                (ResummaryPolicy::default(), true, false),
+            for (policy, kept) in [
+                (hourly(), true),
+                (nothing_waits, false),
+                (ResummaryPolicy::default(), false),
             ] {
-                let (tmp, state) = summarized_then_resumed(policy, llm_frontmatter(), sid).await;
-                if covers {
-                    write_covering_page(&state, sid, LLM_PAGE).await;
-                }
-                if idle {
-                    let now_us = Timestamp::now().as_microsecond();
-                    let sessions = state
-                        .reader
-                        .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
-                        .await
-                        .unwrap();
-                    let outcome =
-                        crate::idle_end::run_idle_end_tick(&crate::idle_end::IdleEndTickInput {
+                for cites_all in [true, false] {
+                    let (tmp, state) =
+                        summarized_then_resumed(policy, llm_frontmatter(), sid).await;
+                    write_citing_page(&state, &tmp, sid, cites_all, LLM_PAGE).await;
+                    if idle {
+                        let now_us = Timestamp::now().as_microsecond();
+                        let sessions = state
+                            .reader
+                            .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                            .await
+                            .unwrap();
+                        let tick = crate::idle_end::IdleEndTickInput {
                             writer: &state.writer,
                             reader: &state.reader,
                             wiki: &state.wiki,
@@ -11066,25 +11062,52 @@ pub(crate) mod tests {
                             now_us,
                             consolidate_on_session_end: true,
                             has_consolidator: true,
-                        })
-                        .await
-                        .unwrap();
-                    assert_eq!(outcome.ended, 1);
-                } else {
-                    let end = resummary_envelope("session-end", sid, "");
-                    process(&state, end, None, Vec::new()).await.unwrap();
+                        };
+                        let outcome = crate::idle_end::run_idle_end_tick(&tick).await.unwrap();
+                        assert_eq!(outcome.ended, 1);
+                    } else {
+                        let end = resummary_envelope("session-end", sid, "");
+                        process(&state, end, None, Vec::new()).await.unwrap();
+                    }
+                    let after = resumed_session_outcome(&tmp, &state, sid).await;
+                    let case = format!("idle={idle} {policy:?} cites_all={cites_all}");
+                    assert_eq!(after.body.contains(LLM_PAGE), kept, "{case}");
+                    assert_eq!(after.body.contains(RESUMED_PROMPT), !kept, "{case}");
+                    let states: Vec<_> = after.jobs.iter().map(|job| job.1.as_str()).collect();
+                    assert_eq!(states, ["completed", "pending"], "{case}");
+                    assert_eq!(checkpoint_job_queued(&state).await, !kept, "{case}");
                 }
-                let after = resumed_session_outcome(&tmp, &state, sid).await;
-                let case = format!("idle={idle} {policy:?} covers={covers}");
-                assert_eq!(
-                    after.body.contains(LLM_PAGE),
-                    kept,
-                    "{case}: {}",
-                    after.body
-                );
-                assert_eq!(after.body.contains(RESUMED_PROMPT), !kept, "{case}");
-                assert_eq!(after.jobs.len(), 2, "{case}: the end still queued its job");
             }
+        }
+    }
+
+    /// A round that began before the session's last end can publish after it.
+    /// Its time says nothing about what it read, so before a final failure only
+    /// a page that cites the last work stays.
+    #[tokio::test]
+    async fn a_final_failure_does_not_trust_a_page_for_being_newer_than_the_end() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c080";
+        for cites_all in [false, true] {
+            let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+            let end = resummary_envelope("session-end", sid, "");
+            process(&state, end, None, Vec::new()).await.unwrap();
+            write_citing_page(&state, &tmp, sid, cites_all, "Published after the end.").await;
+            let written = crate::idle_end::write_session_page_before_final_failure(
+                &state.reader,
+                &state.wiki,
+                (state.workspace_id, state.project_id),
+                SessionId::from_native(sid),
+            )
+            .await
+            .unwrap();
+            assert_eq!(written, !cites_all);
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(
+                after.body.contains(RESUMED_PROMPT),
+                !cites_all,
+                "{}",
+                after.body
+            );
         }
     }
 

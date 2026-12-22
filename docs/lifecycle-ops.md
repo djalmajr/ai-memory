@@ -1568,22 +1568,20 @@ session page keeps the previous LLM summary instead of the rule-based one; the
 handoff is still built from the new work. A page that is not an LLM summary is
 refreshed as usual.
 
-An LLM summary that already covers the session's newest work also stays at the
-session's end, whether or not another summary is due. The server compares the
-observations recorded as the page's sources with the ones that arrived later; a
-page with no recorded sources counts as not covering them.
-
 `memory_consolidate` runs at once and settles the waiting job when it wrote the
 session page and the session gained nothing meanwhile. A `multi_page` run that
 leaves the session page out, or skips it because it is pinned, settles nothing.
 If the session ended or reached a checkpoint after that run began, the newer job
-stays and is due one interval after the run. If two runs of an ended session
-overlap and the one that read less publishes last, the session is queued again.
-These rules for settling jobs apply with the interval off too.
+stays and is due one interval after the run. These rules for settling jobs
+apply with the interval off too. If two runs of one session overlap and the one
+that read less publishes last, its page stays until the session's next summary,
+and pruning may meanwhile delete observations it did not read.
 
-If a job fails for good while the page is an LLM summary that misses the
+If a job fails for good while the page is an LLM summary that does not cite the
 session's last work, the worker writes the rule-based page over it before it
-marks the job as failed. This holds even if the interval was set back to `0`
+marks the job as failed. A map-reduce summary cites only what held a durable
+fact, so one that read the last work without citing it is replaced too; it stays
+in the page history. This holds even if the interval was set back to `0`
 while the job waited. If that page cannot be written, the job stays queued and is tried
 again after an hour; until then observation pruning keeps the session's raw
 observations. A page the agent wrote is never replaced.

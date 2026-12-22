@@ -10849,6 +10849,7 @@ mod tests {
     use super::*;
     use ai_memory_core::{Sanitized, Sanitizer};
     use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn stdio_default_parts_resolves_to_anonymous_actor() {
@@ -21418,6 +21419,200 @@ mod tests {
                     assert_eq!(job.generation(), 2, "{case}");
                 }
             }
+        }
+    }
+
+    /// A map-reduce provider that finds a durable fact only in the session's
+    /// first observation, so the page never cites the newest ones. With
+    /// `ends_mid_round`, the session ends once the round has read it.
+    struct CitesOnlyTheFirst {
+        writer: WriterHandle,
+        scope: (WorkspaceId, ProjectId, SessionId),
+        first: String,
+        ends_mid_round: bool,
+        maps: AtomicUsize,
+        pages: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CitesOnlyTheFirst {
+        fn name(&self) -> &'static str {
+            "cites-only-the-first"
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+        async fn complete(
+            &self,
+            _request: ai_memory_llm::ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation asks for structured output")
+        }
+        async fn complete_structured_raw(
+            &self,
+            request: ai_memory_llm::ChatRequest,
+            schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            if !schema.to_string().contains("no_durable_fact_ids") {
+                self.pages.fetch_add(1, Ordering::SeqCst);
+                return Ok(serde_json::json!({
+                    "title": "Map-reduce page", "body_markdown": "Grounded.", "tags": [],
+                }));
+            }
+            if self.maps.fetch_add(1, Ordering::SeqCst) == 0 && self.ends_mid_round {
+                end_without_a_job(&self.writer, self.scope).await;
+            }
+            let (cited, rest): (Vec<_>, Vec<_>) = request.messages[0]
+                .content
+                .split("--- observation ")
+                .skip(1)
+                .map(|part| part[..36].to_owned())
+                .partition(|id| *id == self.first);
+            let extractions: Vec<_> = cited
+                .into_iter()
+                .take(1)
+                .map(|id| {
+                    serde_json::json!({
+                        "observation_ids": [id], "kind": "fact", "title": "t", "summary": "s",
+                        "body_markdown": "b", "tags": [], "entities": [], "confidence": 0.9,
+                    })
+                })
+                .collect();
+            Ok(serde_json::json!({
+                "extractions": extractions, "rationale": "", "no_durable_fact_ids": rest,
+            }))
+        }
+    }
+
+    async fn capture(
+        writer: &WriterHandle,
+        (workspace_id, project_id, session_id): (WorkspaceId, ProjectId, SessionId),
+        kind: ObservationKind,
+        body: String,
+    ) -> String {
+        writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id,
+                    project_id,
+                    kind,
+                    extension: None,
+                    source_event: None,
+                    title: "t".into(),
+                    body,
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::default(),
+            ))
+            .await
+            .unwrap()
+            .to_string()
+    }
+
+    /// What SessionEnd stores with `consolidate_on_session_end` off: its own
+    /// observation and the end, no job.
+    async fn end_without_a_job(writer: &WriterHandle, scope: (WorkspaceId, ProjectId, SessionId)) {
+        capture(writer, scope, ObservationKind::SessionEnd, String::new()).await;
+        writer.end_session(scope.2, None).await.unwrap();
+    }
+
+    /// An open session too large for one prompt, with the job of a compaction
+    /// checkpoint waiting. Returns the id of its first observation.
+    async fn large_checkpointed_session(
+        store: &Store,
+        (ws, proj): (WorkspaceId, ProjectId),
+    ) -> (SessionId, String) {
+        let session = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Codex,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let scope = (ws, proj, session);
+        let prompt = ObservationKind::UserPrompt;
+        let first = capture(&store.writer, scope, prompt, "real work ".repeat(2_500)).await;
+        for body in ["more of it ".repeat(2_500), "ok thanks".to_owned()] {
+            capture(&store.writer, scope, prompt, body).await;
+        }
+        let queued = store.writer.enqueue_session_checkpoint(ws, proj, session);
+        assert!(queued.await.unwrap());
+        (session, first)
+    }
+
+    /// A manual map-reduce round reads the whole session, which ends while the
+    /// provider answers. Its page leaves the last work uncited, and that queues
+    /// no second round.
+    #[tokio::test]
+    async fn a_manual_map_reduce_round_during_the_end_is_not_repeated() {
+        for interval in [0, 3600] {
+            let (tmp, mut store, _server, ws, proj) = setup_server().await;
+            store
+                .writer
+                .set_resummary_policy(ai_memory_store::ResummaryPolicy::new(
+                    std::time::Duration::from_secs(interval),
+                    1,
+                ));
+            let (session, first) = large_checkpointed_session(&store, (ws, proj)).await;
+            let staged = Arc::new(CitesOnlyTheFirst {
+                writer: store.writer.clone(),
+                scope: (ws, proj, session),
+                first,
+                ends_mid_round: true,
+                maps: AtomicUsize::new(0),
+                pages: AtomicUsize::new(0),
+            });
+            let llm: Arc<dyn LlmProvider> = staged.clone();
+            let wiki = Wiki::new(tmp.path(), store.writer.clone())
+                .unwrap()
+                .with_store_reader(store.reader.clone());
+            let (reader, writer) = (store.reader.clone(), store.writer.clone());
+            let consolidator = Arc::new(
+                Consolidator::new(reader, writer, wiki.clone(), llm.clone(), ws, proj)
+                    .with_prompt_limits(9_000, 32_000, 0.8)
+                    .with_chunking(6_000, 0.8),
+            );
+            let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+                .with_consolidator_arc(wiki, llm, consolidator);
+            server
+                .memory_consolidate(
+                    Parameters(ConsolidateArgs {
+                        session_id: Some(session.to_string()),
+                        dry_run: Some(false),
+                        multi_page: Some(false),
+                        instructions: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap();
+            assert!(staged.maps.load(Ordering::SeqCst) > 0, "not map-reduce");
+            assert_eq!(staged.pages.load(Ordering::SeqCst), 1);
+            let page = store
+                .reader
+                .latest_page_id_by_ids(ws, proj, format!("sessions/{session}.md"))
+                .await
+                .unwrap()
+                .unwrap();
+            let cited = store.reader.page_covers_session(page, session).await;
+            assert!(!cited.unwrap(), "the tail must be uncited");
+            let rows: Vec<_> = queue_rows(&store)
+                .into_iter()
+                .map(|row| (row.0, row.1))
+                .collect();
+            assert_eq!(rows, [(3, "completed".to_owned())], "{interval}");
         }
     }
 
