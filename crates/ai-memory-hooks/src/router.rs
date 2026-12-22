@@ -7147,10 +7147,10 @@ enum NextSummary {
 pub(crate) const RULE_BASED_PAGE_WRITE_ATTEMPTS: usize = 4;
 
 /// Write the rule-based session page, unless `[consolidation]
-/// min_resummary_interval_secs` holds back the session's next LLM summary and
-/// the current page is the previous one: that page stays, because the
-/// rule-based one would replace it for as long as the job waits. Returns the
-/// id of the page left in place.
+/// min_resummary_interval_secs` is on and the current page is an LLM summary
+/// that has to stay ([`llm_page_to_keep`]): it already covers the session, or
+/// the rule-based one would replace it for as long as the next summary waits.
+/// Returns the id of the page left in place.
 ///
 /// With the interval off this is a plain [`Wiki::write_page`]. With it on, the
 /// write is conditional on the version the decision looked at: the queue worker
@@ -7173,17 +7173,21 @@ async fn write_rule_based_page(
             .reader
             .latest_page_id_by_ids(ws, proj, request.path.as_str().to_owned())
             .await?;
-        if let Some(page_id) = seen
-            && llm_page_waits_for_resummary(
+        let kept = match seen {
+            Some(page_id) => llm_page_to_keep(
                 &state.wiki,
                 &state.reader,
                 state.writer.resummary_policy(),
                 (ws, proj),
                 session_id,
+                page_id,
                 next != NextSummary::AlreadyQueued,
             )
             .await?
-        {
+            .map(|kept| (page_id, kept)),
+            None => None,
+        };
+        if let Some((page_id, kept)) = kept {
             // Keeping the page skips the write, not the policy it answers to:
             // a refused `consolidate` must still stop the rewrite.
             if let Some(ctx) = &request.admission_ctx {
@@ -7197,15 +7201,17 @@ async fn write_rule_based_page(
             // must never be without a job, or pruning could delete the only
             // copy after a crash in between. A generation the queue has seen
             // before (pruning lowers the count) inserts nothing; then no
-            // rewrite will come and the page is written now.
-            if next != NextSummary::QueuedByEnd
+            // rewrite will come and the page is written now. A page that
+            // already holds the work needs no job.
+            if kept == KeptLlmPage::CoversSession
+                || next != NextSummary::QueuedByEnd
                 || state
                     .writer
                     .enqueue_session_checkpoint(ws, proj, session_id)
                     .await?
-                || state
+                || !state
                     .reader
-                    .session_consolidation_is_queued(session_id)
+                    .session_generation_was_reused(session_id)
                     .await?
             {
                 return Ok(page_id);
@@ -7266,43 +7272,55 @@ pub(crate) fn session_page_is_llm_summary(
         && frontmatter.get("consolidated_by").is_none())
 }
 
-/// Whether `sessions/<id>.md` is the server's LLM summary
-/// ([`session_page_is_llm_summary`]) and `policy` holds back the one that will
-/// replace it. A page that cannot be read is replaced, with a warning.
-pub(crate) async fn llm_page_waits_for_resummary(
+/// Why the server's LLM page stays in place of a rule-based one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeptLlmPage {
+    /// It was compiled from the session's newest work already.
+    CoversSession,
+    /// It misses work, and the summary that will add it is held back.
+    WaitsForResummary,
+}
+
+/// Whether `page_id`, the live `sessions/<id>.md`, is the server's LLM summary
+/// ([`session_page_is_llm_summary`]) and has to stay: it covers the session
+/// already, or `policy` holds back the one that will replace it. Always `None`
+/// with the policy off. A page that cannot be read is replaced, with a warning.
+pub(crate) async fn llm_page_to_keep(
     wiki: &Wiki,
     reader: &ai_memory_store::ReaderPool,
     policy: ResummaryPolicy,
     (workspace_id, project_id): (WorkspaceId, ProjectId),
     session_id: SessionId,
+    page_id: PageId,
     queues_job: bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<KeptLlmPage>> {
     if !policy.is_enabled() {
-        return Ok(false);
+        return Ok(None);
     }
-    let by_llm = match session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id) {
-        Ok(by_llm) => by_llm,
+    match session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id) {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
         Err(error) => {
             warn!(
                 session = %session_id,
                 %error,
                 "could not read the session page; writing the rule-based summary",
             );
-            return Ok(false);
+            return Ok(None);
         }
-    };
-    if !by_llm
-        || !reader
-            .session_resummary_waits(session_id, policy, queues_job)
-            .await?
-    {
-        return Ok(false);
     }
-    debug!(
-        session = %session_id,
-        "keeping the LLM session page until its delayed summary is due",
-    );
-    Ok(true)
+    let kept = if reader.page_covers_session(page_id, session_id).await? {
+        KeptLlmPage::CoversSession
+    } else if reader
+        .session_resummary_waits(session_id, policy, queues_job)
+        .await?
+    {
+        KeptLlmPage::WaitsForResummary
+    } else {
+        return Ok(None);
+    };
+    debug!(session = %session_id, ?kept, "keeping the LLM session page");
+    Ok(Some(kept))
 }
 
 /// The id of `sessions/<id>.md` when the agent wrote it itself through
@@ -10381,6 +10399,28 @@ pub(crate) mod tests {
         frontmatter: serde_json::Value,
         body: &str,
     ) {
+        write_session_page_from(wiki, ids, sid, frontmatter, body, Vec::new()).await;
+    }
+
+    /// An LLM page compiled from everything the session holds now.
+    async fn write_covering_page(state: &HookState, sid: &str, body: &str) {
+        let evidence = vec![ai_memory_core::PageEvidence {
+            kind: ai_memory_core::PageEvidenceKind::Session,
+            source_id: SessionId::from_native(sid).to_string(),
+            observations: ai_memory_core::SourceObservations::WholeSession,
+        }];
+        let ids = (state.workspace_id, state.project_id);
+        write_session_page_from(&state.wiki, ids, sid, llm_frontmatter(), body, evidence).await;
+    }
+
+    async fn write_session_page_from(
+        wiki: &Wiki,
+        ids: (WorkspaceId, ProjectId),
+        sid: &str,
+        frontmatter: serde_json::Value,
+        body: &str,
+        evidence: Vec<ai_memory_core::PageEvidence>,
+    ) {
         wiki.write_page(ai_memory_wiki::WritePageRequest {
             workspace_id: ids.0,
             project_id: ids.1,
@@ -10393,7 +10433,7 @@ pub(crate) mod tests {
             admission_ctx: None,
             author_id: None,
             actor: ai_memory_core::ActorContext::anonymous(),
-            evidence: Vec::new(),
+            evidence,
             trust_class: None,
         })
         .await
@@ -10816,8 +10856,8 @@ pub(crate) mod tests {
                 .execute(
                     "UPDATE session_consolidation_jobs \
                      SET generation = (SELECT COUNT(*) FROM observations), \
-                         requested_at = (SELECT MAX(created_at) FROM observations) - ?1",
-                    [i64::from(!covered_all)],
+                         requested_at = requested_at + ?1",
+                    [if covered_all { 60_000_000 } else { -60_000_000 }],
                 )
                 .unwrap();
             let now_us = Timestamp::now().as_microsecond();
@@ -10861,7 +10901,6 @@ pub(crate) mod tests {
         .await;
         let written = crate::idle_end::write_session_page_before_final_failure(
             &state.reader,
-            &state.writer,
             &state.wiki,
             (state.workspace_id, state.project_id),
             SessionId::from_native(sid),
@@ -10918,6 +10957,135 @@ pub(crate) mod tests {
         assert!(after.body.contains(LLM_PAGE), "{}", after.body);
         assert_eq!(after.jobs.len(), 2, "{:?}", after.jobs);
         assert_eq!(after.jobs[1].1, "pending");
+    }
+
+    /// End the session, but die at the end stamp; the harness then delivers the
+    /// same end again after `meanwhile`.
+    async fn redeliver_end_after<F: Future<Output = ()>>(
+        tmp: &TempDir,
+        state: &HookState,
+        sid: &str,
+        meanwhile: impl FnOnce() -> F,
+    ) -> ResumedSession {
+        let end = || {
+            let mut end = resummary_envelope("session-end", sid, "");
+            end.ingest_key = Some("the-same-end".into());
+            end
+        };
+        queue_db(tmp)
+            .execute_batch(
+                "CREATE TRIGGER die_at_end BEFORE UPDATE OF ended_at ON sessions \
+                 BEGIN SELECT RAISE(ABORT, 'killed'); END",
+            )
+            .unwrap();
+        process(state, end(), None, Vec::new()).await.unwrap_err();
+        queue_db(tmp)
+            .execute_batch("DROP TRIGGER die_at_end")
+            .unwrap();
+        meanwhile().await;
+        process(state, end(), None, Vec::new()).await.unwrap();
+        resumed_session_outcome(tmp, state, sid).await
+    }
+
+    /// The job queued before the failed stamp ran, so the page is a fresh
+    /// summary and no other one will come: the redelivered end leaves it.
+    #[tokio::test]
+    async fn a_redelivered_end_keeps_the_summary_its_job_wrote() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07d";
+        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        let after = redeliver_end_after(&tmp, &state, sid, || async {
+            let due = Timestamp::now().as_microsecond() + 7_200_000_000;
+            let job = state
+                .writer
+                .claim_session_consolidation(due, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            // Without recorded sources, only the queue knows it is current.
+            write_session_page_as(
+                &state.wiki,
+                (state.workspace_id, state.project_id),
+                sid,
+                llm_frontmatter(),
+                "Fresh summary.",
+            )
+            .await;
+            state
+                .writer
+                .complete_session_consolidation(job)
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(after.body.contains("Fresh summary."), "{}", after.body);
+        assert_eq!(after.jobs.len(), 2, "{:?}", after.jobs);
+        assert_eq!(after.jobs[1].1, "completed");
+    }
+
+    /// The same redelivery while that job still waits: the kept page stays.
+    #[tokio::test]
+    async fn a_redelivered_end_keeps_the_page_while_its_job_waits() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07e";
+        let (tmp, state) = summarized_then_resumed(hourly(), llm_frontmatter(), sid).await;
+        let after = redeliver_end_after(&tmp, &state, sid, || async {}).await;
+        assert!(after.body.contains(LLM_PAGE), "{}", after.body);
+        assert_eq!(after.jobs.len(), 2, "{:?}", after.jobs);
+        assert_eq!(after.jobs[1].1, "pending");
+    }
+
+    /// An LLM page that holds the session's newest work survives the session's
+    /// end and the idle end even when no interval is running. Controls: a page
+    /// that misses the work, and the interval off, get the rule-based page.
+    #[tokio::test]
+    async fn a_page_that_covers_the_session_survives_its_end() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c07f";
+        let nothing_waits = ResummaryPolicy::new(Duration::from_secs(3600), 1_000);
+        for idle in [false, true] {
+            for (policy, covers, kept) in [
+                (nothing_waits, true, true),
+                (nothing_waits, false, false),
+                (ResummaryPolicy::default(), true, false),
+            ] {
+                let (tmp, state) = summarized_then_resumed(policy, llm_frontmatter(), sid).await;
+                if covers {
+                    write_covering_page(&state, sid, LLM_PAGE).await;
+                }
+                if idle {
+                    let now_us = Timestamp::now().as_microsecond();
+                    let sessions = state
+                        .reader
+                        .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                        .await
+                        .unwrap();
+                    let outcome =
+                        crate::idle_end::run_idle_end_tick(&crate::idle_end::IdleEndTickInput {
+                            writer: &state.writer,
+                            reader: &state.reader,
+                            wiki: &state.wiki,
+                            sessions,
+                            now_us,
+                            consolidate_on_session_end: true,
+                            has_consolidator: true,
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(outcome.ended, 1);
+                } else {
+                    let end = resummary_envelope("session-end", sid, "");
+                    process(&state, end, None, Vec::new()).await.unwrap();
+                }
+                let after = resumed_session_outcome(&tmp, &state, sid).await;
+                let case = format!("idle={idle} {policy:?} covers={covers}");
+                assert_eq!(
+                    after.body.contains(LLM_PAGE),
+                    kept,
+                    "{case}: {}",
+                    after.body
+                );
+                assert_eq!(after.body.contains(RESUMED_PROMPT), !kept, "{case}");
+                assert_eq!(after.jobs.len(), 2, "{case}: the end still queued its job");
+            }
+        }
     }
 
     /// Pruning lowers the observation count, so a resumed session can reach a

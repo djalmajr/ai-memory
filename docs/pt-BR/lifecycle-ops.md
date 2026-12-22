@@ -1463,14 +1463,24 @@ página da sessão mantém o resumo anterior do LLM em vez do resumo por regras;
 handoff continua sendo montado com o trabalho novo. Uma página que não é resumo
 do LLM é atualizada como sempre.
 
-`memory_consolidate` roda na hora e encerra o job em espera quando a sessão não
-ganhou nada nesse meio-tempo. Se a sessão terminou ou passou por um checkpoint
-depois que essa execução começou, o job mais novo continua na fila e vence um
-intervalo depois da execução.
+Um resumo do LLM que já cobre o trabalho mais novo da sessão também permanece no
+fim dela, haja ou não outro resumo previsto. O servidor compara as observações
+registradas como fontes da página com as que chegaram depois; uma página sem
+fontes registradas conta como se não as cobrisse.
 
-Se o job em espera falhar em definitivo, o worker grava a página por regras
-sobre o resumo anterior do LLM antes de marcar o job como falho, então a página
-contém o trabalho novo. Se não for possível gravar essa página, o job continua
+`memory_consolidate` roda na hora e encerra o job em espera quando gravou a
+página da sessão e a sessão não ganhou nada nesse meio-tempo. Uma execução com
+`multi_page` que deixa a página da sessão de fora, ou que a pula por estar
+fixada, não encerra nada. Se a sessão terminou ou passou por um checkpoint
+depois que essa execução começou, o job mais novo continua na fila e vence um
+intervalo depois da execução. Se duas execuções de uma sessão encerrada se
+sobrepõem e a que leu menos publica por último, a sessão volta para a fila.
+Essas regras de encerramento de jobs valem também com o intervalo desligado.
+
+Se um job falhar em definitivo enquanto a página for um resumo do LLM sem o
+último trabalho da sessão, o worker grava a página por regras sobre ele antes de
+marcar o job como falho. Isso vale mesmo que o intervalo tenha voltado para `0`
+durante a espera. Se não for possível gravar essa página, o job continua
 na fila e é tentado de novo depois de uma hora; até lá, a poda preserva as
 observações brutas da sessão. Uma página escrita pelo agente nunca é
 substituída.
@@ -1479,9 +1489,6 @@ O status conta o job em espera como pendente, então o pedido pendente mais
 antigo pode ter a idade do intervalo. A poda de observações e o `move-session`
 tratam a sessão como tendo trabalho pendente durante esse tempo. Voltar o
 intervalo para `0` muda o vencimento apenas dos jobs enfileirados depois.
-Enquanto ele for `0`, um job que já esperava e falhar em definitivo deixa no
-lugar o resumo anterior do LLM; rode `memory_consolidate` para essa sessão antes
-que a retenção remova as observações brutas dela.
 
 ### Consolidação map-reduce (opcional)
 

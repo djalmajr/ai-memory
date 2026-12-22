@@ -393,7 +393,8 @@ pub(crate) enum WriteCmd {
     ReconcileSessionConsolidationCompleted {
         resummary: ResummaryPolicy,
         session_id: SessionId,
-        covered: i64,
+        mark: crate::SessionReadMark,
+        written: Vec<PageId>,
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     RequeueTransportFailedSessionConsolidations {
@@ -2286,21 +2287,24 @@ impl WriterHandle {
     }
 
     /// Reconcile a session's durable consolidation job row to `completed` after
-    /// a manual `memory_consolidate` produced the page out-of-band. `covered`
-    /// is the session's observation count from before that page was built
-    /// ([`crate::ReaderPool::whole_session_observation_count`]); a job queued
-    /// for a later generation stays. Never touches a `running` lease. Returns
-    /// the number of rows settled.
+    /// a manual `memory_consolidate` produced the page out-of-band. `mark` was
+    /// taken before that page was built
+    /// ([`crate::ReaderPool::session_read_mark`]); a job queued later stays.
+    /// `written` are the page versions the caller stored: unless one of them is
+    /// `sessions/<id>.md`, every job stays. Never touches a `running` lease.
+    /// Returns the number of rows settled.
     pub async fn reconcile_session_consolidation_completed(
         &self,
         session_id: SessionId,
-        covered: i64,
+        mark: crate::SessionReadMark,
+        written: Vec<PageId>,
     ) -> StoreResult<usize> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReconcileSessionConsolidationCompleted {
             resummary: self.resummary,
             session_id,
-            covered,
+            mark,
+            written,
             reply: tx,
         })
         .await?;
@@ -5640,12 +5644,13 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
             WriteCmd::ReconcileSessionConsolidationCompleted {
                 resummary,
                 session_id,
-                covered,
+                mark,
+                written,
                 reply,
             } => {
                 let result =
                     crate::session_consolidation::reconcile_session_consolidation_completed(
-                        &mut conn, resummary, session_id, covered,
+                        &mut conn, resummary, session_id, mark, &written,
                     );
                 send_or_warn(reply, result, "reconcile_session_consolidation_completed");
             }

@@ -1568,23 +1568,30 @@ session page keeps the previous LLM summary instead of the rule-based one; the
 handoff is still built from the new work. A page that is not an LLM summary is
 refreshed as usual.
 
-`memory_consolidate` runs at once and settles the waiting job when the session
-gained nothing meanwhile. If the session ended or reached a checkpoint after
-that run began, the newer job stays and is due one interval after the run.
+An LLM summary that already covers the session's newest work also stays at the
+session's end, whether or not another summary is due. The server compares the
+observations recorded as the page's sources with the ones that arrived later; a
+page with no recorded sources counts as not covering them.
 
-If the waiting job fails for good, the worker writes the rule-based page over
-the older LLM summary before it marks the job as failed, so the page contains
-the new work. If that page cannot be written, the job stays queued and is tried
+`memory_consolidate` runs at once and settles the waiting job when it wrote the
+session page and the session gained nothing meanwhile. A `multi_page` run that
+leaves the session page out, or skips it because it is pinned, settles nothing.
+If the session ended or reached a checkpoint after that run began, the newer job
+stays and is due one interval after the run. If two runs of an ended session
+overlap and the one that read less publishes last, the session is queued again.
+These rules for settling jobs apply with the interval off too.
+
+If a job fails for good while the page is an LLM summary that misses the
+session's last work, the worker writes the rule-based page over it before it
+marks the job as failed. This holds even if the interval was set back to `0`
+while the job waited. If that page cannot be written, the job stays queued and is tried
 again after an hour; until then observation pruning keeps the session's raw
 observations. A page the agent wrote is never replaced.
 
 Status counts a waiting job as pending, so the oldest pending request can be as
 old as the interval. Observation pruning and `move-session` treat the session
 as having pending work for the same time. Setting the interval back to `0`
-changes the due time only of jobs queued afterwards. While it is `0`, a job that
-was already waiting and then fails for good leaves the older LLM summary in
-place; run `memory_consolidate` for that session before observation retention
-removes its raw observations.
+changes the due time only of jobs queued afterwards.
 
 ### Map-reduce consolidation (opt-in)
 

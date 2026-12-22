@@ -5136,10 +5136,10 @@ impl AiMemoryServer {
             .filter(|s| !s.is_empty());
         // Read before the consolidation reads the session: work captured from
         // here on may not be in the page, so its job must not be settled.
-        let covered = if dry {
+        let mark = if dry {
             None
         } else {
-            self.observations_so_far(session_id).await
+            self.session_read_mark(session_id).await
         };
         if args.multi_page.unwrap_or(false) {
             // Bind to the authorized target when there is one; a `None` target
@@ -5168,7 +5168,9 @@ impl AiMemoryServer {
             .map_err(|e| {
                 McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
             })?;
-            self.reconcile_consolidation_job(session_id, covered).await;
+            let written = outcomes.iter().filter_map(|page| page.page_id).collect();
+            self.reconcile_consolidation_job(session_id, mark, written)
+                .await;
             ok_json(&serde_json::json!({ "outcomes": outcomes }))
         } else {
             let outcome = match target {
@@ -5194,7 +5196,9 @@ impl AiMemoryServer {
             .map_err(|e| {
                 McpError::internal_error(ai_memory_consolidate::redacted_error_summary(&e), None)
             })?;
-            self.reconcile_consolidation_job(session_id, covered).await;
+            let written = outcome.page_id.into_iter().collect();
+            self.reconcile_consolidation_job(session_id, mark, written)
+                .await;
             ok_json(&outcome)
         }
     }
@@ -5206,16 +5210,24 @@ impl AiMemoryServer {
     /// lease, so the reconcile never touches a `running` row; a best-effort
     /// failure here must not fail the consolidate that already wrote the page.
     ///
-    /// `covered` is [`Self::observations_so_far`] from before the page was
-    /// built; only jobs up to it are settled. Without it nothing is: a job kept
-    /// by mistake costs one more summary, one settled by mistake loses work.
-    async fn reconcile_consolidation_job(&self, session_id: SessionId, covered: Option<i64>) {
-        let Some(covered) = covered else {
+    /// `mark` is [`Self::session_read_mark`] from before the page was built;
+    /// only jobs it covers are settled. `written` is every page version the
+    /// call stored: the store settles nothing unless the session page is among
+    /// them, so a batch that left it out or skipped it (pinned) keeps the job.
+    /// A job kept by mistake costs one more summary, one settled by mistake
+    /// loses work.
+    async fn reconcile_consolidation_job(
+        &self,
+        session_id: SessionId,
+        mark: Option<ai_memory_store::SessionReadMark>,
+        written: Vec<ai_memory_core::PageId>,
+    ) {
+        let Some(mark) = mark else {
             return;
         };
         if let Err(error) = self
             .writer
-            .reconcile_session_consolidation_completed(session_id, covered)
+            .reconcile_session_consolidation_completed(session_id, mark, written)
             .await
         {
             tracing::warn!(
@@ -5226,17 +5238,20 @@ impl AiMemoryServer {
         }
     }
 
-    /// How many observations the session holds now, as job generations count
-    /// them, or `None` with a warning when that cannot be read.
-    async fn observations_so_far(&self, session_id: SessionId) -> Option<i64> {
+    /// What the session holds now, or `None` with a warning when that cannot be
+    /// read.
+    async fn session_read_mark(
+        &self,
+        session_id: SessionId,
+    ) -> Option<ai_memory_store::SessionReadMark> {
         self.reader
-            .whole_session_observation_count(session_id)
+            .session_read_mark(session_id)
             .await
             .inspect_err(|error| {
                 tracing::warn!(
                     %session_id,
                     %error,
-                    "could not count the session's observations; its consolidation job stays queued"
+                    "could not read the session's observations; its consolidation job stays queued"
                 );
             })
             .ok()
@@ -6174,8 +6189,8 @@ impl AiMemoryServer {
         // The agent wrote the body before this call, so it can cover no more
         // than what the session holds now. A job queued later stays; the
         // worker then keeps this page without calling the provider.
-        let covered = match session_id.filter(|_| session_page) {
-            Some(session_id) => self.observations_so_far(session_id).await,
+        let mark = match session_id.filter(|_| session_page) {
+            Some(session_id) => self.session_read_mark(session_id).await,
             None => None,
         };
         let written = match precondition {
@@ -6208,7 +6223,8 @@ impl AiMemoryServer {
         // Only the session page settles the job: evidence on another page
         // must not close it while `sessions/<id>.md` is still missing.
         if let Some(session_id) = session_id.filter(|_| session_page) {
-            self.reconcile_consolidation_job(session_id, covered).await;
+            self.reconcile_consolidation_job(session_id, mark, vec![page_id])
+                .await;
         }
 
         let mut result = serde_json::json!({
@@ -21402,6 +21418,148 @@ mod tests {
                     assert_eq!(job.generation(), 2, "{case}");
                 }
             }
+        }
+    }
+
+    /// Answers a multi-page consolidation with one page at `path`.
+    struct OnePageBatch {
+        path: String,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for OnePageBatch {
+        fn name(&self) -> &'static str {
+            "one-page-batch"
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+        async fn complete(
+            &self,
+            _request: ai_memory_llm::ChatRequest,
+        ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+            unreachable!("consolidation asks for structured output")
+        }
+        async fn complete_structured_raw(
+            &self,
+            _request: ai_memory_llm::ChatRequest,
+            _schema: serde_json::Value,
+        ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+            Ok(serde_json::json!({ "updates": [{
+                "path": self.path, "tier": "episodic", "title": "Batch",
+                "body_markdown": "Batch page.", "tags": [], "relations": {},
+            }] }))
+        }
+    }
+
+    /// A multi-page round settles the waiting job only when it wrote the
+    /// session page. When the model leaves that page out, or it is pinned and
+    /// skipped, the kept page still lacks the resumed work: the job stays, and
+    /// pruning must leave the raw observations alone.
+    #[tokio::test]
+    async fn a_batch_without_the_session_page_keeps_the_job_and_the_observations() {
+        for (session_page, pinned, settled) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let case = format!("session_page={session_page} pinned={pinned}");
+            let (tmp, mut store, _server, ws, proj) = setup_server().await;
+            store
+                .writer
+                .set_resummary_policy(ai_memory_store::ResummaryPolicy::new(
+                    std::time::Duration::from_secs(3600),
+                    1,
+                ));
+            let session = seeded_completed_session(&store, ws, proj).await;
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, session)
+                .await
+                .unwrap();
+            let now = jiff::Timestamp::now().as_microsecond();
+            let job = store
+                .writer
+                .claim_session_consolidation(now, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            let wiki = Wiki::new(tmp.path(), store.writer.clone())
+                .unwrap()
+                .with_store_reader(store.reader.clone());
+            let page = wiki
+                .write_page(WritePageRequest {
+                    workspace_id: ws,
+                    project_id: proj,
+                    path: PagePath::new(format!("sessions/{session}.md")).unwrap(),
+                    frontmatter: serde_json::json!({ "consolidated": true }),
+                    body: "# Session\n\nOLD SUMMARY".into(),
+                    tier: ai_memory_core::Tier::Episodic,
+                    pinned,
+                    title: None,
+                    admission_ctx: None,
+                    author_id: None,
+                    actor: ai_memory_core::ActorContext::anonymous(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+            store
+                .writer
+                .complete_session_consolidation(job)
+                .await
+                .unwrap();
+            queue_late_work(&store.writer, (ws, proj, session), MidCall::SessionEnd).await;
+            store.writer.end_session(session, Some(page)).await.unwrap();
+
+            let path = if session_page {
+                format!("sessions/{session}.md")
+            } else {
+                "concepts/only.md".to_owned()
+            };
+            let llm: Arc<dyn LlmProvider> = Arc::new(OnePageBatch { path });
+            let consolidator = Arc::new(Consolidator::new(
+                store.reader.clone(),
+                store.writer.clone(),
+                wiki.clone(),
+                llm.clone(),
+                ws,
+                proj,
+            ));
+            let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
+                .with_consolidator_arc(wiki, llm, consolidator);
+            server
+                .memory_consolidate(
+                    Parameters(ConsolidateArgs {
+                        session_id: Some(session.to_string()),
+                        dry_run: Some(false),
+                        multi_page: Some(true),
+                        instructions: None,
+                    }),
+                    OptionalParts(test_parts_default()),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+
+            let states: Vec<_> = queue_rows(&store).into_iter().map(|row| row.1).collect();
+            let waiting = if settled { "completed" } else { "pending" };
+            assert_eq!(states, ["completed", waiting], "{case}");
+            let body = store
+                .reader
+                .page_body_by_ids(ws, proj, &format!("sessions/{session}.md"))
+                .await
+                .unwrap()
+                .unwrap()
+                .body;
+            assert_eq!(body.contains("OLD SUMMARY"), !settled, "{case}");
+            let later = now + 30 * 86_400_000_000;
+            let pruned = store
+                .writer
+                .prune_consolidated_observations(ws, proj, later, 1_000)
+                .await
+                .unwrap();
+            assert_eq!(pruned.deleted, if settled { 2 } else { 0 }, "{case}");
         }
     }
 

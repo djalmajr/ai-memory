@@ -49,7 +49,7 @@ use ai_memory_wiki::{ConditionalWrite, Wiki, WritePageRequest};
 use tracing::{debug, info, warn};
 
 use crate::router::{
-    RULE_BASED_PAGE_WRITE_ATTEMPTS, llm_page_waits_for_resummary, session_page_is_llm_summary,
+    KeptLlmPage, RULE_BASED_PAGE_WRITE_ATTEMPTS, llm_page_to_keep, session_page_is_llm_summary,
     stored_session_identity,
 };
 use crate::synth::{SessionDigest, synthesize_session_page};
@@ -322,40 +322,48 @@ async fn summary_page_decision(
             .await?;
         return Ok((PageDecision::Kept(page_id), observation_count));
     }
-    // The LLM summary stays while `min_resummary_interval_secs` holds back the
-    // job this end queues, as on the SessionEnd path. The id is read before
-    // the page, so a version that lands in between fails the stamp's CAS and
-    // the session retries on the next tick.
-    if input.consolidate_on_session_end
-        && input.has_consolidator
-        && let Some(page_id) = input
-            .reader
-            .latest_page_id_by_ids(
-                session.workspace_id,
-                session.project_id,
-                session_page_path(session.session_id),
-            )
-            .await?
-        && llm_page_waits_for_resummary(
-            input.wiki,
-            input.reader,
-            input.writer.resummary_policy(),
-            (session.workspace_id, session.project_id),
-            session.session_id,
-            true,
-        )
-        .await?
-        // The end would queue nothing, so the page must take the work now.
-        && !input
-            .reader
-            .session_generation_was_reused(session.session_id)
-            .await?
-    {
+    // The LLM summary stays when it covers the session already, or while
+    // `min_resummary_interval_secs` holds back the job this end queues, as on
+    // the SessionEnd path. The count and the id are read before the decision,
+    // so work or a version that lands in between fails the stamp's CAS and the
+    // session retries on the next tick.
+    if input.consolidate_on_session_end && input.has_consolidator {
+        let ids = (session.workspace_id, session.project_id);
         let observation_count = input
             .reader
-            .session_observation_count(session.workspace_id, session.project_id, session.session_id)
+            .session_observation_count(ids.0, ids.1, session.session_id)
             .await?;
-        return Ok((PageDecision::Kept(page_id), observation_count));
+        let live = input
+            .reader
+            .latest_page_id_by_ids(ids.0, ids.1, session_page_path(session.session_id))
+            .await?;
+        if let Some(page_id) = live {
+            let keep = match llm_page_to_keep(
+                input.wiki,
+                input.reader,
+                input.writer.resummary_policy(),
+                ids,
+                session.session_id,
+                page_id,
+                true,
+            )
+            .await?
+            {
+                Some(KeptLlmPage::CoversSession) => true,
+                // With a used generation the end would queue nothing, so the
+                // page must take the work now.
+                Some(KeptLlmPage::WaitsForResummary) => {
+                    !input
+                        .reader
+                        .session_generation_was_reused(session.session_id)
+                        .await?
+                }
+                None => false,
+            };
+            if keep {
+                return Ok((PageDecision::Kept(page_id), observation_count));
+            }
+        }
     }
     // Read after the decision above, so anything captured in between is in
     // it — the same order the SessionEnd path uses. The count the digest is
@@ -447,18 +455,20 @@ pub async fn backfill_ended_session_summary(
     ))
 }
 
-/// Write the rule-based page over the LLM summary that
-/// `[consolidation] min_resummary_interval_secs` kept, because the job that
-/// would have replaced it is about to fail for good. Returns whether a page
-/// was written.
+/// Write the rule-based page over an LLM summary that misses the session's
+/// last work, because the job that would have replaced it is about to fail for
+/// good. Returns whether a page was written.
 ///
 /// The caller settles the job only after this returns `Ok`: until then its row
 /// is `running`, which keeps the raw observations from being pruned while no
 /// page holds the session's last work.
 ///
-/// Does nothing with the interval off, where the session's end already wrote
-/// this page, and leaves any page that is not the server's LLM summary (the
-/// agent's own, or an already rule-based one). The write is conditional on the
+/// Leaves an LLM summary that already covers the session (a manual round can
+/// publish one while the job fails) and any page that is not the server's LLM
+/// summary (the agent's own, or an already rule-based one). An LLM page misses
+/// work when `[consolidation] min_resummary_interval_secs` kept it at the
+/// session's end, even if the interval was switched off since, or when a round
+/// that read less published after that end. The write is conditional on the
 /// version that was checked, so an agent page landing meanwhile is kept.
 ///
 /// # Errors
@@ -466,14 +476,10 @@ pub async fn backfill_ended_session_summary(
 /// keeps changing under the write. The job must then stay in the queue.
 pub async fn write_session_page_before_final_failure(
     reader: &ReaderPool,
-    writer: &WriterHandle,
     wiki: &Wiki,
     (workspace_id, project_id): (ai_memory_core::WorkspaceId, ai_memory_core::ProjectId),
     session_id: SessionId,
 ) -> anyhow::Result<bool> {
-    if !writer.resummary_policy().is_enabled() {
-        return Ok(false);
-    }
     for _ in 0..RULE_BASED_PAGE_WRITE_ATTEMPTS {
         // The version first, the check second: a page landing between the two
         // is either seen by the check or fails the conditional write.
@@ -483,7 +489,9 @@ pub async fn write_session_page_before_final_failure(
         else {
             return Ok(false);
         };
-        if !session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id)? {
+        if !session_page_is_llm_summary(wiki, (workspace_id, project_id), session_id)?
+            || reader.page_covers_session(seen, session_id).await?
+        {
             return Ok(false);
         }
         let agent_kind = reader

@@ -263,8 +263,10 @@ candidate as failed does not count as this outage.
 Only the first 503 of a run charges the job an attempt. Later ones return it to
 the queue without a charge. The failed session is due again after twice the
 pause, so sessions that were already waiting go first. A session ends as failed
-after 5 charged attempts, and its heuristic page remains. The pause is kept in
-memory, so a restarted server probes at once.
+after 5 charged attempts. Its rule-based page remains, or replaces an older LLM
+summary that misses the session's last work; an LLM summary that covers that
+work, or a page the agent wrote, stays. The pause is kept in memory, so a
+restarted server probes at once.
 
 Example, Anthropic as primary with OpenAI taking over when the Anthropic
 balance runs out:

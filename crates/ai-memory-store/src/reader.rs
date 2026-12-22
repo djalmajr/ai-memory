@@ -6750,19 +6750,34 @@ impl ReaderPool {
         .await
     }
 
-    /// How many observations a session holds, whatever project each landed in:
-    /// the measure a consolidation job's `generation` is counted in. An unknown
-    /// session counts as zero.
+    /// What the session holds now, whatever project each observation landed in.
+    /// Taken before a page is built outside the queue, it tells
+    /// [`crate::WriterHandle::reconcile_session_consolidation_completed`] which
+    /// jobs that page can settle. An unknown session holds nothing.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn whole_session_observation_count(&self, session_id: SessionId) -> StoreResult<i64> {
+    pub async fn session_read_mark(
+        &self,
+        session_id: SessionId,
+    ) -> StoreResult<crate::SessionReadMark> {
+        self.with_conn(move |conn| crate::session_consolidation::read_mark(conn, session_id))
+            .await
+    }
+
+    /// Whether the page version `page_id` was compiled from the session's
+    /// newest work in its project, going by the sources recorded with it. A
+    /// version that recorded none covers no work.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn page_covers_session(
+        &self,
+        page_id: PageId,
+        session_id: SessionId,
+    ) -> StoreResult<bool> {
         self.with_conn(move |conn| {
-            Ok(conn.query_row(
-                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
-                params![session_id.as_bytes()],
-                |row| row.get(0),
-            )?)
+            crate::session_consolidation::page_covers_session(conn, page_id, session_id)
         })
         .await
     }
@@ -6771,42 +6786,48 @@ impl ReaderPool {
     /// current observation count, but for other observations. Pruning lowers
     /// the count, so a resumed session can climb back to a used generation, and
     /// queueing it again inserts nothing. A completed job requested after the
-    /// newest observation did cover them all and does not count.
+    /// last observation arrived did cover them all and does not count. Arrival
+    /// is read from the observation's id (a UUIDv7 minted on insert), because
+    /// `created_at` can come from the client and predate the job.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn session_generation_was_reused(&self, session_id: SessionId) -> StoreResult<bool> {
         self.with_conn(move |conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM session_consolidation_jobs \
-                 WHERE session_id = ?1 AND state NOT IN ('pending', 'running') \
-                   AND generation = (SELECT COUNT(*) FROM observations WHERE session_id = ?1) \
-                   AND NOT (state = 'completed' AND requested_at >= ( \
-                         SELECT MAX(created_at) FROM observations WHERE session_id = ?1)))",
-                params![session_id.as_bytes()],
-                |row| row.get(0),
-            )?)
-        })
-        .await
-    }
-
-    /// Whether a queued job (waiting or running) covers every observation the
-    /// session holds now.
-    ///
-    /// # Errors
-    /// Propagates any SQL or pool error.
-    pub async fn session_consolidation_is_queued(
-        &self,
-        session_id: SessionId,
-    ) -> StoreResult<bool> {
-        self.with_conn(move |conn| {
-            Ok(conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM session_consolidation_jobs \
-                 WHERE session_id = ?1 AND state IN ('pending', 'running') \
-                   AND generation >= (SELECT COUNT(*) FROM observations WHERE session_id = ?1))",
-                params![session_id.as_bytes()],
-                |row| row.get(0),
-            )?)
+            let used: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT state, requested_at FROM session_consolidation_jobs \
+                     WHERE session_id = ?1 AND state NOT IN ('pending', 'running') \
+                       AND generation = (SELECT COUNT(*) FROM observations WHERE session_id = ?1)",
+                    params![session_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((state, requested_at)) = used else {
+                return Ok(false);
+            };
+            let newest: Option<(Vec<u8>, i64)> = conn
+                .query_row(
+                    "SELECT id, created_at FROM observations WHERE session_id = ?1 \
+                     ORDER BY rowid DESC LIMIT 1",
+                    params![session_id.as_bytes()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((id, created_at)) = newest else {
+                return Ok(true);
+            };
+            let arrived_at = uuid::Uuid::from_slice(&id)
+                .ok()
+                .and_then(|id| id.get_timestamp())
+                .map_or(created_at, |arrived| {
+                    let (seconds, nanos) = arrived.to_unix();
+                    i64::try_from(seconds)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1_000_000)
+                        .saturating_add(i64::from(nanos / 1_000))
+                });
+            Ok(state != "completed" || requested_at < arrived_at)
         })
         .await
     }

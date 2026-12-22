@@ -148,7 +148,7 @@ pub use scope::{
     resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
-    ResummaryPolicy, SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob,
+    ResummaryPolicy, SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, SessionReadMark,
     TRANSPORT_RECOVERY_MAX_ATTEMPTS, TRANSPORT_UNREACHABLE_CONSOLIDATION_ERROR, enqueue_in_tx,
 };
 pub use users::{
