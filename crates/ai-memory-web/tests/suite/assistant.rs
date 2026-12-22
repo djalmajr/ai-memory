@@ -2891,7 +2891,7 @@ async fn the_same_operation_in_two_projects_is_two_cards() {
         blocks
             .iter()
             .any(|block| block.contains(r#"status="already_proposed""#)),
-        "the repeat of the second operation (not the first) is recognised"
+        "the repeat of the first operation is told back"
     );
 }
 
