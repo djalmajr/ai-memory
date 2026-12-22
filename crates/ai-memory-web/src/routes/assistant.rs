@@ -74,8 +74,7 @@ const TOOL_RESULT_MAX_CHARS: usize = 20_000;
 /// applies backpressure instead of growing without limit.
 const TURN_EVENT_BUFFER: usize = 64;
 /// Structured steps carry tool arguments — a proposed page body included —
-/// so they get the wider budget; the streaming final phase only writes
-/// prose and keeps the original one.
+/// so they need a budget wide enough for one.
 const TURN_STEP_MAX_TOKENS: u32 = 8_000;
 /// The final phase writes only prose, but a reasoning model spends the same
 /// budget on thinking first: too small a cap ends the stream before any text.

@@ -2735,6 +2735,164 @@ async fn a_missing_anchor_is_refused_by_the_route_engine_rules() {
             .any(|block| block.contains("anchor not found")),
         "the anchor refusal never reached the model: {blocks:?}"
     );
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains("anchor not found") && block.contains("## New heading")),
+        "the refusal repeats the accepted edit shapes: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_edit_shapes_of_the_prompt_are_accepted_by_the_patch_engine() {
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": "notes/shapes.md"})),
+            tool(
+                "propose_patch_page",
+                json!({
+                    "path": "notes/shapes.md",
+                    "edits": [
+                        {"op": "add_section", "anchor": "## New heading", "content": "text"},
+                        {"op": "append", "target": "end_of_page", "content": "text"},
+                        {"op": "append", "target": "section", "anchor": "Existing heading", "content": "text"}
+                    ],
+                    "summary": "s",
+                }),
+            ),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.drafts,
+        "notes/shapes.md",
+        "# Shapes\n\n## Existing heading\n\nold text\n",
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let bodies: Vec<&Value> = events
+        .iter()
+        .filter(|(event, _)| event == "proposal")
+        .map(|(_, data)| &data.as_ref().unwrap()["body"])
+        .collect();
+    assert_eq!(bodies.len(), 1, "the batch went out once: {events:?}");
+    assert_eq!(
+        bodies[0]["edits"],
+        json!([
+            {"op": "add_section", "anchor": "## New heading", "content": "text"},
+            {"op": "append", "target": "end_of_page", "content": "text"},
+            {"op": "append", "target": "section", "anchor": "Existing heading", "content": "text"}
+        ]),
+        "all three prompt shapes parse and apply"
+    );
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        !blocks
+            .iter()
+            .any(|block| block.contains(r#"tool="propose_patch_page""#)
+                && block.contains(r#"status="error""#)),
+        "no refusal reached the model: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeat_of_a_later_proposal_is_still_recognised() {
+    let write = |content: &str| {
+        tool(
+            "propose_write_page",
+            json!({"path": DRAFTS_PAGE, "content": content, "summary": "s"}),
+        )
+    };
+    let h = harness(
+        vec![
+            tool("read_page", json!({"path": DRAFTS_PAGE})),
+            write("one"),
+            write("two"),
+            write("two"),
+            write("three"),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(
+        &h,
+        Some(&h.walt),
+        Some(&h.walt.csrf),
+        turn_body(Some(("default", DRAFTS))),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let events = parse_sse(&outcome.text);
+    let contents: Vec<&Value> = events
+        .iter()
+        .filter(|(event, _)| event == "proposal")
+        .map(|(_, data)| &data.as_ref().unwrap()["body"]["content"])
+        .collect();
+    assert_eq!(contents, vec!["one", "two", "three"]);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains(r#"status="already_proposed""#)),
+        "the repeat of the second change is told back: {blocks:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_same_operation_in_two_projects_is_two_cards() {
+    let lint = |project: &str| {
+        tool(
+            "propose_operation",
+            json!({
+                "operation": "lint",
+                "params": {"workspace": "default", "project": project},
+                "summary": "s",
+            }),
+        )
+    };
+    let h = harness(
+        vec![
+            lint(DRAFTS),
+            lint("scratch"),
+            lint(DRAFTS),
+            answer("no", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn(&h, Some(&h.root), Some(&h.root.csrf), turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let projects: Vec<String> = parse_sse(&outcome.text)
+        .into_iter()
+        .filter(|(event, _)| event == "proposal")
+        .map(|(_, data)| {
+            data.unwrap()["body"]["project"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert_eq!(projects, vec![DRAFTS, "scratch"]);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block.contains(r#"status="already_proposed""#)),
+        "the repeat of the second operation (not the first) is recognised"
+    );
 }
 
 #[tokio::test]
