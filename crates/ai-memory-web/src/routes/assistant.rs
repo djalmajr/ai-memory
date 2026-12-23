@@ -3494,7 +3494,12 @@ mod tests {
     async fn logged_turn(llm: Arc<dyn LlmProvider>, timeout: Duration) -> HashMap<String, String> {
         let capture = TurnLogCapture::default();
         // The test runtime is single-threaded, so the spawned turn logs here.
+        // `cargo test` runs the suite in one process: with a second live dispatch
+        // another test cannot pin this callsite as disabled, and the rebuild heals
+        // one already pinned.
+        let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
         let (_tmp, state) = web_state();
         let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
         spawn_turn(
@@ -3598,7 +3603,12 @@ mod tests {
     #[tokio::test]
     async fn a_turn_whose_client_left_logs_disconnected() {
         let capture = TurnLogCapture::default();
+        // `cargo test` runs the suite in one process: with a second live dispatch
+        // another test cannot pin this callsite as disabled, and the rebuild heals
+        // one already pinned.
+        let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
         let (_tmp, state) = web_state();
         let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
         drop(rx);
