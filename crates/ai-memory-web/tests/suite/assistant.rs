@@ -8737,7 +8737,10 @@ async fn a_search_by_meaning_stays_inside_the_grant() {
 /// A caller with no viewer is refused before anything is embedded or searched.
 #[tokio::test]
 async fn a_proxy_never_reaches_the_search_by_meaning() {
-    let (h, _) = media_harness().await;
+    let (h, wiki) = media_harness().await;
+    let open = h.store.writer.get_or_create_project(h.ws, "open", None);
+    let open = open.await.unwrap();
+    seed_page(&wiki, h.ws, open, "notes/vizinha.md", "vídeo").await;
     let embedder = Arc::new(ConceptEmbedder::default());
     let fake = FakeLlm::new(vec![
         tool("search", json!({"queries": ["multimídia"]})),
@@ -8773,6 +8776,15 @@ async fn a_proxy_never_reaches_the_search_by_meaning() {
     // only that search asked for an embedding.
     let scoped = blocks.last().unwrap();
     assert!(scoped.contains(MEDIA), "{scoped}");
+    // Near in meaning only, and still nothing of the other projects.
+    assert!(
+        scoped.contains("covers: only the project default/scratch"),
+        "{scoped}"
+    );
+    assert!(
+        !scoped.contains("OTHER projects") && !scoped.contains("vizinha"),
+        "{scoped}"
+    );
     assert_eq!(embedder.queries.load(Ordering::SeqCst), 1);
 }
 
@@ -8894,6 +8906,149 @@ async fn a_second_wording_finds_the_page_inside_one_project() {
     assert!(block.contains("notes/entrega-"), "{block}");
     let block = search(json!({"query": "frete"})).await;
     assert!(!block.contains(MEDIA), "{block}");
+}
+
+/// The pages of the two parts of a widened result, or of the only part.
+fn result_parts(block: &str) -> (Vec<&str>, Vec<&str>) {
+    let (own, others) = block.split_once("in OTHER projects").unwrap_or((block, ""));
+    let lines = |part| -> Vec<&str> {
+        let lines = str::lines(part);
+        lines.filter(|line| line.starts_with("- ")).collect()
+    };
+    (lines(own), lines(others))
+}
+
+/// A project with vectors has a nearest page for any question. When no word of
+/// the search is in it, the answer may be in another project: both are shown,
+/// apart, and the project's own pages take no place of the others.
+#[tokio::test]
+async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
+    let (h, wiki) = media_harness().await;
+    let filled = h.store.writer.get_or_create_project(h.ws, "filled", None);
+    let filled = filled.await.unwrap();
+    // As near as the page of the other project, and more than the result holds.
+    for n in 0..45 {
+        let path = format!("notes/perto-{n:02}.md");
+        seed_page(&wiki, h.ws, filled, &path, "vídeo").await;
+    }
+    let args = json!({"query": "multimídia", "queries": ["quagga"]});
+    let named = json!({"query": "multimídia", "queries": ["quagga"], "project": "filled"});
+    for (scope, args) in [(Some(("default", "filled")), args), (None, named)] {
+        let embedder = Arc::new(ConceptEmbedder::default());
+        let fake = FakeLlm::new(vec![
+            tool("search", args),
+            answer("", vec!["default/scratch/notes/laboratorio.md"]),
+        ]);
+        let events = embedded_turn(&h, &h.alice, scope, &fake, embedder.clone()).await;
+        let block = fake.sent_tool_blocks().remove(0);
+        let (own, others) = result_parts(&block);
+        assert_eq!(others.len(), 1, "{block}");
+        assert!(others[0].contains(MEDIA), "{block}");
+        // What the others do not use stays with the project.
+        assert_eq!(own.len(), 9, "{block}");
+        assert!(own.iter().all(|line| line.contains("default/filled | ")));
+        assert!(
+            block.contains("no word of the search matched here"),
+            "{block}"
+        );
+        assert_eq!(
+            summaries(&events)[0],
+            "9 results for \"multimídia\", \"quagga\" in default/filled, 1 in other projects"
+        );
+        assert_eq!(answer_event(&events)["citations"][0]["path"], MEDIA);
+        // Both searches share the embedding of each wording.
+        assert_eq!(embedder.queries.load(Ordering::SeqCst), 2);
+    }
+}
+
+/// With more than enough on both sides each has half of the ten results, and no
+/// page is in both.
+#[tokio::test]
+async fn a_project_and_the_others_share_the_results_in_halves() {
+    let (h, wiki) = media_harness().await;
+    let filled = h.store.writer.get_or_create_project(h.ws, "filled", None);
+    let filled = filled.await.unwrap();
+    for n in 0..12 {
+        for project in [filled, h.scratch] {
+            let path = format!("notes/p{n:02}.md");
+            seed_page(&wiki, h.ws, project, &path, "vídeo").await;
+        }
+    }
+    let args = json!({"query": "multimídia", "project": "filled"});
+    let embedder = ConceptEmbedder::default();
+    let (block, step) = one_search(&h, &h.alice, None, args, embedder).await;
+    let (own, others) = result_parts(&block);
+    assert_eq!((own.len(), others.len()), (5, 5), "{block}");
+    assert!(own.iter().all(|line| line.contains("default/filled | ")));
+    assert!(
+        others
+            .iter()
+            .all(|line| line.contains("default/scratch | "))
+    );
+    assert!(block.contains("others may exist"), "{block}");
+    assert!(step.ends_with("5 results for \"multimídia\" in default/filled, 5 in other projects"));
+}
+
+/// A word of any wording in the project is a match: the result is the
+/// project's alone, as before.
+#[tokio::test]
+async fn a_word_found_in_the_project_keeps_the_search_there() {
+    let (h, wiki) = media_harness().await;
+    seed_page(&wiki, h.ws, h.drafts, "notes/x.md", "quagga e vídeo").await;
+    for args in [
+        json!({"query": "quagga"}),
+        json!({"query": "multimídia", "queries": ["quagga"]}),
+    ] {
+        let scope = Some(("default", DRAFTS));
+        let embedder = ConceptEmbedder::default();
+        let (block, step) = one_search(&h, &h.alice, scope, args, embedder).await;
+        assert!(
+            block.contains("covers: only the project default/drafts"),
+            "{block}"
+        );
+        assert!(
+            block.contains("notes/x.md") && !block.contains(MEDIA),
+            "{block}"
+        );
+        assert!(!block.contains("no word of the search"), "{block}");
+        assert!(step.ends_with("in default/drafts"), "{step}");
+    }
+}
+
+/// What the person may not read in the other projects is neither shown nor
+/// counted when the search goes there, and takes no place.
+#[tokio::test]
+async fn a_search_that_widens_by_meaning_stays_inside_the_grant() {
+    let (h, wiki) = media_harness().await;
+    seed_page(&wiki, h.ws, h.drafts, "notes/x.md", "vídeo").await;
+    let secret = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let secret = secret.await.unwrap();
+    for n in 0..45 {
+        let path = format!("notes/oculta-{n}.md");
+        seed_page(&wiki, h.ws, secret, &path, "vídeo").await;
+    }
+    // The newest page loses every tie, so a hidden one would take its place.
+    seed_page(&wiki, h.ws, h.scratch, "notes/ultima.md", "vídeo").await;
+    let search = async |session| {
+        let args = json!({"query": "multimídia"});
+        let embedder = ConceptEmbedder::default();
+        one_search(&h, session, Some(("default", DRAFTS)), args, embedder).await
+    };
+    let (block, step) = search(&h.alice).await;
+    let (own, others) = result_parts(&block);
+    assert_eq!((own.len(), others.len()), (1, 2), "{block}");
+    assert!(block.contains(MEDIA), "{block}");
+    assert!(block.contains("notes/ultima.md"), "{block}");
+    for hidden in ["oculta", "secret", "others may exist"] {
+        assert!(!block.contains(hidden), "{hidden}: {block}");
+    }
+    assert_eq!(
+        step,
+        "1 results for \"multimídia\" in default/drafts, 2 in other projects"
+    );
+    // The control: root reads the project.
+    let (block, _) = search(&h.root).await;
+    assert!(block.contains("default/secret | notes/oculta-"), "{block}");
 }
 
 /// An embedder that is down leaves the search by words, as without one.

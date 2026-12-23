@@ -157,30 +157,47 @@ async fn embed_wordings(
     .await
 }
 
-/// [`search_scopes`] for several wordings of one question in one project: each
-/// is ranked by the hybrid search, the results are merged without repeating a
-/// page, and the reranker, when there is one, reads the merged prefix once
-/// against the first wording.
-pub(crate) async fn search_wordings(
-    state: &WebState,
-    scope: (WorkspaceId, ProjectId),
-    wordings: &[&str],
-    limit: usize,
-    owner: &OwnerFilter,
-) -> StoreResult<Vec<PageHit>> {
-    let vectors = embed_wordings(
+/// The embedding of each wording, `None` for one to search by its words only.
+/// One call serves every search of the same wordings.
+pub(crate) async fn embed(state: &WebState, wordings: &[&str]) -> Vec<Option<QueryVector>> {
+    embed_wordings(
         state.recall.embedder.as_deref(),
         wordings,
         WORDINGS_EMBED_TIMEOUT,
     )
-    .await;
+    .await
+}
+
+/// What [`search_wordings`] found in one project.
+pub(crate) struct ProjectHits {
+    /// Hits best first.
+    pub hits: Vec<PageHit>,
+    /// Whether some wording has a word in the project. When false the hits are
+    /// only the nearest in meaning, which any project with vectors has for any
+    /// question.
+    pub lexical_match: bool,
+}
+
+/// [`search_scopes`] for several wordings of one question in one project: each
+/// is ranked by the hybrid search, the results are merged without repeating a
+/// page, and the reranker, when there is one, reads the merged prefix once
+/// against the first wording. `embedded` is what [`embed`] gave for them.
+pub(crate) async fn search_wordings(
+    state: &WebState,
+    scope: (WorkspaceId, ProjectId),
+    wordings: &[&str],
+    embedded: &[Option<QueryVector>],
+    limit: usize,
+    owner: &OwnerFilter,
+) -> StoreResult<ProjectHits> {
     let rerank = state.recall.rerank.as_ref();
     let fetch_limit = rerank.map_or(limit, |stage| stage.fetch_limit(limit));
+    let mut lexical_match = false;
     let mut ranked = Vec::with_capacity(wordings.len());
-    for (query, vector) in wordings.iter().zip(&vectors) {
-        let (hits, _) = state
+    for (query, vector) in wordings.iter().zip(embedded) {
+        let outcome = state
             .reader
-            .hybrid_search_scopes(
+            .hybrid_search_scopes_outcome(
                 &[scope],
                 HybridSearch {
                     query,
@@ -194,7 +211,8 @@ pub(crate) async fn search_wordings(
                 },
             )
             .await?;
-        ranked.push(hits.into_iter().map(|(hit, _)| hit).collect());
+        lexical_match |= outcome.lexical_match;
+        ranked.push(outcome.hits.into_iter().map(|(hit, _)| hit).collect());
     }
     // One wording keeps the order the ranker gave it.
     let mut hits = if ranked.len() == 1 {
@@ -215,27 +233,27 @@ pub(crate) async fn search_wordings(
             .await;
     }
     hits.truncate(limit);
-    Ok(hits)
+    Ok(ProjectHits {
+        hits,
+        lexical_match,
+    })
 }
 
 /// Search every project `viewer` may read, by the words of each wording and,
 /// with an embedder, by its meaning. Never call it for a caller that has no
-/// viewer and is not unrestricted: `None` reads every project.
+/// viewer and is not unrestricted: `None` reads every project. `excluded` leaves
+/// one project out, before the limit.
 ///
 /// The words alone answer when the embedder is off, late or failing, and when
 /// the stored vectors cannot be compared.
 pub(crate) async fn search_everywhere(
     state: &WebState,
     wordings: &[&str],
+    embedded: &[Option<QueryVector>],
     limit: usize,
     viewer: Option<UserId>,
+    excluded: Option<ProjectId>,
 ) -> StoreResult<Vec<PageHit>> {
-    let embedded = embed_wordings(
-        state.recall.embedder.as_deref(),
-        wordings,
-        WORDINGS_EMBED_TIMEOUT,
-    )
-    .await;
     let vectors: Vec<Option<VectorQuery<'_>>> = embedded
         .iter()
         .map(|embedding| embedding.as_ref().map(as_vector_query))
@@ -243,7 +261,7 @@ pub(crate) async fn search_everywhere(
     if vectors.iter().any(Option::is_some) {
         match state
             .reader
-            .search_everywhere(wordings, &vectors, limit, viewer)
+            .search_everywhere(wordings, &vectors, limit, viewer, excluded)
             .await
         {
             Ok(hits) => return Ok(hits),
@@ -254,7 +272,7 @@ pub(crate) async fn search_everywhere(
     }
     state
         .reader
-        .search_everywhere(wordings, &[], limit, viewer)
+        .search_everywhere(wordings, &[], limit, viewer, excluded)
         .await
 }
 

@@ -2004,8 +2004,8 @@ fn system_prompt(ctx: &TurnContext) -> String {
     } else {
         " When they name none, leave both out: do not guess a project, and do not go through the \
          projects one by one.\n\
-         - A `search` or a `folder` listing that finds nothing in one project also shows, apart, \
-         what the other projects have. Say which project a page belongs to when it is not the one \
+         - A `search` that matches no word in one project, or a `folder` listing that finds \
+         nothing there, also shows, apart, what the other projects have. Say which project a page belongs to when it is not the one \
          the person named."
     };
     let search_line = format!(
@@ -2657,7 +2657,8 @@ fn finished_prose(text: &str) -> Option<String> {
     (!kept.is_empty()).then(|| format!("{kept}\n\n[…]"))
 }
 
-/// The result of a call that found nothing in the project it named, with what
+/// The result of a call that found nothing in the project it named, or only the
+/// nearest pages in meaning, with what
 /// the same call finds in the others kept apart from it.
 fn widened_payload(name: &str, own: &str, others: &str) -> String {
     format!(
@@ -3762,29 +3763,42 @@ async fn tool_search(
         [] => "no results".to_owned(),
         lines => lines.join("\n"),
     };
-    let (name, own) = match target {
+    let embedded = crate::recall::embed(state, &wordings).await;
+    let asked = Asked {
+        wordings: &wordings,
+        embedded: &embedded,
+        shown: &shown,
+    };
+    let (name, project, mut own) = match target {
         LookTarget::Everywhere => {
-            let Some(found) = search_everywhere(state, ctx, (&wordings, &shown), sources).await
-            else {
+            let Some(found) = search_everywhere(state, ctx, &asked, None, sources).await else {
                 return refusal("search", ToolRefusal::Failed, None);
             };
             return everywhere_result(state, ctx, &shown, &found, sources).await;
         }
-        LookTarget::Missing(name) => (name, "no such project".to_owned()),
+        LookTarget::Missing(name) => (name, None, Vec::new()),
         LookTarget::Project { name, ids } => {
-            let result =
-                crate::recall::search_wordings(state, ids, &wordings, SEARCH_LIMIT, &ctx.owner)
-                    .await;
-            let hits = match result {
-                Ok(hits) => hits,
+            let result = crate::recall::search_wordings(
+                state,
+                ids,
+                &wordings,
+                &embedded,
+                SEARCH_LIMIT,
+                &ctx.owner,
+            )
+            .await;
+            let found = match result {
+                Ok(found) => found,
                 Err(e) => {
                     tracing::warn!(error = %e, "assistant search failed");
                     return refusal("search", ToolRefusal::Failed, None);
                 }
             };
             sources.searches.push(format!("{shown} in {name}"));
-            let lines = hit_lines(state, ctx, &hits, sources).await;
-            if !lines.is_empty() || ctx.caller == ScopeCaller::ProxyUser {
+            if ctx.caller == ScopeCaller::ProxyUser
+                || (found.lexical_match && !found.hits.is_empty())
+            {
+                let lines = hit_lines(state, ctx, &found.hits, sources).await;
                 return (
                     format!("{} results for {shown} in {name}", lines.len()),
                     data_block(
@@ -3794,16 +3808,26 @@ async fn tool_search(
                     ),
                 );
             }
-            (name, text(&lines))
+            // Nearest in meaning is not found: a project with vectors has a
+            // nearest page for any question, so the others are looked at too.
+            (name, Some(ids.1), found.hits)
         }
     };
-    let Some(found) = search_everywhere(state, ctx, (&wordings, &shown), sources).await else {
+    let Some(mut found) = search_everywhere(state, ctx, &asked, project, sources).await else {
         return refusal("search", ToolRefusal::Failed, None);
     };
+    share_results(&mut own, &mut found);
+    let own = hit_lines(state, ctx, &own, sources).await;
     let others = hit_lines(state, ctx, &found.hits, sources).await;
+    let own_text = match (project, own.as_slice()) {
+        (None, _) => "no such project".to_owned(),
+        (Some(_), []) => text(&own),
+        (Some(_), lines) => format!("{NEAREST_ONLY}\n{}", text(lines)),
+    };
     (
         format!(
-            "0 results for {shown} in {name}, {} in other projects",
+            "{} results for {shown} in {name}, {} in other projects",
+            own.len(),
             others.len()
         ),
         data_block(
@@ -3811,11 +3835,34 @@ async fn tool_search(
             "ok",
             &widened_payload(
                 &name,
-                &own,
+                &own_text,
                 &format!("{}{}", text(&others), found.limit_note()),
             ),
         ),
     )
+}
+
+/// What stands before the pages of a project where no word of the search is.
+const NEAREST_ONLY: &str = "no word of the search matched here; these are only the nearest in \
+         meaning, and may be about something else:";
+
+/// One search as every place it looks in receives it.
+struct Asked<'a> {
+    wordings: &'a [&'a str],
+    /// The embedding of each wording, made once.
+    embedded: &'a [Option<ai_memory_llm::QueryVector>],
+    /// The wordings as the person and the model see them.
+    shown: &'a str,
+}
+
+/// Keep [`SEARCH_LIMIT`] results between a project and the others: half for
+/// each, and what one does not use goes to the other.
+fn share_results(own: &mut Vec<ai_memory_store::PageHit>, others: &mut FoundEverywhere) {
+    let half = SEARCH_LIMIT / 2;
+    own.truncate(half.max(SEARCH_LIMIT.saturating_sub(others.hits.len())));
+    let left = SEARCH_LIMIT.saturating_sub(own.len());
+    others.whole &= others.hits.len() <= left;
+    others.hits.truncate(left);
 }
 
 /// The wordings of a search as the step and the coverage block show them, each
@@ -3868,25 +3915,34 @@ async fn everywhere_result(
     )
 }
 
-/// Search every project the person may read. The viewer's filter runs in the
+/// Search every project the person may read, but for `excluded`. The viewer's filter runs in the
 /// query, before its limit; the callers never get here for a proxy caller,
 /// which has no viewer (rev3 F1). `None` when the search failed.
 async fn search_everywhere(
     state: &WebState,
     ctx: &TurnContext,
-    (wordings, shown): (&[&str], &str),
+    asked: &Asked<'_>,
+    excluded: Option<ProjectId>,
     sources: &mut SourceRegistry,
 ) -> Option<FoundEverywhere> {
     // One more than shown, to know whether the result is whole.
-    let mut hits = crate::recall::search_everywhere(state, wordings, SEARCH_LIMIT + 1, ctx.viewer)
-        .await
-        .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
-        .ok()?;
+    let mut hits = crate::recall::search_everywhere(
+        state,
+        asked.wordings,
+        asked.embedded,
+        SEARCH_LIMIT + 1,
+        ctx.viewer,
+        excluded,
+    )
+    .await
+    .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
+    .ok()?;
     let whole = hits.len() <= SEARCH_LIMIT;
     hits.truncate(SEARCH_LIMIT);
-    sources
-        .searches
-        .push(format!("{shown} in every project the person may read"));
+    sources.searches.push(format!(
+        "{} in every project the person may read",
+        asked.shown
+    ));
     Some(FoundEverywhere { hits, whole })
 }
 

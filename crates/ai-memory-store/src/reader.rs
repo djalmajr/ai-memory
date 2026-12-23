@@ -162,6 +162,24 @@ pub(crate) fn readable_repository_filter(
     (fragment, bound)
 }
 
+/// [`readable_repository_filter`] without the repository `excluded`, for a
+/// search of the others: left out before the limit, its pages take no place in
+/// the result. With `None` it is that filter, unchanged.
+fn readable_elsewhere_filter(
+    project_column: &str,
+    viewer: Option<UserId>,
+    excluded: Option<ProjectId>,
+    first_param: usize,
+) -> (String, Vec<Value>) {
+    let (mut fragment, mut bound) = readable_repository_filter(project_column, viewer, first_param);
+    if let Some(excluded) = excluded {
+        let param = first_param + bound.len();
+        fragment.push_str(&format!(" AND {project_column} <> ?{param}"));
+        bound.push(Value::Blob(excluded.as_bytes().to_vec()));
+    }
+    (fragment, bound)
+}
+
 /// [`readable_repository_filter`] with its three values written into the SQL
 /// instead of bound.
 ///
@@ -3619,18 +3637,19 @@ impl ReaderPool {
         viewer: Option<UserId>,
     ) -> StoreResult<Vec<PageHit>> {
         let candidates = self
-            .search_page_candidates(query, authority_candidate_limit(limit), viewer)
+            .search_page_candidates(query, authority_candidate_limit(limit), viewer, None)
             .await?;
         Ok(rerank_page_hits(candidates, limit))
     }
 
     /// The best `candidate_limit` full-text matches over every repository
-    /// `viewer` may read, before the authority adjustment.
+    /// `viewer` may read, `excluded` left out, before the authority adjustment.
     async fn search_page_candidates(
         &self,
         query: String,
         candidate_limit: usize,
         viewer: Option<UserId>,
+        excluded: Option<ProjectId>,
     ) -> StoreResult<Vec<(PageHit, PageAuthority)>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
@@ -3640,7 +3659,7 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_elsewhere_filter("pages.project_id", viewer, excluded, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
@@ -9715,7 +9734,8 @@ impl ReaderPool {
     /// for one that has none. One embedder makes them all: a vector of another
     /// provider, model or dimension than the first is not compared. `viewer`
     /// is as in [`Self::search_pages`], which a single query without a vector
-    /// is exactly.
+    /// is exactly. `excluded` leaves one project out, for a search of the
+    /// others.
     ///
     /// # Errors
     /// Propagates any SQL or pool error, including a query vector whose length
@@ -9726,12 +9746,16 @@ impl ReaderPool {
         vectors: &[Option<VectorQuery<'_>>],
         limit: usize,
         viewer: Option<UserId>,
+        excluded: Option<ProjectId>,
     ) -> StoreResult<Vec<PageHit>> {
         let has_vectors = vectors.iter().any(Option::is_some);
-        if let ([query], false) = (queries, has_vectors) {
-            return self.search_pages((*query).to_owned(), limit, viewer).await;
-        }
         let candidate_limit = authority_candidate_limit(limit);
+        if let ([query], false) = (queries, has_vectors) {
+            let candidates = self
+                .search_page_candidates((*query).to_owned(), candidate_limit, viewer, excluded)
+                .await?;
+            return Ok(rerank_page_hits(candidates, limit));
+        }
         if candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -9742,7 +9766,7 @@ impl ReaderPool {
             for query in queries {
                 let query = (*query).to_owned();
                 streams.push(
-                    self.search_page_candidates(query, candidate_limit, viewer)
+                    self.search_page_candidates(query, candidate_limit, viewer, excluded)
                         .await?,
                 );
             }
@@ -9750,7 +9774,7 @@ impl ReaderPool {
         };
         let (word_streams, mut vector_streams) = tokio::try_join!(
             by_words,
-            self.top_embedding_hits_everywhere(vectors, candidate_limit, viewer)
+            self.top_embedding_hits_everywhere(vectors, candidate_limit, viewer, excluded)
         )?;
         vector_streams.resize_with(queries.len(), Vec::new);
 
@@ -9886,6 +9910,7 @@ impl ReaderPool {
         vectors: &[Option<VectorQuery<'_>>],
         limit: usize,
         viewer: Option<UserId>,
+        excluded: Option<ProjectId>,
     ) -> StoreResult<Vec<Vec<PageId>>> {
         let Some(identity) = vectors.iter().flatten().next().copied() else {
             return Ok(Vec::new());
@@ -9908,7 +9933,8 @@ impl ReaderPool {
             Value::Integer(i64::from(dim)),
             Value::Integer(now_us()),
         ];
-        let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 5);
+        let (visible, visible_params) =
+            readable_elsewhere_filter("pages.project_id", viewer, excluded, 5);
         bound.extend(visible_params);
         self.with_conn(move |conn| {
             let sql = format!(
@@ -20539,6 +20565,7 @@ mod tests {
                         &[Some(unit_query(&[1.0, 0.0, 0.0, 0.0]))],
                         1,
                         viewer,
+                        None,
                     )
                     .await
                     .unwrap()
@@ -20644,6 +20671,7 @@ mod tests {
                     &vectors,
                     3,
                     None,
+                    None,
                 )
                 .await
                 .unwrap()
@@ -20689,16 +20717,25 @@ mod tests {
         let plain = ranked(plain.unwrap());
         assert_eq!(plain.len(), 3);
         for vectors in [&[] as &[Option<VectorQuery<'_>>], &[None]] {
-            let hits = store.reader.search_everywhere(&["zebra"], vectors, 5, None);
+            let hits = store
+                .reader
+                .search_everywhere(&["zebra"], vectors, 5, None, None);
             assert_eq!(ranked(hits.await.unwrap()), plain);
         }
         let both = store
             .reader
-            .search_everywhere(&["zebra", "yak"], &[], 5, None);
+            .search_everywhere(&["zebra", "yak"], &[], 5, None, None);
         assert_eq!(ranked(both.await.unwrap()).len(), 4);
+        // A project left out gives nothing, whatever matches in it.
+        for queries in [&["zebra"] as &[&str], &["zebra", "yak"]] {
+            let others = store
+                .reader
+                .search_everywhere(queries, &[], 5, None, Some(project));
+            assert!(others.await.unwrap().is_empty());
+        }
         let none = store
             .reader
-            .search_everywhere(&["zebra", "yak"], &[], 0, None);
+            .search_everywhere(&["zebra", "yak"], &[], 0, None, None);
         assert!(none.await.unwrap().is_empty());
     }
 
@@ -20735,6 +20772,7 @@ mod tests {
                     &["zebraquux caddy"],
                     &[Some(unit_query(&[1.0, 0.0, 0.0, 0.0]))],
                     3,
+                    None,
                     None,
                 )
                 .await

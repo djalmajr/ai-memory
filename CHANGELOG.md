@@ -222,7 +222,9 @@ version in [`docs/changelog/`](docs/changelog/):
   may read, fused and adjusted like the search inside a project. `search` takes up
   to four other wordings in `queries`, still as one step, and the model is told to
   send synonyms and simpler words from the first search on. An embedder that fails,
-  or takes more than 5 seconds, leaves the search by words. When nothing is found,
+  or takes more than 5 seconds, leaves the search by words. Inside a project where
+  no word of the search matches, the pages nearest in meaning are shown together
+  with what the other readable projects have, half of the results for each. When nothing is found,
   the answer is told to say what was searched for and that it may be written
   another way, never that it does not exist. `memory_query` with `global=true` and
   the search of the web UI across projects still compare words only. (#73)
