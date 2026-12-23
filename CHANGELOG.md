@@ -28,7 +28,7 @@ version in [`docs/changelog/`](docs/changelog/):
   project and take `all_projects` to cover every readable one. On a server with
   many projects, a search or a folder listing that finds nothing in the project
   it names also returns, apart and labelled, what the other readable projects
-  have; the same query over a third project is not run; and the model is given
+  have; and the model is given
   the projects the person named, the 12 most recently active and their total
   instead of a long list. A model that repeats the same call twice in a row stops
   planning and answers, and one that says something is missing but never looks

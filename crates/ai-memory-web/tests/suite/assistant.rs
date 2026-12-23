@@ -7545,82 +7545,10 @@ async fn a_proxy_result_is_never_widened() {
     }
 }
 
-/// The same query over a third project does not run: everything was searched.
-/// When it was not, because each project had something, it runs once over all.
+/// A result over every project never stands for the call of one: it is cut at
+/// its limit, and it searches fewer places than the search of a project.
 #[tokio::test]
-async fn a_third_project_for_the_same_query_does_not_run() {
-    let h = harness(vec![], true).await;
-    seed_projects(&h, 4, Some("contract")).await;
-    let search = |query: &str, n: usize| {
-        let project = format!("client-{n:04}");
-        tool("search", json!({"query": query, "project": project}))
-    };
-    let list = |n: usize| {
-        let project = format!("client-{n:04}");
-        tool("recent", json!({"folder": "decisions", "project": project}))
-    };
-    let fake = FakeLlm::new(vec![
-        search("needle", 0),
-        search("Needle ", 1),
-        search("needle", 2),
-        list(0),
-        list(1),
-        list(2),
-        // Another query starts over.
-        search("contract", 0),
-        answer("", vec!["none.md"]),
-    ]);
-    let events = scripted_turn(&h, &h.alice, None, &fake).await;
-    let steps = summaries(&events);
-    assert!(steps[0].contains("1 in other projects"), "{steps:?}");
-    assert!(steps[1].contains("1 in other projects"), "{steps:?}");
-    assert_eq!(steps[2], "already searched everywhere");
-    assert!(
-        steps[3].starts_with("nothing in default/client-0000"),
-        "{steps:?}"
-    );
-    assert_eq!(steps[5], "already searched everywhere");
-    assert_eq!(
-        steps[6],
-        "1 results for \"contract\" in default/client-0000"
-    );
-    let last = fake.recorded_requests().pop().unwrap();
-    let told = last
-        .messages
-        .iter()
-        .filter(|message| {
-            message
-                .content
-                .contains("over every project the person may read and")
-        })
-        .count();
-    assert_eq!(told, 2);
-
-    // Every project has the word, so nothing was widened: the third call runs
-    // over all of them, and only the fourth is refused.
-    let fake = FakeLlm::new(vec![
-        search("contract", 0),
-        search("contract", 1),
-        search("contract", 2),
-        search("contract", 3),
-        answer("", vec!["none.md"]),
-    ]);
-    let events = scripted_turn(&h, &h.alice, None, &fake).await;
-    assert_eq!(
-        summaries(&events)[1..4],
-        [
-            "1 results for \"contract\" in default/client-0001",
-            "4 results for \"contract\"",
-            "already searched everywhere"
-        ]
-    );
-}
-
-/// A result over every project that was cut at its limit proves nothing about a
-/// project that is not in it: the call of the third project runs, and its page
-/// reaches the model.
-#[tokio::test]
-async fn a_cut_wide_result_never_stands_for_a_third_project() {
+async fn a_wide_result_never_stands_for_a_named_project() {
     let h = harness(vec![], true).await;
     seed_projects(&h, 45, None).await;
     for n in 0..45 {

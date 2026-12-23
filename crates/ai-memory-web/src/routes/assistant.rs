@@ -117,9 +117,6 @@ const ENGINE_QUERY_CHARS: usize = 200;
 const MAX_REPEATS_IN_A_ROW: usize = 2;
 /// Characters of one project's name shown to the model.
 const PROJECT_NAME_MAX_CHARS: usize = 120;
-/// Projects one query may be repeated over in a turn; the next one is answered
-/// from a read across all of them.
-const PROJECTS_PER_QUERY: usize = 2;
 /// Projects sharing one name that are looked at before calling it ambiguous.
 const SAME_NAME_LIMIT: usize = 20;
 /// Pages the engine reads on its own between the planning loop and the answer.
@@ -624,28 +621,6 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
-    /// Where each query, or each folder listing, already looked.
-    looked: HashMap<(&'static str, String), Looked>,
-}
-
-/// Where one query already looked in this turn.
-#[derive(Default)]
-struct Looked {
-    projects: Vec<String>,
-    /// Set once it ran over every project: whether that result was whole. One
-    /// cut at its limit proves nothing about a project that is not in it.
-    everywhere: Option<bool>,
-}
-
-/// What to do with a query aimed at one project.
-#[derive(Debug, PartialEq, Eq)]
-enum NextLook {
-    Run,
-    /// The same query went over enough projects one by one: run it over all of
-    /// them instead.
-    Widen,
-    /// It already ran over all of them, and nothing was left out.
-    Done,
 }
 
 /// A page the turn knows from a listing or a search result.
@@ -666,28 +641,6 @@ impl SeenPage {
 }
 
 impl SourceRegistry {
-    fn looked(&mut self, tool: &'static str, query: &str) -> &mut Looked {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        self.looked.entry((tool, words.join(" "))).or_default()
-    }
-
-    /// Register a query over `project` and say whether it may run there.
-    fn next_look(&mut self, tool: &'static str, query: &str, project: &str) -> NextLook {
-        let looked = self.looked(tool, query);
-        if looked.projects.iter().any(|known| known == project) {
-            return NextLook::Run;
-        }
-        if looked.projects.len() < PROJECTS_PER_QUERY {
-            looked.projects.push(project.to_owned());
-            return NextLook::Run;
-        }
-        match looked.everywhere {
-            Some(true) => NextLook::Done,
-            Some(false) => NextLook::Run,
-            None => NextLook::Widen,
-        }
-    }
-
     /// Record a page shown without its body.
     fn record_seen(
         &mut self,
@@ -2493,8 +2446,10 @@ async fn look_target(
 /// mark that something is missing. `None` when no sentence was finished.
 fn finished_prose(text: &str) -> Option<String> {
     let ends_sentence = |(at, letter): (usize, char)| {
-        let end = at + letter.len_utf8();
-        let next = text[end..].chars().next();
+        let after = &text[at + letter.len_utf8()..];
+        let rest = after.trim_start_matches(['*', '_', ')', '"', '”', '»', '`']);
+        let end = text.len() - rest.len();
+        let next = rest.chars().next();
         (matches!(letter, '.' | '!' | '?' | '…') && next.is_none_or(char::is_whitespace))
             .then_some(end)
     };
@@ -2515,19 +2470,6 @@ fn finished_prose(text: &str) -> Option<String> {
     };
     let kept = text[..end].trim_end();
     (!kept.is_empty()).then(|| format!("{kept}\n\n[…]"))
-}
-
-/// The answer to a query that already ran over every project.
-fn already_everywhere(tool: &str) -> (String, String) {
-    (
-        "already searched everywhere".to_string(),
-        data_block(
-            tool,
-            "repeated",
-            "already searched everywhere: this ran over every project the person may read and the \
-             result is above. Use it, look for something else, or answer.",
-        ),
-    )
 }
 
 /// The result of a call that found nothing in the project it named, with what
@@ -3617,23 +3559,6 @@ async fn tool_search(
         Ok(target) => target,
         Err(refused) => return refused,
     };
-    if let LookTarget::Project { name, .. } | LookTarget::Missing(name) = &target
-        && ctx.caller != ScopeCaller::ProxyUser
-    {
-        match sources.next_look("search", query, name) {
-            NextLook::Run => {}
-            NextLook::Widen => {
-                let Some(found) = search_everywhere(state, ctx, query, sources).await else {
-                    return refusal("search", ToolRefusal::Failed, None);
-                };
-                // A cut result may miss this project: its own call runs below.
-                if found.whole {
-                    return everywhere_result(state, ctx, query, &found, sources).await;
-                }
-            }
-            NextLook::Done => return already_everywhere("search"),
-        }
-    }
     let text = |lines: &[String]| match lines {
         [] => "no results".to_owned(),
         lines => lines.join("\n"),
@@ -3756,12 +3681,9 @@ async fn search_everywhere(
         .await
         .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
         .ok()?;
-    // With an embedder a project search also finds by meaning, and this one
-    // only by words, so it never stands for the search of one project.
-    let whole = hits.len() <= SEARCH_LIMIT && state.recall.embedder.is_none();
+    let whole = hits.len() <= SEARCH_LIMIT;
     hits.truncate(SEARCH_LIMIT);
     sources.searched = true;
-    sources.looked("search", query).everywhere = Some(whole);
     Some(FoundEverywhere { hits, whole })
 }
 
@@ -4081,28 +4003,13 @@ async fn tool_recent(
         .map(|folder| format!("{folder}/"));
     let folder = folder.as_deref();
     let named = (args.workspace.as_deref(), args.project.as_deref());
-    let mut target = match look_target(state, ctx, "recent", named, args.all_projects).await {
+    let target = match look_target(state, ctx, "recent", named, args.all_projects).await {
         Ok(target) => target,
         Err(refused) => return refused,
     };
     // Only a folder asks "which ones exist". Without one the question is about
     // the activity of that project, and no other project answers it.
     let widens = folder.is_some() && ctx.caller != ScopeCaller::ProxyUser;
-    if let LookTarget::Project { name, .. } | LookTarget::Missing(name) = &target
-        && let Some(folder) = folder
-        && widens
-    {
-        match sources.next_look("recent", folder, name) {
-            NextLook::Run => {}
-            // A cut listing may miss this project: its own call runs instead.
-            NextLook::Widen => match folder_fits(state, ctx, folder).await {
-                Some(true) => target = LookTarget::Everywhere,
-                Some(false) => {}
-                None => return refusal("recent", ToolRefusal::Failed, None),
-            },
-            NextLook::Done => return already_everywhere("recent"),
-        }
-    }
     let now = recent_date(jiff::Timestamp::now().as_microsecond());
     let (name, own) = match target {
         LookTarget::Missing(name) if widens => (name, "no such project".to_owned()),
@@ -4149,26 +4056,6 @@ struct RecentList {
     empty: bool,
 }
 
-/// Whether the listing of `folder` over every project the person may read
-/// shows all of it. `None` when the query failed.
-async fn folder_fits(state: &WebState, ctx: &TurnContext, folder: &str) -> Option<bool> {
-    // Its own list has no way to say that it was cut.
-    if folder == "sessions/" {
-        return Some(false);
-    }
-    let filter = PageFilter {
-        path_prefix: Some(folder),
-        ..PageFilter::default()
-    };
-    state
-        .reader
-        .recent_pages_without_sessions(None, RECENT_FOLDER_LIMIT + 1, ctx.viewer, filter)
-        .await
-        .map_err(|e| tracing::warn!(error = %e, "assistant recent activity failed"))
-        .ok()
-        .map(|pages| pages.len() <= RECENT_FOLDER_LIMIT)
-}
-
 /// List one project, or every project the person may read, and record its pages
 /// as seen by title. `None` when a query failed.
 async fn recent_list(
@@ -4209,10 +4096,6 @@ async fn recent_list(
         }
     };
     let whole = pages.len() <= limit;
-    if let (None, Some(folder)) = (scope, folder) {
-        let whole = whole && sessions.len() < RECENT_LIMIT;
-        sources.looked("recent", folder).everywhere = Some(whole);
-    }
     pages.truncate(limit);
     sources.listed = true;
     sources.listed_entries |= !(pages.is_empty() && sessions.is_empty());
@@ -4538,6 +4421,8 @@ mod tests {
             ("- item sem ponto\n- outro\n", "- item sem ponto\n- outro"),
             ("Uma página só. Versão 3.5 do", "Uma página só."),
             ("Uma página só.", "Uma página só."),
+            ("**Uma página só.** Veja:", "**Uma página só.**"),
+            ("São 3 (veja a página.) \n\n-", "São 3 (veja a página.)"),
         ] {
             let cut = finished_prose(text);
             assert_eq!(cut, Some(format!("{kept}\n\n[…]")), "{text:?}");

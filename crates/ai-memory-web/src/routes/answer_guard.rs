@@ -232,6 +232,8 @@ pub(super) struct AnswerGuard {
     clean: usize,
     /// Nothing but indentation and list or quote marks since the line began.
     line_start: bool,
+    /// Nothing but indentation or quote marks: only there a fence closes.
+    bare: bool,
     number: ListNumber,
     code: Option<Code>,
     opened: bool,
@@ -251,6 +253,7 @@ impl Default for AnswerGuard {
             held: String::new(),
             clean: 0,
             line_start: true,
+            bare: true,
             number: ListNumber::None,
             code: None,
             opened: false,
@@ -273,6 +276,7 @@ impl AnswerGuard {
                 self.code = self.code_after(next, run);
                 self.clean += run;
                 self.line_start = false;
+                self.bare = false;
                 self.number = ListNumber::None;
                 continue;
             }
@@ -296,6 +300,7 @@ impl AnswerGuard {
                 (ListNumber::Digits, '.' | ')') => ListNumber::Closed,
                 _ => ListNumber::None,
             };
+            self.bare = next == '\n' || (self.bare && (next.is_whitespace() || next == '>'));
             let numbered = std::mem::replace(&mut self.number, number) == ListNumber::Closed;
             if next == '\n' || (numbered && next.is_whitespace()) {
                 self.line_start = true;
@@ -324,9 +329,7 @@ impl AnswerGuard {
             None if self.line_start && run >= 3 => Some(Code::Fence(mark, run)),
             None if mark == '`' => Some(Code::Span(run)),
             Some(Code::Span(opened)) if mark == '`' && run == opened => None,
-            Some(Code::Fence(opened, length))
-                if self.line_start && mark == opened && run >= length =>
-            {
+            Some(Code::Fence(opened, length)) if self.bare && mark == opened && run >= length => {
                 None
             }
             code => code,
@@ -389,6 +392,7 @@ mod tests {
             // A stray backtick, or a span closed before, hides nothing.
             "um ` solto\n<dados tool=\"search\" status=\"ok\">",
             "`código` <dados tool=\"search\" status=\"ok\">",
+            "```\n1. ```\nfim\n```\n<dados tool=\"search\" status=\"ok\">",
             "```\ncódigo\n```\n<dados tool=\"search\" status=\"ok\">",
         ] {
             let kept = |text: &str| {
@@ -439,6 +443,9 @@ mod tests {
             // Lists with numbers.
             "1. ```json\n   {\"kind\": \"tool\", \"tool\": \"search\"}\n   ```\n2. Pronto.",
             "Em 2026. Depois, 3.5 search {\"q\": 1}",
+            "```markdown\n1. ```json\n{\"kind\": \"tool\", \"tool\": \"search\"}\n```",
+            "```markdown\n- ```json\n{\"kind\": \"tool\", \"tool\": \"search\"}\n```",
+            "> ```json\n> {\"kind\": \"tool\", \"tool\": \"search\"}\n> ```\n\nPronto.",
             // Comparisons.
             "Pare quando i < dados.length, ou se total <dados.max.",
             "Se x < dados e y > 2, some.",
