@@ -397,3 +397,22 @@ async fn language_picker_uses_the_dashboard_select_style() {
     }
     assert!(css.contains(".language-select:focus-visible{border-color:var(--dash-accent)}"));
 }
+
+/// The range error of `llm_interactive_max_in_flight` comes from the LLM
+/// crate, which the CLI's catalog scan does not read: this keeps its real
+/// text and the catalog entry together.
+#[test]
+fn the_interactive_limit_error_is_translated() {
+    let error = ai_memory_llm::validate_interactive_max_in_flight(9).unwrap_err();
+    let localizer = |language| ai_memory_core::i18n::Localizer::new(language);
+    assert_eq!(
+        localizer(ai_memory_core::i18n::Language::PortugueseBrazil).diagnostic(&error.to_string()),
+        "provedor não configurado: llm_interactive_max_in_flight precisa estar entre 0 e 8 \
+         (recebido 9); AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT conta requisições simultâneas"
+    );
+    assert_eq!(
+        localizer(ai_memory_core::i18n::Language::English).diagnostic(&error.to_string()),
+        "provider not configured: llm_interactive_max_in_flight must be between 0 and 8 \
+         (got 9); AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT counts concurrent requests"
+    );
+}

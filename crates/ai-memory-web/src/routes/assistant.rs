@@ -21,7 +21,7 @@
 //! of `/api/v1` uses (`lookup_existing_scope_guarded` at `ProjectAccess::Read`,
 //! `ReaderPool::search_pages` and the hybrid `crate::recall::search_scopes`,
 //! `page_meta` + `Wiki::read_page`, `briefing_for_project`,
-//! `sessions_for_scope`) — and a tool asked for a project the person may not
+//! `sessions_for_scope`, `recent_pages_without_sessions`, `recent_sessions`) — and a tool asked for a project the person may not
 //! read returns "not permitted" to the model and never its content. Every
 //! proposal re-runs the same guarded resolution at `ProjectAccess::Write` —
 //! the decision the confirm routes make — so a proposal never leaves the
@@ -34,15 +34,16 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use ai_memory_core::{
     ActorContext, AuthLevel, AuthorizedViewer, AutoImproveProposalId, Capability, OwnerFilter,
     PageId, PagePath, ProjectId, UserId, WorkspaceId, is_slot_path, portable_page_key,
 };
 use ai_memory_llm::{
-    AnswerSources, AnswerSynthesis, ChatMessage, ChatRequest, LlmProvider, retained_citations,
-    validate_answer_citations,
+    AdmissionWaitMeter, AnswerSources, AnswerSynthesis, ChatMessage, ChatRequest, LlmProvider,
+    retained_citations, validate_answer_citations,
 };
 use ai_memory_store::{
     AutoImproveProposalStatus, ProjectAccess, ScopeCaller, lookup_existing_scope_guarded_for_caller,
@@ -91,6 +92,10 @@ const PROPOSAL_SUMMARY_MAX_CHARS: usize = 300;
 const SEARCH_LIMIT: usize = 10;
 const SESSIONS_LIMIT: usize = 20;
 const BRIEFING_RECENT_PAGES: usize = 10;
+/// `recent` lists this many pages and this many sessions, each title cut so
+/// both lists fit the tool-result ceiling.
+const RECENT_LIMIT: usize = 15;
+const RECENT_TITLE_MAX_CHARS: usize = 160;
 
 // ---------------------------------------------------------------------------
 // Wire shapes
@@ -602,12 +607,15 @@ pub(super) async fn turn_handler(
     auth: Option<Extension<AuthLevel>>,
     req: Request<Body>,
 ) -> Response {
-    let Some(llm) = state.llm.clone() else {
+    let Some(llm) = &state.llm else {
         return super::api::json_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "assistant unavailable: the server has no LLM provider configured",
         );
     };
+    // A person waits on every call of the turn: none may queue behind
+    // background summaries.
+    let llm = ai_memory_llm::interactive_lane(llm);
     let bytes = match axum::body::to_bytes(req.into_body(), MAX_TURN_BODY_BYTES).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -758,6 +766,102 @@ pub(super) async fn turn_handler(
     super::api::with_no_store(Sse::new(stream).into_response())
 }
 
+/// How a turn ended, for its log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnOutcome {
+    Answered,
+    ProviderError,
+    StepLimit,
+    TimedOut,
+    /// The client closed the stream before the turn ended.
+    Disconnected,
+}
+
+impl TurnOutcome {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::ProviderError => "provider_error",
+            Self::StepLimit => "step_limit",
+            Self::TimedOut => "timeout",
+            Self::Disconnected => "disconnected",
+        }
+    }
+}
+
+/// What one turn spent, for its log line. Numbers only: no question, answer,
+/// name or path reaches it.
+struct TurnMeter {
+    started: Instant,
+    /// Every admission wait of the turn, a tool's own model call included.
+    admission: AdmissionWaitMeter,
+    model_us: AtomicU64,
+    model_calls: AtomicUsize,
+    tool_steps: AtomicUsize,
+}
+
+impl TurnMeter {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            admission: AdmissionWaitMeter::default(),
+            model_us: AtomicU64::new(0),
+            model_calls: AtomicUsize::new(0),
+            tool_steps: AtomicUsize::new(0),
+        }
+    }
+
+    /// Count one model call and time it until the clock drops.
+    fn model_call(&self) -> ModelClock<'_> {
+        self.model_calls.fetch_add(1, Ordering::Relaxed);
+        self.model_clock()
+    }
+
+    fn model_clock(&self) -> ModelClock<'_> {
+        ModelClock {
+            meter: self,
+            started: Instant::now(),
+            waited_before: self.admission.total(),
+        }
+    }
+
+    fn log(&self, outcome: TurnOutcome) {
+        let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            duration_ms = millis(self.started.elapsed()),
+            admission_wait_ms = millis(self.admission.total()),
+            model_ms = self.model_us.load(Ordering::Relaxed) / 1_000,
+            model_calls = self.model_calls.load(Ordering::Relaxed),
+            tool_steps = self.tool_steps.load(Ordering::Relaxed),
+            outcome = outcome.as_str(),
+            "assistant turn finished"
+        );
+    }
+}
+
+/// Adds the time it was alive, admission waits excluded, to the turn's model
+/// time. Dropping covers the call a timeout or a disconnect cuts short.
+struct ModelClock<'a> {
+    meter: &'a TurnMeter,
+    started: Instant,
+    waited_before: Duration,
+}
+
+impl Drop for ModelClock<'_> {
+    fn drop(&mut self) {
+        let waited = self
+            .meter
+            .admission
+            .total()
+            .saturating_sub(self.waited_before);
+        let model = self.started.elapsed().saturating_sub(waited);
+        self.meter.model_us.fetch_add(
+            u64::try_from(model.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 /// Run the turn on its own task and close the stream with `done` (or an
 /// `error` when the time budget ran out). Split out so the timeout path is
 /// testable with a short budget.
@@ -770,9 +874,14 @@ fn spawn_turn(
     timeout: Duration,
 ) {
     tokio::spawn(async move {
-        let running =
-            tokio::time::timeout(timeout, run_turn(&state, &llm, &ctx, conversation, &tx)).await;
-        if running.is_err() {
+        let meter = TurnMeter::start();
+        let turn = run_turn(&state, &llm, &ctx, conversation, &tx, &meter);
+        let running = tokio::time::timeout(timeout, meter.admission.measure(turn)).await;
+        // Before the last events: a client that stopped reading must not
+        // stretch the turn or hold its log line.
+        let outcome = running.unwrap_or(TurnOutcome::TimedOut);
+        meter.log(outcome);
+        if outcome == TurnOutcome::TimedOut {
             // A timed-out turn invents no partial content; the budget error
             // is the whole answer.
             let _ = tx
@@ -796,7 +905,8 @@ async fn run_turn(
     ctx: &TurnContext,
     mut messages: Vec<ChatMessage>,
     tx: &tokio::sync::mpsc::Sender<TurnEvent>,
-) {
+    meter: &TurnMeter,
+) -> TurnOutcome {
     let mut sources = SourceRegistry::default();
     let mut steps = 0usize;
     // Proposals emitted so far: the per-turn ceiling the fourth call hits.
@@ -809,8 +919,11 @@ async fn run_turn(
             max_tokens: TURN_STEP_MAX_TOKENS,
             temperature: Some(TURN_TEMPERATURE),
         };
-        let step = match ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request).await
-        {
+        let step = {
+            let _clock = meter.model_call();
+            ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request).await
+        };
+        let step = match step {
             Ok(step) => step,
             Err(e) => {
                 // Redacted, like `memory_query`'s answer path: the `Display`
@@ -827,7 +940,7 @@ async fn run_turn(
                         "the language model could not complete the turn",
                     ))
                     .await;
-                return;
+                return TurnOutcome::ProviderError;
             }
         };
         match step {
@@ -842,7 +955,7 @@ async fn run_turn(
                             format!("the turn exceeded its {MAX_TURN_STEPS}-step tool budget"),
                         ))
                         .await;
-                    return;
+                    return TurnOutcome::StepLimit;
                 }
                 // A citation that does not point at a source read in this turn
                 // is dropped; the streamed text stays.
@@ -878,7 +991,11 @@ async fn run_turn(
                     max_tokens: TURN_MAX_TOKENS,
                     temperature: Some(TURN_TEMPERATURE),
                 };
-                let mut stream = match llm.complete_stream(request).await {
+                let established = {
+                    let _clock = meter.model_call();
+                    llm.complete_stream(request).await
+                };
+                let mut stream = match established {
                     Ok(stream) => stream,
                     Err(e) => {
                         tracing::warn!(
@@ -892,7 +1009,7 @@ async fn run_turn(
                                 "the language model could not complete the turn",
                             ))
                             .await;
-                        return;
+                        return TurnOutcome::ProviderError;
                     }
                 };
                 let mut text = String::new();
@@ -901,36 +1018,38 @@ async fn run_turn(
                     // (nothing in flight) must still be cancelled when the
                     // client closes — returning drops the stream and ends the
                     // provider call.
-                    tokio::select! {
-                        item = stream.next() => {
-                            let Some(item) = item else { break };
-                            match item {
-                                Ok(delta) if delta.is_empty() => {}
-                                Ok(delta) => {
-                                    text.push_str(&delta);
-                                    if tx.send(TurnEvent::Delta { text: delta }).await.is_err() {
-                                        // The client is gone: returning drops
-                                        // the stream, cancelling the call.
-                                        return;
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        error_class = %e.class(),
-                                        error_status = ?e.http_status(),
-                                        "assistant final-phase stream failed mid-stream"
-                                    );
-                                    let _ = tx
-                                        .send(error_event(
-                                            "provider_error",
-                                            "the language model could not complete the turn",
-                                        ))
-                                        .await;
-                                    return;
-                                }
+                    let item = {
+                        let _clock = meter.model_clock();
+                        tokio::select! {
+                            item = stream.next() => item,
+                            _ = tx.closed() => return TurnOutcome::Disconnected,
+                        }
+                    };
+                    let Some(item) = item else { break };
+                    match item {
+                        Ok(delta) if delta.is_empty() => {}
+                        Ok(delta) => {
+                            text.push_str(&delta);
+                            if tx.send(TurnEvent::Delta { text: delta }).await.is_err() {
+                                // The client is gone: returning drops the
+                                // stream, cancelling the call.
+                                return TurnOutcome::Disconnected;
                             }
                         }
-                        _ = tx.closed() => return,
+                        Err(e) => {
+                            tracing::warn!(
+                                error_class = %e.class(),
+                                error_status = ?e.http_status(),
+                                "assistant final-phase stream failed mid-stream"
+                            );
+                            let _ = tx
+                                .send(error_event(
+                                    "provider_error",
+                                    "the language model could not complete the turn",
+                                ))
+                                .await;
+                            return TurnOutcome::ProviderError;
+                        }
                     }
                 }
                 // A stream that ends without text is a failed turn (a model
@@ -944,10 +1063,16 @@ async fn run_turn(
                             "the language model could not complete the turn",
                         ))
                         .await;
-                    return;
+                    return TurnOutcome::ProviderError;
                 }
-                let _ = tx.send(TurnEvent::Answer { text, citations }).await;
-                return;
+                if tx
+                    .send(TurnEvent::Answer { text, citations })
+                    .await
+                    .is_err()
+                {
+                    return TurnOutcome::Disconnected;
+                }
+                return TurnOutcome::Answered;
             }
             TurnStep::Tool { tool, args } => {
                 if steps >= MAX_TURN_STEPS {
@@ -957,9 +1082,10 @@ async fn run_turn(
                             format!("the turn exceeded its {MAX_TURN_STEPS}-step tool budget"),
                         ))
                         .await;
-                    return;
+                    return TurnOutcome::StepLimit;
                 }
                 steps += 1;
+                meter.tool_steps.fetch_add(1, Ordering::Relaxed);
                 let (mut summary, mut block, mut proposal) =
                     execute_tool(state, ctx, &tool, args, &mut sources, &mut proposals).await;
                 // The same change proposed twice is one card, not two: the
@@ -981,14 +1107,14 @@ async fn run_turn(
                 // A disconnect stops the loop: no point spending model tokens
                 // on a stream nobody reads.
                 if tx.send(step_event(&tool, &summary)).await.is_err() {
-                    return;
+                    return TurnOutcome::Disconnected;
                 }
                 // The proposal follows its own step: the person sees the tool
                 // ran, then the card waiting for their confirmation.
                 if let Some(proposal) = proposal
                     && tx.send(TurnEvent::Proposal(proposal)).await.is_err()
                 {
-                    return;
+                    return TurnOutcome::Disconnected;
                 }
                 messages.push(ChatMessage::user(block));
             }
@@ -1013,8 +1139,8 @@ fn system_prompt(ctx: &TurnContext) -> String {
             escape_third_party(&scope.workspace),
             escape_third_party(&scope.project)
         ),
-        None => "No scope: `search` covers everything the person may read; \
-                 `read_page`, `briefing` and `sessions` need an explicit \
+        None => "No scope: `search` and `recent` cover everything the person may \
+                 read; `read_page`, `briefing` and `sessions` need an explicit \
                  workspace and project."
             .to_string(),
     };
@@ -1075,6 +1201,10 @@ fn system_prompt(ctx: &TurnContext) -> String {
          what the project has or what is going on in it.\n\
          - sessions {{workspace?, project?}} — the project's recent sessions: \
          which agents worked there, for whom and when.\n\
+         - recent {{workspace?, project?}} — the latest changed pages and the \
+         latest sessions, newest first, with project, title, path and date; \
+         without a project it covers everything the person may read. Start here \
+         when the question is about what changed or happened recently.\n\
          {propose_lines}\
          {operation_lines}\
          {scope_line}\n\
@@ -1094,6 +1224,9 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - An empty search means only that no page has those words. Before \
          saying that something does not exist, try the briefing or other \
          words.\n\
+         - When no project is selected, never conclude that there is no recent \
+         activity from one project's briefing or sessions: `recent` without a \
+         project is what covers them all.\n\
          - If the results do not contain the answer, say so plainly and \
          return an empty `citations` list.\n\
          - Keep tool calls to a minimum: each one costs time and money.\n\
@@ -1213,6 +1346,10 @@ async fn execute_tool(
             Ok(args) => no_proposal(tool_sessions(state, ctx, &args).await),
             Err(_) => no_proposal(refusal("sessions", ToolRefusal::Failed, None)),
         },
+        "recent" => match serde_json::from_value::<ScopeArgs>(args) {
+            Ok(args) => no_proposal(tool_recent(state, ctx, &args).await),
+            Err(_) => no_proposal(refusal("recent", ToolRefusal::Failed, None)),
+        },
         "propose_write_page" => match serde_json::from_value::<ProposeWriteArgs>(args) {
             Ok(args) => tool_propose_write(state, ctx, tool, &args, sources, proposals).await,
             Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
@@ -1267,6 +1404,27 @@ fn default_target(
     match (workspace, project) {
         (Some(workspace), Some(project)) => Ok((workspace, project)),
         _ => Err(ToolRefusal::MissingScope),
+    }
+}
+
+/// [`default_target`] for a tool that can also run across projects: `None` is
+/// everything the person may read, on a scopeless turn with no arguments. A
+/// half-given target is still refused. A blank value counts as absent, the
+/// same way `default_target` and the API's `trimmed_opt` treat it, so
+/// `workspace: ""` does not block the projectless read.
+fn optional_target(
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    project: Option<&str>,
+) -> Result<Option<(String, String)>, ToolRefusal> {
+    let explicit = [workspace, project]
+        .into_iter()
+        .flatten()
+        .any(|value| !value.trim().is_empty());
+    match default_target(ctx, workspace, project) {
+        Ok(target) => Ok(Some(target)),
+        Err(ToolRefusal::MissingScope) if ctx.scope.is_none() && !explicit => Ok(None),
+        Err(why) => Err(why),
     }
 }
 
@@ -2270,21 +2428,8 @@ async fn tool_search(
     if query.is_empty() {
         return refusal("search", ToolRefusal::Failed, None);
     }
-    // A scopeless turn with no arguments searches everything the person may
-    // read; a half-given target is still refused. A blank value counts as
-    // absent — the same way `default_target` and the API's `trimmed_opt`
-    // treat it — so `workspace: ""` does not block the global search.
-    let explicit_target = args
-        .workspace
-        .as_deref()
-        .is_some_and(|value| !value.trim().is_empty())
-        || args
-            .project
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-    let scoped = match default_target(ctx, args.workspace.as_deref(), args.project.as_deref()) {
-        Ok(target) => Some(target),
-        Err(ToolRefusal::MissingScope) if ctx.scope.is_none() && !explicit_target => None,
+    let scoped = match optional_target(ctx, args.workspace.as_deref(), args.project.as_deref()) {
+        Ok(target) => target,
         Err(why) => return refusal("search", why, None),
     };
     let (hits, scope) = match &scoped {
@@ -2570,6 +2715,133 @@ async fn tool_sessions(state: &WebState, ctx: &TurnContext, args: &ScopeArgs) ->
             )
         }
     }
+}
+
+/// The latest changed pages and the latest sessions, in one project or in
+/// every project the person may read. Both lists take the grant filter inside
+/// the query, before its limit, so a hidden project neither shows nor crowds
+/// out what the person may see; sessions also take the owner filter of
+/// `sessions`. Session pages stay out of the page list: the session list
+/// already covers them, and one per session would crowd the wiki out.
+async fn tool_recent(state: &WebState, ctx: &TurnContext, args: &ScopeArgs) -> (String, String) {
+    let target = match optional_target(ctx, args.workspace.as_deref(), args.project.as_deref()) {
+        Ok(target) => target,
+        Err(why) => return refusal("recent", why, None),
+    };
+    let named = target
+        .as_ref()
+        .map(|(workspace, project)| (workspace.as_str(), project.as_str()));
+    let scope = match named {
+        Some((workspace, project)) => match grant_target(state, ctx, workspace, project).await {
+            Ok(ids) => Some(ids),
+            Err(why) => return refusal("recent", why, named),
+        },
+        // A proxy bearer has no viewer for the grant filter: refuse, like
+        // `search` does.
+        None if ctx.caller == ScopeCaller::ProxyUser => {
+            return refusal("recent", ToolRefusal::ProxySearchUnavailable, None);
+        }
+        None => None,
+    };
+    let pages = state
+        .reader
+        .recent_pages_without_sessions(scope, RECENT_LIMIT, ctx.viewer)
+        .await;
+    let sessions = state
+        .reader
+        .recent_sessions(scope, RECENT_LIMIT, ctx.viewer, ctx.session_owner.clone())
+        .await;
+    let (pages, sessions) = match (pages, sessions) {
+        (Ok(pages), Ok(sessions)) => (pages, sessions),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e, "assistant recent activity failed");
+            return refusal("recent", ToolRefusal::Failed, named);
+        }
+    };
+    let pages: Vec<String> = pages
+        .iter()
+        .map(|page| {
+            recent_line(
+                &page.workspace_name,
+                &page.project_name,
+                &page.title,
+                page.path.as_str(),
+                page.rank as i64,
+            )
+        })
+        .collect();
+    let sessions: Vec<String> = sessions
+        .iter()
+        .map(|session| {
+            // The page path only when that page exists, so the model never
+            // asks for one that does not.
+            let path = match &session.page_title {
+                Some(_) => format!("sessions/{}.md", session.session_id),
+                None => "no page yet".to_string(),
+            };
+            let title = session
+                .display_name
+                .as_deref()
+                .or(session.page_title.as_deref())
+                .unwrap_or("untitled session");
+            format!(
+                "{} | {}",
+                recent_line(
+                    &session.workspace_name,
+                    &session.project_name,
+                    title,
+                    &path,
+                    session.last_activity_us,
+                ),
+                session.agent_kind
+            )
+        })
+        .collect();
+    let mut summary = format!(
+        "{} recent pages and {} recent sessions",
+        pages.len(),
+        sessions.len()
+    );
+    if let Some((workspace, project)) = named {
+        summary.push_str(&format!(" in {workspace}/{project}"));
+    }
+    let list = |lines: Vec<String>| {
+        if lines.is_empty() {
+            "none".to_string()
+        } else {
+            lines.join("\n")
+        }
+    };
+    let payload = format!(
+        "now: {}\n\npages (project | title | path | changed):\n{}\n\n\
+         sessions (project | title | path | last activity | agent):\n{}",
+        recent_date(jiff::Timestamp::now().as_microsecond()),
+        list(pages),
+        list(sessions)
+    );
+    (summary, data_block("recent", "ok", &payload))
+}
+
+/// One entry of `recent`, on one line whatever the title holds.
+fn recent_line(workspace: &str, project: &str, title: &str, path: &str, at_us: i64) -> String {
+    let title: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(RECENT_TITLE_MAX_CHARS)
+        .collect();
+    format!(
+        "- {workspace}/{project} | {title} | {path} | {}",
+        recent_date(at_us)
+    )
+}
+
+/// A stored microsecond timestamp as an ISO-8601 UTC time, to the second.
+fn recent_date(us: i64) -> String {
+    jiff::Timestamp::from_second(us.div_euclid(1_000_000))
+        .map(|at| at.to_string())
+        .unwrap_or_default()
 }
 
 /// A refused tool: fixed text, never store internals, and a step summary the
@@ -3151,6 +3423,252 @@ mod tests {
         assert!(matches!(events.last(), Some(TurnEvent::Done)));
         // Nine model calls: eight that produced a step, one that hit the cap.
         assert_eq!(llm.call_count(), MAX_TURN_STEPS + 1);
+    }
+
+    /// Collects every field of the turn's log line, as `name=value`.
+    #[derive(Clone, Default)]
+    struct TurnLogCapture(Arc<Mutex<Vec<Vec<String>>>>);
+
+    impl tracing::field::Visit for TurnLogFields {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+    }
+
+    #[derive(Default)]
+    struct TurnLogFields(Vec<String>);
+
+    impl tracing::Subscriber for TurnLogCapture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut fields = TurnLogFields::default();
+            event.record(&mut fields);
+            if fields
+                .0
+                .iter()
+                .any(|field| field == "message=assistant turn finished")
+            {
+                self.0.lock().unwrap().push(fields.0);
+            }
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    impl TurnLogCapture {
+        /// The only line of the turn, as a map; the field set is exact, so a
+        /// new field that could carry content fails here.
+        fn only_line(&self) -> HashMap<String, String> {
+            let lines = self.0.lock().unwrap();
+            assert_eq!(lines.len(), 1, "one line per turn: {lines:?}");
+            let line: HashMap<String, String> = lines[0]
+                .iter()
+                .filter_map(|field| field.split_once('='))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect();
+            let mut names: Vec<&str> = line.keys().map(String::as_str).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                [
+                    "admission_wait_ms",
+                    "duration_ms",
+                    "message",
+                    "model_calls",
+                    "model_ms",
+                    "outcome",
+                    "tool_steps"
+                ]
+            );
+            line
+        }
+    }
+
+    async fn logged_turn(llm: Arc<dyn LlmProvider>, timeout: Duration) -> HashMap<String, String> {
+        let capture = TurnLogCapture::default();
+        // The test runtime is single-threaded, so the spawned turn logs here.
+        // `cargo test` runs the suite in one process: with a second live dispatch
+        // another test cannot pin this callsite as disabled, and the rebuild heals
+        // one already pinned.
+        let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
+        let (_tmp, state) = web_state();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        spawn_turn(
+            Arc::new(state),
+            llm,
+            ctx(None),
+            vec![ChatMessage::user("SECRET-QUESTION")],
+            tx,
+            timeout,
+        );
+        while rx.recv().await.is_some() {}
+        capture.only_line()
+    }
+
+    /// The wait for the permit and the model's own time are separate numbers,
+    /// for the call that waited and for the ones that did not.
+    #[tokio::test]
+    async fn the_turn_log_separates_the_admission_wait_from_the_model_time() {
+        const HELD: Duration = Duration::from_millis(300);
+        const CALL: Duration = Duration::from_millis(60);
+        let scripted = Arc::new(
+            ScriptedLlm::new(vec![
+                serde_json::json!({"kind": "tool", "tool": "recent", "args": {}}),
+                serde_json::json!({"kind": "answer", "citations": []}),
+            ])
+            .with_deltas(vec!["SECRET-ANSWER".to_string()])
+            .slow(CALL),
+        );
+        let admitted: Arc<dyn LlmProvider> =
+            Arc::new(ai_memory_llm::AdmittedLlmProvider::new(scripted, None, None).unwrap());
+        // A stream holds the only permit while it is alive.
+        let held = admitted
+            .complete_stream(ChatRequest::user_prompt("summary"))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(HELD).await;
+            drop(held);
+        });
+        let line = logged_turn(admitted, Duration::from_secs(20)).await;
+        let number = |name: &str| line[name].parse::<u128>().unwrap();
+        assert_eq!(line["outcome"], "\"answered\"");
+        assert_eq!(line["model_calls"], "3", "two steps and the final stream");
+        assert_eq!(line["tool_steps"], "1");
+        assert!(number("admission_wait_ms") >= 250, "{line:?}");
+        assert!(number("model_ms") >= 2 * CALL.as_millis(), "{line:?}");
+        assert!(
+            number("duration_ms") + 1 >= number("admission_wait_ms") + number("model_ms"),
+            "the wait must not count twice: {line:?}"
+        );
+        assert!(!format!("{line:?}").contains("SECRET"), "{line:?}");
+    }
+
+    #[tokio::test]
+    async fn every_way_a_turn_ends_logs_its_outcome_once() {
+        let answer = || serde_json::json!({"kind": "answer", "citations": []});
+        let search = serde_json::json!({
+            "kind": "tool", "tool": "search", "args": {"query": "SECRET-QUERY"}
+        });
+        let long = Duration::from_secs(20);
+        for (llm, timeout, outcome, steps) in [
+            (
+                ScriptedLlm::new(vec![answer()]).with_deltas(vec!["ok".into()]),
+                long,
+                "answered",
+                "0",
+            ),
+            (
+                ScriptedLlm::new(vec![serde_json::json!({"kind": "nonsense"})]),
+                long,
+                "provider_error",
+                "0",
+            ),
+            // A stream with no text is a failed turn.
+            (
+                ScriptedLlm::new(vec![answer()]),
+                long,
+                "provider_error",
+                "0",
+            ),
+            (ScriptedLlm::new(vec![search]), long, "step_limit", "8"),
+            (
+                ScriptedLlm::new(vec![answer()]).slow(long),
+                Duration::from_millis(50),
+                "timeout",
+                "0",
+            ),
+        ] {
+            let line = logged_turn(Arc::new(llm), timeout).await;
+            assert_eq!(line["outcome"], format!("{outcome:?}"), "{line:?}");
+            assert_eq!(line["tool_steps"], steps, "{line:?}");
+            assert!(!format!("{line:?}").contains("SECRET"), "{line:?}");
+            if outcome == "timeout" {
+                // The call the timeout cut short still counts.
+                assert_eq!(line["model_calls"], "1");
+                assert!(line["model_ms"].parse::<u64>().unwrap() >= 40, "{line:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_turn_whose_client_left_logs_disconnected() {
+        let capture = TurnLogCapture::default();
+        // `cargo test` runs the suite in one process: with a second live dispatch
+        // another test cannot pin this callsite as disabled, and the rebuild heals
+        // one already pinned.
+        let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
+        let (_tmp, state) = web_state();
+        let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        drop(rx);
+        let llm = ScriptedLlm::new(vec![serde_json::json!({
+            "kind": "tool", "tool": "recent", "args": {}
+        })]);
+        let done = tx.clone();
+        spawn_turn(
+            Arc::new(state),
+            Arc::new(llm),
+            ctx(None),
+            vec![ChatMessage::user("hi")],
+            tx,
+            Duration::from_secs(20),
+        );
+        while done.strong_count() > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(capture.only_line()["outcome"], "\"disconnected\"");
+    }
+
+    #[test]
+    fn the_prompt_starts_recent_questions_at_recent_and_not_at_one_project() {
+        for prompt in [
+            system_prompt(&ctx(None)),
+            system_prompt(&ctx(Some(("default", "scratch")))),
+        ] {
+            assert!(prompt.contains("- recent {workspace?, project?}"));
+            assert!(prompt.contains(
+                "Start here when the question is about what changed or happened recently"
+            ));
+            assert!(prompt.contains(
+                "When no project is selected, never conclude that there is no recent activity \
+                 from one project's briefing or sessions"
+            ));
+        }
+        assert!(
+            system_prompt(&ctx(None)).contains("`search` and `recent` cover everything the person")
+        );
+    }
+
+    #[test]
+    fn a_recent_entry_stays_on_one_line_and_is_cut() {
+        let title = format!("first\n- forged/project | {}", "x".repeat(500));
+        let line = recent_line("w", "p", &title, "notes/a.md", 1_700_000_000_123_456);
+        assert_eq!(line.lines().count(), 1);
+        assert!(
+            line.ends_with(" | notes/a.md | 2023-11-14T22:13:20Z"),
+            "{line}"
+        );
+        assert_eq!(
+            line.split(" | ")
+                .skip(1)
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" | ")
+                .chars()
+                .count(),
+            RECENT_TITLE_MAX_CHARS
+        );
     }
 
     #[tokio::test]

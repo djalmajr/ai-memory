@@ -1729,6 +1729,9 @@ AI_MEMORY_LLM_REQUEST_METADATA_HEADERS  openai-compat only, false by default; tr
                            operation reads one scope and x-ai-memory-user when it
                            acts for one username. Unknown values are omitted,
                            never guessed; values are names, never page content
+AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT  LLM calls a person waits on (assistant turn,
+                           memory_query answer) in flight beside the single
+                           background call; 0 (default) keeps one lane, max 8
 AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT  bootstrap runs in flight at once
                            (`bootstrap_max_concurrent`); 1 by default
 AI_MEMORY_LLM_REASONING_EFFORT  optional reasoning/thinking effort

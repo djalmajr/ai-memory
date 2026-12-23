@@ -481,3 +481,70 @@ async fn a_handoff_at_the_newest_work_covers_the_interrupted_candidate() {
     baton(61, NOW + 500);
     assert_eq!(interrupted(&store, OwnerFilter::Unattributed).await, None);
 }
+
+fn recent_ids(list: &[ai_memory_store::RecentSession]) -> Vec<(u8, &str)> {
+    list.iter()
+        .map(|s| (s.session_id.as_bytes()[15], s.project_name.as_str()))
+        .collect()
+}
+
+/// Across projects the list is ordered by work, one entry per project a
+/// session worked in, and it keeps the owner filter and the limit.
+#[tokio::test]
+async fn recent_sessions_order_every_project_by_newest_work() {
+    let (_tmp, store) = open_seeded();
+    // 30 is anchored in proj-a and also worked in proj-b, later than 31.
+    let conn = Connection::open(store.db_path()).unwrap();
+    conn.execute(
+        "INSERT INTO observations \
+         (id, session_id, workspace_id, project_id, kind, title, body, importance, created_at) \
+         VALUES (?1, ?2, ?3, ?4, 'user-prompt', 't', 'b', 5, ?5)",
+        params![&id(70)[..], &id(30)[..], &id(1)[..], &id(3)[..], NOW + 400],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE sessions SET display_name = 'named' WHERE id = ?1",
+        params![&id(30)[..]],
+    )
+    .unwrap();
+    let read = |scope, limit, filter| {
+        let store = &store;
+        async move {
+            store
+                .reader
+                .recent_sessions(scope, limit, None, filter)
+                .await
+                .unwrap()
+        }
+    };
+    let all = read(None, 10, OwnerFilter::Unattributed).await;
+    assert_eq!(
+        recent_ids(&all),
+        [
+            (34, "proj-b"),
+            (30, "proj-a"),
+            (30, "proj-b"),
+            (31, "proj-a")
+        ],
+        "32 never worked and 33 is bob's"
+    );
+    assert_eq!(all[1].last_activity_us, NOW + 500);
+    assert_eq!(all[1].display_name.as_deref(), Some("named"));
+    assert_eq!(
+        all[2].display_name, None,
+        "the name belongs to the project the session is anchored in"
+    );
+    let bobs = read(None, 10, filter_for("bob")).await;
+    assert_eq!(recent_ids(&bobs)[1], (33, "proj-a"));
+    let alices = read(None, 10, filter_for("alice")).await;
+    assert_eq!(recent_ids(&alices), recent_ids(&all));
+
+    // Every cut is a prefix of the full order, whichever project it ends in.
+    for limit in 0..=5 {
+        let cut = read(None, limit, OwnerFilter::Any).await;
+        let full = read(None, 10, OwnerFilter::Any).await;
+        assert_eq!(cut, full[..limit.min(full.len())], "limit {limit}");
+    }
+    let one = read(Some((ws(), proj_a())), 10, OwnerFilter::Unattributed).await;
+    assert_eq!(recent_ids(&one), [(30, "proj-a"), (31, "proj-a")]);
+}

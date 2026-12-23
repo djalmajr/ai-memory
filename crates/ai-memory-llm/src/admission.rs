@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,6 +17,8 @@ use crate::provider::{DeltaStream, LlmProvider};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId};
 
 const MAX_WAITERS: usize = 32;
+/// Largest accepted `llm_interactive_max_in_flight`.
+const MAX_INTERACTIVE_IN_FLIGHT: usize = 8;
 const AMBIGUOUS_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_RETRY_AFTER_SECS: u64 = 300;
 // The configured tokenizer counts each content field and schema separately.
@@ -105,13 +107,32 @@ impl ChatTokenCounter {
     }
 }
 
+/// Check a configured `llm_interactive_max_in_flight`.
+///
+/// # Errors
+/// Returns a configuration error above the accepted maximum of 8.
+pub fn validate_interactive_max_in_flight(permits: usize) -> LlmResult<()> {
+    if permits > MAX_INTERACTIVE_IN_FLIGHT {
+        return Err(LlmError::NotConfigured(format!(
+            "llm_interactive_max_in_flight must be between 0 and {MAX_INTERACTIVE_IN_FLIGHT} \
+             (got {permits}); AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT counts concurrent requests"
+        )));
+    }
+    Ok(())
+}
+
 /// Process-local admission and tokenized input limit for one LLM chain.
 ///
 /// Construct once around the *entire* primary/fallback chain, then clone the
 /// resulting `Arc<dyn LlmProvider>` into every job. This keeps fallback
 /// attempts under the same permit as the original call. A chain configured
 /// for one workload joins through [`AdmittedLlmProvider::sharing`], so the
-/// process still has one request in flight however its jobs are routed.
+/// process still has one background request in flight however its jobs are
+/// routed.
+///
+/// [`AdmittedLlmProvider::with_interactive_lane`] adds a second lane for work
+/// a person waits on, reached through [`LlmProvider::interactive`]. Each lane
+/// has its own permits and its own queue; every other rule is the same.
 pub struct AdmittedLlmProvider {
     inner: Arc<dyn LlmProvider>,
     in_flight: Arc<Semaphore>,
@@ -121,6 +142,51 @@ pub struct AdmittedLlmProvider {
     max_input_tokens: Option<usize>,
     ambiguous_cooldown: Duration,
     jitter_max_secs: u8,
+    /// The lane for interactive work; `None` keeps one permit for everything.
+    interactive: Option<InteractiveLane>,
+}
+
+/// Permits and waiting queue of the interactive lane, shared by every chain
+/// of the process like the background ones.
+#[derive(Clone)]
+struct InteractiveLane {
+    in_flight: Arc<Semaphore>,
+    waiting: Arc<AtomicUsize>,
+}
+
+tokio::task_local! {
+    static ADMISSION_WAIT_US: Arc<AtomicU64>;
+}
+
+/// Adds up the time one task spends queued for admission, whichever lane and
+/// chain its calls go through.
+#[derive(Clone, Default)]
+pub struct AdmissionWaitMeter(Arc<AtomicU64>);
+
+impl AdmissionWaitMeter {
+    /// Run `future` with its admission waits counted here. A task spawned
+    /// inside it is not counted.
+    pub async fn measure<F: Future>(&self, future: F) -> F::Output {
+        ADMISSION_WAIT_US.scope(self.0.clone(), future).await
+    }
+
+    /// Time queued so far, a wait cut short by cancellation included.
+    #[must_use]
+    pub fn total(&self) -> Duration {
+        Duration::from_micros(self.0.load(Ordering::Acquire))
+    }
+}
+
+/// Reports one queue wait to the task's meter when it ends, granted or
+/// cancelled.
+struct WaitClock(Instant);
+
+impl Drop for WaitClock {
+    fn drop(&mut self) {
+        let waited = u64::try_from(self.0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        // No meter is the common case: background jobs do not measure.
+        let _ = ADMISSION_WAIT_US.try_with(|total| total.fetch_add(waited, Ordering::AcqRel));
+    }
 }
 
 struct Waiting<'a>(&'a AtomicUsize);
@@ -169,7 +235,20 @@ impl AdmittedLlmProvider {
             max_input_tokens,
             ambiguous_cooldown: AMBIGUOUS_COOLDOWN,
             jitter_max_secs: 16,
+            interactive: None,
         })
+    }
+
+    /// Give interactive work `permits` of its own and a separate waiting
+    /// queue. Zero keeps the single permit for everything. Call it before
+    /// [`Self::sharing`], so every chain of the process sees one lane.
+    #[must_use]
+    pub fn with_interactive_lane(mut self, permits: usize) -> Self {
+        self.interactive = (permits > 0).then(|| InteractiveLane {
+            in_flight: Arc::new(Semaphore::new(permits)),
+            waiting: Arc::new(AtomicUsize::new(0)),
+        });
+        self
     }
 
     /// Admit `inner` through this guard's in-flight permit, waiting queue
@@ -187,6 +266,7 @@ impl AdmittedLlmProvider {
             max_input_tokens: self.max_input_tokens,
             ambiguous_cooldown: self.ambiguous_cooldown,
             jitter_max_secs: self.jitter_max_secs,
+            interactive: self.interactive.clone(),
         }
     }
 
@@ -232,6 +312,7 @@ impl AdmittedLlmProvider {
             })?;
         let waiting = Waiting(&self.waiting);
         let started = Instant::now();
+        let clock = WaitClock(started);
         let permit = self
             .in_flight
             .clone()
@@ -239,6 +320,7 @@ impl AdmittedLlmProvider {
             .await
             .map_err(|_| LlmError::AdmissionFull)?;
         drop(waiting);
+        drop(clock);
         info!(
             wait_ms = started.elapsed().as_millis(),
             "LLM admission wait completed"
@@ -443,6 +525,16 @@ impl LlmProvider for AdmittedLlmProvider {
     fn candidate_health(&self) -> Vec<crate::health::CandidateHealth> {
         self.inner.candidate_health()
     }
+
+    fn interactive(&self) -> Option<Arc<dyn LlmProvider>> {
+        let lane = self.interactive.clone()?;
+        // The same chain and the same rules, admitted by the other lane's
+        // permits.
+        let mut admitted = self.sharing(self.inner.clone());
+        admitted.in_flight = lane.in_flight;
+        admitted.waiting = lane.waiting;
+        Some(Arc::new(admitted))
+    }
 }
 
 #[cfg(test)]
@@ -615,6 +707,249 @@ mod tests {
         first.await.unwrap().unwrap();
         second.await.unwrap().unwrap();
         assert_eq!(inner.max_active.load(Ordering::Acquire), 1);
+    }
+
+    fn blocking_inner() -> Arc<BlockingProvider> {
+        Arc::new(BlockingProvider {
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            started: Notify::new(),
+            release: Semaphore::new(0),
+        })
+    }
+
+    fn spawn_call(
+        provider: Arc<dyn LlmProvider>,
+        prompt: &'static str,
+    ) -> tokio::task::JoinHandle<LlmResult<ChatResponse>> {
+        tokio::spawn(async move { provider.complete(ChatRequest::user_prompt(prompt)).await })
+    }
+
+    /// Long enough for a call that is wrongly admitted to reach the provider.
+    const NEVER_ADMITTED: Duration = Duration::from_millis(50);
+
+    // Mutation captured: handing interactive work the background permit
+    // leaves it queued behind the blocked call; handing background work the
+    // interactive permits lets the second background call overlap the first.
+    #[tokio::test]
+    async fn an_interactive_call_starts_while_background_calls_still_take_turns() {
+        let background_inner = blocking_inner();
+        let interactive_inner = blocking_inner();
+        let guard = Arc::new(
+            AdmittedLlmProvider::new(background_inner.clone(), None, None)
+                .unwrap()
+                .with_interactive_lane(1),
+        );
+        // A workload chain with its own provider still joins both lanes.
+        let answers = guard
+            .sharing(interactive_inner.clone())
+            .interactive()
+            .expect("the lane is configured");
+
+        let first = spawn_call(guard.clone(), "summary one");
+        background_inner.started.notified().await;
+        let second = spawn_call(guard.clone(), "summary two");
+        while guard.waiting.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+
+        let turn = spawn_call(answers.clone(), "turn");
+        tokio::time::timeout(Duration::from_secs(5), interactive_inner.started.notified())
+            .await
+            .expect("the interactive call starts while a background call is blocked");
+        // One interactive permit: the next interactive call waits its turn.
+        let next_turn = spawn_call(answers, "next turn");
+        tokio::time::sleep(NEVER_ADMITTED).await;
+        assert_eq!(interactive_inner.active.load(Ordering::Acquire), 1);
+        assert_eq!(background_inner.active.load(Ordering::Acquire), 1);
+
+        interactive_inner.release.add_permits(2);
+        turn.await.unwrap().unwrap();
+        next_turn.await.unwrap().unwrap();
+        // The freed interactive permits never admit the queued background call.
+        tokio::time::sleep(NEVER_ADMITTED).await;
+        assert_eq!(background_inner.active.load(Ordering::Acquire), 1);
+        background_inner.release.add_permits(2);
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(background_inner.max_active.load(Ordering::Acquire), 1);
+        assert_eq!(interactive_inner.max_active.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn without_the_setting_there_is_no_interactive_lane() {
+        let inner = Arc::new(ScriptedProvider::new(vec![]));
+        let guard = AdmittedLlmProvider::new(inner.clone(), None, None).unwrap();
+        assert!(guard.interactive().is_none());
+        assert!(guard.with_interactive_lane(0).interactive().is_none());
+    }
+
+    // Mutation captured: one waiting counter for both lanes lets a full
+    // background queue refuse the person's call.
+    #[tokio::test]
+    async fn a_full_background_queue_does_not_refuse_an_interactive_call() {
+        let inner = blocking_inner();
+        let mut admitted = AdmittedLlmProvider::new(inner.clone(), None, None)
+            .unwrap()
+            .with_interactive_lane(1);
+        admitted.max_waiters = 1;
+        let guard = Arc::new(admitted);
+        let answers = guard.interactive().unwrap();
+        let mut calls = vec![spawn_call(guard.clone(), "running")];
+        inner.started.notified().await;
+        calls.push(spawn_call(guard.clone(), "queued"));
+        while guard.waiting.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            guard.complete(ChatRequest::user_prompt("refused")).await,
+            Err(LlmError::AdmissionFull)
+        ));
+        calls.push(spawn_call(answers.clone(), "turn"));
+        inner.started.notified().await;
+        // The interactive lane has a queue, too, with the same bound.
+        calls.push(spawn_call(answers, "queued turn"));
+        inner.release.add_permits(4);
+        for call in calls {
+            call.await.unwrap().unwrap();
+        }
+    }
+
+    // Mutation captured: a quarantine that holds both lanes delays the other
+    // one for the whole cooldown.
+    #[tokio::test]
+    async fn a_quarantine_in_one_lane_does_not_delay_the_other() {
+        for interactive_is_quarantined in [false, true] {
+            let failing = Arc::new(ScriptedProvider::new(vec![
+                Err(LlmError::Provider {
+                    status: 502,
+                    body: "client gave up".into(),
+                    retry_after: None,
+                }),
+                response(),
+            ]));
+            let healthy = Arc::new(ScriptedProvider::new(vec![response()]));
+            let mut admitted = AdmittedLlmProvider::new(failing.clone(), None, None)
+                .unwrap()
+                .with_interactive_lane(1);
+            // Far longer than the test: only the other lane can finish.
+            admitted.ambiguous_cooldown = Duration::from_secs(3_600);
+            admitted.jitter_max_secs = 1;
+            let other = admitted.sharing(healthy.clone());
+            let (quarantined, free): (Arc<dyn LlmProvider>, Arc<dyn LlmProvider>) =
+                if interactive_is_quarantined {
+                    (admitted.interactive().unwrap(), Arc::new(other))
+                } else {
+                    let free = other.interactive().unwrap();
+                    (Arc::new(admitted), free)
+                };
+            let stuck = spawn_call(quarantined, "ambiguous");
+            while failing.calls.load(Ordering::Acquire) == 0 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                free.complete(ChatRequest::user_prompt("free")),
+            )
+            .await
+            .expect("the other lane is not quarantined")
+            .unwrap();
+            assert!(!stuck.is_finished());
+            assert_eq!(failing.calls.load(Ordering::Acquire), 1);
+            stuck.abort();
+        }
+    }
+
+    struct PanickingProvider;
+
+    #[async_trait]
+    impl LlmProvider for PanickingProvider {
+        fn name(&self) -> &'static str {
+            "panicking"
+        }
+
+        fn model(&self) -> &str {
+            "test"
+        }
+
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            panic!("provider bug")
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            panic!("provider bug")
+        }
+    }
+
+    // Mutation captured: a permit that is forgotten instead of dropped with
+    // its call closes the lane for good after one cancel or panic.
+    #[tokio::test]
+    async fn a_cancelled_queued_or_panicked_call_leaves_no_interactive_permit_behind() {
+        let inner = blocking_inner();
+        let guard = AdmittedLlmProvider::new(inner.clone(), None, None)
+            .unwrap()
+            .with_interactive_lane(1);
+        let lane = guard.interactive.clone().unwrap();
+        let answers = guard.interactive().unwrap();
+
+        let running = spawn_call(answers.clone(), "running");
+        inner.started.notified().await;
+        let queued = spawn_call(answers.clone(), "queued");
+        while lane.waiting.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+        queued.abort();
+        assert!(queued.await.unwrap_err().is_cancelled());
+        assert_eq!(lane.waiting.load(Ordering::Acquire), 0);
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        assert_eq!(lane.in_flight.available_permits(), 1);
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(10),
+            answers.complete(ChatRequest::user_prompt("slow")),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(lane.in_flight.available_permits(), 1);
+
+        let panicking = guard
+            .sharing(Arc::new(PanickingProvider))
+            .interactive()
+            .unwrap();
+        assert!(spawn_call(panicking, "panic").await.unwrap_err().is_panic());
+        assert_eq!(lane.in_flight.available_permits(), 1);
+    }
+
+    // Mutation captured: dropping the clock from `acquire` reports no wait,
+    // and a clock that only reports a granted permit loses the cancelled one.
+    #[tokio::test]
+    async fn the_wait_meter_counts_queued_time_even_when_the_call_is_cancelled() {
+        let inner = blocking_inner();
+        let guard = Arc::new(AdmittedLlmProvider::new(inner.clone(), None, None).unwrap());
+        let holder = spawn_call(guard.clone(), "holder");
+        inner.started.notified().await;
+
+        let cancelled = AdmissionWaitMeter::default();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(30),
+            cancelled.measure(guard.complete(ChatRequest::user_prompt("queued"))),
+        )
+        .await;
+        assert!(outcome.is_err());
+        assert!(cancelled.total() >= Duration::from_millis(25));
+
+        inner.release.add_permits(2);
+        holder.await.unwrap().unwrap();
+        let free = AdmissionWaitMeter::default();
+        free.measure(guard.complete(ChatRequest::user_prompt("free")))
+            .await
+            .unwrap();
+        assert_eq!(free.total(), Duration::ZERO);
     }
 
     // Mutation captured: accepting an unbounded waiter permits an arbitrary
@@ -1135,6 +1470,26 @@ mod tests {
             second.is_ok(),
             "dropping the first stream did not release admission"
         );
+    }
+
+    /// The interactive lane keeps the same stream rule: the permit rides with
+    /// the stream and a drop gives it back.
+    #[tokio::test]
+    async fn a_dropped_interactive_stream_releases_its_permit() {
+        let inner = streaming_inner(vec![Ok("a".into())]);
+        let guard = AdmittedLlmProvider::new(inner, None, None)
+            .expect("admission builds")
+            .with_interactive_lane(1);
+        let lane = guard.interactive.clone().unwrap();
+        let answers = guard.interactive().unwrap();
+        let first = answers
+            .complete_stream(ChatRequest::user_prompt("hi"))
+            .await
+            .expect("stream establishes");
+        assert_eq!(lane.in_flight.available_permits(), 0);
+        assert_eq!(guard.in_flight.available_permits(), 1);
+        drop(first);
+        assert_eq!(lane.in_flight.available_permits(), 1);
     }
 
     /// The review's round-2 probe, as a test: a stream drained to its

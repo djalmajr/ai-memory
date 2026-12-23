@@ -692,7 +692,12 @@ impl tracing::Subscriber for Captured {
 async fn the_log_has_size_duration_and_outcome_and_nothing_else() {
     let captured = Captured::default();
     // The test runtime has one thread, so this covers the server side too.
+    // `cargo test` runs the suite in one process: with a second live dispatch
+    // another test cannot pin this callsite as disabled, and the rebuild heals
+    // one already pinned.
+    let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let guard = tracing::subscriber::set_default(captured.clone());
+    tracing::callsite::rebuild_interest_cache();
     let h = harness(vec![], false).await;
     let other = Speech::start(vec![Answer::Text]).await;
     for (answer, outcome) in [

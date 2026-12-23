@@ -114,7 +114,7 @@ mod response;
 mod stored_token;
 mod text;
 
-pub use admission::AdmittedLlmProvider;
+pub use admission::{AdmissionWaitMeter, AdmittedLlmProvider, validate_interactive_max_in_flight};
 pub use anthropic::AnthropicProvider;
 pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
@@ -175,6 +175,7 @@ pub use opencode::{
 };
 pub use provider::{
     DeltaStream, LlmProvider, complete_structured, complete_structured_with_operation_id,
+    interactive_lane,
 };
 pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
 pub use response::{provider_error, provider_error_body};

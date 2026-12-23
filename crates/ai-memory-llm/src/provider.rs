@@ -1,6 +1,8 @@
 //! [`LlmProvider`] trait — the only abstraction the rest of the
 //! workspace depends on.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -105,6 +107,15 @@ pub trait LlmProvider: Send + Sync {
         Vec::new()
     }
 
+    /// This provider admitted through the lane reserved for work a person
+    /// waits on, when the server configured one
+    /// (`llm_interactive_max_in_flight`). `None`, the default, means there is
+    /// a single lane. A decorator above admission must forward this, wrapped
+    /// in itself. Callers use [`interactive_lane`].
+    fn interactive(&self) -> Option<Arc<dyn LlmProvider>> {
+        None
+    }
+
     /// Streaming text completion: yields the answer text as deltas as the
     /// provider produces them.
     ///
@@ -138,6 +149,13 @@ where
     let schema = serde_json::to_value(schemars::schema_for!(T))?;
     let value = provider.complete_structured_raw(request, schema).await?;
     serde_json::from_value::<T>(value).map_err(crate::LlmError::from)
+}
+
+/// The provider an interactive request must call: its interactive lane, or
+/// the provider itself when the server has a single lane.
+#[must_use]
+pub fn interactive_lane(provider: &Arc<dyn LlmProvider>) -> Arc<dyn LlmProvider> {
+    provider.interactive().unwrap_or_else(|| provider.clone())
 }
 
 /// Typed structured completion associated with an existing logical operation.

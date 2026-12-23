@@ -12,6 +12,14 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added `llm_interactive_max_in_flight` (default 0, max 8, env
+  `AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT`): the web assistant's turn and the
+  synthesized answer of `memory_query` get permits and a waiting queue of their
+  own, so they no longer wait for a background summary. Background work still
+  runs one call at a time. The assistant also gained a read-only `recent` tool,
+  which lists the latest changed wiki pages and the latest sessions across every
+  project the person may read, and the server logs one content-free line per
+  finished turn. (#69)
 - Added optional speech to text for the web assistant. With
   `transcription_base_url` and `transcription_model` set, `POST
   /api/v1/assistant/transcribe` turns a recording into text through an
