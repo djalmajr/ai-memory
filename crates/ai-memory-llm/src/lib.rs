@@ -120,9 +120,7 @@ pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
     ProviderAuth, VertexAuth,
 };
-pub use citations::{
-    AnswerSources, AnswerSynthesis, QueryAnswer, retained_citations, validate_answer_citations,
-};
+pub use citations::{AnswerSources, AnswerSynthesis, QueryAnswer, validate_answer_citations};
 pub use codex::CodexProvider;
 pub use copilot::{
     COPILOT_DEFAULT_EMBED_DIM, COPILOT_DEFAULT_EMBED_MODEL, COPILOT_INTEGRATION_ID,

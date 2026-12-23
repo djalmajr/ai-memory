@@ -643,20 +643,23 @@ impl SeenPage {
 
 /// Whether `text` has `name` as a whole name, not as part of a longer one.
 /// Chinese, Japanese and Korean put no space around a name, so their letters do
-/// not make it longer. A leading `/` or `./` belongs to the name.
+/// not make it longer. A leading `/` or `./` belongs to the name, unless it
+/// ends a folder's name in any script.
 fn mentions(text: &str, name: &str) -> bool {
     let spaceless = |letter: char| {
-        matches!(letter, '\u{1100}'..='\u{11FF}' | '\u{3040}'..='\u{30FF}'
-            | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{F900}'..='\u{FAFF}')
+        matches!(letter, '\u{1100}'..='\u{11FF}' | '\u{3005}'..='\u{3007}'
+            | '\u{3040}'..='\u{318F}' | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FAFF}' | '\u{FF66}'..='\u{FFDC}' | '\u{20000}'..='\u{3FFFF}')
     };
     let joins =
         |letter: char| letter.is_alphanumeric() && !spaceless(letter) || "/_-".contains(letter);
+    let folder = |letter: char| letter.is_alphanumeric() || "/_-.".contains(letter);
     text.match_indices(name).any(|(at, _)| {
         let before = &text[..at];
         let before = before
             .strip_suffix("./")
             .or_else(|| before.strip_suffix('/'))
-            .filter(|rest| !rest.ends_with(|letter| joins(letter) || letter == '.'))
+            .filter(|rest| !rest.ends_with(folder))
             .unwrap_or(before);
         !before.ends_with(|letter| joins(letter) || letter == '.')
             && !text[at + name.len()..].starts_with(joins)
@@ -4719,6 +4722,11 @@ mod tests {
             ("需要docs/a.md的内容", vec!["w/p/docs/a.md"]),
             ("docs/a.mdの本文", vec!["w/p/docs/a.md"]),
             ("docs/a.md의 내용", vec!["w/p/docs/a.md"]),
+            ("人々docs/a.md", vec!["w/p/docs/a.md"]),
+            ("ｱdocs/a.md", vec!["w/p/docs/a.md"]),
+            ("笔记/docs/a.md", vec![]),
+            ("ノート/a.md", vec![]),
+            ("메모/./a.md", vec![]),
             ("ação.docs/a.md", vec![]),
             ("other/docs/a.md", vec![]),
             ("data.md", vec![]),
