@@ -50,6 +50,7 @@ local-embeddings = [
 ]
 
 [dev-dependencies]
+ai-memory-test-support.workspace = true
 # `test-util` brings `start_paused`, which makes the bounded query wait in
 # the capacity tests advance deterministically instead of sleeping.
 tokio = { workspace = true, features = ["test-util"] }

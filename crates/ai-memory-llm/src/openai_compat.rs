@@ -1810,4 +1810,82 @@ mod tests {
         assert_eq!(errors.len(), 1, "texts={texts:?}, errors={errors:?}");
         assert_eq!(texts, vec!["before".to_string()]);
     }
+
+    /// What a model may write around, inside or instead of its JSON step.
+    const REPLY_PARTS: [&str; 20] = [
+        "{",
+        "}",
+        "[",
+        "]",
+        "\"",
+        "\\",
+        ":",
+        ",",
+        "\"kind\"",
+        "\"tool\"",
+        "null",
+        "1e999",
+        "é🦀",
+        "```",
+        "```json\n",
+        "\n",
+        "\r\n",
+        "<think>",
+        "</think>",
+        "</",
+    ];
+
+    // Mutations captured: a slice cut one byte short, reasoning left in the
+    // text the object is searched in.
+    #[test]
+    fn a_step_is_found_in_any_reply_and_no_reply_panics() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let reply = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let served = reply.clone();
+        let server = runtime.block_on(async {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(move |_: &wiremock::Request| {
+                    ResponseTemplate::new(200)
+                        .set_body_json(chat_response_with_content(&served.lock().unwrap()))
+                })
+                .mount(&server)
+                .await;
+            server
+        });
+        let provider = OpenAiCompatProvider::new(server.uri(), None, "model-x").unwrap();
+        ai_memory_test_support::prop::check("reply parser", 400, |g| {
+            let noise = |g: &mut ai_memory_test_support::prop::Gen, most: usize| -> String {
+                (0..g.below(most)).map(|_| g.pick(&REPLY_PARTS)).collect()
+            };
+            let step = g.once_in(2).then(|| {
+                json!({"kind": "tool", "tool": "search",
+                       "args": {"query": noise(g, 12), "é": [null, {"}": noise(g, 4)}]}})
+            });
+            let text = match &step {
+                None => noise(g, 30),
+                Some(step) => {
+                    let thought = noise(g, 8).replace("think>", "");
+                    let thought =
+                        ["", &*format!("<think>{thought}</think>\n")][g.below(2)].to_owned();
+                    let (open, close) = [
+                        ("", ""),
+                        ("```json\n", "\n```"),
+                        ("Aqui está: ", "\nPronto."),
+                    ][g.below(3)];
+                    format!("{thought}{open}{step}{close}")
+                }
+            };
+            *reply.lock().unwrap() = text.clone();
+            let schema = json!({"type": "object"});
+            let request = ChatRequest::user_prompt("step");
+            let given = runtime.block_on(provider.complete_structured_raw(request, schema));
+            match (&step, given) {
+                (Some(step), Ok(value)) if value == *step => Ok(()),
+                (None, Ok(value)) if value.is_object() => Ok(()),
+                (None, Err(_)) => Ok(()),
+                (_, given) => Err(format!("{text:?}\ngave {given:?}")),
+            }
+        });
+    }
 }

@@ -211,6 +211,18 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed what the web assistant takes for code and for a source. An invented
+  `<dados>` block, tool call or planning JSON got through after a line that
+  began with a code span of three backticks, after a fence left open inside a
+  quote or a list item, and after a fence that quoted another one, which could
+  also cut a legitimate answer. Code is now what CommonMark says it is, and the
+  text still leaves as it arrives. A citation names a page by its full
+  `workspace/project/path`, by `project/path` or by its path; it no longer falls
+  back to a page whose path ends the same way, which could belong to another
+  project. When several pages read in the turn share the path, all of them are
+  sources: an answer that compared projects showed none. Only pages whose text
+  the turn read are cited, so a search excerpt is not a source, and an answer
+  that ran out of steps cites every page it read. (#71)
 - Fixed the assistant turn with models that follow the conversation's last
   message closely. The final phase now closes the conversation with an
   explicit request to answer, instead of ending on a `<dados>` block that

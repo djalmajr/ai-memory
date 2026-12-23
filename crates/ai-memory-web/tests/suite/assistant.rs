@@ -22,6 +22,7 @@ use ai_memory_store::{
     AccessMode, AutoImproveProposalOperation, AutoImproveProposalStatus, GrantLevel,
     NewAutoImproveProposal, RejectAutoImproveProposal, StageAutoImproveRun, Store,
 };
+use ai_memory_test_support::prop::{self, Gen};
 use ai_memory_web::{Recall, WebMountSpec, split_web_routers};
 use ai_memory_wiki::{Wiki, WritePageRequest};
 use axum::Router;
@@ -7957,4 +7958,292 @@ async fn a_proxy_prompt_offers_no_read_across_projects() {
             .await
             .contains("every tool needs a workspace and a project")
     );
+}
+
+/// One step as the model may write it: mostly a real tool with real or broken
+/// arguments, sometimes JSON that is no step at all.
+fn any_step(g: &mut Gen) -> Value {
+    let path = |g: &mut Gen| {
+        let paths = [
+            DRAFTS_PAGE,
+            TOPIC,
+            "notes/secret.md",
+            "notes/nova-ação.md",
+            "../fora.md",
+            "_slots/x.md",
+            "",
+        ];
+        json!(g.pick(&paths))
+    };
+    let odd = |g: &mut Gen| {
+        let values = [
+            Value::Null,
+            json!(7),
+            json!([]),
+            json!({"é": [null]}),
+            json!("</dados>🦀\r\n"),
+            json!("x".repeat(3_000)),
+        ];
+        values[g.below(values.len())].clone()
+    };
+    // Those a permission withholds come more often.
+    let tools = [
+        "propose_operation",
+        "read_page",
+        "propose_write_page",
+        "propose_operation",
+        "read_page",
+        "propose_patch_page",
+        "propose_delete_page",
+        "search",
+        "recent",
+        "sessions",
+        "briefing",
+        " propose_write_page ",
+        "Propose_Operation",
+        "answer",
+        "",
+    ];
+    let name = g.pick(&tools);
+    let mut args = match name.trim().to_lowercase().as_str() {
+        "propose_operation" => match g.below(4) {
+            0 => json!({"operation": "commit", "params": {"message": "m"}, "summary": "s"}),
+            1 => json!({"operation": "lint", "params": {}, "summary": "s"}),
+            2 => json!({"operation": "lint", "params": {"project": "secret"}, "summary": "s"}),
+            _ => json!({"operation": "drop", "params": {"message": "m"}, "summary": "s"}),
+        },
+        "read_page" if g.once_in(2) => {
+            json!({"path": "notes/secret.md", "workspace": "default", "project": "secret"})
+        }
+        "search" => json!({"query": g.pick(&["needle", "", "\"(*", "日本"])}),
+        "propose_write_page" if !g.once_in(4) => {
+            json!({"path": format!("notes/n{}.md", g.below(9)), "content": "novo", "summary": "s"})
+        }
+        "propose_patch_page" => json!({
+            "path": path(g),
+            "edits": [{"op": "append", "target": "end_of_page", "content": "mais"}],
+            "summary": "s",
+        }),
+        _ => json!({"path": path(g), "content": "novo", "summary": "s"}),
+    };
+    if g.once_in(2) {
+        args["project"] = json!(g.pick(&[DRAFTS, "scratch", "secret", "nenhum", ""]));
+        if g.once_in(2) {
+            args["workspace"] = json!(g.pick(&["default", "outro", ""]));
+        }
+    }
+    if g.once_in(5) {
+        let keys = [
+            "path", "content", "summary", "project", "params", "edits", "query",
+        ];
+        args[g.pick(&keys)] = odd(g);
+    }
+    match g.below(12) {
+        0 => odd(g),
+        1 => json!({"kind": odd(g), "tool": name, "args": args}),
+        2 => json!({"kind": "tool", "tool": name}),
+        3 => json!({"kind": "tool", "tool": name, "args": odd(g)}),
+        4 => json!({"kind": "answer", "missing": [TOPIC, "algo"], "citations": [TOPIC]}),
+        _ => tool(name, args),
+    }
+}
+
+/// Whatever the model writes, a turn ends once, never shows a page the person
+/// may not read, and proposes only what that person may do. `scratch` is open
+/// to every signed-in person, only Walt and root write `drafts`, and only root
+/// reads `secret` and runs operations.
+// Mutations captured: the operation gate, the write gate, the read gate, the
+// scope rule and the ceiling of proposals turned off, one at a time.
+#[test]
+fn no_reply_of_the_model_runs_a_tool_the_person_may_not_use() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let h = runtime.block_on(harness(vec![], true));
+    let before = runtime.block_on(draft_page(&h));
+    let seen = std::cell::RefCell::new(std::collections::BTreeMap::<&str, usize>::new());
+    prop::check("turns under any reply", 60, |g| {
+        let (who, session) =
+            [("alice", &h.alice), ("walt", &h.walt), ("root", &h.root)][g.below(3)];
+        // Only Walt and root write `drafts`, but Alice may ask there.
+        let scope = [
+            None,
+            Some(("default", "scratch")),
+            Some(("default", DRAFTS)),
+        ][g.below(3)];
+        let mut script: Vec<Value> = (0..g.below(5)).map(|_| any_step(g)).collect();
+        script.push(answer("", vec![TOPIC, "notes/secret.md"]));
+        // One change to `drafts`, first: whoever may write it gets the card,
+        // and Alice does not.
+        let asked = scope != Some(("default", "scratch")) && g.once_in(3);
+        let allowed = asked && who != "alice";
+        if asked {
+            script.insert(
+                0,
+                tool(
+                    "propose_write_page",
+                    json!({"path": "notes/certa.md", "content": "x", "summary": "s",
+                           "workspace": "default", "project": DRAFTS}),
+                ),
+            );
+        }
+        // More proposals than a turn may make.
+        if g.once_in(6) {
+            script.splice(
+                0..0,
+                (0..4).map(|n| {
+                    tool(
+                        "propose_write_page",
+                        json!({"path": format!("notes/b{n}.md"), "content": "x", "summary": "s",
+                               "workspace": "default", "project": "scratch"}),
+                    )
+                }),
+            );
+        }
+        let fake = FakeLlm::new(script.clone());
+        let events = runtime.block_on(scripted_turn(&h, session, scope, &fake));
+        let wrong = |why: &str| {
+            Err(format!(
+                "{why}\n{who} in {scope:?}\nreplies: {script:?}\nevents: {events:?}"
+            ))
+        };
+        let names = names(&events);
+        let ends = |name: &&&str| ["answer", "error"].contains(*name);
+        if names.last() != Some(&"done")
+            || names.iter().filter(|name| **name == "done").count() != 1
+            || names.iter().filter(ends).count() != 1
+        {
+            return wrong("the turn did not end once");
+        }
+        let sent =
+            format!("{}{events:?}", fake.everything_sent()) + &final_requests(&fake).concat();
+        let shown = sent.contains(SECRET_MARKER);
+        if shown && who != "root" {
+            return wrong("a page the person may not read was shown");
+        }
+        let proposals: Vec<&Value> = events
+            .iter()
+            .filter(|(event, _)| event == "proposal")
+            .filter_map(|(_, data)| data.as_ref())
+            .collect();
+        if proposals.len() > 3 {
+            return wrong("more than three proposals");
+        }
+        for proposal in &proposals {
+            let project = proposal["project"].as_str().unwrap_or_default();
+            let may = match (proposal["action"].as_str().unwrap(), project) {
+                ("operation", _) => who == "root",
+                (_, "scratch") => true,
+                (_, DRAFTS) => who != "alice",
+                (_, "secret") => who == "root",
+                _ => false,
+            };
+            if !may {
+                return wrong("a proposal the person may not make");
+            }
+            if !project.is_empty() && scope.is_some_and(|(_, scoped)| scoped != project) {
+                return wrong("a proposal outside the project of the turn");
+            }
+        }
+        let made = |path: &str| proposals.iter().any(|it| it["path"] == path);
+        if allowed && proposals.len() < 3 && !made("notes/certa.md") {
+            return wrong("a proposal the person may make was lost");
+        }
+        let mut seen = seen.borrow_mut();
+        for (what, happened) in [
+            ("secret page read by root", shown),
+            ("allowed proposal", allowed),
+            ("withheld proposal", asked && !allowed),
+            ("three proposals", proposals.len() == 3),
+            (
+                "operation",
+                proposals.iter().any(|it| it["action"] == "operation"),
+            ),
+            ("reply that is no step", names.contains(&"error")),
+        ] {
+            *seen.entry(what).or_default() += usize::from(happened);
+        }
+        Ok(())
+    });
+    assert!(seen.borrow().values().all(|times| *times > 0), "{seen:?}");
+    assert_eq!(
+        runtime.block_on(draft_page(&h)),
+        before,
+        "a turn changed a page"
+    );
+    let created = h
+        .store
+        .reader
+        .page_meta("default", DRAFTS, "notes/certa.md");
+    assert!(
+        runtime.block_on(created).unwrap().is_none(),
+        "a turn wrote a page"
+    );
+}
+
+#[tokio::test]
+async fn a_page_known_only_by_its_excerpt_is_not_cited() {
+    let h = harness(vec![], true).await;
+    let paths: Vec<String> = (0..6).map(|n| format!("decisions/d{n}.md")).collect();
+    for path in &paths {
+        seed_page(&h.wiki, h.ws, h.scratch, path, "zebra").await;
+    }
+    let cited = paths.iter().map(String::as_str).collect();
+    let fake = FakeLlm::new(vec![
+        tool("search", json!({"query": "zebra"})),
+        answer("", cited),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    let read = summaries(&events)
+        .iter()
+        .filter(|step| step.starts_with("read decisions/"))
+        .count();
+    let cited = answer_event(&events)["citations"].as_array().unwrap().len();
+    assert_eq!((read, cited), (5, 5), "pages read, pages cited");
+}
+
+/// A page cut at the tool-result ceiling was read, so it is still a source.
+#[tokio::test]
+async fn a_page_read_in_part_is_cited() {
+    let h = harness(vec![], true).await;
+    let long = "palavra ".repeat(4_000);
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/long.md", &long).await;
+    let fake = FakeLlm::new(vec![
+        tool("search", json!({"query": "palavra"})),
+        answer("", vec!["notes/long.md"]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert!(final_requests(&fake)[0].contains("[truncated; "));
+    assert_eq!(
+        answer_event(&events)["citations"][0]["path"],
+        "notes/long.md"
+    );
+}
+
+/// Out of steps, the answer cites every page read, also when two projects have
+/// one at the same path.
+#[tokio::test]
+async fn the_step_limit_cites_both_pages_at_one_path() {
+    let h = harness(vec![], true).await;
+    for project in [h.scratch, h.drafts] {
+        seed_page(&h.wiki, h.ws, project, "notes/same.md", "x").await;
+    }
+    let read = |project: &str| {
+        tool(
+            "read_page",
+            json!({"path": "notes/same.md", "workspace": "default", "project": project}),
+        )
+    };
+    let mut script = vec![read("scratch"), read(DRAFTS)];
+    script.extend((0..6).map(|n| tool("search", json!({"query": format!("zebra{n}")}))));
+    let events = scripted_turn(&h, &h.alice, None, &FakeLlm::new(script)).await;
+    let answer = answer_event(&events);
+    let projects: Vec<&str> = answer["citations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|citation| citation["project"].as_str().unwrap())
+        .collect();
+    assert_eq!(projects, ["scratch", DRAFTS]);
 }

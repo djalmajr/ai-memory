@@ -539,17 +539,20 @@ impl LlmProvider for AdmittedLlmProvider {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap, VecDeque};
     use std::sync::Mutex;
 
+    use futures_util::StreamExt;
     use tokenizers::models::wordlevel::WordLevel;
     use tokenizers::pre_tokenizers::whitespace::Whitespace;
-    use tokio::sync::Notify;
+    use tokio::sync::{Notify, mpsc};
     use wiremock::matchers::path;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
     use crate::types::{ChatMessage, Usage};
+    use ai_memory_test_support::prop::{Gen, check};
 
     struct ScriptedProvider {
         calls: AtomicUsize,
@@ -1569,6 +1572,367 @@ mod tests {
             polls.load(Ordering::SeqCst),
             2,
             "the inner stream was polled after the stream ended"
+        );
+    }
+
+    /// What the provider does next with one call.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fate {
+        /// The answer, or the start of a stream.
+        Good,
+        Broken,
+        /// A 429 that asks for a wait, then one replay.
+        Limited,
+        /// A 502: the quarantine, then one replay.
+        Uncertain,
+        Panic,
+    }
+
+    /// A provider whose calls stay inside until the test says how each ends.
+    /// The prompt of a call is its number.
+    #[derive(Default)]
+    struct GatedProvider {
+        /// Every arrival, a replay included.
+        arrived: Mutex<Vec<usize>>,
+        inside: Mutex<Vec<usize>>,
+        fates: Mutex<HashMap<usize, mpsc::UnboundedReceiver<Fate>>>,
+    }
+
+    /// One call inside the provider, until it is dropped.
+    struct Inside(Arc<GatedProvider>, usize);
+
+    impl Inside {
+        fn enter(provider: &Arc<GatedProvider>, request: &ChatRequest) -> Self {
+            let call = request.messages[0].content.parse().unwrap();
+            provider.arrived.lock().unwrap().push(call);
+            provider.inside.lock().unwrap().push(call);
+            Self(provider.clone(), call)
+        }
+
+        async fn fate(&self) -> LlmResult<()> {
+            let mut fates = self.0.fates.lock().unwrap().remove(&self.1).unwrap();
+            let fate = fates.recv().await.unwrap();
+            self.0.fates.lock().unwrap().insert(self.1, fates);
+            match fate {
+                Fate::Good => Ok(()),
+                Fate::Broken => Err(LlmError::Serde("broken".into())),
+                Fate::Limited => Err(LlmError::RateLimited {
+                    retry_after_secs: Some(5),
+                    body: String::new(),
+                }),
+                Fate::Uncertain => Err(LlmError::Provider {
+                    status: 502,
+                    body: String::new(),
+                    retry_after: None,
+                }),
+                Fate::Panic => panic!("provider bug"),
+            }
+        }
+    }
+
+    impl Drop for Inside {
+        fn drop(&mut self) {
+            self.0.inside.lock().unwrap().retain(|call| *call != self.1);
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for Arc<GatedProvider> {
+        fn name(&self) -> &'static str {
+            "gated"
+        }
+
+        fn model(&self) -> &str {
+            "test"
+        }
+
+        async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+            Inside::enter(self, &request).fate().await?;
+            response()
+        }
+
+        async fn complete_structured_raw(
+            &self,
+            request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            self.complete(request).await?;
+            Ok(serde_json::json!({"ok": true}))
+        }
+
+        async fn complete_stream(&self, request: ChatRequest) -> LlmResult<DeltaStream> {
+            let inside = Inside::enter(self, &request);
+            inside.fate().await?;
+            Ok(Box::pin(futures_util::stream::unfold(
+                Some(inside),
+                |inside| async move {
+                    let inside = inside?;
+                    match inside.fate().await {
+                        Ok(()) => None,
+                        Err(error) => Some((Err(error), None)),
+                    }
+                },
+            )))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Kind {
+        Plain,
+        Structured,
+        Stream,
+    }
+
+    /// A call the test started and has not seen end.
+    struct Open {
+        call: usize,
+        lane: usize,
+        /// A stream not opened yet; its first good fate only opens it.
+        opens: bool,
+        /// Its stream is open: an error inside it is never replayed.
+        streaming: bool,
+        /// Waiting for its one replay, its permit still held.
+        cooling: bool,
+        replayed: bool,
+        fate: mpsc::UnboundedSender<Fate>,
+        task: tokio::task::JoinHandle<LlmResult<()>>,
+    }
+
+    const SUMMARY: usize = 0;
+    const ASSISTANT: usize = 1;
+    const QUEUE: usize = 3;
+
+    /// One history of summary and assistant calls that start, end, fail and
+    /// are cancelled, several of them between two looks at the provider.
+    async fn one_history(
+        g: &mut Gen,
+        tried: &RefCell<BTreeSet<&'static str>>,
+    ) -> Result<(), String> {
+        let setting = g.below(3);
+        let inner = Arc::new(GatedProvider::default());
+        let mut guard = AdmittedLlmProvider::new(Arc::new(inner.clone()), None, None).unwrap();
+        guard.max_waiters = QUEUE;
+        let guard = guard.with_interactive_lane(setting);
+        // A workload chain joins the same permits.
+        let chains: [Arc<dyn LlmProvider>; 2] = [
+            Arc::new(guard.sharing(Arc::new(inner.clone()))),
+            Arc::new(guard),
+        ];
+        // Without the setting the assistant's calls join the summaries'.
+        let limits = if setting == 0 {
+            vec![1]
+        } else {
+            vec![1, setting]
+        };
+        let mut open: Vec<Open> = Vec::new();
+        let mut story: Vec<String> = vec![format!("setting {setting}")];
+        let mut calls = 0;
+
+        let rounds = 1 + g.below(14);
+        for round in 0..rounds + 40 {
+            let draining = round >= rounds;
+            if draining && open.is_empty() {
+                break;
+            }
+            let crowd =
+                |open: &[Open], lane: usize| open.iter().filter(|it| it.lane == lane).count();
+            let mut arrivals: Vec<usize> = limits
+                .iter()
+                .enumerate()
+                .map(|(lane, _)| crowd(&open, lane))
+                .collect();
+            let mut may_be_refused = BTreeSet::new();
+            let mut touched = BTreeSet::new();
+            let mut ended = BTreeSet::new();
+            if open.iter().any(|it| it.cooling) && (draining || g.once_in(4)) {
+                story.push("wait 80 s".into());
+                tokio::time::advance(Duration::from_secs(80)).await;
+                for it in &mut open {
+                    it.replayed |= std::mem::take(&mut it.cooling);
+                }
+            } else {
+                for _ in 0..1 + g.below(3) {
+                    let action = if draining { 3 } else { g.below(6) };
+                    if action < 3 {
+                        let who = if g.once_in(2) { ASSISTANT } else { SUMMARY };
+                        let kind = [Kind::Plain, Kind::Structured, Kind::Stream][g.below(3)];
+                        let chain = &chains[g.below(2)];
+                        let chain = match who {
+                            ASSISTANT => crate::interactive_lane(chain),
+                            _ => chain.clone(),
+                        };
+                        let lane = who.min(limits.len() - 1);
+                        let (fate, fates) = mpsc::unbounded_channel();
+                        inner.fates.lock().unwrap().insert(calls, fates);
+                        if arrivals[lane] >= limits[lane] + QUEUE {
+                            may_be_refused.insert(calls);
+                        }
+                        arrivals[lane] += 1;
+                        story.push(format!(
+                            "{} {calls} starts, {kind:?}",
+                            ["summary", "assistant"][who]
+                        ));
+                        let request = ChatRequest::user_prompt(calls.to_string());
+                        let task = tokio::spawn(async move {
+                            match kind {
+                                Kind::Plain => chain.complete(request).await.map(|_| ()),
+                                Kind::Structured => chain
+                                    .complete_structured_raw(request, serde_json::json!({}))
+                                    .await
+                                    .map(|_| ()),
+                                Kind::Stream => {
+                                    let mut stream = chain.complete_stream(request).await?;
+                                    while let Some(piece) = stream.next().await {
+                                        piece?;
+                                    }
+                                    Ok(())
+                                }
+                            }
+                        });
+                        open.push(Open {
+                            call: calls,
+                            lane,
+                            opens: kind == Kind::Stream,
+                            streaming: false,
+                            cooling: false,
+                            replayed: false,
+                            fate,
+                            task,
+                        });
+                        calls += 1;
+                        continue;
+                    }
+                    if open.is_empty() {
+                        continue;
+                    }
+                    let inside = inner.inside.lock().unwrap().clone();
+                    let at = g.below(open.len());
+                    let it = &mut open[at];
+                    if !touched.insert(it.call) {
+                        continue;
+                    }
+                    if action == 5 {
+                        story.push(format!("{} is cancelled", it.call));
+                        tried.borrow_mut().insert(if inside.contains(&it.call) {
+                            "cancelled inside"
+                        } else if it.cooling {
+                            "cancelled in quarantine"
+                        } else {
+                            "cancelled in the queue"
+                        });
+                        it.task.abort();
+                        ended.insert(it.call);
+                    } else if inside.contains(&it.call) {
+                        let fates = [
+                            Fate::Good,
+                            Fate::Broken,
+                            Fate::Limited,
+                            Fate::Uncertain,
+                            Fate::Panic,
+                        ];
+                        let fate = if draining {
+                            Fate::Good
+                        } else {
+                            fates[g.below(5)]
+                        };
+                        story.push(format!("{} gets {fate:?}", it.call));
+                        it.fate.send(fate).unwrap();
+                        match fate {
+                            Fate::Good if it.opens => {
+                                it.opens = false;
+                                it.streaming = true;
+                            }
+                            Fate::Limited | Fate::Uncertain if !it.replayed && !it.streaming => {
+                                it.cooling = true;
+                                tried.borrow_mut().insert("quarantined");
+                            }
+                            _ => {
+                                ended.insert(it.call);
+                            }
+                        }
+                    }
+                }
+            }
+            // Long enough for every task to act on what happened; the clock
+            // stands still.
+            for _ in 0..40 {
+                tokio::task::yield_now().await;
+            }
+
+            let arrived = inner.arrived.lock().unwrap().clone();
+            let inside = inner.inside.lock().unwrap().clone();
+            let wrong = |why: String| Err(format!("{why}\n{}", story.join("\n")));
+            let mut left = Vec::new();
+            for it in open {
+                if ended.contains(&it.call) {
+                    if !it.task.is_finished() {
+                        return wrong(format!("{} did not end", it.call));
+                    }
+                } else if it.task.is_finished() {
+                    let refused = matches!(it.task.await, Ok(Err(LlmError::AdmissionFull)));
+                    if !refused || !may_be_refused.contains(&it.call) {
+                        return wrong(format!("{} ended on its own", it.call));
+                    }
+                    tried.borrow_mut().insert("refused by a full queue");
+                } else {
+                    left.push(it);
+                }
+            }
+            open = left;
+            for (lane, limit) in limits.iter().enumerate() {
+                let waiting: Vec<&Open> = open.iter().filter(|it| it.lane == lane).collect();
+                if waiting.len() > limit + QUEUE {
+                    return wrong(format!("lane {lane} queues more than {QUEUE}"));
+                }
+                // The permits belong to the calls that came first.
+                for (place, it) in waiting.iter().enumerate() {
+                    let holds = place < *limit;
+                    if arrived.contains(&it.call) != holds {
+                        return wrong(format!("{} admitted: {}", it.call, !holds));
+                    }
+                    if inside.contains(&it.call) != (holds && !it.cooling) {
+                        return wrong(format!("{} inside: {}", it.call, inside.contains(&it.call)));
+                    }
+                }
+            }
+            if inside
+                .iter()
+                .any(|call| open.iter().all(|it| it.call != *call))
+            {
+                return wrong(format!("a call that ended is still inside: {inside:?}"));
+            }
+        }
+        if open.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("calls never ended\n{}", story.join("\n")))
+        }
+    }
+
+    // Mutations captured: an assistant handed the summaries' permits, a permit
+    // kept by a cancelled call, one released before the replay, one queue for
+    // both lanes, a lane opened with the setting at 0.
+    #[test]
+    fn permits_hold_in_any_order_of_starts_ends_failures_and_cancellations() {
+        let tried = RefCell::new(BTreeSet::new());
+        check("permits", 1_000, |g| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .unwrap()
+                .block_on(one_history(g, &tried))
+        });
+        let tried: Vec<_> = tried.into_inner().into_iter().collect();
+        assert_eq!(
+            tried,
+            [
+                "cancelled in quarantine",
+                "cancelled in the queue",
+                "cancelled inside",
+                "quarantined",
+                "refused by a full queue",
+            ]
         );
     }
 }

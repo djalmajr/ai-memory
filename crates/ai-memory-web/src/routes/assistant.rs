@@ -31,7 +31,7 @@
 //! third-party data, so injected text cannot become instructions. This slice
 //! writes nothing to the store or the wiki.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -41,10 +41,7 @@ use ai_memory_core::{
     ActorContext, AuthLevel, AuthorizedViewer, AutoImproveProposalId, Capability, OwnerFilter,
     PageId, PagePath, ProjectId, UserId, WorkspaceId, is_slot_path, portable_page_key,
 };
-use ai_memory_llm::{
-    AdmissionWaitMeter, AnswerSources, AnswerSynthesis, ChatMessage, ChatRequest, LlmError,
-    LlmProvider, Role, retained_citations, validate_answer_citations,
-};
+use ai_memory_llm::{AdmissionWaitMeter, ChatMessage, ChatRequest, LlmError, LlmProvider, Role};
 use ai_memory_store::{
     AutoImproveProposalStatus, PageFilter, ProjectAccess, ReadableProjects, ScopeCaller,
     lookup_existing_scope_guarded_for_caller,
@@ -600,18 +597,14 @@ struct TurnScopeIds {
     project_id: ProjectId,
 }
 
-/// Pages the turn read, for citation validation: a path maps to exactly one
-/// page version, or it is ambiguous and cites nothing — the rule
-/// `validate_answer_citations` enforces for MCP.
+/// Pages the turn read, which are the only ones an answer cites, and pages it
+/// only knows from a listing or a search result.
 #[derive(Default)]
 struct SourceRegistry {
-    by_path: HashMap<String, Option<PageId>>,
-    info: HashMap<PageId, AnswerCitation>,
-    /// Page versions THIS turn read with `read_page`, keyed by the canonical
-    /// `(workspace, project, path)`: the only version a proposal may expect.
-    /// A search hit does not count — the criterion is a page the model
-    /// actually read in this turn.
-    reads: HashMap<(String, String, String), PageId>,
+    /// The page versions THIS turn read with `read_page`, one entry per page:
+    /// the only version a proposal may expect, and the sources of the answer.
+    /// A search hit does not count, whatever its excerpt shows.
+    reads: Vec<ReadPage>,
     /// Pages whose text was cut at the tool-result ceiling when read.
     cut: HashSet<PageId>,
     /// Pages the turn was shown without their body, in the order seen.
@@ -621,6 +614,14 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
+}
+
+/// A page whose body the turn read, in the last version read.
+struct ReadPage {
+    id: PageId,
+    /// `workspace/project/path`.
+    full_name: String,
+    citation: AnswerCitation,
 }
 
 /// A page the turn knows from a listing or a search result.
@@ -638,6 +639,31 @@ impl SeenPage {
     fn full_name(&self) -> String {
         format!("{}/{}/{}", self.workspace, self.project, self.path)
     }
+}
+
+/// Whether `text` has `name` as a whole name, not as part of a longer one.
+/// Chinese, Japanese and Korean put no space around a name, so their letters do
+/// not make it longer. A leading `/` or `./` belongs to the name, unless it
+/// ends a folder's name in any script.
+fn mentions(text: &str, name: &str) -> bool {
+    let spaceless = |letter: char| {
+        matches!(letter, '\u{1100}'..='\u{11FF}' | '\u{3005}'..='\u{3007}'
+            | '\u{3040}'..='\u{318F}' | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7FF}'
+            | '\u{F900}'..='\u{FAFF}' | '\u{FF66}'..='\u{FFDC}' | '\u{20000}'..='\u{3FFFF}')
+    };
+    let joins =
+        |letter: char| letter.is_alphanumeric() && !spaceless(letter) || "/_-".contains(letter);
+    let folder = |letter: char| letter.is_alphanumeric() || "/_-.".contains(letter);
+    text.match_indices(name).any(|(at, _)| {
+        let before = &text[..at];
+        let before = before
+            .strip_suffix("./")
+            .or_else(|| before.strip_suffix('/'))
+            .filter(|rest| !rest.ends_with(folder))
+            .unwrap_or(before);
+        !before.ends_with(|letter| joins(letter) || letter == '.')
+            && !text[at + name.len()..].starts_with(joins)
+    })
 }
 
 impl SourceRegistry {
@@ -669,21 +695,25 @@ impl SourceRegistry {
             .is_some()
     }
 
-    /// The seen pages one entry of the model names: the full
-    /// `workspace/project/path` when it gives one, every page at that path
-    /// otherwise.
+    /// The seen pages one entry of the model names, in a sentence or alone: the
+    /// full `workspace/project/path` when it gives one, otherwise every page at
+    /// that path or at that `project/path`. A path inside a longer one names
+    /// nothing.
     fn named_by(&self, entry: &str) -> Vec<&SeenPage> {
         let by_name: Vec<&SeenPage> = self
             .seen
             .iter()
-            .filter(|page| entry.contains(&page.full_name()))
+            .filter(|page| mentions(entry, &page.full_name()))
             .collect();
         if !by_name.is_empty() {
             return by_name;
         }
         self.seen
             .iter()
-            .filter(|page| entry.contains(&page.path))
+            .filter(|page| {
+                mentions(entry, &page.path)
+                    || mentions(entry, &format!("{}/{}", page.project, page.path))
+            })
             .collect()
     }
 
@@ -726,27 +756,12 @@ impl SourceRegistry {
         about.into_iter().map(|(_, page)| page.clone()).collect()
     }
 
-    /// The path a citation names, without the project the model may put in
-    /// front of it.
-    fn cited_path<'a>(&'a self, citation: &'a str) -> &'a str {
-        if self.by_path.contains_key(citation) {
-            return citation;
-        }
-        self.by_path
-            .keys()
-            .find(|path| {
-                citation
-                    .strip_suffix(path.as_str())
-                    .is_some_and(|before| before.ends_with('/'))
-            })
-            .map_or(citation, String::as_str)
-    }
-
-    /// Paths of the pages whose body the turn read.
-    fn read_paths(&self) -> Vec<String> {
-        let mut paths: Vec<String> = self.reads.keys().map(|(_, _, path)| path.clone()).collect();
-        paths.sort();
-        paths
+    /// The full names of the pages whose body the turn read.
+    fn read_names(&self) -> Vec<String> {
+        self.reads
+            .iter()
+            .map(|page| page.full_name.clone())
+            .collect()
     }
 
     /// What the final phase may state: which pages it has the text of, and
@@ -767,8 +782,8 @@ impl SourceRegistry {
             let mut read: Vec<String> = self
                 .reads
                 .iter()
-                .filter(|(_, id)| self.cut.contains(id) == cut)
-                .map(|((workspace, project, path), _)| format!("{workspace}/{project}/{path}"))
+                .filter(|page| self.cut.contains(&page.id) == cut)
+                .map(|page| page.full_name.clone())
                 .collect();
             read.sort();
             read
@@ -791,46 +806,68 @@ impl SourceRegistry {
         )
     }
 
-    /// Record the version `read_page` returned, so a later `propose_*` can
-    /// require it (and refuse when the page moved since).
-    fn record_read(&mut self, workspace: &str, project: &str, path: &str, id: PageId) {
-        self.reads.insert(
-            (workspace.to_owned(), project.to_owned(), path.to_owned()),
-            id,
+    /// Record the version `read_page` returned, so the answer can cite the page
+    /// and a later `propose_*` can require it (and refuse when the page moved
+    /// since).
+    fn record_read(&mut self, citation: AnswerCitation, id: PageId) {
+        let full_name = format!(
+            "{}/{}/{}",
+            citation.workspace, citation.project, citation.path
         );
+        self.reads.retain(|page| {
+            let known = &page.citation;
+            (&known.workspace, &known.project, &known.path)
+                != (&citation.workspace, &citation.project, &citation.path)
+        });
+        self.reads.push(ReadPage {
+            id,
+            full_name,
+            citation,
+        });
     }
 
     fn read_version(&self, workspace: &str, project: &str, path: &str) -> Option<PageId> {
         self.reads
-            .get(&(workspace.to_owned(), project.to_owned(), path.to_owned()))
-            .copied()
-    }
-
-    fn add(&mut self, citation: AnswerCitation, id: PageId) {
-        self.info.insert(id, citation.clone());
-        match self.by_path.get_mut(&citation.path) {
-            None => {
-                self.by_path.insert(citation.path.clone(), Some(id));
-            }
-            // Same version twice stays citable; two versions of one path make
-            // a path-only citation ambiguous.
-            Some(slot) if slot.is_none_or(|seen| seen != id) => *slot = None,
-            Some(_) => {}
-        }
-    }
-
-    fn as_answer_sources(&self) -> AnswerSources<'_> {
-        self.by_path
             .iter()
-            .map(|(path, id)| (path.as_str(), *id))
-            .collect()
+            .find(|page| {
+                let known = &page.citation;
+                known.workspace == workspace && known.project == project && known.path == path
+            })
+            .map(|page| page.id)
     }
 
-    fn citation(&self, path: &str) -> Option<AnswerCitation> {
-        match self.by_path.get(path)? {
-            Some(id) => self.info.get(id).cloned(),
-            None => None,
+    /// The pages of the turn a citation names: by the full
+    /// `workspace/project/path`, else by `project/path` or the path alone.
+    /// Always a whole name, never the end of one. Pages that share the name
+    /// were all read in this turn, so all of them are sources.
+    fn read_as(&self, name: &str) -> Vec<&ReadPage> {
+        let matching = |is_named: &dyn Fn(&ReadPage) -> bool| -> Vec<&ReadPage> {
+            self.reads.iter().filter(|page| is_named(page)).collect()
+        };
+        let full = matching(&|page| page.full_name == name);
+        if !full.is_empty() {
+            return full;
         }
+        matching(&|page| {
+            let AnswerCitation { project, path, .. } = &page.citation;
+            path == name
+                || name
+                    .strip_prefix(project.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    == Some(path)
+        })
+    }
+
+    /// The pages the model's citations name, each once, in the order given. One
+    /// that names no page the turn read is dropped; the streamed text stays.
+    fn cited(&self, written: &[String]) -> Vec<AnswerCitation> {
+        let mut seen = HashSet::new();
+        written
+            .iter()
+            .flat_map(|name| self.read_as(name))
+            .filter(|page| seen.insert(page.id))
+            .map(|page| page.citation.clone())
+            .collect()
     }
 }
 
@@ -1306,7 +1343,7 @@ impl Planning<'_> {
         }
         let missing = std::mem::take(&mut self.missing);
         self.read_before_answer(&missing).await?;
-        let citations = self.sources.read_paths();
+        let citations = self.sources.read_names();
         Ok(self.into_evidence(citations, true))
     }
 
@@ -1635,29 +1672,7 @@ async fn answer_from_evidence(
     tx: &tokio::sync::mpsc::Sender<TurnEvent>,
     meter: &TurnMeter,
 ) -> TurnOutcome {
-    // A citation that does not point at a source read in this turn
-    // is dropped; the streamed text stays.
-    let borrowed = evidence.sources.as_answer_sources();
-    let kept = retained_citations(
-        evidence
-            .citations
-            .iter()
-            .map(|citation| evidence.sources.cited_path(citation)),
-        &borrowed,
-    );
-    let validated = validate_answer_citations(
-        AnswerSynthesis {
-            answer: String::new(),
-            citations: kept,
-        },
-        &borrowed,
-    );
-    let citations: Vec<AnswerCitation> = validated
-        .map(|answer| answer.citations)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|path| evidence.sources.citation(path))
-        .collect();
+    let citations = evidence.sources.cited(&evidence.citations);
     // The conversation ends on a `<dados>` block. Without a closing request
     // some models continue that pattern and invent another block, so the ask
     // goes last.
@@ -1760,19 +1775,20 @@ async fn stream_final_text(
                 item = stream.next() => item,
             }
         };
-        let (piece, last) = match item {
-            Some(Ok(delta)) => match guard.push(&delta) {
-                Ok(piece) => (piece, false),
-                Err(FakeBlock { before, useful }) => {
-                    text.push_str(&before);
-                    let prose = useful.then(|| finished_prose(&text)).flatten();
-                    return FinalText::Fake { shown, prose };
-                }
-            },
+        let (passed, last) = match item {
+            Some(Ok(delta)) => (guard.push(&delta), false),
             Some(Err(e)) => {
                 return FinalText::Ended(provider_failure(tx, &e, "final phase").await);
             }
             None => (std::mem::take(&mut guard).finish(), true),
+        };
+        let piece = match passed {
+            Ok(piece) => piece,
+            Err(FakeBlock { before, useful }) => {
+                text.push_str(&before);
+                let prose = useful.then(|| finished_prose(&text)).flatten();
+                return FinalText::Fake { shown, prose };
+            }
         };
         if !piece.is_empty() {
             text.push_str(&piece);
@@ -1953,8 +1969,8 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - A tool result marked not_permitted means the person may not read \
          that project. Say so plainly; never try another route to its content.\n\
          - When you have enough to answer, reply with kind \"answer\" and in \
-         `citations` the exact `path` values of the pages the answer draws \
-         from — never invent a path. The text is written afterwards.\n\
+         `citations` the full name, `workspace/project/path`, of every page the \
+         answer draws from — never invent one. The text is written afterwards.\n\
          - An empty search means only that no page has those words. Before \
          concluding that something does not exist, search and also list the \
          pages with `recent`.\n\
@@ -3721,15 +3737,6 @@ async fn hit_lines(
         {
             continue;
         }
-        sources.add(
-            AnswerCitation {
-                workspace: meta.workspace_name.clone(),
-                project: meta.project_name.clone(),
-                path: meta.path.clone(),
-                title: hit.title.clone(),
-            },
-            hit.id,
-        );
         sources.record_seen(
             (&meta.workspace_name, &meta.project_name),
             &meta.path,
@@ -3806,20 +3813,15 @@ async fn tool_read_page(
             );
         }
     };
-    sources.add(
+    // Citable from here on, and the version a later `propose_*` in this turn
+    // must expect.
+    sources.record_read(
         AnswerCitation {
             workspace: meta.workspace_name.clone(),
             project: meta.project_name.clone(),
             path: meta.path.clone(),
             title: meta.title.clone(),
         },
-        meta.id,
-    );
-    // The version a later `propose_*` in this turn must expect.
-    sources.record_read(
-        &meta.workspace_name,
-        &meta.project_name,
-        &meta.path,
         meta.id,
     );
     let payload = format!(
@@ -4434,8 +4436,12 @@ mod tests {
     }
     use ai_memory_llm::{ChatResponse, DeltaStream, LlmError, LlmResult};
     use ai_memory_store::Store;
+    use std::cell::Cell;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    use ai_memory_test_support::prop::{Gen, check};
 
     /// A provider that answers with a scripted list of structured responses;
     /// when the list runs out it repeats the last one. `delay` stretches
@@ -4662,29 +4668,79 @@ mod tests {
     }
 
     #[test]
-    fn ambiguous_paths_stop_identifying_a_source() {
-        let mut sources = SourceRegistry::default();
-        let first = PageId::new();
-        let second = PageId::new();
-        let citation = |project: &str, title: &str| AnswerCitation {
-            workspace: "w".into(),
-            project: project.into(),
-            path: "notes/a.md".into(),
-            title: title.into(),
+    fn a_name_two_pages_share_cites_both_and_the_full_name_cites_one() {
+        let shared = [("w", "p", "notes/a.md"), ("w", "other", "notes/a.md")];
+        let titles = |read: &[PageName], written: &str| -> Vec<String> {
+            let given = cited(read, &[], &[written.into()]);
+            given.into_iter().map(|citation| citation.title).collect()
         };
-        sources.add(citation("p", "A"), first);
-        assert!(sources.citation("notes/a.md").is_some());
-        // The same version again stays citable.
-        sources.add(citation("p", "A"), first);
-        assert!(sources.citation("notes/a.md").is_some());
-        // A second version of the same path makes it ambiguous.
-        sources.add(citation("other", "A2"), second);
-        assert!(sources.citation("notes/a.md").is_none());
-        let borrowed = sources.as_answer_sources();
+        assert_eq!(titles(&shared[..1], "notes/a.md"), ["w/p/notes/a.md"]);
         assert_eq!(
-            retained_citations(["notes/a.md", "notes/never.md"], &borrowed),
-            Vec::<String>::new()
+            titles(&shared, "notes/a.md"),
+            ["w/p/notes/a.md", "w/other/notes/a.md"]
         );
+        assert_eq!(
+            titles(&shared, "other/notes/a.md"),
+            ["w/other/notes/a.md"],
+            "the project and the path"
+        );
+        assert_eq!(
+            titles(&shared, "unread/notes/a.md"),
+            Vec::<String>::new(),
+            "the same path in a project that was not read"
+        );
+        assert_eq!(
+            titles(&shared, "w/other/notes/a.md"),
+            ["w/other/notes/a.md"]
+        );
+        // Read again after it changed, it is still one page.
+        let twice = [shared[0], shared[0]];
+        assert_eq!(titles(&twice, "notes/a.md"), ["w/p/notes/a.md"]);
+        // The full name of one page is the path of another.
+        let read = [("w", "p", "a.md"), ("w", "q", "w/p/a.md")];
+        assert_eq!(titles(&read, "w/p/a.md"), ["w/p/a.md"]);
+        // And two full names that read the same name both.
+        let read = [("w", "p", "q/a.md"), ("w", "p/q", "a.md")];
+        assert_eq!(titles(&read, "w/p/q/a.md"), ["w/p/q/a.md", "w/p/q/a.md"]);
+    }
+
+    #[test]
+    fn an_entry_names_a_page_only_by_a_whole_name() {
+        let mut sources = SourceRegistry::default();
+        for (project, path) in [("p", "a.md"), ("p", "docs/a.md"), ("q", "a.md")] {
+            sources.record_seen(("w", project), path, "t", true);
+        }
+        for (entry, named) in [
+            ("a.md", vec!["w/p/a.md", "w/q/a.md"]),
+            ("the end of `a.md`.", vec!["w/p/a.md", "w/q/a.md"]),
+            ("w/q/a.md", vec!["w/q/a.md"]),
+            ("q/a.md, all of it", vec!["w/q/a.md"]),
+            ("docs/a.md", vec!["w/p/docs/a.md"]),
+            ("w/p/docs/a.md", vec!["w/p/docs/a.md"]),
+            ("/docs/a.md", vec!["w/p/docs/a.md"]),
+            ("read ./docs/a.md", vec!["w/p/docs/a.md"]),
+            ("需要docs/a.md的内容", vec!["w/p/docs/a.md"]),
+            ("docs/a.mdの本文", vec!["w/p/docs/a.md"]),
+            ("docs/a.md의 내용", vec!["w/p/docs/a.md"]),
+            ("人々docs/a.md", vec!["w/p/docs/a.md"]),
+            ("ｱdocs/a.md", vec!["w/p/docs/a.md"]),
+            ("笔记/docs/a.md", vec![]),
+            ("ノート/a.md", vec![]),
+            ("메모/./a.md", vec![]),
+            ("ação.docs/a.md", vec![]),
+            ("other/docs/a.md", vec![]),
+            ("data.md", vec![]),
+            ("w/z/a.md", vec![]),
+            ("a.md/b", vec![]),
+            ("../a.md", vec![]),
+        ] {
+            let names: Vec<String> = sources
+                .named_by(entry)
+                .into_iter()
+                .map(SeenPage::full_name)
+                .collect();
+            assert_eq!(names, named, "{entry}");
+        }
     }
 
     #[test]
@@ -5320,5 +5376,181 @@ mod tests {
             "the unread citation is dropped: {:?}",
             answer.1
         );
+    }
+
+    // Mutation captured: the end of the stream taken as a complete answer when
+    // the guard refuses what it was still holding.
+    #[tokio::test]
+    async fn a_block_only_decided_at_the_end_of_the_stream_is_refused() {
+        let llm: Arc<dyn LlmProvider> = Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec![
+            "um ` solto <dados tool=\"search\" status=\"ok\">".into(),
+        ]));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        let request = ChatRequest {
+            system: None,
+            messages: vec![ChatMessage::user("hi")],
+            max_tokens: 10,
+            temperature: None,
+        };
+        let text = stream_final_text(&llm, request, &tx, &TurnMeter::start(), true).await;
+        assert!(matches!(text, FinalText::Fake { .. }), "asked for again");
+        drop(tx);
+        while let Some(event) = rx.recv().await {
+            if let TurnEvent::Delta { text } = event {
+                assert!(!text.contains("dados"), "{text:?} reached the person");
+            }
+        }
+    }
+
+    type PageName = (&'static str, &'static str, &'static str);
+
+    fn full_name((workspace, project, path): PageName) -> String {
+        format!("{workspace}/{project}/{path}")
+    }
+
+    /// The citations of the answer a turn gives when it read `read` (one entry
+    /// per version), only saw `listed`, and the model wrote `written`.
+    fn cited(read: &[PageName], listed: &[PageName], written: &[String]) -> Vec<AnswerCitation> {
+        let mut sources = SourceRegistry::default();
+        for &(workspace, project, path) in read {
+            sources.record_read(
+                AnswerCitation {
+                    workspace: workspace.into(),
+                    project: project.into(),
+                    path: path.into(),
+                    title: full_name((workspace, project, path)),
+                },
+                PageId::new(),
+            );
+        }
+        for &(workspace, project, path) in listed {
+            sources.record_seen((workspace, project), path, "listed", true);
+        }
+        let evidence = Evidence {
+            blocks: Vec::new(),
+            sources,
+            citations: written.to_vec(),
+            limited: false,
+        };
+        let llm: Arc<dyn LlmProvider> =
+            Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec!["ok".into()]));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        let conversation = vec![ChatMessage::user("hi")];
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(answer_from_evidence(
+                &llm,
+                &ctx(None),
+                conversation,
+                evidence,
+                &tx,
+                &TurnMeter::start(),
+            ));
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Answer { citations, .. } = event {
+                return citations;
+            }
+        }
+        panic!("the turn gave no answer");
+    }
+
+    // Mutations captured: a path two pages share that keeps only the first, a
+    // page only listed that becomes a source, a name matched by its end.
+    #[test]
+    fn an_answer_cites_every_page_it_names_among_those_the_turn_read() {
+        const PATHS: [&str; 6] = [
+            "a.md",
+            "docs/a.md",
+            "x/docs/a.md",
+            "xa.md",
+            "notas/ação 1.md",
+            "b.md",
+        ];
+        const PROJECTS: [(&str, &str); 3] = [("w", "p"), ("w", "docs"), ("é", "p")];
+        let (kept, shared) = (Cell::new(0), Cell::new(0));
+        let a_page = |g: &mut Gen| -> PageName {
+            let (workspace, project) = PROJECTS[g.below(PROJECTS.len())];
+            (workspace, project, g.pick(&PATHS))
+        };
+        check("answer citations", 1_500, |g| {
+            // The same page twice was read again after it changed.
+            let read: Vec<PageName> = (0..g.below(5)).map(|_| a_page(g)).collect();
+            let listed: Vec<PageName> = (0..g.below(3)).map(|_| a_page(g)).collect();
+            let written: Vec<String> = (0..g.below(6))
+                .map(|_| {
+                    let page = a_page(g);
+                    match g.below(9) {
+                        0 | 1 => page.2.to_owned(),
+                        2 | 3 => full_name(page),
+                        4 => format!("{}{}", g.pick(&["/", "../", "z/", "z"]), page.2),
+                        5 => format!("{}{}", page.2, g.pick(&["#h", " ", "/", ".md"])),
+                        6 => page.2.to_uppercase(),
+                        7 => format!("{}/{}", page.1, page.2),
+                        _ => g.pick(&["", "/", "md", "p/", "日本.md"]).to_owned(),
+                    }
+                })
+                .collect();
+            let given = cited(&read, &listed, &written);
+            // Built from the names alone. A page read again moves to the end.
+            let mut once: Vec<PageName> = Vec::new();
+            for page in &read {
+                once.retain(|known| known != page);
+                once.push(*page);
+            }
+            let mut expected: Vec<String> = Vec::new();
+            for name in &written {
+                let full: Vec<&PageName> = once
+                    .iter()
+                    .filter(|page| full_name(**page) == *name)
+                    .collect();
+                let named = if full.is_empty() {
+                    once.iter()
+                        .filter(|page| page.2 == name || format!("{}/{}", page.1, page.2) == *name)
+                        .collect()
+                } else {
+                    full
+                };
+                if named.len() > 1 {
+                    shared.set(shared.get() + 1);
+                }
+                for page in named.into_iter().map(|page| full_name(*page)) {
+                    if !expected.contains(&page) {
+                        kept.set(kept.get() + 1);
+                        expected.push(page);
+                    }
+                }
+            }
+            let titles: Vec<&str> = given.iter().map(|citation| &*citation.title).collect();
+            if titles != expected {
+                return Err(format!(
+                    "read: {read:?}\nlisted: {listed:?}\nwritten: {written:?}\n\
+                     cited: {titles:?}\nexpected: {expected:?}"
+                ));
+            }
+            Ok(())
+        });
+        assert!(kept.get() > 0 && shared.get() > 0, "both kinds were tried");
+    }
+
+    #[test]
+    fn a_full_name_cites_the_page_it_names_and_not_a_shorter_path() {
+        let read = [("w", "p", "a.md"), ("w", "p", "docs/a.md")];
+        // Every turn has a new map, so the order changes between attempts.
+        for _ in 0..64 {
+            let given = cited(&read, &[], &["w/p/docs/a.md".into()]);
+            let paths: Vec<&str> = given.iter().map(|citation| &*citation.path).collect();
+            assert_eq!(paths, ["docs/a.md"]);
+        }
+    }
+
+    #[test]
+    fn the_full_name_of_an_unread_page_cites_nothing() {
+        let given = cited(
+            &[("w", "p", "a.md")],
+            &[("w", "q", "a.md")],
+            &["w/q/a.md".into()],
+        );
+        assert_eq!(given, []);
     }
 }
