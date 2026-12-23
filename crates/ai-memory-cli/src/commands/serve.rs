@@ -783,10 +783,6 @@ fn transcription_service(config: &Config) -> Result<Option<Arc<TranscriptionServ
     ))))
 }
 
-/// Can a trusted proxy actually assert identities on this server?
-///
-/// The MCP admin gates read this to know that distinct operators are in play
-/// even when a proxied deployment never writes a `users` row.
 /// The `/management/v1` session and page routes the switches ask for. The page
 /// switch alone mounts no session route.
 fn management_routes(
@@ -823,6 +819,10 @@ fn management_routes(
     router
 }
 
+/// Can a trusted proxy actually assert identities on this server?
+///
+/// The MCP admin gates read this to know that distinct operators are in play
+/// even when a proxied deployment never writes a `users` row.
 fn trusted_proxy_identity_enabled(auth: &AuthSettings) -> bool {
     configured(auth.actor_proxy_bearer_token.as_ref())
 }
