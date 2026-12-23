@@ -185,8 +185,13 @@ async fn read_and_send(
     body: Body,
     log: &mut CallLog,
 ) -> Result<String, Refusal> {
-    let audio = read_limited(body, service.max_bytes, service.upload_idle_limit).await?;
-    log.bytes = audio.len();
+    let audio = read_limited(
+        body,
+        service.max_bytes,
+        service.upload_idle_limit,
+        &mut log.bytes,
+    )
+    .await?;
     if audio.is_empty() {
         return Err(Refusal::EmptyAudio);
     }
@@ -224,12 +229,14 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// Collect the body, stopping at the first chunk that crosses `max_bytes`.
+/// `received` counts what arrived, also when the upload is refused or stalls.
 /// `axum::body::to_bytes` reports that and a broken upload as one opaque
 /// error, and the two need different answers.
 async fn read_limited(
     body: Body,
     max_bytes: usize,
     idle_limit: Duration,
+    received: &mut usize,
 ) -> Result<Vec<u8>, Refusal> {
     let mut audio = Vec::new();
     let mut chunks = body.into_data_stream();
@@ -238,6 +245,7 @@ async fn read_limited(
         .map_err(|_| Refusal::TimedOut)?
     {
         let chunk = chunk.map_err(|_| Refusal::UnreadableBody)?;
+        *received = received.saturating_add(chunk.len());
         if audio.len().saturating_add(chunk.len()) > max_bytes {
             return Err(Refusal::TooLarge);
         }

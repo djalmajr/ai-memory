@@ -549,6 +549,25 @@ async fn a_stalled_upload_gives_its_slot_back_before_the_time_limit() {
 }
 
 #[tokio::test]
+async fn a_slow_but_steady_upload_outlives_the_idle_limit() {
+    let h = harness(vec![], false).await;
+    let speech = Speech::start(vec![Answer::Text]).await;
+    let mut service = service(&speech.base_url);
+    let idle_limit = Duration::from_secs(1);
+    service.upload_idle_limit = idle_limit;
+    let router = mount(&h, Some(service));
+    let started = std::time::Instant::now();
+    let steady = Body::from_stream(futures_util::stream::iter(0..8).then(|index| async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let piece: &'static [u8] = if index == 0 { AUDIO } else { b"more" };
+        Ok::<_, std::io::Error>(Bytes::from_static(piece))
+    }));
+    let answer = send(&router, request(&h.alice, "audio/webm", steady)).await;
+    assert_eq!(answer.0, StatusCode::OK);
+    assert!(started.elapsed() > idle_limit);
+}
+
+#[tokio::test]
 async fn one_person_has_one_transcription_at_a_time() {
     let (h, speech, router) = stage(vec![Answer::Hold]).await;
     let first = record_in_background(&router, &h.alice);
@@ -707,5 +726,19 @@ async fn the_log_has_size_duration_and_outcome_and_nothing_else() {
     call.abort();
     let _ = call.await;
     assert!(captured.0.lock().unwrap().contains("outcome=\"cancelled\""));
+
+    // An upload that stops halfway reports the bytes that did arrive.
+    captured.0.lock().unwrap().clear();
+    let mut stalling = service(&other.base_url);
+    stalling.upload_idle_limit = Duration::from_millis(200);
+    let router = mount(&h, Some(stalling));
+    let half = Body::from_stream(
+        futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(AUDIO))])
+            .chain(futures_util::stream::pending()),
+    );
+    send(&router, request(&h.alice, "audio/webm", half)).await;
+    let log = captured.0.lock().unwrap().clone();
+    assert!(log.contains(&format!("bytes={}", AUDIO.len())), "{log}");
+    assert!(log.contains("outcome=\"timeout\""), "{log}");
     drop(guard);
 }
