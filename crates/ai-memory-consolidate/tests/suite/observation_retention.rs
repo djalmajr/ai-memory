@@ -740,3 +740,106 @@ async fn token_retention_dry_run_disabled_and_bounded_batches() {
         .is_err()
     );
 }
+
+/// Kept map-reduce results age out only while their retention is on. The dry
+/// run deletes nothing and gives the number the real run then deletes.
+#[tokio::test]
+async fn map_result_retention_dry_run_disabled_and_bounded_batches() {
+    use ai_memory_consolidate::{
+        ColdClusterDedup, LedgerRetention, run_sweep_with_map_result_retention,
+    };
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let f = seed(&store).await;
+    let other = store
+        .writer
+        .get_or_create_project(f.ws, "other".to_string(), None)
+        .await
+        .unwrap();
+    let conn = aux(&store);
+    for (sid, state) in [(f.unconsolidated, "pending"), (f.evicted, "running")] {
+        conn.execute(
+            "INSERT INTO session_consolidation_jobs (session_id, workspace_id, project_id, \
+             generation, state, requested_at, next_attempt_at) VALUES (?1, ?2, ?3, 9, ?4, 1, 1)",
+            params![sid.as_bytes(), f.ws.as_bytes(), f.proj.as_bytes(), state],
+        )
+        .unwrap();
+    }
+    let days_ago =
+        |days: i64| jiff::Timestamp::now().as_microsecond() - days * US_PER_DAY - US_PER_DAY / 2;
+    for (project, sid, fingerprint, age) in [
+        (f.proj, f.consolidated, "old-1", 7),
+        (f.proj, f.consolidated, "old-2", 7),
+        (f.proj, f.consolidated, "old-3", 400),
+        (f.proj, f.consolidated, "fresh", 6),
+        (f.proj, f.unconsolidated, "waiting", 400),
+        (f.proj, f.evicted, "running", 400),
+        (other, f.consolidated, "other-project", 400),
+    ] {
+        store
+            .writer
+            .record_consolidation_chunk(f.ws, project, sid, fingerprint.into(), "{}".into())
+            .await
+            .unwrap();
+        conn.execute(
+            "UPDATE consolidation_chunk_progress SET created_at = ?1 WHERE chunk_fingerprint = ?2",
+            params![days_ago(age), fingerprint],
+        )
+        .unwrap();
+    }
+    let left = || -> Vec<String> {
+        conn.prepare(
+            "SELECT chunk_fingerprint FROM consolidation_chunk_progress ORDER BY chunk_fingerprint",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let kept = ["fresh", "other-project", "running", "waiting"];
+    let all = [
+        "fresh",
+        "old-1",
+        "old-2",
+        "old-3",
+        "other-project",
+        "running",
+        "waiting",
+    ];
+    for (days, dry_run, counts, rows) in [
+        (0, false, (0, 0, 0), &all[..]),
+        (7, true, (3, 0, 0), &all[..]),
+        (7, false, (3, 3, 2), &kept[..]),
+        (7, false, (0, 0, 1), &kept[..]),
+    ] {
+        let report = run_sweep_with_map_result_retention(
+            &store.reader,
+            &store.writer,
+            None,
+            f.ws,
+            f.proj,
+            &DecayParams::default(),
+            0.0,
+            ObservationRetention { days: 0, batch: 2 },
+            false,
+            ColdClusterDedup::default(),
+            LedgerRetention::default(),
+            0,
+            days,
+            dry_run,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                report.map_results_prunable,
+                report.map_results_pruned,
+                report.map_result_prune_batches
+            ),
+            counts,
+            "days={days} dry_run={dry_run}"
+        );
+        assert_eq!(left(), rows, "days={days} dry_run={dry_run}");
+    }
+}

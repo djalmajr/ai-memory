@@ -22,6 +22,7 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `backup --to` | ✅ sim | não | n/a | Transmite um tarball compactado com gzip a partir do `sqlite3 .backup` online do servidor mais a árvore da wiki. Seguro junto ao escritor ativo. |
 | passagem do livro-razão de eventos no `forget-sweep` (`[decay] ledger_retention_months`) | ✅ sim | *arquivos* antigos do livro-razão de eventos de hooks (`log-YYYY-MM.md`) do disco, nada no banco de dados | nenhum comando do ai-memory restaura um livro-razão (`restore-page` restaura apenas páginas); o conteúdo permanece no histórico do git da wiki quando um ponto de verificação o capturou, recuperável com git simples até que o repositório seja compactado | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `ledgers_prunable` e `ledger_bytes_prunable`. Online por meio da API de administração. Apenas um arquivo cujo nome seja `log-YYYY-MM.md` **e** cujo conteúdo comece com uma entrada de hook do livro-razão se qualifica; `log.md`, o mês atual e o mês anterior nunca são excluídos, qualquer que seja a configuração. Cada remoção consulta a cadeia de admissão bloqueante (operação `delete_event_ledger`); um webhook com política `reject` mantém o arquivo e o relatório o contabiliza em `ledgers_undeleted`. |
 | passagem de ferramentas de chamadas de token no `forget-sweep` (`[decay] token_call_tool_retention_days`) | ✅ sim | linhas de referência de ferramentas (`token_call_tools`) de chamadas antigas em sessões encerradas; `token_calls` e os totais em `session_usage` permanecem intactos | não | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `token_call_tools_prunable`. Poda apenas sessões encerradas no espaço de trabalho/projeto selecionado, em transações limitadas por `observation_prune_batch`. |
+| passagem de resultados do map no `forget-sweep` (`[consolidation] map_result_retention_days`) | ✅ sim | resultados do map-reduce (`consolidation_chunk_progress`) que nenhuma página publicada usou nesse número de dias; páginas e observações permanecem intactas | não, mas o próximo resumo da sessão os calcula de novo | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `map_results_prunable`. Pula sessões com job de consolidação pendente ou em execução e exclui em transações limitadas por `observation_prune_batch`. |
 | `reclaim-ledger-versions` | ✅ sim | apenas *versões* de página do livro-razão substituídas anteriores à #660 | não (a versão mais recente da página permanece) | Simulação (dry-run) por padrão; precisa de `--confirm` para excluir. Online por meio do ator escritor, seguro junto ao escritor ativo. Filtrado por conteúdo: apenas versões não recentes e que não sejam de declínio de `log.md`/`log-YYYY-MM.md` cujo corpo comece com uma entrada de hook do livro-razão são removidas; uma página real que apenas compartilha o nome não é tocada. `--compact` adicionalmente reconstrói o FTS e executa `VACUUM` para recuperar os bytes liberados. |
 | `checkpoints` | ✅ sim | não | n/a | Lista os pontos de verificação recentes do git da wiki. Somente leitura. |
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ sim | substitui a versão de uma página markdown | sim (restaurar outra versão retida) | Restaura uma página do histórico git da wiki ou uma versão de página retida do SQLite, reindexa-a e grava um ponto de verificação pós-restauração. `--page-id` alcança o histórico de origem preservado por `merge-project`; ele não restaura outro estado do banco de dados. |
@@ -1565,7 +1566,8 @@ Estágios concluídos ficam em `consolidation_chunk_progress`, com chave
 de conteúdo (versões dos prompts, modelo, texto e ids das observações, posição no
 estágio e, em uma metade re-mapeada, o marcador de divisão — em uma metade de um
 grupo de reduce, o marcador de divisão e a posição da metade na divisão), nunca
-de timestamp; as linhas são removidas após a publicação. Uma metade re-mapeada
+de timestamp; as linhas são removidas após a publicação, a menos que os
+resultados do map sejam mantidos (próxima seção). Uma metade re-mapeada
 grava checkpoint com fingerprint próprio, que nunca aliasa o de um bloco
 normal, e o bloco que falhou cobertura — ou cuja resposta foi descartada por
 grounding — não grava nenhum, e uma retomada reusa os sub-blocos prontos sem
@@ -1579,6 +1581,62 @@ Um checkpoint de outro escopo é invisível para uma retomada. A chave não pode
 ultrapassar `max_input_tokens`, e um valor positivo precisa deixar espaço para
 uma parte mínima do map mais os prompts fixos, com a margem de segurança
 configurada.
+
+### Manter resultados do map entre resumos (opcional)
+
+Uma sessão longa que é retomada é resumida de novo desde a primeira observação,
+e por padrão todas as chamadas do map são pagas outra vez. `[consolidation]
+map_result_retention_days` (variável
+`AI_MEMORY_CONSOLIDATION__MAP_RESULT_RETENTION_DAYS`) é `0` por padrão: os
+resultados são excluídos depois de cada página publicada. Um valor de `1` a `365`
+mantém os resultados do map que formaram a página. O próximo resumo então
+pergunta ao modelo apenas sobre os blocos novos ou alterados, e ainda cobre a
+sessão inteira. Um bloco que precisou ser dividido vai direto para as metades. Um
+resultado mantido que não pode mais ser lido é pedido de novo, com um aviso no
+log.
+
+Isso só ajuda sessões que passam pelo map-reduce. Uma sessão resumida em uma
+única chamada, porque cabe, porque `chunk_input_tokens` é `0` ou porque o
+planejamento a recusou, não reaproveita nada. Um modelo diferente ou uma nova
+versão do prompt também recomeça do zero.
+
+**O que fica gravado.** As linhas de `consolidation_chunk_progress` guardam texto
+que o modelo derivou da sessão: títulos, resumos e fatos extraídos. Elas ficam no
+banco entre um resumo e outro, e todo backup feito nesse meio-tempo as contém.
+Elas são excluídas quando:
+
+- a próxima página da sessão é publicada, no caso dos resultados que ela não usou;
+- o próprio agente escreve a página da sessão, assim que o próximo resumo a
+  encontra;
+- a poda de observações exclui alguma observação da sessão naquele projeto;
+- a sessão, o projeto ou o espaço de trabalho é expurgado ou excluído;
+- a varredura de esquecimento roda e nenhuma página publicada os usou no número
+  de dias configurado. Cada página publicada reinicia essa contagem.
+
+Como em qualquer outra linha, um backup anterior ainda as contém, e os bytes
+liberados ficam no arquivo do banco até ele ser compactado.
+
+A varredura pula sessões com job de consolidação pendente ou em execução e
+trabalha em transações de `observation_prune_batch`. Ela também remove estágios
+deixados por uma execução que nunca publicou, quando atingem essa idade. Ela roda no cronograma de
+`[maintenance]`, por `ai-memory forget-sweep` e por `memory_forget_sweep`; com o
+cronograma desligado, nada expira até que um dos outros dois rode. O relatório
+conta `map_results_prunable`, `map_results_pruned` e `map_result_prune_batches`;
+uma simulação não exclui nada.
+
+Com `[decay] observation_retention_days` ligado, uma varredura que poda uma
+sessão também exclui os resultados mantidos dela, então o próximo resumo refaz o
+map de tudo o que restou. Uma sessão que perde observações todos os dias perde,
+portanto, o reaproveitamento em um resumo por dia, e não ganha nada se for
+resumida só uma vez por dia.
+
+**Como desligar.** Com a chave de volta em `0`, a varredura não toca mais nessas
+linhas. Uma sessão que publica outra página por map-reduce descarta as suas; as
+das demais ficam. Para removê-las, expurgue a sessão ou o projeto, ou rode uma
+varredura com a chave em `1` antes de voltá-la para `0`. Essa varredura mantém os
+resultados usados no último dia. Enquanto as linhas existirem, uma sessão com um
+resultado mantido ilegível falha na consolidação em vez de pedir de novo, como
+sempre acontece com a chave em `0`.
 
 ## Fluxos de trabalho do operador
 

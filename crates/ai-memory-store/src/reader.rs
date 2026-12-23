@@ -8151,6 +8151,29 @@ impl ReaderPool {
         }).await
     }
 
+    /// Count the map-reduce checkpoints of this project that the age sweep
+    /// would delete: the same rows as
+    /// [`crate::WriterHandle::prune_expired_consolidation_chunks`], read-only.
+    ///
+    /// # Errors
+    /// Propagates SQL errors.
+    pub async fn expired_consolidation_chunk_count(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+    ) -> StoreResult<usize> {
+        self.with_conn(move |conn| {
+            let n: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) {}", crate::ops::EXPIRED_CHECKPOINTS_SQL),
+                params![workspace_id.as_bytes(), project_id.as_bytes(), cutoff_us],
+                |row| row.get(0),
+            )?;
+            Ok(usize::try_from(n).unwrap_or(0))
+        })
+        .await
+    }
+
     /// Count the observations the prune pass would delete for this scope.
     ///
     /// Same predicate as

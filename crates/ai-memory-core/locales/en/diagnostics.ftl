@@ -760,6 +760,7 @@ diag-consolidation-min-resummary-interval-secs-must-be = consolidation.min_resum
 diag-consolidation-outage-pause-initial-secs-must-be = consolidation.outage_pause_initial_secs must be at least 1 second
 diag-consolidation-outage-pause-max-secs-must-be-at-least = consolidation.outage_pause_max_secs ({ $value0 }) must be at least consolidation.outage_pause_initial_secs ({ $value1 })
 diag-consolidation-outage-pause-max-secs-must-be-at-most = consolidation.outage_pause_max_secs must be at most { $value0 } seconds (one year); got { $value1 }
+diag-consolidation-map-result-retention-days-must-be = consolidation.map_result_retention_days must be 0 (off) or at most { $value0 } days (one year); got { $value1 }
 diag-llm-timeout-secs-must-be-at-least = llm_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_LLM_TIMEOUT_SECS is read in seconds
 diag-llm-quota-cooldown-secs-must-be-between = llm_quota_cooldown_secs must be between { $min } and { $max } seconds (got { $value0 }); AI_MEMORY_LLM_QUOTA_COOLDOWN_SECS is read in seconds
 diag-rerank-timeout-secs-must-be-at-least = rerank_timeout_secs must be at least 1 second (got { $value0 }); AI_MEMORY_RERANK_TIMEOUT_SECS is read in seconds

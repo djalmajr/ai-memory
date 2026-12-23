@@ -200,6 +200,14 @@ pub(crate) enum WriteCmd {
         session_id: SessionId,
         reply: oneshot::Sender<StoreResult<()>>,
     },
+    RetainConsolidationChunks {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        keep: Vec<String>,
+        observations: Vec<ObservationId>,
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     UpsertPage {
         page: NewPage,
         authority: crate::project_authz::WriteAuthority,
@@ -565,6 +573,13 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<usize>>,
     },
     PruneTokenCallTools {
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
+        reply: oneshot::Sender<StoreResult<usize>>,
+    },
+    PruneExpiredConsolidationChunks {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         cutoff_us: i64,
@@ -1778,6 +1793,34 @@ impl WriterHandle {
             workspace_id,
             project_id,
             session_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete one session scope's map-reduce stages outside `keep` and refresh
+    /// the ones that stay, in one transaction. Nothing stays unless every one of
+    /// `observations`, the rows' sources, still exists in that scope. See
+    /// [`crate::ops::retain_consolidation_chunks`].
+    ///
+    /// # Errors
+    /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
+    pub async fn retain_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        session_id: SessionId,
+        keep: Vec<String>,
+        observations: Vec<ObservationId>,
+    ) -> StoreResult<()> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::RetainConsolidationChunks {
+            workspace_id,
+            project_id,
+            session_id,
+            keep,
+            observations,
             reply: tx,
         })
         .await?;
@@ -3096,6 +3139,31 @@ impl WriterHandle {
     ) -> StoreResult<usize> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::PruneTokenCallTools {
+            workspace_id,
+            project_id,
+            cutoff_us,
+            batch,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Delete one bounded batch of a project's map-reduce checkpoints older
+    /// than `cutoff_us`, skipping sessions with a job the worker can still
+    /// claim.
+    ///
+    /// # Errors
+    /// Returns a writer or database error.
+    pub async fn prune_expired_consolidation_chunks(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        cutoff_us: i64,
+        batch: usize,
+    ) -> StoreResult<usize> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PruneExpiredConsolidationChunks {
             workspace_id,
             project_id,
             cutoff_us,
@@ -5281,6 +5349,24 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     ops::clear_consolidation_chunks(&conn, &workspace_id, &project_id, &session_id);
                 send_or_warn(reply, result, "clear_consolidation_chunks");
             }
+            WriteCmd::RetainConsolidationChunks {
+                workspace_id,
+                project_id,
+                session_id,
+                keep,
+                observations,
+                reply,
+            } => {
+                let result = ops::retain_consolidation_chunks(
+                    &mut conn,
+                    &workspace_id,
+                    &project_id,
+                    &session_id,
+                    &keep,
+                    &observations,
+                );
+                send_or_warn(reply, result, "retain_consolidation_chunks");
+            }
             WriteCmd::UpsertPage {
                 page,
                 authority,
@@ -6019,6 +6105,22 @@ fn worker_loop(mut conn: Connection, mut rx: mpsc::Receiver<WriteCmd>) {
                     batch,
                 );
                 send_or_warn(reply, result, "prune_token_call_tools");
+            }
+            WriteCmd::PruneExpiredConsolidationChunks {
+                workspace_id,
+                project_id,
+                cutoff_us,
+                batch,
+                reply,
+            } => {
+                let result = ops::prune_expired_consolidation_chunks(
+                    &conn,
+                    workspace_id,
+                    project_id,
+                    cutoff_us,
+                    batch,
+                );
+                send_or_warn(reply, result, "prune_expired_consolidation_chunks");
             }
             WriteCmd::PruneConsolidatedObservations {
                 workspace_id,

@@ -621,6 +621,14 @@ max_output_tokens = 32000
 # maximum also caps the provider's own retry hint.
 # outage_pause_initial_secs = 60
 # outage_pause_max_secs = 600
+#
+# Days to keep the map results a published map-reduce page was built from, so
+# the next summary of a session that grew asks the model only about its new or
+# changed blocks. 0 (default) deletes them after each page. The forget sweep
+# deletes results no page has used for this many days. They hold text derived
+# from the session and are part of backups. At most 365. Sessions summarized in
+# a single call (see chunk_input_tokens) gain nothing.
+# map_result_retention_days = 0
 
 # Optional hard pre-send ceiling for every chat job, including consolidation,
 # review, bootstrap, lint, dream and LLM reranking. Requires the exact

@@ -5887,6 +5887,9 @@ pub fn prune_token_call_tools(
 /// one-directional — it can only lower a watermark that is now above reality.
 /// Bounding it to the ids the delete returned also repairs sessions whose row
 /// lives in a different scope than the observations being pruned.
+///
+/// The touched sessions' map-reduce checkpoints in this project go in the same
+/// transaction, so text derived from a pruned observation does not outlive it.
 pub fn prune_consolidated_observations(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
@@ -5952,6 +5955,14 @@ pub fn prune_consolidated_observations(
                          SELECT COUNT(*) FROM observations o WHERE o.session_id = sessions.id \
                      )",
                 params![session_id],
+            )?;
+            // Map-reduce checkpoints hold text derived from the rows just
+            // deleted. Scoped to the pruned project: a stage is built only
+            // from its own scope's rows, and another project's are intact.
+            tx.execute(
+                "DELETE FROM consolidation_chunk_progress \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+                params![workspace_id.as_bytes(), project_id.as_bytes(), session_id],
             )?;
         }
         audit_with_detail(
@@ -7529,6 +7540,16 @@ fn audit_with_detail(
     Ok(())
 }
 
+/// `+workspace_id` keeps the planner off the primary key, whose usable prefix
+/// here is the workspace alone: every moved session would scan all of that
+/// workspace's checkpoints. The session index is left.
+const REORG_MOVE_CHECKPOINTS_SQL: &str = "UPDATE OR IGNORE consolidation_chunk_progress SET project_id = ?1 \
+     WHERE session_id = ?2 AND +workspace_id = ?3 AND project_id != ?1";
+
+/// See [`REORG_MOVE_CHECKPOINTS_SQL`].
+const REORG_DROP_LEFTOVER_CHECKPOINTS_SQL: &str = "DELETE FROM consolidation_chunk_progress \
+     WHERE session_id = ?2 AND +workspace_id = ?3 AND project_id != ?1";
+
 /// Retro-fit sessions + observations to per-cwd projects and graveyard
 /// any `is_latest=1` pages (which are mash-ups across the old single-project
 /// bucket). Executes atomically in one transaction.
@@ -7582,6 +7603,25 @@ pub fn reorg_sessions(
             ],
         )?;
         observations_updated += obs_rows;
+        // Map-reduce checkpoints follow the observations they were built
+        // from. A row the destination already holds answers the same block,
+        // so it wins the collision and the leftover source row is deleted.
+        tx.execute(
+            REORG_MOVE_CHECKPOINTS_SQL,
+            params![
+                new_project_id.as_bytes(),
+                session_id.as_bytes(),
+                workspace_id.as_bytes()
+            ],
+        )?;
+        tx.execute(
+            REORG_DROP_LEFTOVER_CHECKPOINTS_SQL,
+            params![
+                new_project_id.as_bytes(),
+                session_id.as_bytes(),
+                workspace_id.as_bytes()
+            ],
+        )?;
     }
     // Graveyard only this workspace's latest pages; sibling workspaces may
     // have already-consolidated pages that must remain current. Both
@@ -9091,6 +9131,115 @@ pub fn clear_consolidation_chunks(
             session_id.as_bytes(),
         ],
     )?;
+    Ok(())
+}
+
+/// Which of a project's map-reduce checkpoints the age sweep deletes, shared by
+/// the delete and its dry-run count (`ReaderPool::expired_consolidation_chunk_count`)
+/// so a dry run reports exactly what a real run would delete. `?1` and `?2` name
+/// the project, `?3` the age limit. A job the worker can still claim (see
+/// [`OBSERVATION_PRUNE_SESSION_GUARD_SQL`]) will reuse its session's rows,
+/// in whichever project they are.
+pub(crate) const EXPIRED_CHECKPOINTS_SQL: &str = "FROM consolidation_chunk_progress c \
+     WHERE c.workspace_id = ?1 AND c.project_id = ?2 AND c.created_at < ?3 \
+       AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs j \
+                       WHERE j.session_id = c.session_id \
+                         AND j.state IN ('pending', 'running'))";
+
+/// Delete one bounded batch of a project's map-reduce checkpoints that no
+/// published page has used since `cutoff_us`, oldest first. Returns how many
+/// rows went. A manual round that is running has no job to protect its rows;
+/// losing one costs it a repeated map call, never part of the page.
+///
+/// # Errors
+/// Returns [`StoreError`] if the SQL statement fails.
+pub fn prune_expired_consolidation_chunks(
+    conn: &Connection,
+    workspace_id: WorkspaceId,
+    project_id: ProjectId,
+    cutoff_us: i64,
+    batch: usize,
+) -> StoreResult<usize> {
+    Ok(conn.execute(
+        &format!(
+            "DELETE FROM consolidation_chunk_progress WHERE rowid IN \
+             (SELECT c.rowid {EXPIRED_CHECKPOINTS_SQL} ORDER BY c.created_at LIMIT ?4)"
+        ),
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            cutoff_us,
+            i64::try_from(batch).unwrap_or(i64::MAX),
+        ],
+    )?)
+}
+
+/// Whether one observation is still in the scope its checkpoints belong to.
+const OBSERVATION_IN_SCOPE_SQL: &str = "SELECT 1 FROM observations \
+     WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3 AND session_id = ?4";
+
+/// Delete every recorded stage of one session's scope whose fingerprint is not
+/// in `keep`, and refresh `created_at` on the ones that stay: for a kept row it
+/// means "last used by a published page". One transaction, so a failure leaves
+/// every row as it was. An empty `keep` deletes the same rows as
+/// [`clear_consolidation_chunks`]; a fingerprint without a row is ignored.
+///
+/// `observations` are the sources of the kept rows. A prune that ran while the
+/// round was in flight may have deleted some of them, and text derived from a
+/// deleted observation must not stay, so if any is missing from this scope no
+/// row is kept.
+///
+/// # Errors
+/// Returns [`StoreError`] if a SQL statement or the commit fails.
+pub fn retain_consolidation_chunks(
+    conn: &mut Connection,
+    workspace_id: &WorkspaceId,
+    project_id: &ProjectId,
+    session_id: &SessionId,
+    keep: &[String],
+    observations: &[ObservationId],
+) -> StoreResult<()> {
+    let tx = conn.transaction()?;
+    let mut sources_exist = true;
+    {
+        let mut in_scope = tx.prepare(OBSERVATION_IN_SCOPE_SQL)?;
+        for id in observations {
+            if !in_scope.exists(params![
+                id.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                session_id.as_bytes(),
+            ])? {
+                sources_exist = false;
+                break;
+            }
+        }
+    }
+    let keep = if sources_exist { keep } else { &[] };
+    // One bound JSON array, so the size of the kept set never meets SQLite's
+    // limit on bound parameters.
+    tx.execute(
+        "DELETE FROM consolidation_chunk_progress \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3 \
+           AND chunk_fingerprint NOT IN (SELECT value FROM json_each(?4))",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            session_id.as_bytes(),
+            serde_json::to_string(keep)?,
+        ],
+    )?;
+    tx.execute(
+        "UPDATE consolidation_chunk_progress SET created_at = ?4 \
+         WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3",
+        params![
+            workspace_id.as_bytes(),
+            project_id.as_bytes(),
+            session_id.as_bytes(),
+            Timestamp::now().as_microsecond(),
+        ],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
@@ -11925,6 +12074,428 @@ pub(crate) mod tests {
                 "clearing one scope must not touch a foreign scope"
             );
         }
+    }
+
+    /// `(fingerprint, extraction, created_at)` of every checkpoint in a scope.
+    fn checkpoint_rows(
+        conn: &Connection,
+        ws: &WorkspaceId,
+        proj: &ProjectId,
+        session: &SessionId,
+    ) -> Vec<(String, String, i64)> {
+        conn.prepare(
+            "SELECT chunk_fingerprint, extraction_json, created_at \
+             FROM consolidation_chunk_progress \
+             WHERE workspace_id = ?1 AND project_id = ?2 AND session_id = ?3 \
+             ORDER BY chunk_fingerprint",
+        )
+        .unwrap()
+        .query_map(
+            params![ws.as_bytes(), proj.as_bytes(), session.as_bytes()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    /// Date every checkpoint far in the past, so a refresh is visible.
+    fn age_checkpoints(conn: &Connection) {
+        conn.execute("UPDATE consolidation_chunk_progress SET created_at = 1", [])
+            .unwrap();
+    }
+
+    /// Retain drops the rows outside the kept set, refreshes the kept ones,
+    /// and leaves the same fingerprints of every other scope alone.
+    #[test]
+    fn retain_consolidation_chunks_keeps_only_the_named_rows_of_one_scope() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let proj_other = get_or_create_project(&mut conn, &ws, "proj-other", None).unwrap();
+        let session = SessionId::new();
+        let session_other = SessionId::new();
+        begin_session(&mut conn, &hook_session(session, ws, proj, None)).unwrap();
+        begin_session(&mut conn, &hook_session(session_other, ws, proj, None)).unwrap();
+        let foreign = [
+            (ws_other, proj, session),
+            (ws, proj_other, session),
+            (ws, proj, session_other),
+        ];
+        for (w, p, s) in foreign.iter().chain([&(ws, proj, session)]) {
+            for fp in ["keep", "drop"] {
+                record_consolidation_chunk(&conn, w, p, s, fp, "text").unwrap();
+            }
+        }
+        age_checkpoints(&conn);
+        let before = Timestamp::now().as_microsecond();
+
+        let keep = ["keep".to_owned(), "never-recorded".to_owned()];
+        retain_consolidation_chunks(&mut conn, &ws, &proj, &session, &keep, &[]).unwrap();
+
+        let rows = checkpoint_rows(&conn, &ws, &proj, &session);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("keep", "text"));
+        assert!(rows[0].2 >= before, "a kept row is dated by its last use");
+        let untouched = [("drop", "text", 1), ("keep", "text", 1)]
+            .map(|(fp, text, at)| (fp.to_owned(), text.to_owned(), at));
+        for (w, p, s) in &foreign {
+            assert_eq!(checkpoint_rows(&conn, w, p, s), untouched);
+        }
+
+        retain_consolidation_chunks(&mut conn, &ws, &proj, &session, &[], &[]).unwrap();
+        assert!(checkpoint_rows(&conn, &ws, &proj, &session).is_empty());
+        for (w, p, s) in &foreign {
+            assert_eq!(checkpoint_rows(&conn, w, p, s), untouched);
+        }
+    }
+
+    /// Kept rows need every observation behind them in the exact scope. One that
+    /// is gone, or that only exists elsewhere, leaves no row of this session.
+    #[test]
+    fn retain_consolidation_chunks_keeps_nothing_when_a_source_is_gone() {
+        for damage in [
+            None,
+            Some("DELETE FROM observations WHERE id = ?1"),
+            Some(
+                "UPDATE observations SET workspace_id = (SELECT id FROM workspaces WHERE name = 'ws-other') WHERE id = ?1",
+            ),
+            Some(
+                "UPDATE observations SET project_id = (SELECT id FROM projects WHERE name = 'proj-other') WHERE id = ?1",
+            ),
+            Some(
+                "UPDATE observations SET session_id = (SELECT id FROM sessions WHERE id != session_id) WHERE id = ?1",
+            ),
+        ] {
+            let (_tmp, mut conn, ws, proj) = fresh_db();
+            get_or_create_workspace(&mut conn, "ws-other").unwrap();
+            get_or_create_project(&mut conn, &ws, "proj-other", None).unwrap();
+            let (session, _) = seed_session(&mut conn, ws, proj, "first");
+            let (sibling, _) = seed_session(&mut conn, ws, proj, "sibling");
+            conn.execute(
+                "UPDATE observations SET session_id = ?1",
+                params![session.as_bytes()],
+            )
+            .unwrap();
+            let sources: Vec<ObservationId> = conn
+                .prepare("SELECT id FROM observations")
+                .unwrap()
+                .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .map(|id| ObservationId::from_slice(&id.unwrap()).unwrap())
+                .collect();
+            assert_eq!(sources.len(), 2);
+            for s in [session, sibling] {
+                record_consolidation_chunk(&conn, &ws, &proj, &s, "keep", "text").unwrap();
+            }
+            if let Some(sql) = damage {
+                // The last one, so checking only the first is not enough.
+                assert_eq!(
+                    conn.execute(sql, params![sources[1].as_bytes()]).unwrap(),
+                    1
+                );
+            }
+            let keep = ["keep".to_owned()];
+            retain_consolidation_chunks(&mut conn, &ws, &proj, &session, &keep, &sources).unwrap();
+            assert_eq!(
+                checkpoint_rows(&conn, &ws, &proj, &session).len(),
+                usize::from(damage.is_none()),
+                "{damage:?}"
+            );
+            assert_eq!(checkpoint_rows(&conn, &ws, &proj, &sibling).len(), 1);
+        }
+    }
+
+    /// These run once per moved session or kept observation on the single
+    /// writer, so none may scan a workspace's rows.
+    #[test]
+    fn checkpoint_statements_search_by_their_narrow_index() {
+        let (_tmp, conn, _ws, _proj) = fresh_db();
+        let plan = |sql: &str, params: usize| -> String {
+            conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(
+                    rusqlite::params_from_iter(vec![Option::<i64>::None; params]),
+                    |r| r.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+                .join("; ")
+        };
+        for (sql, params, expected) in [
+            (
+                REORG_MOVE_CHECKPOINTS_SQL,
+                3,
+                "SEARCH consolidation_chunk_progress USING INDEX \
+                 idx_consolidation_chunk_progress_session (session_id=?)",
+            ),
+            (
+                REORG_DROP_LEFTOVER_CHECKPOINTS_SQL,
+                3,
+                "SEARCH consolidation_chunk_progress USING INDEX \
+                 idx_consolidation_chunk_progress_session (session_id=?)",
+            ),
+            (
+                OBSERVATION_IN_SCOPE_SQL,
+                4,
+                "SEARCH observations USING INDEX sqlite_autoindex_observations_1 (id=?)",
+            ),
+        ] {
+            let got = plan(sql, params);
+            println!("SQLite {}: {got}", rusqlite::version());
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// The age sweep takes a project's old rows only, oldest first and one
+    /// batch at a time. A session with a job the worker can still claim keeps
+    /// its rows, in whichever project they are.
+    #[test]
+    fn the_age_sweep_takes_only_old_rows_nothing_will_reuse() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let mut left_alone = Vec::new();
+        let mut taken = Vec::new();
+        for (state, goes) in [
+            (None, true),
+            (Some("completed"), true),
+            (Some("failed"), true),
+            (Some("superseded"), true),
+            (Some("pending"), false),
+            (Some("running"), false),
+        ] {
+            let sid = SessionId::new();
+            begin_session(&mut conn, &hook_session(sid, ws, proj, None)).unwrap();
+            if let Some(state) = state {
+                conn.execute(
+                    "INSERT INTO session_consolidation_jobs \
+                     (session_id, workspace_id, project_id, generation, state, requested_at, \
+                      next_attempt_at) VALUES (?1, ?2, ?3, 1, ?4, 1, 1)",
+                    params![sid.as_bytes(), ws.as_bytes(), proj.as_bytes(), state],
+                )
+                .unwrap();
+            }
+            for (w, p, fp, at) in [
+                (ws, proj, "oldest", 1),
+                (ws, proj, "old", 99),
+                (ws, proj, "at-the-limit", 100),
+                (ws, other, "old", 1),
+                (ws_other, proj, "old", 1),
+            ] {
+                record_consolidation_chunk(&conn, &w, &p, &sid, fp, "text").unwrap();
+                conn.execute(
+                    "UPDATE consolidation_chunk_progress SET created_at = ?1 \
+                     WHERE workspace_id = ?2 AND project_id = ?3 AND session_id = ?4 \
+                       AND chunk_fingerprint = ?5",
+                    params![at, w.as_bytes(), p.as_bytes(), sid.as_bytes(), fp],
+                )
+                .unwrap();
+            }
+            if goes {
+                taken.push(sid);
+            } else {
+                left_alone.push(sid);
+            }
+        }
+        let named = |conn: &Connection, sid: &SessionId| -> Vec<String> {
+            checkpoint_rows(conn, &ws, &proj, sid)
+                .into_iter()
+                .map(|row| row.0)
+                .collect()
+        };
+
+        let sweep = |conn: &Connection, batch| {
+            prune_expired_consolidation_chunks(conn, ws, proj, 100, batch).unwrap()
+        };
+        assert_eq!(sweep(&conn, 4), 4);
+        for sid in &taken {
+            assert_eq!(named(&conn, sid), ["at-the-limit", "old"], "oldest first");
+        }
+        assert_eq!(sweep(&conn, 100), 4);
+        assert_eq!(sweep(&conn, 100), 0);
+        for sid in &taken {
+            assert_eq!(named(&conn, sid), ["at-the-limit"]);
+        }
+        for sid in &left_alone {
+            assert_eq!(named(&conn, sid), ["at-the-limit", "old", "oldest"]);
+        }
+        for sid in taken.iter().chain(&left_alone) {
+            assert_eq!(checkpoint_rows(&conn, &ws, &other, sid).len(), 1);
+            assert_eq!(checkpoint_rows(&conn, &ws_other, &proj, sid).len(), 1);
+        }
+
+        // The jobs above belong to `proj`; they protect these rows as well.
+        let deleted = prune_expired_consolidation_chunks(&conn, ws, other, 100, 100).unwrap();
+        assert_eq!(deleted, taken.len());
+        for sid in &left_alone {
+            assert_eq!(checkpoint_rows(&conn, &ws, &other, sid).len(), 1);
+        }
+    }
+
+    /// The delete runs first; when the refresh then fails, it is undone.
+    #[test]
+    fn retain_consolidation_chunks_rolls_back_as_a_whole() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let session = SessionId::new();
+        begin_session(&mut conn, &hook_session(session, ws, proj, None)).unwrap();
+        for fp in ["keep", "drop"] {
+            record_consolidation_chunk(&conn, &ws, &proj, &session, fp, "text").unwrap();
+        }
+        let before = checkpoint_rows(&conn, &ws, &proj, &session);
+        conn.execute_batch(
+            "CREATE TRIGGER fail_refresh BEFORE UPDATE ON consolidation_chunk_progress \
+             BEGIN SELECT RAISE(ABORT, 'refresh failed'); END;",
+        )
+        .unwrap();
+        let keep = ["keep".to_owned()];
+        retain_consolidation_chunks(&mut conn, &ws, &proj, &session, &keep, &[]).unwrap_err();
+        assert_eq!(checkpoint_rows(&conn, &ws, &proj, &session), before);
+
+        conn.execute_batch("DROP TRIGGER fail_refresh").unwrap();
+        retain_consolidation_chunks(&mut conn, &ws, &proj, &session, &keep, &[]).unwrap();
+        assert_eq!(checkpoint_rows(&conn, &ws, &proj, &session).len(), 1);
+    }
+
+    /// Rows kept on purpose must not outlive a purge of their session or
+    /// project.
+    #[test]
+    fn purge_after_retain_leaves_no_checkpoint() {
+        for purge_whole_project in [false, true] {
+            let (_tmp, mut conn, ws, proj) = fresh_db();
+            let (sid, _page) = seed_session(&mut conn, ws, proj, "target");
+            for fp in ["keep", "drop"] {
+                record_consolidation_chunk(&conn, &ws, &proj, &sid, fp, "text").unwrap();
+            }
+            retain_consolidation_chunks(&mut conn, &ws, &proj, &sid, &["keep".to_owned()], &[])
+                .unwrap();
+            let rows = "SELECT COUNT(*) FROM consolidation_chunk_progress";
+            assert_eq!(count(&conn, rows), 1, "control: one row was kept");
+            if purge_whole_project {
+                purge_project(
+                    &mut conn,
+                    &ws,
+                    &proj,
+                    "default/scratch",
+                    None,
+                    false,
+                    Compaction::Skip,
+                    PurgeMode::Commit,
+                )
+                .unwrap();
+            } else {
+                purge_session(
+                    &mut conn,
+                    ws,
+                    proj,
+                    sid,
+                    None,
+                    Compaction::Skip,
+                    PurgeMode::Commit,
+                )
+                .unwrap();
+            }
+            assert_eq!(count(&conn, rows), 0);
+        }
+    }
+
+    /// A checkpoint must not outlive the observations it was built from, so the
+    /// prune deletes it with them: only for the sessions that lost rows, only
+    /// in the pruned project, and as one transaction.
+    #[test]
+    fn pruning_observations_deletes_only_the_touched_sessions_checkpoints() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let other = get_or_create_project(&mut conn, &ws, "other", None).unwrap();
+        let (pruned, _) = seed_session(&mut conn, ws, proj, "pruned");
+        let (queued, _) = seed_session(&mut conn, ws, proj, "queued");
+        let (recent, _) = seed_session(&mut conn, ws, proj, "recent");
+        conn.execute(
+            "INSERT INTO session_consolidation_jobs \
+             (session_id, workspace_id, project_id, generation, state, requested_at, \
+              next_attempt_at) VALUES (?1, ?2, ?3, 1, 'pending', 1, 1)",
+            params![queued.as_bytes(), ws.as_bytes(), proj.as_bytes()],
+        )
+        .unwrap();
+        for sid in [pruned, queued] {
+            conn.execute(
+                "UPDATE observations SET created_at = 1 WHERE session_id = ?1",
+                params![sid.as_bytes()],
+            )
+            .unwrap();
+        }
+        for (p, s) in [
+            (proj, pruned),
+            (other, pruned),
+            (proj, queued),
+            (proj, recent),
+        ] {
+            record_consolidation_chunk(&conn, &ws, &p, &s, "fp", "text").unwrap();
+        }
+        let left = |conn: &Connection| {
+            [
+                (proj, pruned),
+                (other, pruned),
+                (proj, queued),
+                (proj, recent),
+            ]
+            .map(|(p, s)| checkpoint_rows(conn, &ws, &p, &s).len())
+        };
+
+        conn.execute_batch(
+            "CREATE TRIGGER fail_delete BEFORE DELETE ON consolidation_chunk_progress \
+             BEGIN SELECT RAISE(ABORT, 'delete failed'); END;",
+        )
+        .unwrap();
+        prune_consolidated_observations(&mut conn, ws, proj, 2, 100).unwrap_err();
+        assert_eq!(left(&conn), [1, 1, 1, 1]);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM observations"), 3);
+
+        conn.execute_batch("DROP TRIGGER fail_delete").unwrap();
+        let outcome = prune_consolidated_observations(&mut conn, ws, proj, 2, 100).unwrap();
+        assert_eq!(outcome.sessions_touched, [pruned]);
+        assert_eq!(left(&conn), [0, 1, 1, 1]);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM observations"), 2);
+    }
+
+    /// Reorg moves a session's checkpoints with its observations. The
+    /// destination's own row wins a collision, and neither an unplanned
+    /// session nor another workspace is touched.
+    #[test]
+    fn reorg_moves_checkpoints_with_their_session() {
+        let (_tmp, mut conn, ws, proj) = fresh_db();
+        let ws_other = get_or_create_workspace(&mut conn, "ws-other").unwrap();
+        let dest = get_or_create_project(&mut conn, &ws, "reorg-dest", None).unwrap();
+        let moved = SessionId::new();
+        let stays = SessionId::new();
+        begin_session(&mut conn, &hook_session(moved, ws, proj, None)).unwrap();
+        begin_session(&mut conn, &hook_session(stays, ws, proj, None)).unwrap();
+        for (w, p, s, fp, text) in [
+            (ws, proj, moved, "fp-a", "source"),
+            (ws, proj, moved, "fp-b", "source"),
+            (ws, dest, moved, "fp-b", "destination"),
+            (ws, proj, stays, "fp-a", "unplanned"),
+            (ws_other, proj, moved, "fp-a", "foreign-ws"),
+        ] {
+            record_consolidation_chunk(&conn, &w, &p, &s, fp, text).unwrap();
+        }
+        age_checkpoints(&conn);
+
+        reorg_sessions(&mut conn, &ws, &[(moved, dest)]).unwrap();
+
+        let row = |fp: &str, text: &str| (fp.to_owned(), text.to_owned(), 1);
+        assert_eq!(
+            checkpoint_rows(&conn, &ws, &dest, &moved),
+            [row("fp-a", "source"), row("fp-b", "destination")]
+        );
+        assert!(checkpoint_rows(&conn, &ws, &proj, &moved).is_empty());
+        assert_eq!(
+            checkpoint_rows(&conn, &ws, &proj, &stays),
+            [row("fp-a", "unplanned")]
+        );
+        assert_eq!(
+            checkpoint_rows(&conn, &ws_other, &proj, &moved),
+            [row("fp-a", "foreign-ws")]
+        );
     }
 
     /// The default for a project purge is the same logical delete `#387`
