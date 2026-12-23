@@ -20689,6 +20689,49 @@ mod tests {
         assert!(!hit_paths(&search(3).await).contains(&"notes/only.md"));
     }
 
+    /// Between pages with the same best rank, the one more wordings find comes
+    /// first; the sum of the ranks never puts a page before a better one.
+    #[test]
+    fn the_sum_of_the_ranks_only_breaks_a_tie_of_the_best_one() {
+        let hit = |path: &str, id: PageId, rank: f64| PageHit {
+            id,
+            path: PagePath::new(path).unwrap(),
+            title: String::new(),
+            snippet: String::new(),
+            rank,
+            superseded: false,
+            pinned: false,
+            trust_class: ai_memory_core::TrustClass::ModelGenerated,
+        };
+        let [once, often, middling] = [PageId::new(), PageId::new(), PageId::new()];
+        let merged = crate::ReaderPool::merge_ranked_hits(
+            vec![
+                vec![
+                    hit("a-once.md", once, -2.0),
+                    hit("b-mid.md", middling, -1.9),
+                ],
+                vec![
+                    hit("z-often.md", often, -2.0),
+                    hit("b-mid.md", middling, -1.9),
+                ],
+                vec![
+                    hit("b-mid.md", middling, -1.9),
+                    hit("z-often.md", often, -1.0),
+                ],
+            ],
+            10,
+        );
+        assert_eq!(hit_paths(&merged), ["z-often.md", "a-once.md", "b-mid.md"]);
+        assert_eq!(merged[0].rank, -2.0, "the best rank is kept, not the sum");
+        // The control: with equal sums too, the path decides.
+        let tied = vec![
+            vec![hit("b.md", once, -2.0)],
+            vec![hit("a.md", often, -2.0)],
+        ];
+        let tied = crate::ReaderPool::merge_ranked_hits(tied, 10);
+        assert_eq!(hit_paths(&tied), ["a.md", "b.md"]);
+    }
+
     /// Without a vector one query keeps the order and the ranks of the global
     /// full-text search, and several still find what each has.
     #[tokio::test]

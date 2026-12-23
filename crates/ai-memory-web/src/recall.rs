@@ -29,9 +29,9 @@ use ai_memory_store::{
 
 use crate::state::WebState;
 
-/// How long an assistant search waits for the embeddings of its wordings, which
-/// are asked for together. A wording whose embedding is late is searched by its
-/// words only, so a slow embedder never eats the turn's own time budget.
+/// How long an assistant search waits for the embeddings of all its wordings
+/// together. A wording that does not fit is searched by its words only, so a
+/// slow embedder never eats the turn's own time budget.
 const WORDINGS_EMBED_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The server's configured retrieval models, handed to the web state once
@@ -130,8 +130,13 @@ pub(crate) async fn search_scopes(
     })
 }
 
-/// Embed every wording at once, each for at most `timeout`. A wording is `None`
-/// when no embedder is configured, or when it failed or was late (logged).
+/// Embed the wordings one after the other, in order, for at most `timeout` in
+/// all. A wording is `None` when no embedder is configured, or when it failed or
+/// was late (logged).
+///
+/// Never several at once: the local embedder has as few as two slots and a query
+/// waits only briefly for one, so one search would take the vector stream from
+/// everyone else's (`ai_memory_llm::EmbeddingCapacity`).
 async fn embed_wordings(
     embedder: Option<&dyn Embedder>,
     wordings: &[&str],
@@ -140,21 +145,28 @@ async fn embed_wordings(
     let Some(embedder) = embedder else {
         return wordings.iter().map(|_| None).collect();
     };
-    futures_util::future::join_all(wordings.iter().map(|wording| async move {
-        let embedding = ai_memory_llm::embed_search_query(embedder, wording);
-        tokio::time::timeout(timeout, embedding)
-            .await
-            .unwrap_or_else(|_| {
-                tracing::warn!(
-                    provider = embedder.provider(),
-                    model = embedder.model(),
-                    timeout_ms = timeout.as_millis(),
-                    "embedder was too slow; searching by words only"
-                );
-                None
-            })
-    }))
-    .await
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut embedded = Vec::with_capacity(wordings.len());
+    for wording in wordings {
+        // `timeout_at` polls once even past the deadline, which would start an
+        // inference nobody waits for.
+        let in_time = if tokio::time::Instant::now() < deadline {
+            let embedding = ai_memory_llm::embed_search_query(embedder, wording);
+            tokio::time::timeout_at(deadline, embedding).await.ok()
+        } else {
+            None
+        };
+        embedded.push(in_time.unwrap_or_else(|| {
+            tracing::warn!(
+                provider = embedder.provider(),
+                model = embedder.model(),
+                timeout_ms = timeout.as_millis(),
+                "embedder was too slow; searching by words only"
+            );
+            None
+        }));
+    }
+    embedded
 }
 
 /// The embedding of each wording, `None` for one to search by its words only.
@@ -295,11 +307,17 @@ fn rerank_candidate(hit: &PageHit) -> RerankCandidate {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use ai_memory_llm::{LlmError, LlmResult};
+    use std::sync::Mutex;
 
-    /// Answers at once, except for a text that says otherwise.
-    struct Uneven;
+    use super::*;
+    use ai_memory_llm::{EmbeddingCapacity, LlmError, LlmResult};
+
+    /// Answers at once, except for a text that says otherwise, and notes each
+    /// text it starts on.
+    #[derive(Default)]
+    struct Uneven {
+        started: Mutex<Vec<String>>,
+    }
 
     #[async_trait::async_trait]
     impl Embedder for Uneven {
@@ -313,26 +331,60 @@ mod tests {
             1
         }
         async fn embed(&self, text: &str) -> LlmResult<Vec<f32>> {
+            self.started.lock().unwrap().push(text.to_owned());
             match text {
                 "stuck" => std::future::pending().await,
-                "broken" => Err(LlmError::UnexpectedShape("down".into())),
-                _ => Ok(vec![1.0]),
+                "broken" => return Err(LlmError::UnexpectedShape("down".into())),
+                "slow" => tokio::time::sleep(Duration::from_millis(200)).await,
+                _ => {}
             }
+            Ok(vec![1.0])
         }
     }
 
     #[tokio::test]
-    async fn a_late_or_failed_embedding_leaves_only_its_own_wording_without_one() {
-        let wordings = ["stuck", "ready", "broken", "stuck"];
+    async fn the_wordings_share_one_time_limit_and_the_first_goes_first() {
+        let embedder = Uneven::default();
+        let wordings = ["question", "broken", "ready", "stuck", "late"];
+        let limit = Duration::from_millis(300);
         let started = std::time::Instant::now();
-        let limit = Duration::from_millis(50);
-        let embedded = embed_wordings(Some(&Uneven), &wordings, limit).await;
+        let embedded = embed_wordings(Some(&embedder), &wordings, limit).await;
         let made: Vec<bool> = embedded.iter().map(Option::is_some).collect();
-        assert_eq!(made, [false, true, false, false]);
-        // Together, not one after the other, and never for good.
+        assert_eq!(made, [true, false, true, false, false]);
         assert!(started.elapsed() >= limit);
-        assert!(started.elapsed() < Duration::from_secs(5));
+        // Past the limit nothing more is asked of the embedder.
+        assert_eq!(*embedder.started.lock().unwrap(), wordings[..4]);
+
+        // The limit is for all of them: three of 200 ms do not fit in 500 ms.
+        let limit = Duration::from_millis(500);
+        let embedded = embed_wordings(Some(&embedder), &["slow"; 3], limit).await;
+        assert!(embedded[0].is_some() && embedded[2].is_none());
+
         let without = embed_wordings(None, &wordings, limit).await;
-        assert!(without.len() == 4 && without.iter().all(Option::is_none));
+        assert!(without.len() == 5 && without.iter().all(Option::is_none));
+    }
+
+    /// On a small server, with two slots, a search in five wordings leaves one
+    /// for the query of someone else, and still embeds all of its own.
+    #[tokio::test]
+    async fn several_wordings_leave_a_slot_for_the_query_of_someone_else() {
+        let embedder: Arc<dyn Embedder> =
+            Arc::new(EmbeddingCapacity::new(Arc::new(Uneven::default()), 2).unwrap());
+        let other = tokio::spawn({
+            let embedder = embedder.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                embedder.embed_query("someone else").await
+            }
+        });
+        let embedded = embed_wordings(
+            Some(embedder.as_ref()),
+            &["slow"; 5],
+            WORDINGS_EMBED_TIMEOUT,
+        )
+        .await;
+        let other = other.await.unwrap();
+        assert!(other.is_ok(), "the other query lost its vector: {other:?}");
+        assert!(embedded.iter().all(Option::is_some));
     }
 }

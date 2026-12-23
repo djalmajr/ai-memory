@@ -240,9 +240,10 @@ impl TurnStep {
 struct SearchArgs {
     #[serde(default)]
     query: Option<String>,
-    /// Other wordings of the same question.
+    /// Other wordings of the same question: a list of texts, or one text. Kept
+    /// as sent, so that a model that writes it wrong does not lose its `query`.
     #[serde(default)]
-    queries: Option<Vec<String>>,
+    queries: serde_json::Value,
     #[serde(default)]
     workspace: Option<String>,
     #[serde(default)]
@@ -253,20 +254,23 @@ struct SearchArgs {
 
 impl SearchArgs {
     /// What to search for: `query`, then the first [`SEARCH_QUERIES`] of
-    /// `queries`. A blank text is ignored, one that repeats another counts
-    /// once, and each is cut at [`SEARCH_WORDING_CHARS`].
+    /// `queries`. What is not a text and a blank text are ignored, one that
+    /// repeats another counts once, and each is cut at [`SEARCH_WORDING_CHARS`].
     fn wordings(&self) -> Vec<String> {
         let mut known = HashSet::new();
-        let mut kept = |text: &String| {
+        let mut kept = |text: &str| {
             let text: String = text.trim().chars().take(SEARCH_WORDING_CHARS).collect();
             let words: Vec<&str> = text.split_whitespace().collect();
             (!words.is_empty() && known.insert(words.join(" ").to_lowercase())).then_some(text)
         };
-        let query = self.query.iter().find_map(&mut kept);
-        let others: Vec<String> = self
-            .queries
+        let query = self.query.as_deref().and_then(&mut kept);
+        let queries = match &self.queries {
+            serde_json::Value::Array(queries) => queries.as_slice(),
+            single => std::slice::from_ref(single),
+        };
+        let others: Vec<String> = queries
             .iter()
-            .flatten()
+            .filter_map(serde_json::Value::as_str)
             .filter_map(&mut kept)
             .take(SEARCH_QUERIES)
             .collect();
@@ -3813,17 +3817,36 @@ async fn tool_search(
             (name, Some(ids.1), found.hits)
         }
     };
-    let Some(mut found) = search_everywhere(state, ctx, &asked, project, sources).await else {
-        return refusal("search", ToolRefusal::Failed, None);
-    };
-    share_results(&mut own, &mut found);
+    let mut found = search_everywhere(state, ctx, &asked, project, sources).await;
+    match &mut found {
+        Some(found) => share_results(&mut own, found),
+        // No project of that name was searched either: there is nothing to keep.
+        None if project.is_none() => return refusal("search", ToolRefusal::Failed, None),
+        None => {}
+    }
     let own = hit_lines(state, ctx, &own, sources).await;
-    let others = hit_lines(state, ctx, &found.hits, sources).await;
     let own_text = match (project, own.as_slice()) {
         (None, _) => "no such project".to_owned(),
         (Some(_), []) => text(&own),
         (Some(_), lines) => format!("{NEAREST_ONLY}\n{}", text(lines)),
     };
+    let Some(found) = found else {
+        return (
+            format!(
+                "{} results for {shown} in {name}, other projects not searched",
+                own.len()
+            ),
+            data_block(
+                "search",
+                "ok",
+                &format!(
+                    "{}\n{own_text}\n\n{OTHERS_NOT_SEARCHED}",
+                    coverage_line(Some(&name))
+                ),
+            ),
+        );
+    };
+    let others = hit_lines(state, ctx, &found.hits, sources).await;
     (
         format!(
             "{} results for {shown} in {name}, {} in other projects",
@@ -3845,6 +3868,10 @@ async fn tool_search(
 /// What stands before the pages of a project where no word of the search is.
 const NEAREST_ONLY: &str = "no word of the search matched here; these are only the nearest in \
          meaning, and may be about something else:";
+
+/// What stands after the pages of a project when the search of the others failed.
+const OTHERS_NOT_SEARCHED: &str = "(the search of the other projects failed: they were not looked \
+         at, and may have the answer)";
 
 /// One search as every place it looks in receives it.
 struct Asked<'a> {

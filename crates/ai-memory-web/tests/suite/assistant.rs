@@ -8600,6 +8600,17 @@ async fn embedded_turn(
         embedder: Some(embedder),
         rerank: None,
     };
+    recall_turn(h, session, scope, fake, recall).await
+}
+
+/// [`scripted_turn`] on a server with the retrieval models of `recall`.
+async fn recall_turn(
+    h: &Harness,
+    session: &Session,
+    scope: Option<(&str, &str)>,
+    fake: &Arc<FakeLlm>,
+    recall: Recall,
+) -> Vec<(String, Option<Value>)> {
     let llm = Some(fake.clone() as Arc<dyn LlmProvider>);
     let router = mount_router_with_recall(&h.store, &h.wiki, &h.auth, llm, false, recall);
     let outcome = call(
@@ -8998,6 +9009,7 @@ async fn a_word_found_in_the_project_keeps_the_search_there() {
     for args in [
         json!({"query": "quagga"}),
         json!({"query": "multimídia", "queries": ["quagga"]}),
+        json!({"query": "quagga", "queries": ["multimídia"]}),
     ] {
         let scope = Some(("default", DRAFTS));
         let embedder = ConceptEmbedder::default();
@@ -9067,6 +9079,211 @@ async fn an_embedder_that_fails_leaves_the_search_by_words() {
         let (without, _) = one_call(&h, &h.alice, scope, "search", args).await;
         assert_eq!(block, without);
     }
+}
+
+/// `queries` as one text is one wording, and what is not a text is ignored: a
+/// model that writes it wrong keeps its valid `query`.
+#[tokio::test]
+async fn malformed_queries_never_lose_the_query() {
+    let h = harness(vec![], true).await;
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/a.md", "xerus").await;
+    for (queries, step) in [
+        (json!("xerus"), "2 results for \"needle\", \"xerus\""),
+        (
+            json!([null, 7, "xerus", {"a": "b"}, ["c"]]),
+            "2 results for \"needle\", \"xerus\"",
+        ),
+        (json!([null]), "1 results for \"needle\""),
+        (json!({"text": "xerus"}), "1 results for \"needle\""),
+        (json!(7), "1 results for \"needle\""),
+        (json!(true), "1 results for \"needle\""),
+        (json!(null), "1 results for \"needle\""),
+    ] {
+        let args = json!({"query": "needle", "queries": queries});
+        let (block, steps) = one_call(&h, &h.alice, None, "search", args).await;
+        assert_eq!(steps[0], step, "{queries}");
+        assert!(block.contains(TOPIC), "{queries}: {block}");
+        assert_eq!(block.contains("notes/a.md"), step.contains("xerus"));
+    }
+    // One text is enough without a `query`; nothing to search for still fails.
+    let alone = json!({"queries": "xerus"});
+    let (block, _) = one_call(&h, &h.alice, None, "search", alone).await;
+    assert!(block.contains("notes/a.md"), "{block}");
+    let nothing = json!({"queries": [null]});
+    let (_, steps) = one_call(&h, &h.alice, None, "search", nothing).await;
+    assert_eq!(steps[0], "search failed");
+}
+
+/// When the search of the others fails, what the project has is kept, and the
+/// model is told that the others were not looked at.
+#[tokio::test]
+async fn a_failed_search_of_the_others_keeps_the_results_of_the_project() {
+    let (h, wiki) = media_harness().await;
+    seed_page(&wiki, h.ws, h.drafts, "notes/x.md", "vídeo").await;
+    seed_page(&wiki, h.ws, h.scratch, "notes/quebrada.md", "quagga").await;
+    let empty = h.store.writer.get_or_create_project(h.ws, "vazio", None);
+    empty.await.unwrap();
+    let search = async |project: &str| {
+        let args = json!({"query": "multimídia", "queries": ["quagga"], "project": project});
+        let fake = FakeLlm::new(vec![tool("search", args), answer("", vec!["none.md"])]);
+        let embedder = Arc::new(ConceptEmbedder::default());
+        let events = embedded_turn(&h, &h.alice, None, &fake, embedder).await;
+        let covered = final_requests(&fake).remove(0);
+        (
+            fake.sent_tool_blocks().remove(0),
+            summaries(&events).remove(0),
+            covered.contains("in every project the person may read"),
+        )
+    };
+    // The control: while the others can be searched, both parts are there.
+    let (block, step, covered) = search(DRAFTS).await;
+    assert!(block.contains("notes/x.md") && block.contains(MEDIA));
+    assert!(!block.contains("were not looked at"), "{block}");
+    assert!(step.ends_with("in other projects") && covered, "{step}");
+
+    // A title that is not text fails every search that reads that page.
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    let broken = "UPDATE pages SET title = X'FF' WHERE path = 'notes/quebrada.md'";
+    assert_eq!(conn.execute(broken, []).unwrap(), 1);
+    for (project, count) in [(DRAFTS, 1), ("vazio", 0)] {
+        let (block, step, covered) = search(project).await;
+        assert_eq!(block.contains("notes/x.md"), count == 1, "{block}");
+        assert_eq!(
+            block.contains("no word of the search matched here"),
+            count == 1
+        );
+        assert_eq!(block.contains("no results"), count == 0, "{block}");
+        let only = format!("covers: only the project default/{project}; no other project was read");
+        assert!(block.contains(&only), "{block}");
+        assert!(block.contains("they were not looked at"), "{block}");
+        assert!(!block.contains("in OTHER projects") && !block.contains(MEDIA));
+        assert_eq!(
+            step,
+            format!(
+                "{count} results for \"multimídia\", \"quagga\" in default/{project}, \
+                 other projects not searched"
+            )
+        );
+        assert!(
+            !covered,
+            "the answer is told that every project was searched"
+        );
+    }
+    // With no project to keep anything of, the search failed.
+    assert_eq!(search("absent").await.1, "search failed");
+}
+
+/// Stored vectors that cannot be compared leave the search of every project by
+/// words.
+#[tokio::test]
+async fn stored_vectors_that_cannot_be_compared_leave_the_search_by_words() {
+    let (h, _) = media_harness().await;
+    let search = async |query: &str| {
+        let args = json!({"query": query});
+        one_search(&h, &h.alice, None, args, ConceptEmbedder::default()).await
+    };
+    // The control: with sound vectors the page is found by its meaning.
+    assert!(search("multimídia").await.0.contains(MEDIA));
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    let broken = "UPDATE page_embeddings SET vector = X'00'";
+    assert!(conn.execute(broken, []).unwrap() > 0);
+    let (block, step) = search("música").await;
+    assert!(block.contains(MEDIA), "{block}");
+    assert_eq!(step, "1 results for \"música\"");
+    assert!(!search("multimídia").await.0.contains(MEDIA));
+}
+
+/// What the division leaves out of the others is said, even when the search
+/// itself found no more than one result holds.
+#[tokio::test]
+async fn a_division_that_leaves_pages_out_says_that_others_may_exist() {
+    let (h, wiki) = media_harness().await;
+    let filled = h.store.writer.get_or_create_project(h.ws, "filled", None);
+    let filled = filled.await.unwrap();
+    for n in 0..12 {
+        let path = format!("notes/perto-{n:02}.md");
+        seed_page(&wiki, h.ws, filled, &path, "vídeo").await;
+    }
+    // With the page of the harness, 5 of the others fit and 6 do not.
+    for (more, cut) in [(4, false), (1, true)] {
+        for n in 0..more {
+            let path = format!("notes/fora-{cut}-{n}.md");
+            seed_page(&wiki, h.ws, h.scratch, &path, "vídeo").await;
+        }
+        let args = json!({"query": "multimídia", "project": "filled"});
+        let embedder = ConceptEmbedder::default();
+        let (block, _) = one_search(&h, &h.alice, None, args, embedder).await;
+        let (own, others) = result_parts(&block);
+        assert_eq!((own.len(), others.len()), (5, 5), "{block}");
+        assert_eq!(block.contains("others may exist"), cut, "{block}");
+    }
+}
+
+/// Prefers what it is shown last, and notes each query and how many pages came
+/// with it.
+#[derive(Default)]
+struct LastFirst {
+    asked: Mutex<Vec<(String, usize)>>,
+}
+
+#[async_trait::async_trait]
+impl ai_memory_llm::Reranker for LastFirst {
+    fn name(&self) -> &'static str {
+        "last-first"
+    }
+    fn model(&self) -> &str {
+        "test"
+    }
+    async fn rerank(
+        &self,
+        query: &str,
+        candidates: &[ai_memory_llm::RerankCandidate],
+    ) -> LlmResult<Vec<ai_memory_llm::RerankScore>> {
+        let asked = (query.to_owned(), candidates.len());
+        self.asked.lock().unwrap().push(asked);
+        let scored = candidates.iter().enumerate();
+        Ok(scored
+            .map(|(n, candidate)| ai_memory_llm::RerankScore {
+                id: candidate.id.clone(),
+                relevance: n as f32 / 100.0,
+            })
+            .collect())
+    }
+}
+
+/// Inside one project the configured reranker orders the merged pages, read
+/// once against the first wording, and can bring up one from below the limit.
+#[tokio::test]
+async fn the_reranker_orders_a_search_inside_one_project() {
+    let h = harness(vec![], true).await;
+    for n in 0..15 {
+        let path = format!("notes/p{n:02}.md");
+        let body = if n < 8 { "zebra" } else { "yak" };
+        seed_page(&h.wiki, h.ws, h.scratch, &path, body).await;
+    }
+    let search = async |rerank: Option<Arc<LastFirst>>| {
+        let args = json!({"query": "zebra", "queries": ["yak"]});
+        let fake = FakeLlm::new(vec![tool("search", args), answer("", vec!["none.md"])]);
+        let recall = Recall {
+            embedder: None,
+            rerank: rerank.map(|reranker| ai_memory_llm::RerankStage::new(reranker)),
+        };
+        recall_turn(&h, &h.alice, Some(("default", "scratch")), &fake, recall).await;
+        let block = fake.sent_tool_blocks().remove(0);
+        let pages = block.lines().filter(|line| line.starts_with("- "));
+        pages
+            .map(|line| line.split(" | ").nth(1).unwrap().to_owned())
+            .collect::<Vec<String>>()
+    };
+    let fused = search(None).await;
+    let reranker = Arc::new(LastFirst::default());
+    let reranked = search(Some(reranker.clone())).await;
+    assert_eq!((fused.len(), reranked.len()), (10, 10));
+    // The five that did not fit come first now, then the end of what did.
+    assert!(reranked[..5].iter().all(|page| !fused.contains(page)));
+    let kept: Vec<&String> = fused.iter().rev().take(5).collect();
+    assert_eq!(reranked[5..].iter().collect::<Vec<_>>(), kept);
+    assert_eq!(*reranker.asked.lock().unwrap(), [("zebra".to_owned(), 15)]);
 }
 
 /// The wait for the embedder has a limit of its own, far inside the turn's.
