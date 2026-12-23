@@ -632,7 +632,9 @@ struct SourceRegistry {
 #[derive(Default)]
 struct Looked {
     projects: Vec<String>,
-    everywhere: bool,
+    /// Set once it ran over every project: whether that result was whole. One
+    /// cut at its limit proves nothing about a project that is not in it.
+    everywhere: Option<bool>,
 }
 
 /// What to do with a query aimed at one project.
@@ -642,7 +644,7 @@ enum NextLook {
     /// The same query went over enough projects one by one: run it over all of
     /// them instead.
     Widen,
-    /// It already ran over all of them.
+    /// It already ran over all of them, and nothing was left out.
     Done,
 }
 
@@ -679,10 +681,10 @@ impl SourceRegistry {
             looked.projects.push(project.to_owned());
             return NextLook::Run;
         }
-        if looked.everywhere {
-            NextLook::Done
-        } else {
-            NextLook::Widen
+        match looked.everywhere {
+            Some(true) => NextLook::Done,
+            Some(false) => NextLook::Run,
+            None => NextLook::Widen,
         }
     }
 
@@ -1809,10 +1811,8 @@ async fn stream_final_text(
             Some(Ok(delta)) => match guard.push(&delta) {
                 Ok(piece) => (piece, false),
                 Err(FakeBlock { before, useful }) => {
-                    let prose = useful.then(|| {
-                        text.push_str(&before);
-                        text.trim_end().to_owned()
-                    });
+                    text.push_str(&before);
+                    let prose = useful.then(|| finished_prose(&text)).flatten();
                     return FinalText::Fake { shown, prose };
                 }
             },
@@ -2487,6 +2487,34 @@ async fn look_target(
         Err(ToolRefusal::NotFound) if !proxy => Ok(missing()),
         Err(why) => Err(refusal(tool, why, None)),
     }
+}
+
+/// The text cut by the guard, up to its last finished sentence or line, with a
+/// mark that something is missing. `None` when no sentence was finished.
+fn finished_prose(text: &str) -> Option<String> {
+    let ends_sentence = |(at, letter): (usize, char)| {
+        let end = at + letter.len_utf8();
+        let next = text[end..].chars().next();
+        (matches!(letter, '.' | '!' | '?' | '…') && next.is_none_or(char::is_whitespace))
+            .then_some(end)
+    };
+    let sentence = text.char_indices().filter_map(ends_sentence).next_back();
+    // A list number ends in a point too, so the line it opens is not finished.
+    let line = text.rfind('\n').unwrap_or(0);
+    let end = match sentence {
+        Some(end) if end > line => {
+            let last = text[line..end].trim();
+            let number = last.strip_suffix('.').unwrap_or(last);
+            if number.chars().all(|c| c.is_ascii_digit()) {
+                line
+            } else {
+                end
+            }
+        }
+        _ => line,
+    };
+    let kept = text[..end].trim_end();
+    (!kept.is_empty()).then(|| format!("{kept}\n\n[…]"))
 }
 
 /// The answer to a query that already ran over every project.
@@ -3585,7 +3613,7 @@ async fn tool_search(
         return refusal("search", ToolRefusal::Failed, None);
     }
     let named = (args.workspace.as_deref(), args.project.as_deref());
-    let mut target = match look_target(state, ctx, "search", named, args.all_projects).await {
+    let target = match look_target(state, ctx, "search", named, args.all_projects).await {
         Ok(target) => target,
         Err(refused) => return refused,
     };
@@ -3594,7 +3622,15 @@ async fn tool_search(
     {
         match sources.next_look("search", query, name) {
             NextLook::Run => {}
-            NextLook::Widen => target = LookTarget::Everywhere,
+            NextLook::Widen => {
+                let Some(found) = search_everywhere(state, ctx, query, sources).await else {
+                    return refusal("search", ToolRefusal::Failed, None);
+                };
+                // A cut result may miss this project: its own call runs below.
+                if found.whole {
+                    return everywhere_result(state, ctx, query, &found, sources).await;
+                }
+            }
             NextLook::Done => return already_everywhere("search"),
         }
     }
@@ -3604,17 +3640,10 @@ async fn tool_search(
     };
     let (name, own) = match target {
         LookTarget::Everywhere => {
-            let Some(lines) = search_everywhere(state, ctx, query, sources).await else {
+            let Some(found) = search_everywhere(state, ctx, query, sources).await else {
                 return refusal("search", ToolRefusal::Failed, None);
             };
-            return (
-                format!("{} results for \"{query}\"", lines.len()),
-                data_block(
-                    "search",
-                    "ok",
-                    &format!("{}\n{}", coverage_line(None), text(&lines)),
-                ),
-            );
+            return everywhere_result(state, ctx, query, &found, sources).await;
         }
         LookTarget::Missing(name) => (name, "no such project".to_owned()),
         LookTarget::Project { name, ids } => {
@@ -3650,9 +3679,10 @@ async fn tool_search(
             (name, text(&lines))
         }
     };
-    let Some(others) = search_everywhere(state, ctx, query, sources).await else {
+    let Some(found) = search_everywhere(state, ctx, query, sources).await else {
         return refusal("search", ToolRefusal::Failed, None);
     };
+    let others = hit_lines(state, ctx, &found.hits, sources).await;
     (
         format!(
             "0 results for \"{query}\" in {name}, {} in other projects",
@@ -3661,7 +3691,51 @@ async fn tool_search(
         data_block(
             "search",
             "ok",
-            &widened_payload(&name, &own, &text(&others)),
+            &widened_payload(
+                &name,
+                &own,
+                &format!("{}{}", text(&others), found.limit_note()),
+            ),
+        ),
+    )
+}
+
+/// What one search over every project found.
+struct FoundEverywhere {
+    hits: Vec<ai_memory_store::PageHit>,
+    /// No match was left out.
+    whole: bool,
+}
+
+impl FoundEverywhere {
+    fn limit_note(&self) -> &'static str {
+        if self.whole {
+            ""
+        } else {
+            "\n(only the best matches; others may exist: name a project to search inside it)"
+        }
+    }
+}
+
+/// The result of a search over every project.
+async fn everywhere_result(
+    state: &WebState,
+    ctx: &TurnContext,
+    query: &str,
+    found: &FoundEverywhere,
+    sources: &mut SourceRegistry,
+) -> (String, String) {
+    let lines = hit_lines(state, ctx, &found.hits, sources).await;
+    let text = match lines.as_slice() {
+        [] => "no results".to_owned(),
+        lines => lines.join("\n"),
+    };
+    (
+        format!("{} results for \"{query}\"", lines.len()),
+        data_block(
+            "search",
+            "ok",
+            &format!("{}\n{text}{}", coverage_line(None), found.limit_note()),
         ),
     )
 }
@@ -3674,16 +3748,21 @@ async fn search_everywhere(
     ctx: &TurnContext,
     query: &str,
     sources: &mut SourceRegistry,
-) -> Option<Vec<String>> {
-    let hits = state
+) -> Option<FoundEverywhere> {
+    // One more than shown, to know whether the result is whole.
+    let mut hits = state
         .reader
-        .search_pages(query.to_owned(), SEARCH_LIMIT, ctx.viewer)
+        .search_pages(query.to_owned(), SEARCH_LIMIT + 1, ctx.viewer)
         .await
         .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
         .ok()?;
+    // With an embedder a project search also finds by meaning, and this one
+    // only by words, so it never stands for the search of one project.
+    let whole = hits.len() <= SEARCH_LIMIT && state.recall.embedder.is_none();
+    hits.truncate(SEARCH_LIMIT);
     sources.searched = true;
-    sources.looked("search", query).everywhere = true;
-    Some(hit_lines(state, ctx, &hits, sources).await)
+    sources.looked("search", query).everywhere = Some(whole);
+    Some(FoundEverywhere { hits, whole })
 }
 
 /// One line per hit the person may read, recorded as seen and citable.
@@ -3893,10 +3972,15 @@ async fn tool_briefing(
         sources.listed_entries = true;
         sources.record_seen((&workspace, &project), &page.path, &page.title, false);
     }
+    let name = format!("{}/{}", one_line(&workspace), one_line(&project));
     match serde_json::to_string(&briefing) {
         Ok(payload) => (
             format!("briefing for {workspace}/{project}"),
-            data_block("briefing", "ok", &payload),
+            data_block(
+                "briefing",
+                "ok",
+                &format!("{}\n{payload}", coverage_line(Some(&name))),
+            ),
         ),
         Err(e) => {
             tracing::warn!(error = %e, "assistant briefing serialization failed");
@@ -3954,10 +4038,15 @@ async fn tool_sessions(
     };
     sources.listed = true;
     sources.listed_entries |= !sessions.is_empty();
+    let name = format!("{}/{}", one_line(&workspace), one_line(&project));
     match serde_json::to_string(&sessions) {
         Ok(payload) => (
             format!("{} sessions in {workspace}/{project}", sessions.len()),
-            data_block("sessions", "ok", &payload),
+            data_block(
+                "sessions",
+                "ok",
+                &format!("{}\n{payload}", coverage_line(Some(&name))),
+            ),
         ),
         Err(e) => {
             tracing::warn!(error = %e, "assistant sessions serialization failed");
@@ -4005,7 +4094,12 @@ async fn tool_recent(
     {
         match sources.next_look("recent", folder, name) {
             NextLook::Run => {}
-            NextLook::Widen => target = LookTarget::Everywhere,
+            // A cut listing may miss this project: its own call runs instead.
+            NextLook::Widen => match folder_fits(state, ctx, folder).await {
+                Some(true) => target = LookTarget::Everywhere,
+                Some(false) => {}
+                None => return refusal("recent", ToolRefusal::Failed, None),
+            },
             NextLook::Done => return already_everywhere("recent"),
         }
     }
@@ -4055,6 +4149,26 @@ struct RecentList {
     empty: bool,
 }
 
+/// Whether the listing of `folder` over every project the person may read
+/// shows all of it. `None` when the query failed.
+async fn folder_fits(state: &WebState, ctx: &TurnContext, folder: &str) -> Option<bool> {
+    // Its own list has no way to say that it was cut.
+    if folder == "sessions/" {
+        return Some(false);
+    }
+    let filter = PageFilter {
+        path_prefix: Some(folder),
+        ..PageFilter::default()
+    };
+    state
+        .reader
+        .recent_pages_without_sessions(None, RECENT_FOLDER_LIMIT + 1, ctx.viewer, filter)
+        .await
+        .map_err(|e| tracing::warn!(error = %e, "assistant recent activity failed"))
+        .ok()
+        .map(|pages| pages.len() <= RECENT_FOLDER_LIMIT)
+}
+
 /// List one project, or every project the person may read, and record its pages
 /// as seen by title. `None` when a query failed.
 async fn recent_list(
@@ -4094,10 +4208,11 @@ async fn recent_list(
             return None;
         }
     };
-    if let (None, Some(folder)) = (scope, folder) {
-        sources.looked("recent", folder).everywhere = true;
-    }
     let whole = pages.len() <= limit;
+    if let (None, Some(folder)) = (scope, folder) {
+        let whole = whole && sessions.len() < RECENT_LIMIT;
+        sources.looked("recent", folder).everywhere = Some(whole);
+    }
     pages.truncate(limit);
     sources.listed = true;
     sources.listed_entries |= !(pages.is_empty() && sessions.is_empty());
@@ -4411,6 +4526,25 @@ fn parse_turn_request(bytes: &[u8]) -> Result<TurnRequest, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_text_ends_at_its_last_finished_sentence_or_line() {
+        for (text, kept) in [
+            ("Uma página só. \n\n-", "Uma página só."),
+            ("Uma página só. \n\n>", "Uma página só."),
+            ("Uma página só.  Veja:", "Uma página só."),
+            ("Uma página só. \n\n**Fonte:**", "Uma página só."),
+            ("Uma página só.\n\n1. ", "Uma página só."),
+            ("- item sem ponto\n- outro\n", "- item sem ponto\n- outro"),
+            ("Uma página só. Versão 3.5 do", "Uma página só."),
+            ("Uma página só.", "Uma página só."),
+        ] {
+            let cut = finished_prose(text);
+            assert_eq!(cut, Some(format!("{kept}\n\n[…]")), "{text:?}");
+        }
+        assert_eq!(finished_prose("Veja:"), None);
+        assert_eq!(finished_prose("1. "), None);
+    }
     use ai_memory_llm::{ChatResponse, DeltaStream, LlmError, LlmResult};
     use ai_memory_store::Store;
     use std::sync::atomic::{AtomicUsize, Ordering};

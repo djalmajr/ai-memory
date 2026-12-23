@@ -7616,6 +7616,78 @@ async fn a_third_project_for_the_same_query_does_not_run() {
     );
 }
 
+/// A result over every project that was cut at its limit proves nothing about a
+/// project that is not in it: the call of the third project runs, and its page
+/// reaches the model.
+#[tokio::test]
+async fn a_cut_wide_result_never_stands_for_a_third_project() {
+    let h = harness(vec![], true).await;
+    seed_projects(&h, 45, None).await;
+    for n in 0..45 {
+        let name = format!("client-{n:04}");
+        let project = h
+            .store
+            .writer
+            .get_or_create_project(h.ws, &name, None)
+            .await
+            .unwrap();
+        seed_page(&h.wiki, h.ws, project, "decisions/a.md", "shared deploy").await;
+    }
+    let search = |query: &str, n: usize| {
+        let project = format!("client-{n:04}");
+        tool("search", json!({"query": query, "project": project}))
+    };
+    let list = |n: usize| {
+        let project = format!("client-{n:04}");
+        tool("recent", json!({"folder": "decisions", "project": project}))
+    };
+    // The first projects are the oldest, so the cut listing leaves them out.
+    let fake = FakeLlm::new(vec![
+        search("deploy", 2),
+        search("deploy", 1),
+        search("deploy", 0),
+        list(2),
+        list(1),
+        list(0),
+        answer("", vec!["none.md"]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    let steps = summaries(&events);
+    assert_eq!(steps[2], "1 results for \"deploy\" in default/client-0000");
+    assert_eq!(
+        steps[5],
+        "1 recent pages under decisions/ in default/client-0000"
+    );
+
+    // Found nothing in two projects: the wide part says that it was cut, and
+    // the third project is still searched.
+    let fake = FakeLlm::new(vec![
+        tool("search", json!({"query": "deploy", "project": "absent-a"})),
+        tool("search", json!({"query": "deploy", "project": "absent-b"})),
+        search("deploy", 0),
+        answer("", vec!["none.md"]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    let steps = summaries(&events);
+    assert!(steps[0].contains("10 in other projects"), "{steps:?}");
+    assert_eq!(steps[2], "1 results for \"deploy\" in default/client-0000");
+    let blocks = fake.sent_tool_blocks();
+    assert!(blocks[0].contains("only the best matches"), "{}", blocks[0]);
+}
+
+/// What `briefing` and `sessions` show carries its project, so the final phase
+/// never takes it for the project the person has open.
+#[tokio::test]
+async fn a_briefing_and_a_session_list_name_their_project() {
+    let h = harness(vec![], true).await;
+    for name in ["briefing", "sessions"] {
+        let args = json!({"workspace": "default", "project": DRAFTS});
+        let (block, _) = one_call(&h, &h.walt, Some(("default", "scratch")), name, args).await;
+        let line = format!("covers: only the project default/{DRAFTS};");
+        assert!(block.contains(&line), "{block}");
+    }
+}
+
 /// The project list is short whatever their number, starts with the most
 /// recently active, says how many there are and that one call covers them all.
 #[tokio::test]
@@ -7756,7 +7828,8 @@ async fn prose_before_a_second_invented_block_is_the_answer() {
     ]);
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     assert_eq!(names(&events), ["delta", "answer", "done"]);
-    assert_eq!(answer_event(&events)["text"], prose.trim_end());
+    let cut = format!("{}\n\n[…]", prose.trim_end());
+    assert_eq!(answer_event(&events)["text"], cut);
     let shown = events[0].1.as_ref().unwrap()["text"].as_str().unwrap();
     assert!(
         !shown.contains("dados") && !shown.contains("40%"),

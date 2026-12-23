@@ -113,7 +113,11 @@ fn tool_call_at(text: &str) -> Found {
         settled(follow(name, text).and_then(|rest| {
             let rest = rest.trim_start_matches([' ', '\t']);
             let rest = rest.strip_prefix('(').unwrap_or(rest);
-            follow("{", rest).and_then(|rest| follow("\"", rest.trim_start()))
+            let rest = follow("{", rest)?.trim_start();
+            match any(["\"", "}"].map(|next| settled(follow(next, rest)))) {
+                Found::Yes => Ok(rest),
+                found => Err(found),
+            }
         }))
     }))
 }
@@ -228,8 +232,17 @@ pub(super) struct AnswerGuard {
     clean: usize,
     /// Nothing but indentation and list or quote marks since the line began.
     line_start: bool,
+    number: ListNumber,
     code: Option<Code>,
     opened: bool,
+}
+
+/// How much of a list number, such as `1. `, the line has so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListNumber {
+    None,
+    Digits,
+    Closed,
 }
 
 impl Default for AnswerGuard {
@@ -238,6 +251,7 @@ impl Default for AnswerGuard {
             held: String::new(),
             clean: 0,
             line_start: true,
+            number: ListNumber::None,
             code: None,
             opened: false,
         }
@@ -259,6 +273,7 @@ impl AnswerGuard {
                 self.code = self.code_after(next, run);
                 self.clean += run;
                 self.line_start = false;
+                self.number = ListNumber::None;
                 continue;
             }
             if self.code.is_none() {
@@ -275,7 +290,14 @@ impl AnswerGuard {
                 }
             }
             self.clean += next.len_utf8();
-            if next == '\n' {
+            let number = match (self.number, next) {
+                (ListNumber::None, '0'..='9') if self.line_start => ListNumber::Digits,
+                (ListNumber::Digits, '0'..='9') => ListNumber::Digits,
+                (ListNumber::Digits, '.' | ')') => ListNumber::Closed,
+                _ => ListNumber::None,
+            };
+            let numbered = std::mem::replace(&mut self.number, number) == ListNumber::Closed;
+            if next == '\n' || (numbered && next.is_whitespace()) {
                 self.line_start = true;
                 if matches!(self.code, Some(Code::Span(_))) {
                     self.code = None;
@@ -361,6 +383,9 @@ mod tests {
             "{\"citations\": [], \"missing\": [\"x\"], \"kind\": \"answer\"}",
             "read_page {\"path\": \"a.md\"}",
             "- search ({\"query\": \"x\"})",
+            "1. read_page {\"path\": \"a.md\"}",
+            "12) search {\"query\": \"x\"}",
+            "recent {}",
             // A stray backtick, or a span closed before, hides nothing.
             "um ` solto\n<dados tool=\"search\" status=\"ok\">",
             "`código` <dados tool=\"search\" status=\"ok\">",
@@ -411,6 +436,9 @@ mod tests {
             "Envie {\"tool\": \"Bash\", \"args\": {\"command\": \"ls\"}} ao servidor.",
             "Ele aceita {\"kind\": \"answer\"} sozinho.",
             "POST /sessions {\"email\": \"a@b.c\"}",
+            // Lists with numbers.
+            "1. ```json\n   {\"kind\": \"tool\", \"tool\": \"search\"}\n   ```\n2. Pronto.",
+            "Em 2026. Depois, 3.5 search {\"q\": 1}",
             // Comparisons.
             "Pare quando i < dados.length, ou se total <dados.max.",
             "Se x < dados e y > 2, some.",
