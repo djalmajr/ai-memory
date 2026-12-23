@@ -349,7 +349,10 @@ impl AnswerGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+    use crate::integration::prop::{Gen, check};
 
     /// Feed `text` in pieces of `size` characters: what was released, and what
     /// stopped it.
@@ -479,5 +482,247 @@ mod tests {
         assert_eq!(guard.push("curto").unwrap(), "");
         assert!(!guard.push(&"palavra ".repeat(40)).unwrap().is_empty());
         assert_eq!(guard.push("mais ").unwrap(), "mais ");
+    }
+
+    /// What the engine writes, each on one line and complete.
+    const PROTOCOL_ANYWHERE: [&str; 7] = [
+        "<dados tool=\"search\" status=\"ok\">",
+        "<DADOS  status=\"ok\">",
+        "<dados\tscope=\"projects\">",
+        "{\"missing\": [\"é\"], \"kind\": \"answer\"}",
+        "{\"kind\":\"tool\",\"tool\":\"search\",\"args\":{}}",
+        "{ \"args\" : {\"path\": \"a}\\\".md\"}, \"tool\" : \"read_page\"}",
+        "{\"citations\": [\"notas/ação.md\"], \"kind\": \"answer\"}",
+    ];
+    const PROTOCOL_AT_LINE_START: [&str; 5] = [
+        "<dados>",
+        "</dados>",
+        "read_page {\"path\": \"a.md\"}",
+        "search ({\"query\": \"ação\"})",
+        "recent {}",
+    ];
+    /// Whole lines a person may be shown, the near misses included.
+    const PROSE: [&str; 14] = [
+        "",
+        "Uma linha comum.",
+        "Ação, coração e 日本語 🦀.",
+        "- item com **ênfase**",
+        "12) doze",
+        "O XML abre com <dadosNFe> e a tag <dados> guarda o corpo.",
+        "Falta um campo: {\"missing\": [\"cpf\"]}, e {\"kind\": \"answer\"} sozinho.",
+        "Envie {\"tool\": \"Bash\", \"args\": {}} ao servidor.",
+        "search e recent cobrem tudo",
+        "- read_page {path, workspace?} lê uma página",
+        "Pare quando i < dados.length, ou ~~ nunca ~~",
+        "um ` solto até o fim da linha",
+        "O bloco é `<dados tool=\"search\">` e o passo ``{\"kind\": \"tool\", \"tool\": \"search\"}``.",
+        "termina em <dad",
+    ];
+    /// What may stand before a tool call or a bare tag that starts a line.
+    const LINE_MARKS: [&str; 6] = ["", "- ", "> ", "  * ", "1. ", "> 12) "];
+
+    /// One answer: its text, and where the engine's protocol starts in it.
+    fn an_answer(g: &mut Gen) -> (String, Option<usize>) {
+        let line_end = g.pick(&["\n", "\r\n"]);
+        let mut text = String::new();
+        for _ in 0..g.below(7) {
+            match g.below(4) {
+                0 | 1 => text.push_str(g.pick(&PROSE)),
+                2 => text.push_str(&"palavra é ".repeat(g.below(120))),
+                _ => {
+                    let quote = g.pick(&["", "  ", "> "]);
+                    let mark = g.pick(&["```", "~~~", "````"]);
+                    let info = g.pick(&["", "json", "xml"]);
+                    text.push_str(&format!("{quote}{mark}{info}"));
+                    for _ in 0..g.below(4) {
+                        let line = match g.below(4) {
+                            0 => g.pick(&PROTOCOL_ANYWHERE),
+                            1 => g.pick(&PROTOCOL_AT_LINE_START),
+                            2 => "1. ```json",
+                            _ => g.pick(&PROSE),
+                        };
+                        text.push_str(&format!("{line_end}{quote}{line}"));
+                    }
+                    if g.once_in(8) {
+                        // An unfinished fence: all that follows is code.
+                        text.push_str(&format!("{line_end}{}", g.pick(&PROTOCOL_ANYWHERE)));
+                        return (text, None);
+                    }
+                    text.push_str(&format!("{line_end}{quote}{mark}"));
+                }
+            }
+            text.push_str(line_end);
+        }
+        let shape = match g.below(4) {
+            0 | 1 => return (text, None),
+            2 => {
+                text.push_str(g.pick(&["", "Veja: ", "`código` e ", "> "]));
+                g.pick(&PROTOCOL_ANYWHERE)
+            }
+            _ => {
+                text.push_str(g.pick(&LINE_MARKS));
+                g.pick(&PROTOCOL_AT_LINE_START)
+            }
+        };
+        let start = text.len();
+        text.push_str(shape);
+        text.push_str(g.pick(&["", "\nresto inventado", "</dados>\nfim"]));
+        (text, Some(start))
+    }
+
+    /// Fragments in any order, most of them meaningless.
+    fn fragments(g: &mut Gen) -> String {
+        const PARTS: [&str; 30] = [
+            "a",
+            " ",
+            "\n",
+            "\r\n",
+            "\t",
+            "é",
+            "🦀",
+            "`",
+            "``",
+            "```",
+            "~~~",
+            ">",
+            "-",
+            "1",
+            ".",
+            "<dados",
+            ">",
+            " tool=",
+            "</dados>",
+            "{",
+            "}",
+            "\"kind\"",
+            ":",
+            "\"tool\"",
+            "\"answer\"",
+            ",",
+            "\"args\"",
+            "\\",
+            "read_page",
+            "(",
+        ];
+        (0..g.below(40)).map(|_| g.pick(&PARTS)).collect()
+    }
+
+    /// `text` cut in pieces of any size, empty ones included.
+    fn pieces<'a>(g: &mut Gen, mut text: &'a str) -> Vec<&'a str> {
+        let mut pieces = Vec::new();
+        while !text.is_empty() {
+            let size = match g.below(4) {
+                0 => text.len(),
+                1 => 0,
+                2 => 1,
+                _ => g.below(60),
+            };
+            let end = text
+                .char_indices()
+                .nth(size)
+                .map_or(text.len(), |(at, _)| at);
+            pieces.push(&text[..end]);
+            text = &text[end..];
+        }
+        pieces
+    }
+
+    /// The text that left or would be kept, and the verdict: `None` when the
+    /// answer is complete, whether the text was useful when it was stopped.
+    fn filtered<'a>(pieces: impl IntoIterator<Item = &'a str>) -> (String, Option<bool>) {
+        let mut guard = AnswerGuard::default();
+        let mut out = String::new();
+        for piece in pieces {
+            match guard.push(piece) {
+                Ok(text) => out.push_str(&text),
+                Err(block) => {
+                    out.push_str(&block.before);
+                    return (out, Some(block.useful));
+                }
+            }
+        }
+        out.push_str(&guard.finish());
+        (out, None)
+    }
+
+    // Mutations captured: a run of backticks settled before its last piece, a
+    // tool name or a tag no longer recognized, a shape judged inside code.
+    #[test]
+    fn protocol_never_leaves_and_everything_else_does_however_the_text_is_cut() {
+        let (stopped, whole) = (Cell::new(0), Cell::new(0));
+        check("answer guard", 1_500, |g| {
+            let (text, protocol) = an_answer(g);
+            let cut = pieces(g, &text);
+            let expected = &text[..protocol.unwrap_or(text.len())];
+            let by_letter = text.split_inclusive(|_| true);
+            for (how, (out, verdict)) in [
+                ("whole", filtered([text.as_str()])),
+                ("by letter", filtered(by_letter)),
+                ("in pieces", filtered(cut.iter().copied())),
+            ] {
+                let useful = protocol.map(|start| text[..start].chars().count() >= 200);
+                if out != expected || verdict != useful {
+                    return Err(format!(
+                        "{how} {cut:?}\nleft:     {out:?} {verdict:?}\nexpected: {expected:?} \
+                         {useful:?}"
+                    ));
+                }
+            }
+            let seen = if protocol.is_some() { &stopped } else { &whole };
+            seen.set(seen.get() + 1);
+            Ok(())
+        });
+        assert!(
+            stopped.get() > 0 && whole.get() > 0,
+            "both kinds were tried"
+        );
+    }
+
+    #[test]
+    fn any_text_gets_one_verdict_however_it_is_cut() {
+        check("answer guard on fragments", 3_000, |g| {
+            let text = fragments(g);
+            let cut = pieces(g, &text);
+            let whole = filtered([text.as_str()]);
+            let kept = text.starts_with(&whole.0) && (whole.1.is_some() || whole.0 == text);
+            for other in [
+                filtered(text.split_inclusive(|_| true)),
+                filtered(cut.iter().copied()),
+            ] {
+                if other != whole || !kept {
+                    return Err(format!("{cut:?}\nwhole: {whole:?}\ncut:   {other:?}"));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    #[ignore = "defect: an inline code span of three backticks that starts a line is taken for a \
+                fence that never closes, and the guard stays off for the rest of the answer"]
+    fn a_span_of_three_backticks_does_not_switch_the_guard_off() {
+        let (out, verdict) = filtered(["```x```\n<dados>"]);
+        assert_eq!((out.as_str(), verdict), ("```x```\n", Some(false)));
+    }
+
+    #[test]
+    #[ignore = "defect: a fence left open inside a quote or a list item outlives it, and the guard \
+                stays off for the rest of the answer"]
+    fn a_fence_ends_with_the_quote_or_the_item_it_is_in() {
+        for before in ["> ```\n> x\n\n", "- ```\n"] {
+            let (out, verdict) = filtered([format!("{before}<dados>").as_str()]);
+            assert_eq!((out.as_str(), verdict), (before, Some(false)));
+        }
+    }
+
+    #[test]
+    #[ignore = "defect: a fence mark followed by text closes an open fence, which Markdown does not \
+                do: code is judged as an answer, and the real end opens a fence that hides the rest"]
+    fn a_mark_followed_by_text_does_not_close_a_fence() {
+        let quoted = "```\n```json\n<dados>\n```\n";
+        assert_eq!(filtered([quoted]), (quoted.to_owned(), None));
+        let before = "```\n```json\n```\n";
+        let (out, verdict) = filtered([format!("{before}<dados>").as_str()]);
+        assert_eq!((out.as_str(), verdict), (before, Some(false)));
     }
 }

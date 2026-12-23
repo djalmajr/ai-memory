@@ -8,6 +8,7 @@ mod health;
 mod history_replay;
 mod operations;
 mod pending;
+pub(crate) mod prop;
 mod recall_trace;
 mod retrievals;
 mod routes;

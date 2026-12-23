@@ -4434,8 +4434,11 @@ mod tests {
     }
     use ai_memory_llm::{ChatResponse, DeltaStream, LlmError, LlmResult};
     use ai_memory_store::Store;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    use crate::integration::prop::{Gen, check};
 
     /// A provider that answers with a scripted list of structured responses;
     /// when the list runs out it repeats the last one. `delay` stretches
@@ -5320,5 +5323,179 @@ mod tests {
             "the unread citation is dropped: {:?}",
             answer.1
         );
+    }
+
+    type PageName = (&'static str, &'static str, &'static str);
+
+    fn full_name((workspace, project, path): PageName) -> String {
+        format!("{workspace}/{project}/{path}")
+    }
+
+    /// The citations of the answer a turn gives when it read `read` (one entry
+    /// per version), only saw `listed`, and the model wrote `written`.
+    fn cited(read: &[PageName], listed: &[PageName], written: &[String]) -> Vec<AnswerCitation> {
+        let mut sources = SourceRegistry::default();
+        for &(workspace, project, path) in read {
+            let id = PageId::new();
+            sources.add(
+                AnswerCitation {
+                    workspace: workspace.into(),
+                    project: project.into(),
+                    path: path.into(),
+                    title: full_name((workspace, project, path)),
+                },
+                id,
+            );
+            sources.record_read(workspace, project, path, id);
+        }
+        for &(workspace, project, path) in listed {
+            sources.record_seen((workspace, project), path, "listed", false);
+        }
+        let evidence = Evidence {
+            blocks: Vec::new(),
+            sources,
+            citations: written.to_vec(),
+            limited: false,
+        };
+        let llm: Arc<dyn LlmProvider> =
+            Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec!["ok".into()]));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        let conversation = vec![ChatMessage::user("hi")];
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(answer_from_evidence(
+                &llm,
+                &ctx(None),
+                conversation,
+                evidence,
+                &tx,
+                &TurnMeter::start(),
+            ));
+        while let Ok(event) = rx.try_recv() {
+            if let TurnEvent::Answer { citations, .. } = event {
+                return citations;
+            }
+        }
+        panic!("the turn gave no answer");
+    }
+
+    // Mutations captured: an ambiguous path that keeps its first version, a
+    // listed page that becomes a source, a prefix matched inside a name.
+    #[test]
+    fn an_answer_cites_only_unambiguous_pages_the_turn_read() {
+        const PATHS: [&str; 6] = [
+            "a.md",
+            "docs/a.md",
+            "x/docs/a.md",
+            "xa.md",
+            "notas/ação 1.md",
+            "b.md",
+        ];
+        const PROJECTS: [(&str, &str); 3] = [("w", "p"), ("w", "docs"), ("é", "p")];
+        let (kept, ambiguous) = (Cell::new(0), Cell::new(0));
+        let a_page = |g: &mut Gen| -> PageName {
+            let (workspace, project) = PROJECTS[g.below(PROJECTS.len())];
+            (workspace, project, g.pick(&PATHS))
+        };
+        check("answer citations", 1_500, |g| {
+            // The same page twice is two versions: it moved during the turn.
+            let read: Vec<PageName> = (0..g.below(5)).map(|_| a_page(g)).collect();
+            let listed: Vec<PageName> = (0..g.below(3)).map(|_| a_page(g)).collect();
+            let written: Vec<String> = (0..g.below(6))
+                .map(|_| {
+                    let page = a_page(g);
+                    match g.below(8) {
+                        0 | 1 => page.2.to_owned(),
+                        2 | 3 => full_name(page),
+                        4 => format!("{}{}", g.pick(&["/", "../", "z/", "z"]), page.2),
+                        5 => format!("{}{}", page.2, g.pick(&["#h", " ", "/", ".md"])),
+                        6 => page.2.to_uppercase(),
+                        _ => g.pick(&["", "/", "md", "p/", "日本.md"]).to_owned(),
+                    }
+                })
+                .collect();
+            let given = cited(&read, &listed, &written);
+            let wrong = |why: &str| {
+                Err(format!(
+                    "{why}\nread: {read:?}\nlisted: {listed:?}\nwritten: {written:?}\n\
+                     cited: {given:?}"
+                ))
+            };
+            let versions = |path: &str| read.iter().filter(|page| page.2 == path).count();
+            for (at, citation) in given.iter().enumerate() {
+                let (workspace, project, path) =
+                    (&*citation.workspace, &*citation.project, &*citation.path);
+                if !read
+                    .iter()
+                    .any(|page| (page.0, page.1, page.2) == (workspace, project, path))
+                {
+                    return wrong("a page the turn did not read is cited");
+                }
+                if versions(path) != 1 {
+                    return wrong("an ambiguous path is cited");
+                }
+                if given[..at].contains(citation) {
+                    return wrong("one page is cited twice");
+                }
+                let end = format!("/{path}");
+                if !written
+                    .iter()
+                    .any(|name| name == path || name.ends_with(&end))
+                {
+                    return wrong("a page the model did not name is cited");
+                }
+            }
+            for page in read.iter().filter(|page| versions(page.2) == 1) {
+                // A path that ends in another read path is the ignored defect.
+                let nested = read.iter().any(|other| {
+                    page.2 != other.2 && full_name(*page).ends_with(&format!("/{}", other.2))
+                });
+                let named = written.iter().any(|name| name == page.2)
+                    || (!nested && written.contains(&full_name(*page)));
+                if named {
+                    kept.set(kept.get() + 1);
+                    if !given
+                        .iter()
+                        .any(|citation| citation.title == full_name(*page))
+                    {
+                        return wrong("a page the turn read and the model named is not cited");
+                    }
+                }
+            }
+            if written.iter().any(|name| versions(name) > 1) {
+                ambiguous.set(ambiguous.get() + 1);
+            }
+            Ok(())
+        });
+        assert!(
+            kept.get() > 0 && ambiguous.get() > 0,
+            "both kinds were tried"
+        );
+    }
+
+    #[test]
+    #[ignore = "defect: a full name whose path ends in another path read in the turn cites either \
+                page, by the order of a hash map"]
+    fn a_full_name_cites_the_page_it_names_and_not_a_shorter_path() {
+        let read = [("w", "p", "a.md"), ("w", "p", "docs/a.md")];
+        // Every turn has a new map, so the order changes between attempts.
+        for _ in 0..64 {
+            let given = cited(&read, &[], &["w/p/docs/a.md".into()]);
+            let paths: Vec<&str> = given.iter().map(|citation| &*citation.path).collect();
+            assert_eq!(paths, ["docs/a.md"]);
+        }
+    }
+
+    #[test]
+    #[ignore = "defect: the full name of a page the turn did not read cites the page another \
+                project has at that path"]
+    fn the_full_name_of_an_unread_page_cites_nothing() {
+        let given = cited(
+            &[("w", "p", "a.md")],
+            &[("w", "q", "a.md")],
+            &["w/q/a.md".into()],
+        );
+        assert_eq!(given, []);
     }
 }
