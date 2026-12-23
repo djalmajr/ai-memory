@@ -29,8 +29,8 @@ use ai_memory_store::{
     ReaderPool, Store, TokenPepper, WriterHandle, hash_session_secret, hash_token,
 };
 use ai_memory_web::{
-    HtmlAuthRedirectConfig, WebMountSpec, html_auth_redirect_mw, normalize_prefix,
-    split_web_routers_with_metrics, web_base_href,
+    HtmlAuthRedirectConfig, TranscriptionService, WebMountSpec, html_auth_redirect_mw,
+    normalize_prefix, split_web_routers_with_transcription, web_base_href,
 };
 use ai_memory_wiki::{WatcherHandle, Wiki, WikiError, WikiResult, migrations, run_wiki_migrations};
 use anyhow::{Context, Result};
@@ -768,6 +768,19 @@ fn mount_machine_routes(
         ))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(axum::middleware::from_fn_with_state(auth, require_bearer))
+}
+
+/// The assistant's speech service, when the operator configured one.
+fn transcription_service(config: &Config) -> Result<Option<Arc<TranscriptionService>>> {
+    let Some(settings) = config.transcription() else {
+        return Ok(None);
+    };
+    let transcriber = ai_memory_llm::Transcriber::new(&settings)?;
+    Ok(Some(Arc::new(TranscriptionService::new(
+        transcriber,
+        config.transcription_max_bytes,
+        config.transcription_max_seconds,
+    ))))
 }
 
 /// Can a trusted proxy actually assert identities on this server?
@@ -2267,11 +2280,12 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 );
             }
             let base_href = web_base_href(configured_base_path, &args.web_slug);
-            let web = split_web_routers_with_metrics(
+            let web = split_web_routers_with_transcription(
                 args.enable_web,
                 store.reader.clone(),
                 wiki.clone(),
                 Some(ingest_metrics.clone()),
+                transcription_service(config)?,
                 WebMountSpec {
                     enable_api: args.enable_api,
                     web_ui_dir: args.web_ui_dir.as_deref(),

@@ -34,10 +34,10 @@ use tower::ServiceExt;
 const ROOT_PASSWORD: &str = "root-password-12";
 const USER_PASSWORD: &str = "alice-password-12";
 const WRITER_PASSWORD: &str = "walt-password-12";
-const ROOT_BEARER: &str = "root-bearer";
+pub(super) const ROOT_BEARER: &str = "root-bearer";
 /// The trusted-proxy bearer the deployment's identity proxy presents; the
 /// actor headers carry the asserted identity (F1).
-const PROXY_BEARER: &str = "proxy-bearer";
+pub(super) const PROXY_BEARER: &str = "proxy-bearer";
 const TOPIC: &str = "notes/topic.md";
 /// The proposal playground: restricted, Alice reads it, Walt writes it.
 const DRAFTS: &str = "drafts";
@@ -45,9 +45,9 @@ const DRAFTS_PAGE: &str = "notes/draft.md";
 const NEEDLE: &str = "The widget subsystem stores its needle in notes/topic.md.";
 const SECRET_MARKER: &str = "SECRET-MARKER-9f3a";
 
-struct Session {
-    session: String,
-    csrf: String,
+pub(super) struct Session {
+    pub(super) session: String,
+    pub(super) csrf: String,
 }
 
 /// A scripted fake `LlmProvider`: pops one canned structured response per
@@ -287,25 +287,25 @@ impl Drop for DropRecordingStream {
     }
 }
 
-struct Harness {
+pub(super) struct Harness {
     _tmp: TempDir,
-    store: Store,
-    wiki: Wiki,
-    auth: Arc<AuthState>,
+    pub(super) store: Store,
+    pub(super) wiki: Wiki,
+    pub(super) auth: Arc<AuthState>,
     router: Router,
     /// `None` when no provider was attached (the zero-LLM server).
     llm: Option<Arc<FakeLlm>>,
-    root: Session,
-    alice: Session,
+    pub(super) root: Session,
+    pub(super) alice: Session,
     alice_id: ai_memory_core::UserId,
     /// The writer beside Alice: same `drafts` project, write grant only.
-    walt: Session,
+    pub(super) walt: Session,
     ws: WorkspaceId,
     scratch: ProjectId,
     drafts: ProjectId,
 }
 
-async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
+pub(super) async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone())
@@ -863,7 +863,14 @@ async fn status_and_turn_report_the_configuration() {
     .await;
     assert_eq!(outcome.status, StatusCode::OK);
     let body: Value = serde_json::from_str(&outcome.text).unwrap();
-    assert_eq!(body, json!({"available": true, "reason": "ok"}));
+    assert_eq!(
+        body,
+        json!({
+            "available": true,
+            "reason": "ok",
+            "transcription": {"available": false, "max_bytes": 0, "max_seconds": 0}
+        })
+    );
     assert_eq!(outcome.cache_control.as_deref(), Some("private, no-store"));
 
     let without = harness(vec![], false).await;
@@ -880,7 +887,11 @@ async fn status_and_turn_report_the_configuration() {
     let body: Value = serde_json::from_str(&outcome.text).unwrap();
     assert_eq!(
         body,
-        json!({"available": false, "reason": "not_configured"})
+        json!({
+            "available": false,
+            "reason": "not_configured",
+            "transcription": {"available": false, "max_bytes": 0, "max_seconds": 0}
+        })
     );
 
     // Without a provider the turn refuses as JSON — no stream is opened.

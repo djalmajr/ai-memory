@@ -785,6 +785,50 @@ Os corpos são textos de página não confiáveis; renderize-os escapados.
 `author` é omitido para uma gravação não atribuída. `status` é `same`, `changed`
 ou `too_large`; `from` é `null` quando `to` não substituiu nada neste caminho.
 
+### 4.14 Transcrição do assistente
+
+```
+POST /api/v1/assistant/transcribe
+Content-Type: audio/webm
+```
+
+O corpo é a própria gravação: WebM, Ogg, MP4/M4A ou WAV. A resposta é
+`{ "text": "..." }`. Uma sessão por cookie precisa do cabeçalho CSRF, como todo
+`POST`. Só funciona quando o operador configurou um serviço de fala
+([configuração](llm-providers.md#fala-para-texto-no-assistente-web)).
+
+`GET /api/v1/assistant/status` diz se a gravação deve ser oferecida, em um campo
+ao lado de `available` e `reason`, que descrevem o modelo de chat:
+
+```json
+{
+  "available": true,
+  "reason": "ok",
+  "transcription": { "available": true, "max_bytes": 8388608, "max_seconds": 120 }
+}
+```
+
+Os dois limites são `0` enquanto `transcription.available` for `false`. O cliente
+encerra a gravação em `max_seconds`; o servidor aplica somente `max_bytes`.
+
+Os erros trazem um `code` estável ao lado de `error`:
+
+| Status | `code` | Quando |
+|---|---|---|
+| `400` | `empty_audio` | o corpo está vazio |
+| `400` | `invalid_audio` | os bytes não abrem nenhum dos contêineres aceitos |
+| `400` | `unreadable_body` | o envio foi interrompido antes do fim |
+| `413` | `too_large` | a gravação passa de `max_bytes` |
+| `415` | `unsupported_audio` | `Content-Type` está ausente ou não nomeia um tipo de áudio aceito |
+| `502` | `service_failed` | o serviço de fala falhou, ou a resposta dele não tinha texto |
+| `503` | `not_configured` | nenhum serviço de fala está configurado |
+| `503` | `busy` | o serviço continuou ocupado depois de uma nova tentativa, o servidor já tem duas gravações em andamento, ou esta pessoa já tem uma |
+| `504` | `timeout` | envio e transcrição juntos passaram de 60 segundos |
+
+`401` e `403` vêm das verificações compartilhadas de login e CSRF e não têm
+`code`. A mensagem do próprio serviço de fala nunca é devolvida nem registrada em
+log. Fechar a conexão cancela a chamada.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

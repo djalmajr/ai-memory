@@ -553,6 +553,29 @@ quando um provedor lento ou uma cadeia de fallback precisar de mais tempo para r
 suplementares de preferências globais mantêm sua classificação existente sem RRF. Chamadas simultâneas ao provedor são limitadas
 a quatro; consultas saturadas mantêm sua classificação local sem aguardar.
 
+## Fala para texto no assistente web
+
+Desligada por padrão. Aponte o servidor para um serviço que implemente o
+`POST {base}/audio/transcriptions` da OpenAI, e o campo de mensagem do
+assistente passa a transformar uma gravação em texto:
+
+```toml
+transcription_base_url = "http://127.0.0.1:8000/v1"
+transcription_model = "whisper-1"
+# transcription_api_key = "..."     # ou AI_MEMORY_TRANSCRIPTION_API_KEY
+# transcription_language = "pt"
+```
+
+Esse serviço é separado do provedor de LLM: tem URL, modelo e chave próprios,
+funciona em um servidor sem LLM e não usa as vagas de concorrência do modelo de
+chat. A gravação (WebM, Ogg, MP4/M4A ou WAV) vai somente para essa URL,
+redirecionamentos são recusados, e o servidor não armazena nem registra em log a
+gravação ou o texto dela. Um serviço que responde `503` recebe mais uma tentativa
+depois de meio segundo. No máximo duas gravações são transcritas ao mesmo tempo,
+uma por pessoa. A rota, os limites e os códigos de erro estão na
+[API de frontend](frontend-api.md#414-transcrição-do-assistente); todas as chaves
+estão nas [propriedades de configuração](../config-properties.md).
+
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)

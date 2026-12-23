@@ -56,6 +56,7 @@ mod session_display_name;
 mod setup_e2e;
 mod shutdown_signals;
 mod terminal_rendering;
+mod transcription_e2e;
 mod upgrade_e2e;
 mod windows_plain_paths;
 mod workstream_provenance;

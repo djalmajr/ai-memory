@@ -302,6 +302,10 @@ pub enum PiToolExposure {
     Codemode,
 }
 
+const DEFAULT_TRANSCRIPTION_MAX_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TRANSCRIPTION_MAX_BYTES: usize = 25 * 1024 * 1024;
+const DEFAULT_TRANSCRIPTION_MAX_SECONDS: u32 = 120;
+
 /// Top-level runtime configuration.
 ///
 /// `deny_unknown_fields` is intentionally NOT set: figment's
@@ -643,6 +647,28 @@ pub struct Config {
     /// LLM chain falls back across slow free-tier candidates (a hosted 503
     /// can take ~20s alone). Set with `AI_MEMORY_RERANK_TIMEOUT_SECS`.
     pub rerank_timeout_secs: u64,
+    /// Root of an OpenAI-format speech service (`{base}/audio/transcriptions`)
+    /// that turns a recording from the web assistant into text. Unset (the
+    /// default) keeps transcription off. Needs `transcription_model`. Set
+    /// with `AI_MEMORY_TRANSCRIPTION_BASE_URL`.
+    pub transcription_base_url: Option<String>,
+    /// Model name sent with every recording. Set with
+    /// `AI_MEMORY_TRANSCRIPTION_MODEL`.
+    pub transcription_model: Option<String>,
+    /// Bearer key of the speech service; unset sends none. Never serialized,
+    /// and redacted in `Debug`. Set with `AI_MEMORY_TRANSCRIPTION_API_KEY`.
+    #[serde(skip_serializing)]
+    pub transcription_api_key: Option<SecretString>,
+    /// Largest recording the server accepts, in bytes. Defaults to 8 MiB,
+    /// at most 25 MiB. Set with `AI_MEMORY_TRANSCRIPTION_MAX_BYTES`.
+    pub transcription_max_bytes: usize,
+    /// Longest recording, in seconds, the interface lets a person make. The
+    /// server reports it and does not measure the audio. Set with
+    /// `AI_MEMORY_TRANSCRIPTION_MAX_SECONDS`.
+    pub transcription_max_seconds: u32,
+    /// Optional language hint for the speech service, such as `pt`. Set with
+    /// `AI_MEMORY_TRANSCRIPTION_LANGUAGE`.
+    pub transcription_language: Option<String>,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -1672,6 +1698,12 @@ impl Default for Config {
             gemini_safe_schemas: false,
             reranker: None,
             rerank_timeout_secs: ai_memory_llm::reranker::RERANK_TIMEOUT.as_secs(),
+            transcription_base_url: None,
+            transcription_model: None,
+            transcription_api_key: None,
+            transcription_max_bytes: DEFAULT_TRANSCRIPTION_MAX_BYTES,
+            transcription_max_seconds: DEFAULT_TRANSCRIPTION_MAX_SECONDS,
+            transcription_language: None,
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
@@ -3222,6 +3254,19 @@ impl Config {
             .unwrap_or_else(|| config.data_dir.clone());
 
         validate_run_profiles(&config.run)?;
+        if !(1..=MAX_TRANSCRIPTION_MAX_BYTES).contains(&config.transcription_max_bytes) {
+            anyhow::bail!(
+                "transcription_max_bytes must be between 1 and {MAX_TRANSCRIPTION_MAX_BYTES} \
+                 (25 MiB); got {}",
+                config.transcription_max_bytes
+            );
+        }
+        if config.transcription_max_seconds == 0 {
+            anyhow::bail!("transcription_max_seconds must be at least 1");
+        }
+        if let Some(transcription) = config.transcription() {
+            transcription.validate()?;
+        }
         if config.profile.max_output_tokens == 0 {
             anyhow::bail!("profile.max_output_tokens must be at least 1");
         }
@@ -4016,6 +4061,21 @@ impl Config {
             self.llm_max_input_tokens,
             self.llm_tokenizer_path.as_deref(),
         )
+    }
+
+    /// The configured speech service, or `None` when transcription is off.
+    /// A base URL without a model is still returned, so validation refuses it
+    /// instead of leaving the feature silently off.
+    pub(crate) fn transcription(&self) -> Option<ai_memory_llm::TranscriptionConfig> {
+        let base_url = non_empty(self.transcription_base_url.as_deref())?;
+        Some(ai_memory_llm::TranscriptionConfig {
+            base_url: base_url.to_owned(),
+            model: non_empty(self.transcription_model.as_deref())
+                .unwrap_or_default()
+                .to_owned(),
+            api_key: non_empty_secret(self.transcription_api_key.as_ref()).map(SecretString::from),
+            language: non_empty(self.transcription_language.as_deref()).map(str::to_owned),
+        })
     }
 
     /// OpenAI-compatible embedding key. `EMBEDDING_API_KEY` is checked first
@@ -10010,6 +10070,110 @@ input_token_safety_margin = {margin}
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, toml).unwrap();
         Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+    }
+
+    #[test]
+    fn transcription_is_off_by_default() {
+        let config = load_with_toml("").unwrap();
+        assert!(config.transcription().is_none());
+        assert_eq!(config.transcription_max_bytes, 8_388_608);
+        assert_eq!(config.transcription_max_seconds, 120);
+        // Without a URL nothing is sent anywhere, whatever else is set.
+        let config = load_with_toml(
+            "transcription_model = 'whisper-1'\ntranscription_api_key = 'speech-key-canary'\n",
+        )
+        .unwrap();
+        assert!(config.transcription().is_none());
+        let config = load_with_toml("transcription_base_url = '  '\n").unwrap();
+        assert!(config.transcription().is_none());
+    }
+
+    #[test]
+    fn transcription_settings_load_and_the_key_stays_out_of_debug_and_json() {
+        let config = load_with_toml(
+            "transcription_base_url = ' http://127.0.0.1:9/v1 '\n\
+             transcription_model = ' whisper-1 '\n\
+             transcription_api_key = 'speech-key-canary'\n\
+             transcription_max_bytes = 26214400\n\
+             transcription_max_seconds = 30\n\
+             transcription_language = 'pt'\n",
+        )
+        .unwrap();
+        assert_eq!(config.transcription_max_bytes, 25 * 1024 * 1024);
+        assert_eq!(config.transcription_max_seconds, 30);
+        let service = config.transcription().unwrap();
+        assert_eq!(service.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(service.model, "whisper-1");
+        assert_eq!(service.language.as_deref(), Some("pt"));
+        assert_eq!(
+            service.api_key.as_ref().map(|key| key.expose_secret()),
+            Some("speech-key-canary")
+        );
+        let shown = format!(
+            "{config:?} {service:?} {}",
+            serde_json::to_string(&config).unwrap()
+        );
+        assert!(!shown.contains("speech-key-canary"));
+
+        // A blank key or language is the same as an unset one.
+        let config = load_with_toml(
+            "transcription_base_url = 'http://127.0.0.1:9/v1'\n\
+             transcription_model = 'whisper-1'\n\
+             transcription_api_key = ' '\n\
+             transcription_language = ''\n",
+        )
+        .unwrap();
+        let service = config.transcription().unwrap();
+        assert!(service.api_key.is_none() && service.language.is_none());
+    }
+
+    #[test]
+    fn unusable_transcription_settings_refuse_to_load() {
+        let url = "transcription_base_url = 'http://127.0.0.1:9/v1'\n";
+        let model = "transcription_model = 'whisper-1'\n";
+        let cases = [
+            (url.to_owned(), "transcription_model is not"),
+            (
+                format!("{url}transcription_model = ' '\n"),
+                "transcription_model is not",
+            ),
+            (
+                format!("transcription_base_url = 'canary.internal'\n{model}"),
+                "transcription_base_url must be an http",
+            ),
+            (
+                format!("transcription_base_url = 'http://u:canary@h/v1'\n{model}"),
+                "must not contain a username or password",
+            ),
+            (
+                format!("{url}{model}transcription_api_key = \"canary\\n\\u0001x\"\n"),
+                "transcription_api_key contains",
+            ),
+            (
+                format!("{url}{model}transcription_api_key = 909090909\n"),
+                "transcription_api_key",
+            ),
+            (
+                "transcription_max_bytes = 0\n".into(),
+                "transcription_max_bytes must be",
+            ),
+            (
+                "transcription_max_bytes = 26214401\n".into(),
+                "transcription_max_bytes must be",
+            ),
+            (
+                "transcription_max_seconds = 0\n".into(),
+                "transcription_max_seconds must be",
+            ),
+        ];
+        for (toml, expected) in cases {
+            let error = format!("{:#}", load_with_toml(&toml).unwrap_err());
+            assert!(error.contains(expected), "{toml}: {error}");
+            assert!(
+                !error.contains("canary") && !error.contains("909090909"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

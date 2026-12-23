@@ -793,6 +793,50 @@ Bodies are untrusted page text; render them escaped.
 `author` is omitted for an unattributed write. `status` is `same`, `changed`
 or `too_large`; `from` is `null` when `to` replaced nothing at this path.
 
+### 4.14 Assistant transcription
+
+```
+POST /api/v1/assistant/transcribe
+Content-Type: audio/webm
+```
+
+The body is the recording itself: WebM, Ogg, MP4/M4A or WAV. The answer is
+`{ "text": "..." }`. A cookie session needs the CSRF header, like every other
+`POST`. It works only when the operator configured a speech service
+([settings](llm-providers.md#speech-to-text-for-the-web-assistant)).
+
+`GET /api/v1/assistant/status` says whether to offer it, in a field beside the
+existing `available` and `reason`, which describe the chat model:
+
+```json
+{
+  "available": true,
+  "reason": "ok",
+  "transcription": { "available": true, "max_bytes": 8388608, "max_seconds": 120 }
+}
+```
+
+Both limits are `0` while `transcription.available` is `false`. The client
+stops the recording at `max_seconds`; the server enforces only `max_bytes`.
+
+Errors carry a stable `code` beside `error`:
+
+| Status | `code` | When |
+|---|---|---|
+| `400` | `empty_audio` | the body is empty |
+| `400` | `invalid_audio` | the bytes do not open one of the accepted containers |
+| `400` | `unreadable_body` | the upload broke before it ended |
+| `413` | `too_large` | the recording is above `max_bytes` |
+| `415` | `unsupported_audio` | `Content-Type` is missing or names no accepted audio type |
+| `502` | `service_failed` | the speech service failed, or its answer had no text |
+| `503` | `not_configured` | no speech service is configured |
+| `503` | `busy` | the service stayed busy after one retry, the server already has two recordings in flight, or this person already has one |
+| `504` | `timeout` | upload and transcription together took more than 60 seconds |
+
+`401` and `403` come from the shared sign-in and CSRF checks and have no
+`code`. The speech service's own message is never returned or logged. Closing
+the connection cancels the call.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session
