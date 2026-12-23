@@ -121,6 +121,29 @@ log_level = "info"
 # Env equivalent: `AI_MEMORY_RERANK_TIMEOUT_SECS`.
 # rerank_timeout_secs = 20
 
+# --- Speech to text for the web assistant ---------------------------------
+# Off while `transcription_base_url` is unset. Set it together with
+# `transcription_model` to let the assistant's composer turn a recording into
+# text through an OpenAI-format service (`POST {base}/audio/transcriptions`).
+# The recording is sent there and never stored. A base URL without a model
+# refuses startup. The key is optional and is sent only to that URL; redirects
+# are not followed and proxy variables such as `HTTP_PROXY` are ignored. `transcription_language` is a hint such as "pt". Env
+# equivalents: `AI_MEMORY_TRANSCRIPTION_BASE_URL`, `AI_MEMORY_TRANSCRIPTION_MODEL`,
+# `AI_MEMORY_TRANSCRIPTION_API_KEY` and `AI_MEMORY_TRANSCRIPTION_LANGUAGE`.
+#   transcription_base_url = "http://127.0.0.1:8000/v1"
+#   transcription_model    = "..."
+#   transcription_api_key  = "..."
+#   transcription_language = "..."
+
+# Largest recording accepted, in bytes: 8 MiB by default, at most 25 MiB
+# (26214400). Env equivalent: `AI_MEMORY_TRANSCRIPTION_MAX_BYTES`.
+# transcription_max_bytes = 8388608
+
+# Longest recording, in seconds, that the interface lets a person make. The
+# server reports this limit and does not measure the audio. Env equivalent:
+# `AI_MEMORY_TRANSCRIPTION_MAX_SECONDS`.
+# transcription_max_seconds = 120
+
 # --- LLM provider (consolidation, auto-improve, reranker) -----------------
 # With no global or per-task provider, session pages are written heuristically
 # and search needs no provider. A task profile can enable its own LLM features

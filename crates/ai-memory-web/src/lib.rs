@@ -34,9 +34,11 @@
 //! for custom frontends, plus the assistant query engine:
 //! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired)
 //! and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
-//! answered as SSE). It intentionally does not expose write/admin
-//! operations. `clippy.toml` in this crate forbids the `Wiki` write and
-//! destructive methods, keeping wiki mutations outside this surface.
+//! answered as SSE), plus `POST /api/v1/assistant/transcribe` (a recording
+//! turned into text by the operator's speech service). It intentionally does
+//! not expose write/admin operations. `clippy.toml` in this crate forbids the
+//! `Wiki` write and destructive methods, keeping wiki mutations outside this
+//! surface.
 //!
 //! Themes support light, dark and system choices stored locally in the browser.
 
@@ -62,15 +64,18 @@ pub mod recall;
 mod routes;
 mod state;
 mod templates;
+pub mod transcription;
 mod views;
 
 pub use html_auth::{HtmlAuthRedirectConfig, html_auth_redirect_mw, sanitize_next};
 pub use mount::{
     ApiCors, SplitWebRouters, WebMountSpec, api_cors_mw, inject_base_href, inject_base_path_meta,
-    normalize_prefix, split_web_routers, split_web_routers_with_metrics, web_base_href,
+    normalize_prefix, split_web_routers, split_web_routers_with_metrics,
+    split_web_routers_with_transcription, web_base_href,
 };
 pub use recall::Recall;
 pub use state::WebState;
+pub use transcription::TranscriptionService;
 
 /// Build the web dashboard and authorized inbox composer. Call once at server startup and
 /// `nest("/web", router)` it onto the existing axum app, OR mount at

@@ -76,6 +76,7 @@ mod retrievals;
 pub(crate) mod search;
 mod session;
 pub(crate) mod statics;
+mod transcribe;
 mod workstreams;
 
 /// Whether the caller may read `workspace/project` (#708).
