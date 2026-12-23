@@ -666,6 +666,24 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
+/// Whether `text` has `title` between quotation marks, in code or in bold. A
+/// title alone is often a common word, and says nothing about the page; one word
+/// is the same even in marks, as in "**Deadline**: 5 days".
+fn quotes(text: &str, title: &str) -> bool {
+    const MARKS: [(&str, &str); 6] = [
+        ("\"", "\""),
+        ("\u{201C}", "\u{201D}"),
+        ("\u{2018}", "\u{2019}"),
+        ("\u{AB}", "\u{BB}"),
+        ("`", "`"),
+        ("**", "**"),
+    ];
+    title.split_whitespace().nth(1).is_some()
+        && MARKS
+            .iter()
+            .any(|(open, close)| text.contains(&format!("{open}{title}{close}")))
+}
+
 impl SourceRegistry {
     /// Record a page shown without its body.
     fn record_seen(
@@ -858,13 +876,27 @@ impl SourceRegistry {
         })
     }
 
-    /// The pages the model's citations name, each once, in the order given. One
-    /// that names no page the turn read is dropped; the streamed text stays.
-    fn cited(&self, written: &[String]) -> Vec<AnswerCitation> {
+    /// The pages the model's citations name, each once, in the order given, and
+    /// then the pages it read that `text` names and the citations left out. A
+    /// name of no page the turn read is dropped; the streamed text stays.
+    fn cited(&self, written: &[String], text: &str) -> Vec<AnswerCitation> {
         let mut seen = HashSet::new();
+        let in_text = self.reads.iter().filter(|page| {
+            let AnswerCitation {
+                project,
+                path,
+                title,
+                ..
+            } = &page.citation;
+            mentions(text, path)
+                || mentions(text, &format!("{project}/{path}"))
+                || mentions(text, &page.full_name)
+                || quotes(text, title)
+        });
         written
             .iter()
             .flat_map(|name| self.read_as(name))
+            .chain(in_text)
             .filter(|page| seen.insert(page.id))
             .map(|page| page.citation.clone())
             .collect()
@@ -1264,6 +1296,8 @@ struct Planning<'a> {
     proposal_refused: bool,
     /// The model was already sent back once from a decision to answer.
     sent_back: bool,
+    /// The engine already searched on the model's behalf in this turn.
+    engine_searched: bool,
     /// Calls in a row that had already run.
     repeats: usize,
 }
@@ -1296,6 +1330,7 @@ async fn run_turn(
         not_permitted: false,
         proposal_refused: false,
         sent_back: false,
+        engine_searched: false,
         repeats: 0,
     };
     match planning.gather(llm).await {
@@ -1308,7 +1343,17 @@ impl Planning<'_> {
     /// Run tools until the model decides to answer, the step budget ends, or
     /// the model only repeats itself.
     async fn gather(mut self, llm: &Arc<dyn LlmProvider>) -> Result<Evidence, TurnOutcome> {
-        while self.steps < MAX_TURN_STEPS && self.repeats < MAX_REPEATS_IN_A_ROW {
+        while self.steps < MAX_TURN_STEPS {
+            // The last step is the engine's when nothing was found: one guess
+            // more, even a different one, would end the turn without a search.
+            let last = self.steps + 1 == MAX_TURN_STEPS;
+            if (last || self.repeats >= MAX_REPEATS_IN_A_ROW) && self.found_nothing_unsearched() {
+                self.search_for_the_model().await?;
+                continue;
+            }
+            if self.repeats >= MAX_REPEATS_IN_A_ROW {
+                break;
+            }
             match self.next_step(llm).await? {
                 TurnStep::Tool {
                     missing,
@@ -1332,7 +1377,8 @@ impl Planning<'_> {
                     }
                     // Sent back for something missing, and it still looked
                     // nowhere: an answer now would deny what nobody searched.
-                    if self.sent_back && self.calls.is_empty() {
+                    if self.sent_back && (self.calls.is_empty() || self.found_nothing_unsearched())
+                    {
                         self.search_for_the_model().await?;
                         continue;
                     }
@@ -1347,10 +1393,29 @@ impl Planning<'_> {
         Ok(self.into_evidence(citations, true))
     }
 
+    /// Whether every call of the turn came back empty and none was a search: a
+    /// guessed path that does not exist, asked for again. An answer now would
+    /// deny what nobody searched. The engine searches at most once.
+    fn found_nothing_unsearched(&self) -> bool {
+        let proposing = self
+            .calls
+            .iter()
+            .any(|(tool, _)| tool.starts_with("propose_"));
+        !self.engine_searched
+            && !self.calls.is_empty()
+            && !self.sources.searched
+            && !self.sources.listed_entries
+            && self.sources.reads.is_empty()
+            && !self.not_permitted
+            && !proposing
+    }
+
     /// Search for what the model said was missing and never looked for, in its
     /// words and the person's. Punctuation goes, so none of it is read as
     /// search syntax. The result goes back to the model like any other.
     async fn search_for_the_model(&mut self) -> Result<(), TurnOutcome> {
+        self.engine_searched = true;
+        self.repeats = 0;
         let missing = std::mem::take(&mut self.missing);
         let words = format!("{} {}", missing.join(" "), self.question)
             .split(|letter: char| !letter.is_alphanumeric())
@@ -1550,10 +1615,20 @@ impl Planning<'_> {
         // The proposal follows its own step: the person sees the tool
         // ran, then the card waiting for their confirmation.
         if let Some(proposal) = proposal {
+            let applies_to = match &proposal {
+                Proposal::Operation(operation) => Some(operation.target.to_string()),
+                Proposal::Page(_) => None,
+            };
             self.send(TurnEvent::Proposal(proposal)).await?;
-            // The final phase describes the change from what was proposed.
+            // The final phase describes the change from what was proposed, and
+            // from where it really applies: the model may ask for a workspace
+            // and get one project.
             if let Some(args) = proposed_args {
-                self.blocks.push(data_block(tool, "proposed", &args));
+                let proposed = match applies_to {
+                    Some(target) => format!("{args}\napplies only to: {target}"),
+                    None => args,
+                };
+                self.blocks.push(data_block(tool, "proposed", &proposed));
             }
         }
         self.messages.push(ChatMessage::user(block.clone()));
@@ -1672,7 +1747,6 @@ async fn answer_from_evidence(
     tx: &tokio::sync::mpsc::Sender<TurnEvent>,
     meter: &TurnMeter,
 ) -> TurnOutcome {
-    let citations = evidence.sources.cited(&evidence.citations);
     // The conversation ends on a `<dados>` block. Without a closing request
     // some models continue that pattern and invent another block, so the ask
     // goes last.
@@ -1722,6 +1796,14 @@ async fn answer_from_evidence(
         tracing::warn!("assistant final phase ended without any text");
         return unusable_answer(tx).await;
     }
+    // A turn that ran out of steps has no citations of the model: every page it
+    // read stands in for them, unless the answer says which ones it used.
+    let named = evidence.sources.cited(&[], &text);
+    let citations = if evidence.limited && !named.is_empty() {
+        named
+    } else {
+        evidence.sources.cited(&evidence.citations, &text)
+    };
     if tx
         .send(TurnEvent::Answer { text, citations })
         .await
@@ -1923,9 +2005,12 @@ fn system_prompt(ctx: &TurnContext) -> String {
     } else {
         (
             String::new(),
-            "- Server administration operations require an administrator. If the person \
-             asks for one, explain that only an administrator can run server operations.\n"
-                .to_string(),
+            format!(
+                "- Server administration operations ({ADMIN_OPERATIONS}) require an \
+                 administrator, and this person is not one. If they ask to run one, do not \
+                 search for it or propose a page about it: answer that only an administrator \
+                 can run server operations.\n"
+            ),
         )
     };
     format!(
@@ -1986,9 +2071,12 @@ fn system_prompt(ctx: &TurnContext) -> String {
 /// The three proposal tools, listed verbatim whenever the catalog offers
 /// them (scoped writer and scopeless turns).
 const PROPOSE_TOOL_LINES: &str = "- propose_write_page {path, content, summary, workspace?, \
-         project?} — propose creating or replacing one page.\n\
+         project?} — propose creating one page, or replacing the whole text of one. \
+         This is how text already on a page is corrected, reworded or removed: send the \
+         page as you read it with only that part changed, and keep everything else.\n\
          - propose_patch_page {path, edits, summary, workspace?, project?} — \
-         propose section edits to one page. `edits` is a list; each item is one of \
+         propose adding text to one page. It only adds: what is already there stays, so it \
+         never corrects or removes anything. `edits` is a list; each item is one of \
          {\"op\": \"add_section\", \"anchor\": \"## New heading\", \"content\": \"text\"}, \
          {\"op\": \"append\", \"target\": \"end_of_page\", \"content\": \"text\"} or \
          {\"op\": \"append\", \"target\": \"section\", \"anchor\": \"Existing heading\", \
@@ -2007,6 +2095,11 @@ const OPERATION_TOOL_LINE: &str = "- propose_operation {operation, params, summa
          forget_sweep {workspace?, project?}, compact {}, \
          approve_pending {workspace?, project?, id}, \
          reject_pending {workspace?, project?, id, reason?}.\n";
+
+/// The same operations in the words a person asks with, for whoever may not run
+/// them: the model does not know that "lint" is one unless it is told.
+const ADMIN_OPERATIONS: &str = "lint, reorganize, compact, embed, forget sweep, commit, approve or \
+         reject a pending write";
 
 /// Where the wiki keeps each kind of page.
 const WIKI_FOLDERS: &str = "Folders the wiki uses: `decisions/` for decisions, `_rules/` for rules, \
@@ -2185,9 +2278,13 @@ fn final_phase_system_prompt(ctx: &TurnContext) -> String {
         _ => "",
     };
     let operations = if ctx.admin {
-        ""
+        String::new()
     } else {
-        "- Only an administrator can run server operations; say so if the person asks for one.\n"
+        format!(
+            "- This person is not an administrator. If they ask to run a server operation \
+             ({ADMIN_OPERATIONS}), say that it did not run because only an administrator can \
+             run it. Never blame a missing tool or a missing page.\n"
+        )
     };
     format!(
         "You are the ai-memory assistant, answering the signed-in person's question about their \
@@ -2205,8 +2302,10 @@ fn final_phase_system_prompt(ctx: &TurnContext) -> String {
          - Never fill a gap with general knowledge or with what is usual elsewhere. If the \
          results do not contain the answer, say so plainly.\n\
          - A result marked not_permitted means the person may not read that project: say so.\n\
-         - A proposed change was not made: it waits for the person to confirm it. Without a \
-         proposal in the results, no change was proposed.\n\
+         - A proposed change was not made: say what you propose and where, and that the card \
+         above is where the person decides. Do not say that it is waiting or that nothing \
+         changed yet: this text stays after the person confirms. Never give its id. Without \
+         a proposal in the results, no change was proposed.\n\
          {access}\
          {operations}\
          - Answer directly, with the facts first. Do not describe your search, its calls or its \
@@ -2916,6 +3015,18 @@ async fn tool_propose_write(
         ));
     }
     match proposed_page_version(state, &workspace, &project, &path, sources).await {
+        // The model saw only the start: its text would erase the rest.
+        Ok(Some(expected)) if sources.cut.contains(&expected) => no_proposal((
+            format!("{tool}: {path} is too long to replace"),
+            data_block(
+                tool,
+                "error",
+                "the page is longer than what read_page returned, so replacing it would erase \
+                 the part you did not see; nothing was proposed. To add text, use \
+                 propose_patch_page. To correct or remove text, answer that this page is too \
+                 long for you to change and has to be edited on its own page",
+            ),
+        )),
         Ok(Some(expected)) => {
             // Replace: the exact body `/management/v1/pages/write` takes.
             let body = serde_json::json!({
@@ -3824,12 +3935,30 @@ async fn tool_read_page(
         },
         meta.id,
     );
+    let tags = match markdown.frontmatter.get("tags") {
+        Some(serde_json::Value::Array(tags)) => {
+            let tags: Vec<&str> = tags.iter().filter_map(|tag| tag.as_str()).collect();
+            tags.join(", ")
+        }
+        Some(serde_json::Value::String(tag)) => tag.clone(),
+        _ => String::new(),
+    };
+    // The reader shows these beside the text: without them the answer says the
+    // page has no date and no labels.
     let payload = format!(
-        "page: {}/{}/{}\ntitle: {}\n\n{}",
+        "page: {}/{}/{}\ntitle: {}\nupdated: {}\nkind: {}\ntier: {}\ntags: {}\n\n{}",
         one_line(&meta.workspace_name),
         one_line(&meta.project_name),
         meta.path,
-        meta.title,
+        one_line(&meta.title),
+        meta.updated_at,
+        one_line(&meta.kind),
+        one_line(&meta.tier),
+        if tags.is_empty() {
+            "none".to_owned()
+        } else {
+            one_line(&tags).to_string()
+        },
         markdown.body
     );
     if exceeds_tool_result(&escape_third_party(&payload)) {
@@ -4705,6 +4834,104 @@ mod tests {
     }
 
     #[test]
+    fn a_page_read_that_the_answer_names_is_a_source_the_model_forgot() {
+        let mut sources = SourceRegistry::default();
+        for (path, title) in [
+            ("notes/a.md", "Prazo de entrega"),
+            ("notes/b.md", "Caixa azul"),
+            ("notes/d.md", "Valor"),
+            ("c.md", ""),
+        ] {
+            sources.record_read(
+                AnswerCitation {
+                    workspace: "w".into(),
+                    project: "p".into(),
+                    path: path.into(),
+                    title: title.into(),
+                },
+                PageId::new(),
+            );
+        }
+        sources.record_seen(("w", "p"), "notes/seen.md", "Vista", true);
+        let paths = |written: &[&str], text: &str| -> Vec<String> {
+            let written: Vec<String> = written.iter().map(|&name| name.to_owned()).collect();
+            let cited = sources.cited(&written, text);
+            cited.into_iter().map(|citation| citation.path).collect()
+        };
+        let both = ["notes/a.md", "notes/b.md"];
+        for text in [
+            "Na caixa (página \"Caixa azul\").",
+            "Na caixa (página “Caixa azul”).",
+            "Na caixa, em **Caixa azul**.",
+            "Na caixa, em `Caixa azul`.",
+            "Na caixa, em `notes/b.md`.",
+            "Na caixa, em `p/notes/b.md`.",
+            "Na caixa, em `w/p/notes/b.md`.",
+        ] {
+            assert_eq!(paths(&["notes/a.md"], text), both, "{text}");
+        }
+        for text in [
+            "Fica na Caixa azul do corredor.",
+            "Em \"Vista\" e em notes/seen.md.",
+            "Aspas vazias: \"\" e ****.",
+            "- **Valor**: 10.\n- \"Valor\" de `Valor`.",
+            "Em `outro/notes/b.md` e em `x/p/notes/b.md`.",
+        ] {
+            assert_eq!(paths(&["notes/a.md"], text), ["notes/a.md"], "{text}");
+        }
+        // Named by both, it is one source, where the model put it.
+        let text = "\"Prazo de entrega\" e \"Caixa azul\".";
+        assert_eq!(paths(&["notes/b.md"], text), ["notes/b.md", "notes/a.md"]);
+        assert_eq!(paths(&[], text), both);
+    }
+
+    #[tokio::test]
+    async fn an_answer_out_of_steps_cites_the_pages_it_names_or_all_it_read() {
+        for (text, limited, expected) in [
+            ("Está em `a.md`.", true, vec!["a.md"]),
+            ("Não diz onde está.", true, vec!["a.md", "b.md"]),
+            ("Está em `a.md`.", false, vec!["a.md", "b.md"]),
+        ] {
+            let mut sources = SourceRegistry::default();
+            for path in ["a.md", "b.md"] {
+                sources.record_read(
+                    AnswerCitation {
+                        workspace: "w".into(),
+                        project: "p".into(),
+                        path: path.into(),
+                        title: String::new(),
+                    },
+                    PageId::new(),
+                );
+            }
+            let citations = sources.read_names();
+            let evidence = Evidence {
+                blocks: Vec::new(),
+                sources,
+                citations,
+                limited,
+            };
+            let llm: Arc<dyn LlmProvider> =
+                Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec![text.into()]));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+            let asked = vec![ChatMessage::user("hi")];
+            let meter = TurnMeter::start();
+            answer_from_evidence(&llm, &ctx(None), asked, evidence, &tx, &meter).await;
+            drop(tx);
+            let mut cited = Vec::new();
+            while let Some(event) = rx.recv().await {
+                if let TurnEvent::Answer { citations, .. } = event {
+                    cited = citations
+                        .into_iter()
+                        .map(|citation| citation.path)
+                        .collect();
+                }
+            }
+            assert_eq!(cited, expected, "{text} limited={limited}");
+        }
+    }
+
+    #[test]
     fn an_entry_names_a_page_only_by_a_whole_name() {
         let mut sources = SourceRegistry::default();
         for (project, path) in [("p", "a.md"), ("p", "docs/a.md"), ("q", "a.md")] {
@@ -5074,10 +5301,11 @@ mod tests {
         let number = |name: &str| line[name].parse::<u128>().unwrap();
         assert_eq!(line["outcome"], "\"answered\"");
         assert_eq!(
-            line["model_calls"], "4",
-            "the tool step, the answer sent back once, the answer and the final stream"
+            line["model_calls"], "5",
+            "the tool step, the answer sent back, the one before the engine's own search, \
+             the answer and the final stream"
         );
-        assert_eq!(line["tool_steps"], "1");
+        assert_eq!(line["tool_steps"], "2", "the listing and that search");
         assert!(number("admission_wait_ms") >= 250, "{line:?}");
         assert!(number("model_ms") >= 2 * CALL.as_millis(), "{line:?}");
         assert!(

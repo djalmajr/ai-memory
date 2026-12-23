@@ -3840,6 +3840,14 @@ pub struct ServeArgs {
     #[arg(long, env = "AI_MEMORY_ENABLE_SESSION_MANAGEMENT")]
     pub enable_session_management: bool,
 
+    /// Serve only the `/management/v1` page routes to signed-in browser users:
+    /// writing, patching and deleting pages where they have write access, which
+    /// is what confirming an assistant proposal calls. No session is exposed.
+    /// Off by default; `--enable-session-management` already includes it.
+    /// Requires `--transport http`.
+    #[arg(long, env = "AI_MEMORY_ENABLE_PAGE_MANAGEMENT")]
+    pub enable_page_management: bool,
+
     /// Let signed-in browser users issue and revoke their own `aim_` API keys
     /// under `/management/v1/credentials`. Off by default; requires
     /// `--transport http`.
@@ -4088,6 +4096,27 @@ mod tests {
             panic!("serve")
         };
         assert!(args.enable_session_management);
+    }
+    #[test]
+    fn page_management_is_its_own_runtime_opt_in() {
+        let parsed = Cli::try_parse_from(["ai-memory", "serve"]).unwrap();
+        let Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        assert!(!args.enable_page_management);
+        let parsed = Cli::try_parse_from([
+            "ai-memory",
+            "serve",
+            "--transport",
+            "http",
+            "--enable-page-management",
+        ])
+        .unwrap();
+        let Command::Serve(args) = parsed.command else {
+            panic!("serve")
+        };
+        assert!(args.enable_page_management);
+        assert!(!args.enable_session_management, "no session is exposed");
     }
     #[test]
     fn self_service_keys_is_runtime_opt_in() {

@@ -20,10 +20,11 @@ use ai_memory_core::{
     UserId,
 };
 use ai_memory_store::{
-    ProjectAccess, ReaderPool, ResolvedScope, ScopeResolutionError, lookup_existing_scope_guarded,
+    PagePrecondition, ProjectAccess, ReaderPool, ResolvedScope, ScopeResolutionError,
+    lookup_existing_scope_guarded,
 };
 use ai_memory_wiki::{
-    AdmissionContext, AdmissionOp, ConditionalWrite, Wiki, WikiError, WritePageRequest,
+    AdmissionContext, AdmissionOp, ConditionalWrite, Markdown, Wiki, WikiError, WritePageRequest,
     is_admission_rejected,
 };
 use axum::extract::{Query, State};
@@ -63,7 +64,7 @@ pub struct PageManagementState {
 
 /// Authenticated JSON routes for the opt-in management console. Browser
 /// cookies and CSRF use the existing human-auth middleware. Callers mount
-/// this under the same runtime switch as `session_management`.
+/// this under its own runtime switch, which `session_management` implies.
 pub fn router(state: PageManagementState, auth: Arc<AuthState>) -> Router {
     Router::new()
         .route("/management/v1/access", get(access))
@@ -375,6 +376,60 @@ async fn access(
     Json(json!({"read": true, "write": write, "admin": admin})).into_response()
 }
 
+/// The page as it is now, when that is still the version the caller read. The
+/// same pre-check `memory_patch_page` runs: a stale id never reaches the change,
+/// so it cannot be applied onto a moved page.
+async fn current_page(
+    state: &PageManagementState,
+    scope: &ResolvedScope,
+    path: &PagePath,
+    expected: PageId,
+) -> Result<Markdown, Response> {
+    let current = state
+        .reader
+        .latest_page_id_by_ids(scope.workspace_id, scope.project_id, path.to_string())
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %e, "page management version read failed");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "operation failed",
+            )
+        })?;
+    if current != Some(expected) {
+        return Err(conflict(
+            "the page changed since it was read; nothing was written",
+        ));
+    }
+    state
+        .wiki
+        .read_page(scope.workspace_id, scope.project_id, path)
+        .map_err(|e| match &e {
+            WikiError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+                bad_request(format!("page {} does not exist on disk", path.as_str()))
+            }
+            _ => wiki_error(&e),
+        })
+}
+
+/// What a change of the text keeps from the page: the frontmatter, and the tier
+/// and pin it states.
+fn kept_metadata(frontmatter: Value) -> Result<(Value, Tier, bool), String> {
+    let tier_name = frontmatter
+        .get("tier")
+        .and_then(Value::as_str)
+        .unwrap_or("semantic");
+    let Ok(tier) = tier_name.parse::<Tier>() else {
+        return Err(format!("existing page has unknown tier '{tier_name}'"));
+    };
+    let pinned = frontmatter
+        .get("pinned")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((frontmatter, tier, pinned))
+}
+
 // ---------------------------------------------------------------------
 // POST /management/v1/pages/write
 // ---------------------------------------------------------------------
@@ -393,7 +448,9 @@ struct WriteBody {
 
 /// Create or replace one page, always under exactly one precondition
 /// (`create_only` or `expected_page_id`), with the MCP's own `page_precondition`
-/// rules. The version's author and actor are the session person.
+/// rules. A replacement changes the text and keeps what else the page had: its
+/// frontmatter (tags, kind, title), tier and pin, as a patch does. The version's
+/// author and actor are the session person.
 async fn write(
     State(state): State<Arc<PageManagementState>>,
     viewer: Option<Extension<AuthorizedViewer>>,
@@ -448,14 +505,27 @@ async fn write(
         }
         Err(e) => return bad_request(e.message.to_string()),
     };
+    let kept = match &precondition {
+        PagePrecondition::Latest(expected) => {
+            match current_page(&state, &scope, &path, *expected).await {
+                Ok(page) => match kept_metadata(page.frontmatter) {
+                    Ok(kept) => kept,
+                    Err(why) => return bad_request(why),
+                },
+                Err(r) => return r,
+            }
+        }
+        PagePrecondition::Absent => (Value::Null, Tier::Semantic, false),
+    };
+    let (frontmatter, tier, pinned) = kept;
     let request = WritePageRequest {
         workspace_id: scope.workspace_id,
         project_id: scope.project_id,
         path: path.clone(),
-        frontmatter: Value::Null,
+        frontmatter,
         body: content,
-        tier: Tier::Semantic,
-        pinned: false,
+        tier,
+        pinned,
         title: None,
         // Same loop-prevention shape as the MCP write: the actor rides in
         // `WritePageRequest::actor`, never here.
@@ -542,37 +612,9 @@ async fn patch(
         Ok(path) => path,
         Err(r) => return r,
     };
-    // The same pre-check `memory_patch_page` runs: a stale id never reaches
-    // the edit pass, so a batch cannot be applied onto a moved page.
-    let current = match state
-        .reader
-        .latest_page_id_by_ids(scope.workspace_id, scope.project_id, path.to_string())
-        .await
-    {
-        Ok(current) => current,
-        Err(e) => {
-            tracing::warn!(error = %e, "page management version read failed");
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "operation failed",
-            );
-        }
-    };
-    if current != Some(expected) {
-        return conflict("the page changed since it was read; nothing was written");
-    }
-    let page = match state
-        .wiki
-        .read_page(scope.workspace_id, scope.project_id, &path)
-    {
+    let page = match current_page(&state, &scope, &path, expected).await {
         Ok(page) => page,
-        Err(e) => {
-            if matches!(&e, WikiError::Io(io) if io.kind() == std::io::ErrorKind::NotFound) {
-                return bad_request(format!("page {} does not exist on disk", path.as_str()));
-            }
-            return wiki_error(&e);
-        }
+        Err(r) => return r,
     };
     let body = match apply(&page.body, &edits) {
         Ok(body) => body,
@@ -584,24 +626,15 @@ async fn patch(
             );
         }
     };
-    let tier_name = page
-        .frontmatter
-        .get("tier")
-        .and_then(Value::as_str)
-        .unwrap_or("semantic");
-    let Ok(tier) = tier_name.parse::<Tier>() else {
-        return bad_request(format!("existing page has unknown tier '{tier_name}'"));
+    let (frontmatter, tier, pinned) = match kept_metadata(page.frontmatter) {
+        Ok(kept) => kept,
+        Err(why) => return bad_request(why),
     };
-    let pinned = page
-        .frontmatter
-        .get("pinned")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     let request = WritePageRequest {
         workspace_id: scope.workspace_id,
         project_id: scope.project_id,
         path: path.clone(),
-        frontmatter: page.frontmatter,
+        frontmatter,
         body,
         tier,
         pinned,
@@ -620,11 +653,7 @@ async fn patch(
     let write_authority = request_write_authority(level, viewer.as_ref());
     match state
         .wiki
-        .write_page_if_with_authority(
-            request,
-            ai_memory_store::PagePrecondition::Latest(expected),
-            write_authority,
-        )
+        .write_page_if_with_authority(request, PagePrecondition::Latest(expected), write_authority)
         .await
     {
         Ok(ConditionalWrite::Written(page_id)) => {

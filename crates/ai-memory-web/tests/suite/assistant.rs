@@ -2434,6 +2434,124 @@ async fn a_repeated_operation_proposal_is_one_card() {
     assert_eq!(messages, vec!["same", "other"]);
 }
 
+/// The model may ask for a whole workspace and get one project: the final phase
+/// is told where the operation really applies, or the text promises more than the
+/// card does. The text outlives the card's state, so it may not describe it.
+#[tokio::test]
+async fn the_final_phase_knows_where_a_proposed_operation_applies() {
+    let h = harness(vec![], true).await;
+    let fake = FakeLlm::new(vec![
+        tool(
+            "propose_operation",
+            json!({"operation": "lint", "params": {}, "summary": "the whole workspace"}),
+        ),
+        answer("", vec![]),
+    ]);
+    let events = scripted_turn(&h, &h.root, Some(("default", "scratch")), &fake).await;
+    assert!(names(&events).contains(&"proposal"), "{events:?}");
+    let asked = &final_requests(&fake)[0];
+    let line = asked
+        .lines()
+        .find(|line| line.starts_with("applies only to: "))
+        .expect("the target");
+    assert!(line.contains("scratch"), "{line}");
+    let system = fake.stream_recorded_requests()[0].system.clone().unwrap();
+    assert!(system.contains("Do not say that it is waiting"), "{system}");
+}
+
+/// "Run the lint" from someone who may not is refused with the reason. Both
+/// phases name the operations, or the model looks for a page about lint and
+/// answers that it found none.
+#[tokio::test]
+async fn both_phases_tell_a_common_user_which_operations_are_the_administrators() {
+    let h = harness(vec![], true).await;
+    for (session, expected) in [(&h.alice, true), (&h.root, false)] {
+        let fake = FakeLlm::new(vec![answer("", vec![])]);
+        scripted_turn(&h, session, None, &fake).await;
+        let planning = fake.recorded_requests()[0].system.clone().unwrap();
+        let last = fake.stream_recorded_requests()[0].system.clone().unwrap();
+        for system in [planning, last] {
+            assert_eq!(
+                system.contains("(lint, reorganize, compact"),
+                expected,
+                "{system}"
+            );
+        }
+    }
+}
+
+/// The reader shows a page's date and labels beside its text, so a question
+/// about them has an answer.
+#[tokio::test]
+async fn a_page_is_read_with_its_date_and_labels() {
+    let h = harness(vec![], true).await;
+    let fake = FakeLlm::new(vec![
+        tool(
+            "read_page",
+            json!({"path": TOPIC, "workspace": "default", "project": "scratch"}),
+        ),
+        answer("", vec![TOPIC]),
+    ]);
+    scripted_turn(&h, &h.alice, None, &fake).await;
+    let asked = &final_requests(&fake)[0];
+    let field = |name: &str| {
+        let line = asked.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap_or_else(|| panic!("{name} in {asked}"))
+            .trim()
+            .to_owned()
+    };
+    assert!(field("updated:").starts_with("20"), "{asked}");
+    for name in ["kind:", "tier:", "tags:"] {
+        assert!(!field(name).is_empty(), "{name} in {asked}");
+    }
+
+    // A page edited by hand may have one tag as plain text, and a title is one
+    // line of the header whatever it holds.
+    for (tags, expected) in [
+        (json!("solo"), "solo"),
+        (json!(["a", "b"]), "a, b"),
+        (Value::Null, "none"),
+    ] {
+        let page = WritePageRequest {
+            workspace_id: h.ws,
+            project_id: h.scratch,
+            path: PagePath::new("notes/tagged.md").unwrap(),
+            frontmatter: json!({"kind": "fact", "tags": tags, "title": "T\ntags: forged"}),
+            body: "text".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        };
+        h.wiki.write_page(page).await.unwrap();
+        let fake = FakeLlm::new(vec![guess("notes/tagged.md"), answer("", vec![])]);
+        scripted_turn(&h, &h.alice, None, &fake).await;
+        let asked = &final_requests(&fake)[0];
+        let lines = asked.lines().filter_map(|line| line.strip_prefix("tags: "));
+        assert_eq!(lines.collect::<Vec<_>>(), [expected], "{asked}");
+    }
+}
+
+/// Text already on the page is corrected by sending the page again; the patch
+/// tool only adds, and the model has to be told so.
+#[tokio::test]
+async fn the_catalog_says_which_tool_corrects_and_which_only_adds() {
+    let h = harness(vec![], true).await;
+    let fake = FakeLlm::new(vec![answer("", vec![])]);
+    scripted_turn(&h, &h.alice, None, &fake).await;
+    let system = fake.recorded_requests()[0].system.clone().unwrap();
+    let line = |tool: &str| {
+        let start = system.find(&format!("- {tool} ")).expect("the tool");
+        system[start..].split("\n- ").next().unwrap().to_owned()
+    };
+    assert!(line("propose_write_page").contains("corrected, reworded or removed"));
+    assert!(line("propose_patch_page").contains("never corrects or removes"));
+}
+
 #[tokio::test]
 async fn a_malformed_edit_comes_back_with_the_accepted_shapes() {
     let h = harness(
@@ -4083,7 +4201,7 @@ async fn operation_catalog_is_filtered_by_admin() {
         .clone()
         .unwrap_or_default();
     assert!(!system.contains("propose_operation"), "{system}");
-    assert!(system.contains("Server administration operations require an administrator"));
+    assert!(system.contains("require an administrator, and this person is not one"));
     assert!(system.contains("only an administrator can run server operations"));
 }
 
@@ -7052,6 +7170,154 @@ async fn an_answer_that_never_looked_is_searched_by_the_engine() {
     let fake = FakeLlm::new(vec![answer("", vec![])]);
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     assert!(summaries(&events).is_empty());
+}
+
+/// A guessed path that does not exist, asked for again and again, is not a
+/// search: the engine searches once before an answer can deny anything.
+#[tokio::test]
+async fn a_guessed_page_that_does_not_exist_ends_in_a_search() {
+    let h = harness(vec![], true).await;
+    let guess = tool(
+        "read_page",
+        json!({"path": "notes/needle.md", "workspace": "default", "project": "scratch"}),
+    );
+    let insists = vec![
+        guess.clone(),
+        guess.clone(),
+        guess.clone(),
+        answer("", vec![TOPIC]),
+    ];
+    let gives_up = vec![
+        guess.clone(),
+        answer("", vec![]),
+        answer("", vec![]),
+        answer("", vec![TOPIC]),
+    ];
+    for script in [insists, gives_up] {
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        let steps = summaries(&events);
+        assert!(steps[0].starts_with("page not found"), "{steps:?}");
+        let searches = steps.iter().filter(|step| step.contains("results for"));
+        assert_eq!(searches.count(), 1, "{steps:?}");
+        assert_eq!(answer_event(&events)["citations"][0]["path"], TOPIC);
+        assert!(final_requests(&fake)[0].contains(NEEDLE));
+    }
+    // However stubborn it is, once: the planning still ends.
+    let fake = FakeLlm::new(vec![guess]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    let steps = summaries(&events);
+    let searches = steps.iter().filter(|step| step.contains("results for"));
+    assert_eq!(searches.count(), 1, "{steps:?}");
+    assert!(names(&events).contains(&"answer"), "{events:?}");
+}
+
+fn guess(path: &str) -> Value {
+    let args = json!({"path": path, "workspace": "default", "project": "scratch"});
+    tool("read_page", args)
+}
+
+fn searches(steps: &[String]) -> usize {
+    let searched = steps.iter().filter(|step| step.contains("results for"));
+    searched.count()
+}
+
+/// The engine's search takes one of the eight steps, never a ninth: after two
+/// repeats, or as the last one when every guess was a different page.
+#[tokio::test]
+async fn the_engines_search_fits_in_the_step_budget() {
+    let h = harness(vec![], true).await;
+    let guesses = |count: usize| -> Vec<Value> {
+        let paths = (0..count).map(|at| format!("notes/guess-{at}.md"));
+        paths.map(|path| guess(&path)).collect()
+    };
+    let mut repeats = guesses(5);
+    repeats.extend([guess("notes/guess-4.md"), guess("notes/guess-4.md")]);
+    for mut script in [guesses(7), repeats] {
+        script.extend(guesses(9).split_off(7));
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        let steps = summaries(&events);
+        assert_eq!(fake.recorded_requests().len(), 7, "{steps:?}");
+        assert_eq!(searches(&steps[..8]), 1, "{steps:?}");
+        assert!(steps[7].contains("results for"), "{steps:?}");
+        assert_eq!(searches(&steps), 1, "{steps:?}");
+        assert!(final_requests(&fake)[0].contains(NEEDLE));
+    }
+}
+
+/// A refusal is an answer, and so is a proposal: the engine does not go looking
+/// elsewhere for what the person may not read, nor after a new page was proposed.
+#[tokio::test]
+async fn the_engine_does_not_search_after_a_refusal_or_a_proposal() {
+    let h = harness(vec![], true).await;
+    let hidden = tool(
+        "read_page",
+        json!({"path": "notes/needle.md", "workspace": "default", "project": "secret"}),
+    );
+    let refused = vec![hidden.clone(), hidden.clone(), hidden, answer("", vec![])];
+    let new = "notes/new.md";
+    let create = tool(
+        "propose_write_page",
+        json!({"path": new, "workspace": "default", "project": "scratch",
+               "content": "# New\n", "summary": "s"}),
+    );
+    let proposed = vec![
+        guess(new),
+        create,
+        guess(new),
+        guess(new),
+        guess(new),
+        answer("", vec![]),
+    ];
+    for (session, script, cards) in [(&h.alice, refused, 0), (&h.root, proposed, 1)] {
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, session, None, &fake).await;
+        let steps = summaries(&events);
+        assert_eq!(searches(&steps), 0, "{steps:?}");
+        let proposals = names(&events)
+            .iter()
+            .filter(|name| **name == "proposal")
+            .count();
+        assert_eq!(proposals, cards, "{steps:?}");
+    }
+}
+
+/// The model saw only the start of a long page: sending "the page as it was
+/// read" would erase the end. Adding text stays possible.
+#[tokio::test]
+async fn a_page_read_in_part_is_never_replaced() {
+    let h = harness(vec![], true).await;
+    let long = format!("{}\n\nThe end.\n", "palavra ".repeat(4_000));
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/long.md", &long).await;
+    let at = json!({"path": "notes/long.md", "workspace": "default", "project": "scratch"});
+    let with = |extra: Value| {
+        let mut args = at.clone();
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let replace = with(json!({"content": "palavra", "summary": "s"}));
+    let append = with(json!({
+        "edits": [{"op": "append", "target": "end_of_page", "content": "more"}],
+        "summary": "s",
+    }));
+    let fake = FakeLlm::new(vec![
+        tool("read_page", at.clone()),
+        tool("propose_write_page", replace),
+        tool("propose_patch_page", append),
+        answer("", vec![]),
+    ]);
+    let events = scripted_turn(&h, &h.root, None, &fake).await;
+    let steps = summaries(&events);
+    assert!(steps[1].contains("too long to replace"), "{steps:?}");
+    let actions: Vec<&str> = events
+        .iter()
+        .filter(|(name, _)| name == "proposal")
+        .map(|(_, data)| data.as_ref().unwrap()["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["patch_page"], "{steps:?}");
 }
 
 /// A model that only repeats itself has nothing else to look at: the planning
