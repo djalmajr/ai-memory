@@ -142,6 +142,21 @@ nova tentativa do chamador e a idempotência.
 leve: `Config::llm_provider_chain()` pode retornar `None`, um único provedor ou
 o wrapper, enquanto os chamadores continuam recebendo `Option<Arc<dyn LlmProvider>>`.
 
+## Faixas de admissão
+
+O servidor admite uma chamada de chat por vez: a cadeia padrão e cada cadeia
+`[llm.<task>]` dividem uma permissão e uma fila de espera de 32, e as
+tentativas de contingência de uma chamada ficam sob a permissão dela. Com
+`llm_interactive_max_in_flight` de 1 a 8, as chamadas que uma pessoa está
+esperando usam essa quantidade de permissões e uma fila própria: o turno do
+assistente web e a resposta sintetizada do `memory_query`. Todo o resto,
+inclusive o `memory_explore` e a reordenação por LLM, é trabalho em segundo
+plano e mantém a permissão única. Uma quarentena ou uma espera de `Retry-After`
+segura só a faixa da chamada que a recebeu. As duas faixas aplicam as mesmas
+regras de limite de entrada, nova tentativa e erro, e compartilham o estado do
+circuito abaixo: um provedor que informa cota esgotada a uma é ignorado por
+ambas.
+
 ## Política de falhas e estado do circuito
 
 | Falha | Tentar próximo candidato? | Justificativa |

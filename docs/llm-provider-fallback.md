@@ -142,6 +142,20 @@ and idempotency semantics intact.
 thin: `Config::llm_provider_chain()` can return either `None`, one provider, or
 the wrapper, while callers still receive `Option<Arc<dyn LlmProvider>>`.
 
+## Admission lanes
+
+The server admits one chat call at a time: the default chain and every
+`[llm.<task>]` chain share one permit and one waiting queue of 32, and a call's
+fallback attempts stay under its permit. With `llm_interactive_max_in_flight`
+set to 1 to 8, the calls a person waits on use that many permits and a queue of
+their own: the web assistant's turn and the synthesized answer of
+`memory_query`. Everything else, `memory_explore` and LLM reranking included,
+is background work and keeps the single permit. A quarantine or a
+`Retry-After` delay holds only the lane of the call that got it. Both lanes
+apply the same input limit, retry and error rules, and they share the circuit
+state below, so a provider that reports exhausted quota to one is skipped by
+both.
+
 ## Failure policy and circuit state
 
 | Failure | Try next candidate? | Rationale |

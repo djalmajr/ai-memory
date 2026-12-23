@@ -167,6 +167,15 @@ log_level = "info"
 # equivalent: `AI_MEMORY_LLM_REQUEST_METADATA_HEADERS`.
 # llm_request_metadata_headers = false
 
+# How many LLM calls a person is waiting on may run at once, beside the one
+# background call: the web assistant's turn and the synthesized answer of
+# `memory_query`. They get their own waiting queue, too, so a summary in
+# progress no longer delays an answer. Everything else is background work and
+# still runs one call at a time. 0 keeps one call at a time for everything;
+# accepted range 0 to 8. The provider must accept that many requests plus one.
+# Env equivalent: `AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT`.
+# llm_interactive_max_in_flight = 0
+
 # How many live `bootstrap` runs may call the LLM at once, across projects. A
 # second run for the same project always waits for the first. The default runs
 # one at a time; raise it when the provider batches concurrent requests (a local
@@ -636,7 +645,8 @@ max_output_tokens = 32000
 # chains because they may use a different tokenizer. The provider counts tokens in
 # each message and the JSON schema, plus a conservative chat-framing reserve;
 # an oversized call fails locally before HTTP. The server also admits only
-# one chat call at a time and bounds its waiting queue to 32 requests.
+# one chat call at a time and bounds its waiting queue to 32 requests
+# (llm_interactive_max_in_flight adds a second lane with the same rules).
 # Env: AI_MEMORY_LLM_MAX_INPUT_TOKENS and AI_MEMORY_LLM_TOKENIZER_PATH.
 # llm_max_input_tokens = 16000
 # llm_tokenizer_path = "/path/to/model/tokenizer.json"

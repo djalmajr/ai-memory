@@ -1011,6 +1011,7 @@ diag-validating-profile = validando perfil de tarefa LLM { $path }
 diag-validating-fallback-profile = validando perfil alternativo LLM { $item }
 diag-building-profile = criando provedor alternativo LLM { $item }
 diag-profile-api-key-unsupported = provedor não configurado: api_key_env não é compatível com o provedor { $provider }
+diag-llm-interactive-max-in-flight-must-be-between = provedor não configurado: llm_interactive_max_in_flight precisa estar entre 0 e { $max } (recebido { $value0 }); AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT conta requisições simultâneas
 diag-building-llm-provider-chains = criando cadeias de provedores LLM a partir da configuração
 diag-reranker-llm-provider-required = AI_MEMORY_RERANKER=llm requer AI_MEMORY_LLM_PROVIDER ou um provedor llm.rerank
 diag-reranker-decisions-choice-requires-key-and-model = AI_MEMORY_RERANKER=decisions-choice requer OPENAI_API_KEY e llm_model

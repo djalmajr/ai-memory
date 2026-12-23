@@ -440,6 +440,12 @@ pub struct Config {
     /// Path to this model's Hugging Face tokenizer.json. Used only when
     /// `llm_max_input_tokens` is set. Env: `AI_MEMORY_LLM_TOKENIZER_PATH`.
     pub llm_tokenizer_path: Option<PathBuf>,
+    /// Permits reserved for LLM work a person waits on: the web assistant's
+    /// turn and the synthesized answer of `memory_query`. Everything else is
+    /// background work and keeps its single permit. 0 (the default) keeps one
+    /// permit for all of it; accepted range 0–8. Set with
+    /// `AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT`.
+    pub llm_interactive_max_in_flight: usize,
     /// OpenAI-compat only: add the `x-ai-memory-*` request metadata headers
     /// (the operation's workload, and the workspace, project and username it
     /// names when it has exactly one) to every chat attempt, so a gateway
@@ -1647,6 +1653,7 @@ impl Default for Config {
             llm_timeout_secs: ai_memory_llm::DEFAULT_REQUEST_TIMEOUT_SECS,
             llm_max_input_tokens: None,
             llm_tokenizer_path: None,
+            llm_interactive_max_in_flight: 0,
             llm_request_metadata_headers: false,
             bootstrap_max_concurrent: 1,
             llm_reasoning_effort: None,
@@ -3544,6 +3551,7 @@ impl Config {
                 "llm_max_input_tokens requires one model; llm.<task> tokenizers may differ"
             );
         }
+        ai_memory_llm::validate_interactive_max_in_flight(config.llm_interactive_max_in_flight)?;
         // Zero would admit no bootstrap run at all: every request would
         // wait forever for a slot.
         if config.bootstrap_max_concurrent == 0 {
@@ -3970,8 +3978,10 @@ impl Config {
     /// Construct the default chain and each independently configured workload chain.
     ///
     /// Every chain goes through one process-local admission: the first chain
-    /// built owns the in-flight permit and the input cap, and every other
-    /// chain shares them.
+    /// built owns the in-flight permits and the input cap, and every other
+    /// chain shares them. With `llm_interactive_max_in_flight` above zero
+    /// that covers the interactive lane too (see
+    /// [`ai_memory_llm::interactive_lane`]).
     pub fn llm_providers(&self) -> LlmResult<LlmProviders> {
         if let Some(message) = self.llm_fallback_unresolved.first() {
             return Err(LlmError::NotConfigured(message.clone()));
@@ -4016,6 +4026,7 @@ impl Config {
             self.llm_max_input_tokens,
             self.llm_tokenizer_path.as_deref(),
         )
+        .map(|guard| guard.with_interactive_lane(self.llm_interactive_max_in_flight))
     }
 
     /// OpenAI-compatible embedding key. `EMBEDDING_API_KEY` is checked first
@@ -10092,6 +10103,60 @@ headers = [{ name = "Authorization", value_file = "secrets/wake" }]
             routes.default.as_ref().unwrap(),
             routes.get(LlmWorkload::Lint).unwrap()
         ));
+    }
+
+    #[test]
+    fn llm_interactive_max_in_flight_defaults_to_one_lane_and_is_range_checked() {
+        let cfg = load_with_toml("").unwrap();
+        assert_eq!(cfg.llm_interactive_max_in_flight, 0);
+        for good in [0, 1, 8] {
+            let cfg = load_with_toml(&format!("llm_interactive_max_in_flight = {good}\n")).unwrap();
+            assert_eq!(cfg.llm_interactive_max_in_flight, good);
+        }
+        for bad in ["9", "-1", "'many'"] {
+            let error = load_with_toml(&format!("llm_interactive_max_in_flight = {bad}\n"))
+                .expect_err("an invalid interactive limit must fail closed");
+            assert!(
+                format!("{error:#}").contains("llm_interactive_max_in_flight"),
+                "{bad}: unexpected error: {error:#}"
+            );
+        }
+    }
+
+    /// The default chain, a workload's own chain and a server with only
+    /// workload chains all get the interactive lane, and none has one unless
+    /// the operator sets it.
+    #[test]
+    fn every_chain_has_an_interactive_lane_only_when_configured() {
+        let tmp = TempDir::new().unwrap();
+        for (setting, expected) in [("", false), ("llm_interactive_max_in_flight = 1\n", true)] {
+            let default_and_task = load_with_oauth_fixture(
+                &tmp,
+                &format!(
+                    "{setting}llm_provider = 'openai-oauth'\n\
+                     [llm.query_answer]\nprovider = 'openai-oauth'\n"
+                ),
+            )
+            .llm_providers()
+            .unwrap();
+            let task_only = load_with_oauth_fixture(
+                &tmp,
+                &format!("{setting}[llm.query_answer]\nprovider = 'openai-oauth'\n"),
+            )
+            .llm_providers()
+            .unwrap();
+            for (chain, provider) in [
+                ("default", default_and_task.get(LlmWorkload::Consolidation)),
+                ("task", default_and_task.get(LlmWorkload::QueryAnswer)),
+                ("task only", task_only.get(LlmWorkload::QueryAnswer)),
+            ] {
+                assert_eq!(
+                    provider.unwrap().interactive().is_some(),
+                    expected,
+                    "{chain} with {setting:?}"
+                );
+            }
+        }
     }
 
     #[test]

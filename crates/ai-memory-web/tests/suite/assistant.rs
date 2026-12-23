@@ -441,6 +441,17 @@ fn mount_router_with_proxy_identity(
     llm: Option<Arc<FakeLlm>>,
     trusted_proxy_identity: bool,
 ) -> Router {
+    let llm = llm.map(|llm| llm as Arc<dyn LlmProvider>);
+    mount_router_with_provider(store, wiki, auth, llm, trusted_proxy_identity)
+}
+
+fn mount_router_with_provider(
+    store: &Store,
+    wiki: &Wiki,
+    auth: &Arc<AuthState>,
+    llm: Option<Arc<dyn LlmProvider>>,
+    trusted_proxy_identity: bool,
+) -> Router {
     let spec = WebMountSpec {
         enable_api: true,
         web_ui_dir: None,
@@ -452,7 +463,7 @@ fn mount_router_with_proxy_identity(
         recall: Recall::default(),
         runtime: None,
         health: None,
-        llm: llm.map(|llm| llm as Arc<dyn LlmProvider>),
+        llm,
     };
     let split = split_web_routers(true, store.reader.clone(), wiki.clone(), spec).unwrap();
     split.protected.layer(axum::middleware::from_fn_with_state(
@@ -6309,4 +6320,330 @@ async fn web_proxy_html_project_batch_insert_is_stable() {
         body.matches("body for project-race-new").count() <= 1,
         "{body}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Interactive lane and the `recent` tool
+// ---------------------------------------------------------------------------
+
+/// A turn on a server whose background permit is taken, as a summary in
+/// progress takes it. `None` when the turn is still waiting after `patience`.
+async fn turn_beside_a_background_call(
+    interactive_permits: usize,
+    patience: Duration,
+) -> (Option<Outcome>, usize) {
+    let h = harness(vec![], false).await;
+    let fake = FakeLlm::new(vec![tool("recent", json!({})), answer("reported", vec![])]);
+    let admitted: Arc<dyn LlmProvider> = Arc::new(
+        ai_memory_llm::AdmittedLlmProvider::new(fake.clone(), None, None)
+            .unwrap()
+            .with_interactive_lane(interactive_permits),
+    );
+    // The health recorder sits above admission in production (`serve`), so the
+    // lane must be reachable through it.
+    let recorded = ai_memory_llm::ProviderHealth::default().wrap_llm_provider(
+        admitted.clone(),
+        "fake",
+        "fake-1",
+        None,
+    );
+    // A stream holds its permit until it is dropped.
+    let _summary = admitted
+        .complete_stream(ChatRequest::user_prompt("summary"))
+        .await
+        .unwrap();
+    fake.set_deltas(vec!["reported".into()]);
+    let router = mount_router_with_provider(&h.store, &h.wiki, &h.auth, Some(recorded), false);
+    let turn = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        None,
+        None,
+        Some(ROOT_BEARER),
+        turn_body(None),
+    );
+    let outcome = tokio::time::timeout(patience, turn).await.ok();
+    (outcome, fake.call_count())
+}
+
+#[tokio::test]
+async fn a_turn_answers_while_a_background_call_holds_its_permit() {
+    let (outcome, calls) = turn_beside_a_background_call(1, Duration::from_secs(10)).await;
+    let outcome = outcome.expect("the turn does not wait for the background call");
+    assert_eq!(outcome.status, StatusCode::OK);
+    assert!(
+        parse_sse(&outcome.text)
+            .iter()
+            .any(|(event, _)| event == "answer"),
+        "{}",
+        outcome.text
+    );
+    assert_eq!(calls, 2);
+}
+
+/// The default is unchanged: with no interactive permits the turn queues
+/// behind the background call and its first model call never starts.
+#[tokio::test]
+async fn by_default_a_turn_still_waits_for_the_background_call() {
+    let (outcome, calls) = turn_beside_a_background_call(0, Duration::from_millis(300)).await;
+    assert!(outcome.is_none());
+    assert_eq!(calls, 0);
+}
+
+/// One session with one prompt, `offset_secs` from a fixed past instant.
+async fn seed_worked_session(
+    store: &Store,
+    ws: WorkspaceId,
+    project: ProjectId,
+    owner: Option<&str>,
+    offset_secs: i64,
+) -> String {
+    let id = ai_memory_core::SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id,
+            workspace_id: ws,
+            project_id: project,
+            agent_kind: AgentKind::OpenCode,
+            cwd: Some("/home/SECRET-CWD".into()),
+            actor_user: owner
+                .map(|name| ai_memory_core::IdentityKey::User(name.into()).storage_key()),
+            origin: None,
+        })
+        .await
+        .unwrap();
+    store
+        .writer
+        .insert_observation(ai_memory_core::Sanitized::new(
+            ai_memory_core::NewObservation {
+                session_id: id,
+                workspace_id: ws,
+                project_id: project,
+                kind: ai_memory_core::ObservationKind::UserPrompt,
+                extension: None,
+                source_event: None,
+                title: "prompt".into(),
+                body: "work".into(),
+                importance: 5,
+                occurred_at: Some(1_700_000_000_000_000 + offset_secs * 1_000_000),
+                file_path: None,
+                trust_class: None,
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
+        .await
+        .unwrap();
+    id.to_string()
+}
+
+/// The `recent` blocks one person's turn received.
+async fn recent_blocks(h: &Harness, session: &Session, args: Value) -> String {
+    let fake = FakeLlm::new(vec![tool("recent", args), answer("done", vec![])]);
+    let router = mount_router(&h.store, &h.wiki, &h.auth, Some(fake.clone()));
+    let outcome = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        Some(session),
+        Some(&session.csrf),
+        None,
+        turn_body(None),
+    )
+    .await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let blocks = fake.sent_tool_blocks();
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    format!("{}\n{}", blocks[0], outcome.text)
+}
+
+/// Two people, one private project. It holds more pages and more sessions
+/// than `recent` lists, all newer than anything Alice may read, so a filter
+/// that is missing, or applied after the limit, cannot pass.
+#[tokio::test]
+async fn recent_shows_each_person_only_the_projects_they_may_read() {
+    let h = harness(vec![], true).await;
+    let secret = h
+        .store
+        .writer
+        .get_or_create_project(h.ws, "secret", None)
+        .await
+        .unwrap();
+    let walt_id = h
+        .store
+        .reader
+        .find_user_by_username("walt".into())
+        .await
+        .unwrap()
+        .expect("walt exists")
+        .id;
+    h.store
+        .writer
+        .grant_memory(walt_id, secret, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    seed_worked_session(&h.store, h.ws, h.scratch, None, 0).await;
+    let mut hidden = Vec::new();
+    for n in 0..20 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            secret,
+            &format!("notes/hidden-{n}.md"),
+            SECRET_MARKER,
+        )
+        .await;
+        hidden.push(seed_worked_session(&h.store, h.ws, secret, None, 100 + n).await);
+    }
+
+    let alice = recent_blocks(&h, &h.alice, json!({})).await;
+    assert!(alice.contains(TOPIC), "{alice}");
+    assert!(alice.contains(DRAFTS_PAGE), "{alice}");
+    assert!(
+        alice.contains("default/scratch | untitled session"),
+        "{alice}"
+    );
+    assert!(
+        alice.contains("2023-11-14T22:13:20Z | open-code"),
+        "{alice}"
+    );
+    assert!(alice.contains("and 1 recent sessions"), "{alice}");
+    for leak in ["secret", "hidden-", SECRET_MARKER, "SECRET-CWD"] {
+        assert!(
+            !alice.contains(leak),
+            "{leak} reached Alice's turn: {alice}"
+        );
+    }
+    for id in &hidden {
+        assert!(!alice.contains(id.as_str()), "a hidden session leaked");
+    }
+
+    // The control: the same call by a person who may read the project.
+    let walt = recent_blocks(&h, &h.walt, json!({})).await;
+    assert!(
+        walt.contains("15 recent pages and 15 recent sessions"),
+        "{walt}"
+    );
+    assert!(walt.contains("default/secret | "), "{walt}");
+    assert!(walt.contains("notes/hidden-19.md"), "newest first: {walt}");
+    assert!(!walt.contains("notes/hidden-0.md"), "bounded: {walt}");
+    assert_eq!(
+        walt.matches("default/secret | untitled session").count(),
+        15
+    );
+
+    // Naming the project does not open it, and answers like every other tool.
+    let named = json!({"workspace": "default", "project": "secret"});
+    let refused = recent_blocks(&h, &h.alice, named.clone()).await;
+    assert!(refused.contains("status=\"not_permitted\""), "{refused}");
+    assert!(!refused.contains("hidden-"), "{refused}");
+    let granted = recent_blocks(&h, &h.walt, named).await;
+    assert!(granted.contains("notes/hidden-19.md"), "{granted}");
+    assert!(
+        !granted.contains(DRAFTS_PAGE),
+        "one project only: {granted}"
+    );
+
+    // A half-given target never widens to every project.
+    let half = recent_blocks(&h, &h.walt, json!({"project": "secret"})).await;
+    assert!(
+        half.contains("workspace and project are required"),
+        "{half}"
+    );
+}
+
+/// A server writes a page per session. Newer session pages than the list
+/// holds neither show in it nor crowd the wiki pages out, and a wiki page
+/// whose path only contains the word stays.
+#[tokio::test]
+async fn recent_lists_wiki_pages_and_not_session_pages() {
+    let h = harness(vec![], true).await;
+    let wiki_pages = [
+        "sessions.md",
+        "notes/sessions/plan.md",
+        "notes/sessions-design.md",
+        "my-sessions/overview.md",
+        "Sessions/case.md",
+    ];
+    for path in wiki_pages {
+        seed_page(&h.wiki, h.ws, h.scratch, path, "a wiki page").await;
+    }
+    let mut session_pages = Vec::new();
+    for n in 0..20 {
+        let id = seed_worked_session(&h.store, h.ws, h.scratch, None, n).await;
+        let path = format!("sessions/{id}.md");
+        // `seed_page` names another kind in the frontmatter: the path decides.
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "a summary").await;
+        session_pages.push(path);
+    }
+    for args in [
+        json!({}),
+        json!({"workspace": "default", "project": "scratch"}),
+    ] {
+        let block = recent_blocks(&h, &h.alice, args).await;
+        let (pages, sessions) = block.split_once("\nsessions (project").expect("both lists");
+        for path in wiki_pages.iter().chain([&TOPIC]) {
+            assert!(pages.contains(&format!("| {path} | ")), "{path}: {pages}");
+        }
+        for path in &session_pages {
+            assert!(!pages.contains(path.as_str()), "{path}: {pages}");
+        }
+        // The session list still points at the page.
+        assert!(
+            sessions.contains(session_pages.last().unwrap()),
+            "{sessions}"
+        );
+    }
+}
+
+/// Sessions keep the owner filter of the `sessions` tool: another person's
+/// session in a shared project stays theirs, a shared one is everybody's.
+#[tokio::test]
+async fn recent_hides_another_persons_sessions_in_a_shared_project() {
+    let h = harness(vec![], true).await;
+    seed_worked_session(&h.store, h.ws, h.scratch, Some("walt"), 60).await;
+    seed_worked_session(&h.store, h.ws, h.scratch, None, 0).await;
+    const WALTS: &str = "2023-11-14T22:14:20Z";
+    const SHARED: &str = "2023-11-14T22:13:20Z";
+    for args in [
+        json!({}),
+        json!({"workspace": "default", "project": "scratch"}),
+    ] {
+        let alice = recent_blocks(&h, &h.alice, args.clone()).await;
+        assert!(alice.contains(SHARED), "{alice}");
+        assert!(!alice.contains(WALTS), "{alice}");
+        let walt = recent_blocks(&h, &h.walt, args.clone()).await;
+        assert!(walt.contains(SHARED) && walt.contains(WALTS), "{walt}");
+        assert!(walt.find(WALTS) < walt.find(SHARED), "newest first: {walt}");
+        // Root lists every session, as with `sessions`.
+        let root = recent_blocks(&h, &h.root, args).await;
+        assert!(root.contains(WALTS), "{root}");
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_recent_without_a_project_is_refused() {
+    let h = harness(
+        vec![
+            tool("recent", json!({})),
+            tool(
+                "recent",
+                json!({"workspace": "default", "project": "scratch"}),
+            ),
+            answer("done", vec![]),
+        ],
+        true,
+    )
+    .await;
+    let outcome = turn_as_proxy(&h, turn_body(None)).await;
+    assert_eq!(outcome.status, StatusCode::OK);
+    let blocks = h.llm.as_ref().unwrap().sent_tool_blocks();
+    assert!(
+        blocks[0].contains("projectless search is not available under this access"),
+        "{blocks:?}"
+    );
+    assert!(!blocks[0].contains(TOPIC));
+    assert!(blocks.last().unwrap().contains(TOPIC), "{blocks:?}");
 }

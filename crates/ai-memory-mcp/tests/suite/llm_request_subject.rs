@@ -92,6 +92,16 @@ struct Harness {
 /// An MCP router whose requests carry `user` as the authenticated actor, the
 /// way the auth middleware stamps it.
 async fn harness(user: Option<&'static str>) -> Harness {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let provider = Arc::new(OperationCapturingLlm { seen: seen.clone() });
+    harness_with_provider(user, provider, seen).await
+}
+
+async fn harness_with_provider(
+    user: Option<&'static str>,
+    provider: Arc<dyn LlmProvider>,
+    seen: Arc<Mutex<Vec<LlmOperationId>>>,
+) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let store = Store::open(tmp.path()).expect("store");
     let ws = store.writer.get_or_create_workspace(WS).await.expect("ws");
@@ -121,8 +131,6 @@ async fn harness(user: Option<&'static str>) -> Harness {
         .await
         .unwrap();
     let wiki = Wiki::new(tmp.path(), store.writer.clone()).expect("wiki");
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let provider: Arc<dyn LlmProvider> = Arc::new(OperationCapturingLlm { seen: seen.clone() });
     let server = AiMemoryServer::new(store.reader.clone(), store.writer.clone(), ws, proj)
         .with_wiki(wiki)
         .with_llm(provider);
@@ -239,4 +247,58 @@ async fn an_anonymous_caller_names_no_user() {
     let op = only_operation(&h);
     assert_eq!(op.subject().and_then(|s| s.user.as_deref()), None);
     assert_eq!(op.subject().and_then(|s| s.project.as_deref()), Some(PROJ));
+}
+
+/// Which lane each call takes, with the background permit held as a summary in
+/// progress holds it. Both tools use the `query_answer` workload, so the lane
+/// follows the call and not the workload: only the synthesized answer of
+/// `memory_query` is work a person waits on.
+#[tokio::test]
+async fn only_the_query_answer_skips_the_background_queue() {
+    use std::time::Duration;
+    for (permits, tool, arguments, starts) in [
+        (1, "memory_query", json!({ "answer": true }), true),
+        (1, "memory_explore", json!({}), false),
+        (0, "memory_query", json!({ "answer": true }), false),
+    ] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let admitted: Arc<dyn LlmProvider> = Arc::new(
+            ai_memory_llm::AdmittedLlmProvider::new(
+                Arc::new(OperationCapturingLlm { seen: seen.clone() }),
+                None,
+                None,
+            )
+            .unwrap()
+            .with_interactive_lane(permits),
+        );
+        let summary = admitted
+            .complete_stream(ChatRequest::user_prompt("summary"))
+            .await
+            .unwrap();
+        let h = harness_with_provider(Some("alice"), admitted, seen).await;
+        let mut arguments = arguments;
+        arguments["workspace"] = json!(WS);
+        arguments["project"] = json!(PROJ);
+        if tool == "memory_query" {
+            arguments["query"] = json!("needle");
+        }
+        let mut call = std::pin::pin!(call(&h.router, tool, arguments));
+        let patience = if starts {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_millis(300)
+        };
+        let finished = tokio::time::timeout(patience, call.as_mut()).await.is_ok();
+        assert_eq!(
+            finished, starts,
+            "{tool} with {permits} interactive permits"
+        );
+        assert_eq!(h.seen.lock().unwrap().len(), usize::from(starts), "{tool}");
+        drop(summary);
+        if !starts {
+            // It was only queued: it runs once the background call ends.
+            call.await;
+            assert_eq!(h.seen.lock().unwrap().len(), 1, "{tool}");
+        }
+    }
 }

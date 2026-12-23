@@ -898,6 +898,14 @@ impl LlmProvider for HealthRecordingLlmProvider {
     fn candidate_health(&self) -> Vec<CandidateHealth> {
         self.inner.candidate_health()
     }
+
+    fn interactive(&self) -> Option<Arc<dyn LlmProvider>> {
+        Some(Arc::new(Self {
+            inner: self.inner.interactive()?,
+            health: self.health.clone(),
+            workloads: self.workloads.clone(),
+        }))
+    }
 }
 
 struct HealthRecordingEmbedder {
@@ -1145,6 +1153,42 @@ mod tests {
                 .unwrap()
                 .contains("secret provider response")
         );
+    }
+
+    /// The interactive view keeps recording: its calls reach the same rows as
+    /// the background ones.
+    #[tokio::test]
+    async fn the_interactive_lane_is_reachable_and_recorded_through_the_wrapper() {
+        let health = ProviderHealth::default();
+        let admitted = |permits| -> Arc<dyn LlmProvider> {
+            Arc::new(
+                crate::AdmittedLlmProvider::new(Arc::new(FakeLlm { fail: false }), None, None)
+                    .unwrap()
+                    .with_interactive_lane(permits),
+            )
+        };
+        let single = health.wrap_llm_provider(admitted(0), "fake", "fake-model", None);
+        assert!(single.interactive().is_none());
+        assert!(Arc::ptr_eq(&crate::interactive_lane(&single), &single));
+
+        let wrapped = health.wrap_llm_provider(admitted(1), "fake", "fake-model", None);
+        let lane = wrapped
+            .interactive()
+            .expect("the wrapper forwards the lane");
+        lane.complete_with_operation_id(
+            ChatRequest::user_prompt("ping"),
+            LlmOperationId::for_workload(LlmWorkload::QueryAnswer),
+        )
+        .await
+        .unwrap();
+        let snapshot = health.snapshot();
+        assert_eq!(snapshot.llm.status, ProviderHealthStatus::Ok);
+        let row = snapshot
+            .llm_workloads
+            .iter()
+            .find(|row| row.workload == LlmWorkload::QueryAnswer)
+            .unwrap();
+        assert_eq!(row.calls, 1);
     }
 
     #[tokio::test]

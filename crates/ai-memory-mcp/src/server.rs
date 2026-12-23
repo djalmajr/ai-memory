@@ -4272,6 +4272,9 @@ impl AiMemoryServer {
         let (answer, answer_unavailable) = if args.answer.unwrap_or(false) {
             match self.llm_providers.get(LlmWorkload::QueryAnswer) {
                 Some(llm) => {
+                    // The caller waits for this answer: it must not queue
+                    // behind background summaries.
+                    let llm = ai_memory_llm::interactive_lane(llm);
                     if self
                         .answer_max_context_tokens
                         .is_some_and(|limit| limit > 0)

@@ -59,6 +59,13 @@ pub(crate) fn not_expired(table: &str, now_param: &str) -> String {
     format!(" AND ({table}.expires_at IS NULL OR {table}.expires_at > {now_param})")
 }
 
+/// Whether the page path in `column` is a session page, as SQL. Session pages
+/// always live under `sessions/`; their frontmatter can name another kind, so
+/// the kind does not tell. Case-sensitive and anchored at the start.
+fn is_session_page_sql(column: &str) -> String {
+    format!("{column} GLOB 'sessions/*'")
+}
+
 /// The `sessions/<uuid>.md` page path of the session id in `column`, as SQL.
 fn session_page_path_sql(column: &str) -> String {
     format!(
@@ -1621,6 +1628,28 @@ pub struct SessionActivity {
     /// after its last activity. Harnesses that checkpoint every turn leave
     /// one per turn; work after the newest one is not covered by it.
     pub handed_off: bool,
+}
+
+/// A session's latest captured work in one project, as listed across projects
+/// by [`ReaderPool::recent_sessions`]. A session that worked in two projects
+/// is two entries. The working directory is left out: it can name a project
+/// the reader may not see.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentSession {
+    /// Session id.
+    pub session_id: SessionId,
+    /// Workspace of the project the work landed in.
+    pub workspace_name: String,
+    /// Project the work landed in.
+    pub project_name: String,
+    /// `AgentKind` as stored (`claude-code`, `open-code`, ...).
+    pub agent_kind: String,
+    /// The session's display name, only in the project it is anchored in.
+    pub display_name: Option<String>,
+    /// Title of the session's current page in that project, if it has one.
+    pub page_title: Option<String>,
+    /// Newest work in that project, in Unix microseconds.
+    pub last_activity_us: i64,
 }
 
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
@@ -4789,9 +4818,10 @@ impl ReaderPool {
                        WHERE candidate_page.workspace_id = ?1 \
                          AND candidate_page.project_id = ?2 \
                          AND candidate_page.is_latest = 1 \
-                         AND candidate_page.path GLOB 'sessions/*' \
+                         AND {is_session_page} \
                          {candidate_not_expired}{preflight_kept} \
                      )",
+                    is_session_page = is_session_page_sql("candidate_page.path"),
                     candidate_not_expired = not_expired("candidate_page", "?3"),
                 ))?;
                 let mut preflight_params = vec![
@@ -5272,9 +5302,54 @@ impl ReaderPool {
         viewer: Option<UserId>,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
+        self.recent_pages_kept(limit, viewer, |first| {
+            filter.sql("pages", numbered_placeholders(first))
+        })
+        .await
+    }
+
+    /// The `limit` most-recently-updated wiki pages, session pages left out,
+    /// in `scope` or, without one, in every project `viewer` may read. For a
+    /// listing that shows sessions on their own: a server writes a page per
+    /// session, and they would crowd every other page out. Like
+    /// [`Self::recent_pages_global`] otherwise, and a named `scope` is still
+    /// held to `viewer`. Every condition applies before the cut to `limit`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_pages_without_sessions(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        limit: usize,
+        viewer: Option<UserId>,
+    ) -> StoreResult<Vec<PageHitWithMeta>> {
+        self.recent_pages_kept(limit, viewer, |first| {
+            let mut kept = format!(" AND NOT ({})", is_session_page_sql("pages.path"));
+            let mut kept_params = Vec::new();
+            if let Some((workspace_id, project_id)) = scope {
+                kept.push_str(&format!(
+                    " AND pages.workspace_id = ?{first} AND pages.project_id = ?{}",
+                    first + 1
+                ));
+                kept_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
+                kept_params.push(Value::Blob(project_id.as_bytes().to_vec()));
+            }
+            (kept, kept_params)
+        })
+        .await
+    }
+
+    /// The query behind the cross-project recent listings. `kept` gets the
+    /// number of its first placeholder and returns the ` AND …` condition that
+    /// narrows what `viewer` may read, with the values it binds.
+    async fn recent_pages_kept(
+        &self,
+        limit: usize,
+        viewer: Option<UserId>,
+        kept: impl FnOnce(usize) -> (String, Vec<Value>),
+    ) -> StoreResult<Vec<PageHitWithMeta>> {
         let (visible, visible_params) = readable_repository_filter("pages.project_id", viewer, 3);
-        let (kept, kept_params) =
-            filter.sql("pages", numbered_placeholders(3 + visible_params.len()));
+        let (kept, kept_params) = kept(3 + visible_params.len());
         self.with_conn(move |conn| {
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
@@ -6586,6 +6661,137 @@ impl ReaderPool {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// The `limit` sessions with the newest captured work, newest first, in
+    /// `scope` or, without one, in every project `viewer` may read (see
+    /// [`readable_repository_filter`]; `None` reads every project). A named
+    /// `scope` is still held to `viewer`. Owner-filtered on the session row
+    /// exactly like [`Self::sessions_for_scope`]. Both filters apply before
+    /// the cut to `limit`.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn recent_sessions(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        limit: usize,
+        viewer: Option<UserId>,
+        owner_filter: OwnerFilter,
+    ) -> StoreResult<Vec<RecentSession>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            // One snapshot for the project list and the walks below.
+            let tx = conn.unchecked_transaction()?;
+            let (visible, visible_params) = readable_repository_filter("p.id", viewer, 1);
+            let mut bound = visible_params;
+            let scoped = match scope {
+                Some((workspace_id, project_id)) => {
+                    let first = bound.len() + 1;
+                    bound.push(Value::Blob(workspace_id.as_bytes().to_vec()));
+                    bound.push(Value::Blob(project_id.as_bytes().to_vec()));
+                    format!(" AND p.workspace_id = ?{first} AND p.id = ?{}", first + 1)
+                }
+                None => String::new(),
+            };
+            // Busiest-latest projects first, so the walk below soon knows how
+            // recent an entry must be and leaves the other projects after one
+            // index probe.
+            let projects = tx
+                .prepare_cached(&format!(
+                    "SELECT p.workspace_id, p.id, w.name, p.name, \
+                            (SELECT MAX(o.created_at) FROM observations o \
+                             WHERE o.workspace_id = p.workspace_id AND o.project_id = p.id) AS last_us \
+                     FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
+                     WHERE last_us IS NOT NULL{visible}{scoped} \
+                     ORDER BY last_us DESC"
+                ))?
+                .query_map(params_from_iter(bound.iter()), |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            let owner_clause = match &owner_filter {
+                OwnerFilter::Any => "",
+                OwnerFilter::User(_) => " AND (s.actor_user IS NULL OR s.actor_user = :actor)",
+                OwnerFilter::Unattributed => " AND s.actor_user IS NULL",
+            };
+            let mut walk = tx.prepare_cached(&format!(
+                "SELECT o.session_id, o.created_at, s.agent_kind, \
+                        CASE WHEN s.workspace_id = :ws AND s.project_id = :proj \
+                             THEN s.display_name END \
+                 FROM observations o INDEXED BY idx_observations_project_created \
+                 JOIN sessions s ON s.id = o.session_id \
+                 WHERE o.workspace_id = :ws AND o.project_id = :proj \
+                   AND o.kind NOT IN ('session-start', 'session-end'){owner_clause} \
+                 ORDER BY o.created_at DESC"
+            ))?;
+            let mut page_title = tx.prepare_cached(&format!(
+                "SELECT title FROM pages \
+                 WHERE workspace_id = ?1 AND project_id = ?2 AND path = ?3 \
+                   AND is_latest = 1{}",
+                not_expired("pages", "?4")
+            ))?;
+            let mut newest: Vec<RecentSession> = Vec::new();
+            for (ws, proj, workspace_name, project_name, project_last_us) in projects {
+                // Newest first and full: only work newer than the last entry
+                // can still enter.
+                let too_old = |newest: &[RecentSession], us: i64| {
+                    newest.len() == limit && newest.last().is_some_and(|l| us <= l.last_activity_us)
+                };
+                if too_old(&newest, project_last_us) {
+                    break;
+                }
+                let mut named: Vec<(&str, &dyn rusqlite::ToSql)> =
+                    vec![(":ws", &ws as &dyn rusqlite::ToSql), (":proj", &proj)];
+                if let OwnerFilter::User(user) = &owner_filter {
+                    named.push((":actor", user));
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut rows = walk.query(named.as_slice())?;
+                while let Some(row) = rows.next()? {
+                    let last_activity_us: i64 = row.get(1)?;
+                    if seen.len() == limit || too_old(&newest, last_activity_us) {
+                        break;
+                    }
+                    let id_bytes: Vec<u8> = row.get(0)?;
+                    let session_id = SessionId::from_slice(&id_bytes)?;
+                    if !seen.insert(session_id) {
+                        continue;
+                    }
+                    let at =
+                        newest.partition_point(|entry| entry.last_activity_us >= last_activity_us);
+                    newest.insert(
+                        at,
+                        RecentSession {
+                            session_id,
+                            workspace_name: workspace_name.clone(),
+                            project_name: project_name.clone(),
+                            agent_kind: row.get(2)?,
+                            display_name: row.get(3)?,
+                            page_title: page_title
+                                .query_row(
+                                    params![ws, proj, format!("sessions/{session_id}.md"), now_us()],
+                                    |row| row.get(0),
+                                )
+                                .optional()?,
+                            last_activity_us,
+                        },
+                    );
+                    newest.truncate(limit);
+                }
+            }
+            Ok(newest)
         })
         .await
     }
