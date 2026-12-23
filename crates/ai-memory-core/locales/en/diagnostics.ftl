@@ -591,6 +591,7 @@ diag-auth-actor-proxy-bearer-token-must-differ = [auth].actor_proxy_bearer_token
 diag-auth-root-issuer-and-auth-root-subject = [auth].root_issuer and [auth].root_subject must be configured together because an OIDC subject is unique only within its issuer
 diag-enable-management-ui-requires-transport-http = --enable-management-ui requires --transport http
 diag-the-management-console-reserves-manage-choose-a = the management console reserves /manage; choose a different --web-slug
+diag-enable-page-management-requires-transport-http = --enable-page-management requires --transport http
 diag-enable-session-management-requires-transport-http = --enable-session-management requires --transport http
 diag-enable-self-service-keys-requires-transport-http = --enable-self-service-keys requires --transport http
 diag-taking-the-pre-migration-safety-backup = taking the pre-migration safety backup
