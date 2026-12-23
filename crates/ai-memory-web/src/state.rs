@@ -37,6 +37,9 @@ pub struct WebState {
     /// turn runs the server's model. `None` on a zero-LLM server: the
     /// assistant routes then report `not_configured` and refuse turns.
     pub llm: Option<Arc<dyn ai_memory_llm::LlmProvider>>,
+    /// The operator's speech service for `/api/v1/assistant/transcribe`.
+    /// `None` (the default) reports transcription as unavailable.
+    pub transcription: Option<Arc<crate::TranscriptionService>>,
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
@@ -54,6 +57,7 @@ impl WebState {
             trusted_proxy_identity: false,
             recall: Recall::default(),
             llm: None,
+            transcription: None,
             health: None,
         }
     }
@@ -89,6 +93,13 @@ impl WebState {
     #[must_use]
     pub fn with_llm(mut self, llm: Arc<dyn ai_memory_llm::LlmProvider>) -> Self {
         self.llm = Some(llm);
+        self
+    }
+
+    /// Attach the operator's speech service.
+    #[must_use]
+    pub fn with_transcription(mut self, transcription: Arc<crate::TranscriptionService>) -> Self {
+        self.transcription = Some(transcription);
         self
     }
 

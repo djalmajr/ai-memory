@@ -11,6 +11,7 @@ mod pending;
 mod recall_trace;
 mod retrievals;
 mod routes;
+mod transcribe;
 mod workstreams;
 
 #[cfg(feature = "management-ui")]

@@ -1759,6 +1759,13 @@ AI_MEMORY_LLM_HEADERS      optional extra HTTP headers on every chat request, as
                            `llm_headers = [...]` in config.toml for that.
 AI_MEMORY_RERANKER         optional `llm` or `decisions-choice`; reranks project/scopes query candidates
 AI_MEMORY_RERANK_TIMEOUT_SECS optional rerank budget in seconds (default 20, minimum 1)
+AI_MEMORY_TRANSCRIPTION_BASE_URL optional OpenAI-format speech service for the web
+                           assistant; off when unset, and needs the model below
+AI_MEMORY_TRANSCRIPTION_MODEL model name sent with every recording
+AI_MEMORY_TRANSCRIPTION_API_KEY optional bearer key of the speech service
+AI_MEMORY_TRANSCRIPTION_MAX_BYTES largest recording (default 8 MiB, at most 25 MiB)
+AI_MEMORY_TRANSCRIPTION_MAX_SECONDS longest recording the interface allows (default 120)
+AI_MEMORY_TRANSCRIPTION_LANGUAGE optional language hint
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
 AI_MEMORY_CODEX_EXECUTABLE optional Codex executable; defaults to codex on PATH
 AI_MEMORY_CURSOR_AGENT     optional Cursor Agent CLI executable for cursor; defaults to agent on PATH

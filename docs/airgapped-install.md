@@ -39,6 +39,8 @@ unless the files are pre-seeded.
 - **`capture_assistant`** and **`AI_MEMORY_RERANKER=llm`** or
   **`AI_MEMORY_RERANKER=decisions-choice`** (direct to OpenAI), all off by
   default; see `DATA_HANDLING.md`.
+- **`transcription_base_url`**, off by default: recordings made in the web
+  assistant go to that URL.
 
 ## Local embeddings without a network dependency
 

@@ -20,6 +20,12 @@ version in [`docs/changelog/`](docs/changelog/):
   which lists the latest changed wiki pages and the latest sessions across every
   project the person may read, and the server logs one content-free line per
   finished turn. (#69)
+- Added optional speech to text for the web assistant. With
+  `transcription_base_url` and `transcription_model` set, `POST
+  /api/v1/assistant/transcribe` turns a recording into text through an
+  OpenAI-format service, and `GET /api/v1/assistant/status` reports
+  `transcription` with its limits. Off by default; recordings are never
+  stored or logged (#68).
 - Added admin operation proposals to the assistant turn: `propose_operation`
   offers `commit`, `reorg`, `lint`, `embed`, `forget_sweep`, `compact`,
   `approve_pending` and `reject_pending` only after the same per-turn admin

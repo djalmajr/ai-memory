@@ -89,6 +89,10 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             "/assistant/turn",
             axum::routing::post(super::assistant::turn_handler),
         )
+        .route(
+            "/assistant/transcribe",
+            axum::routing::post(super::transcribe::transcribe_handler),
+        )
         .with_state(state)
 }
 

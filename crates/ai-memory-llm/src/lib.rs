@@ -102,6 +102,7 @@ pub mod opencode;
 pub mod provider;
 pub mod reranker;
 pub mod routes;
+pub mod transcription;
 pub mod types;
 
 mod api_key_file;
@@ -180,6 +181,9 @@ pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reran
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;
 pub use stored_token::StoredOAuthToken;
+pub use transcription::{
+    AudioFormat, Transcriber, TranscriptionConfig, TranscriptionConfigError, TranscriptionError,
+};
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, LlmSubject, LlmWorkload,
     ReasoningEffort, Role, StructuredResponse, Usage,

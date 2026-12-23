@@ -46,6 +46,7 @@ to turn on.
 | `embedding_provider = openai\|voyage\|google\|openai-compat\|copilot` | the text of every stored page |
 | `llm_provider` (and `llm_fallbacks`), off by default | session observations and page text on consolidation, lint, bootstrap, dream, profile and auto-improve runs |
 | `capture_assistant` (double opt-in) | the assistant's final-turn text |
+| `transcription_base_url`, off by default | recordings a signed-in person makes in the web assistant; the audio is sent for transcription and never stored |
 | `AI_MEMORY_RERANKER=llm` or `decisions-choice` | each eligible live query + bounded page titles/snippets; Choice sends them to OpenAI with the candidate page-version IDs |
 | `[[admission_webhooks]]` | every write's page path, frontmatter and body, POSTed to the URL you configured |
 

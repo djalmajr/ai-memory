@@ -108,6 +108,16 @@ struct AssistantStatus {
     /// `"ok"` when the `QueryAnswer` provider is wired, `"not_configured"`
     /// on a zero-LLM server.
     reason: &'static str,
+    transcription: TranscriptionStatus,
+}
+
+/// Whether the tab may offer recording, and the limits it applies. Both
+/// limits are 0 while no speech service is configured.
+#[derive(Default, Serialize)]
+struct TranscriptionStatus {
+    available: bool,
+    max_bytes: usize,
+    max_seconds: u32,
 }
 
 /// One conversation message from the tab. The engine keeps no history: the
@@ -565,12 +575,22 @@ impl SourceRegistry {
 // Routes
 // ---------------------------------------------------------------------------
 
-/// `GET /api/v1/assistant/status` — whether a turn can run at all.
+/// `GET /api/v1/assistant/status` — whether a turn can run at all, and
+/// whether a recording can become text.
 pub(super) async fn status_handler(State(state): State<Arc<WebState>>) -> Response {
     let available = state.llm.is_some();
     let status = Json(AssistantStatus {
         available,
         reason: if available { "ok" } else { "not_configured" },
+        transcription: state
+            .transcription
+            .as_ref()
+            .map(|service| TranscriptionStatus {
+                available: true,
+                max_bytes: service.max_bytes,
+                max_seconds: service.max_seconds,
+            })
+            .unwrap_or_default(),
     });
     super::api::with_no_store(status.into_response())
 }

@@ -625,6 +625,29 @@ Leave `min_relevance` unset globally, in project markers and on individual calls
 The existing filter behavior is unchanged; a fixed floor can remove different hits as the pool size changes.
 For an external judge endpoint instead, see the [Jev adapter](jev-reranker-adapter.md).
 
+## Speech to text for the web assistant
+
+Off by default. Point the server at any service that implements OpenAI's
+`POST {base}/audio/transcriptions`, and the assistant's composer can turn a
+recording into text:
+
+```toml
+transcription_base_url = "http://127.0.0.1:8000/v1"
+transcription_model = "whisper-1"
+# transcription_api_key = "..."     # or AI_MEMORY_TRANSCRIPTION_API_KEY
+# transcription_language = "pt"
+```
+
+This service is separate from the LLM provider: it has its own URL, model and
+key, works on a server with no LLM, and does not use the chat model's
+concurrency slots. The recording (WebM, Ogg, MP4/M4A or WAV) goes only to that
+URL, `HTTP_PROXY` and similar variables are ignored, redirects are refused, and the server neither stores nor logs the
+recording or its text. A service that answers `503` is tried once more after half
+a second. At most two recordings are transcribed at a time, one per person. The
+route, its limits and its error codes are in
+[the frontend API](frontend-api.md#414-assistant-transcription); every key is in
+[the configuration properties](config-properties.md).
+
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
