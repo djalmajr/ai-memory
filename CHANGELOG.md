@@ -216,6 +216,16 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed the web assistant not finding a page that says the same thing in other
+  words. Its search across projects compared words only; with an embedder
+  configured it now also compares meaning, in one query over the pages the person
+  may read, fused and adjusted like the search inside a project. `search` takes up
+  to four other wordings in `queries`, still as one step, and the model is told to
+  send synonyms and simpler words from the first search on. An embedder that fails,
+  or takes more than 5 seconds, leaves the search by words. When nothing is found,
+  the answer is told to say what was searched for and that it may be written
+  another way, never that it does not exist. `memory_query` with `global=true` and
+  the search of the web UI across projects still compare words only. (#73)
 - Fixed the web assistant denying what nobody searched. A guessed page path that
   does not exist, asked for again until the turn ended, led to "not found"
   without one search: the engine now searches once before that answer. A page the
