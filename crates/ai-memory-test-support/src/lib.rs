@@ -8,6 +8,8 @@
 //! workspace costs a link and, on macOS and Windows, a first-run scan, and the
 //! helpers here are exercised by every test that calls them.
 
+pub mod prop;
+
 use std::net::{SocketAddr, TcpListener};
 
 /// A loopback port that refuses every connection and stays reserved for as

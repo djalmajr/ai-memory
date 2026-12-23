@@ -1854,8 +1854,8 @@ mod tests {
             server
         });
         let provider = OpenAiCompatProvider::new(server.uri(), None, "model-x").unwrap();
-        crate::integration::prop::check("reply parser", 400, |g| {
-            let noise = |g: &mut crate::integration::prop::Gen, most: usize| -> String {
+        ai_memory_test_support::prop::check("reply parser", 400, |g| {
+            let noise = |g: &mut ai_memory_test_support::prop::Gen, most: usize| -> String {
                 (0..g.below(most)).map(|_| g.pick(&REPLY_PARTS)).collect()
             };
             let step = g.once_in(2).then(|| {

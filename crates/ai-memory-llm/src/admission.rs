@@ -551,8 +551,8 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::integration::prop::{Gen, check};
     use crate::types::{ChatMessage, Usage};
+    use ai_memory_test_support::prop::{Gen, check};
 
     struct ScriptedProvider {
         calls: AtomicUsize,

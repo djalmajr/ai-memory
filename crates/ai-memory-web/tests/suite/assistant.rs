@@ -22,6 +22,7 @@ use ai_memory_store::{
     AccessMode, AutoImproveProposalOperation, AutoImproveProposalStatus, GrantLevel,
     NewAutoImproveProposal, RejectAutoImproveProposal, StageAutoImproveRun, Store,
 };
+use ai_memory_test_support::prop::{self, Gen};
 use ai_memory_web::{Recall, WebMountSpec, split_web_routers};
 use ai_memory_wiki::{Wiki, WritePageRequest};
 use axum::Router;
@@ -30,8 +31,6 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
-
-use super::prop::{self, Gen};
 
 const ROOT_PASSWORD: &str = "root-password-12";
 const USER_PASSWORD: &str = "alice-password-12";
@@ -8184,8 +8183,6 @@ fn no_reply_of_the_model_runs_a_tool_the_person_may_not_use() {
 }
 
 #[tokio::test]
-#[ignore = "defect: a page shown only as a search excerpt is cited like one the turn read, when \
-            more than five are cited"]
 async fn a_page_known_only_by_its_excerpt_is_not_cited() {
     let h = harness(vec![], true).await;
     let paths: Vec<String> = (0..6).map(|n| format!("decisions/d{n}.md")).collect();
@@ -8204,4 +8201,49 @@ async fn a_page_known_only_by_its_excerpt_is_not_cited() {
         .count();
     let cited = answer_event(&events)["citations"].as_array().unwrap().len();
     assert_eq!((read, cited), (5, 5), "pages read, pages cited");
+}
+
+/// A page cut at the tool-result ceiling was read, so it is still a source.
+#[tokio::test]
+async fn a_page_read_in_part_is_cited() {
+    let h = harness(vec![], true).await;
+    let long = "palavra ".repeat(4_000);
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/long.md", &long).await;
+    let fake = FakeLlm::new(vec![
+        tool("search", json!({"query": "palavra"})),
+        answer("", vec!["notes/long.md"]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert!(final_requests(&fake)[0].contains("[truncated; "));
+    assert_eq!(
+        answer_event(&events)["citations"][0]["path"],
+        "notes/long.md"
+    );
+}
+
+/// Out of steps, the answer cites every page read, also when two projects have
+/// one at the same path.
+#[tokio::test]
+async fn the_step_limit_cites_both_pages_at_one_path() {
+    let h = harness(vec![], true).await;
+    for project in [h.scratch, h.drafts] {
+        seed_page(&h.wiki, h.ws, project, "notes/same.md", "x").await;
+    }
+    let read = |project: &str| {
+        tool(
+            "read_page",
+            json!({"path": "notes/same.md", "workspace": "default", "project": project}),
+        )
+    };
+    let mut script = vec![read("scratch"), read(DRAFTS)];
+    script.extend((0..6).map(|n| tool("search", json!({"query": format!("zebra{n}")}))));
+    let events = scripted_turn(&h, &h.alice, None, &FakeLlm::new(script)).await;
+    let answer = answer_event(&events);
+    let projects: Vec<&str> = answer["citations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|citation| citation["project"].as_str().unwrap())
+        .collect();
+    assert_eq!(projects, ["scratch", DRAFTS]);
 }

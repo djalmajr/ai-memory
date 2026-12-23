@@ -202,6 +202,7 @@ name = "ai-memory-llm"
 version = "3.6.4"
 dependencies = [
  "ai-memory-core",
+ "ai-memory-test-support",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
@@ -309,6 +310,7 @@ dependencies = [
  "ai-memory-llm",
  "ai-memory-mcp",
  "ai-memory-store",
+ "ai-memory-test-support",
  "ai-memory-wiki",
  "anyhow",
  "askama",

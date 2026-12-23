@@ -3,7 +3,6 @@
 //! `tear-pbt` cannot enter as a dev-dependency yet: `deny.toml` refuses its git
 //! source. The shape here is the one it uses (a tape of choices, a property
 //! over a generator, a shrinker), so a property moves by changing its draws.
-//! `ai-memory-llm` has the same file.
 //!
 //! Runs are deterministic. A failure prints the seed, the case and the
 //! smallest input found; `PROPERTY_SEED` and `PROPERTY_RUNS` repeat it or
@@ -15,7 +14,7 @@ const DEFAULT_SEED: u64 = 0x7EA2_0001;
 const SHRINK_ATTEMPTS: usize = 3_000;
 
 /// The choices of one case. The lower a choice, the simpler the input.
-pub(crate) struct Gen {
+pub struct Gen {
     tape: Vec<u64>,
     at: usize,
     /// `None` while replaying: past the end of the tape every choice is 0.
@@ -24,7 +23,10 @@ pub(crate) struct Gen {
 
 impl Gen {
     /// A number below `limit`.
-    pub(crate) fn below(&mut self, limit: usize) -> usize {
+    ///
+    /// # Panics
+    /// Panics when `limit` is 0.
+    pub fn below(&mut self, limit: usize) -> usize {
         assert!(limit > 0, "an empty choice");
         let limit = limit as u64;
         let choice = match (self.tape.get(self.at), &mut self.random) {
@@ -41,11 +43,15 @@ impl Gen {
     }
 
     /// True once in `times`; false is the simpler choice.
-    pub(crate) fn once_in(&mut self, times: usize) -> bool {
+    pub fn once_in(&mut self, times: usize) -> bool {
         self.below(times) == times - 1
     }
 
-    pub(crate) fn pick<'a, T: ?Sized>(&mut self, options: &[&'a T]) -> &'a T {
+    /// One of `options`; the first is the simplest.
+    ///
+    /// # Panics
+    /// Panics when `options` is empty.
+    pub fn pick<'a, T: ?Sized>(&mut self, options: &[&'a T]) -> &'a T {
         options[self.below(options.len())]
     }
 }
@@ -69,7 +75,10 @@ fn setting(name: &str) -> Option<u64> {
 }
 
 /// Run `property` on `runs` generated cases. An `Err` or a panic fails it.
-pub(crate) fn check(name: &str, runs: u64, property: impl Fn(&mut Gen) -> Result<(), String>) {
+///
+/// # Panics
+/// Panics with the smallest failing input when the property does not hold.
+pub fn check(name: &str, runs: u64, property: impl Fn(&mut Gen) -> Result<(), String>) {
     let seed = setting("PROPERTY_SEED").unwrap_or(DEFAULT_SEED);
     let runs = setting("PROPERTY_RUNS").unwrap_or(runs);
     let run = |generator: &mut Gen| {
@@ -151,22 +160,4 @@ fn shrink(
             return (tape, failure);
         }
     }
-}
-
-#[test]
-fn a_failure_is_found_and_shrunk_to_its_smallest_input() {
-    let failure = catch_unwind(|| {
-        check("sum below 50", 200, |g| {
-            let numbers: Vec<usize> = (0..g.below(8)).map(|_| g.below(100)).collect();
-            if numbers.iter().sum::<usize>() < 50 {
-                Ok(())
-            } else {
-                Err(format!("{numbers:?}"))
-            }
-        });
-    })
-    .expect_err("the property is false");
-    let report = failure.downcast_ref::<String>().unwrap();
-    assert!(report.contains("PROPERTY_SEED="), "{report}");
-    assert!(report.contains("\n[50]\n"), "{report}");
 }

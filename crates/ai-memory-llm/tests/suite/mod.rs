@@ -17,7 +17,7 @@ mod openai_compat_guardrails;
 mod openai_compat_retry_after;
 mod openai_compat_strict;
 mod opencode_responses;
-pub(crate) mod prop;
+mod prop;
 mod redirect_credentials;
 mod transcription;
 mod vertex_provider;
