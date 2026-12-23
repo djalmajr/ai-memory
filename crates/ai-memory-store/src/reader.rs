@@ -1652,6 +1652,15 @@ pub struct RecentSession {
     pub last_activity_us: i64,
 }
 
+/// The projects one person may read, from [`ReaderPool::readable_projects`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadableProjects {
+    /// `(workspace, project)` names, the most recently active first.
+    pub names: Vec<(String, String)>,
+    /// How many there are, listed or not.
+    pub total: usize,
+}
+
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -5345,43 +5354,56 @@ impl ReaderPool {
         .await
     }
 
-    /// Up to `limit` projects `viewer` may read, as `(workspace, project)`
-    /// names in name order. `named` keeps only the projects with that name,
-    /// compared ASCII case-insensitively, whatever their workspace. The
-    /// reserved scopes (`_global` and the private profiles) are never listed.
-    /// The grant filter applies before the cut to `limit`; without a viewer
-    /// every project is listed.
+    /// The projects `viewer` may read: up to `limit` of them as `(workspace,
+    /// project)` names, the most recently active first, and how many there are
+    /// in all. Activity is the newest page change or captured observation.
+    /// `named`, when it has any, keeps only the projects with one of those names,
+    /// compared ASCII case-insensitively, whatever their workspace. The reserved scopes
+    /// (`_global` and the private profiles) are never listed or counted. The
+    /// grant filter applies before both; without a viewer every project counts.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn readable_projects(
         &self,
         viewer: Option<UserId>,
-        named: Option<&str>,
+        named: &[&str],
         limit: usize,
-    ) -> StoreResult<Vec<(String, String)>> {
+    ) -> StoreResult<ReadableProjects> {
         let (visible, visible_params) = readable_repository_filter("projects.id", viewer, 3);
         let mut bound = vec![
             Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
-            named.map_or(Value::Null, |name| Value::Text(name.to_owned())),
+            Value::Text(serde_json::to_string(named)?),
         ];
         bound.extend(visible_params);
         self.with_conn(move |conn| {
             let mut stmt = conn.prepare_cached(&format!(
-                "SELECT workspaces.name, projects.name FROM projects \
+                "SELECT workspaces.name, projects.name, COUNT(*) OVER () AS total, \
+                        MAX(COALESCE((SELECT MAX(pages.updated_at) FROM pages \
+                                      WHERE pages.workspace_id = projects.workspace_id \
+                                        AND pages.project_id = projects.id \
+                                        AND pages.is_latest = 1), 0), \
+                            COALESCE((SELECT MAX(observations.created_at) FROM observations \
+                                      WHERE observations.workspace_id = projects.workspace_id \
+                                        AND observations.project_id = projects.id), 0)) AS active \
+                 FROM projects \
                  JOIN workspaces ON workspaces.id = projects.workspace_id \
-                 WHERE (?2 IS NULL OR projects.name = ?2 COLLATE NOCASE) \
+                 WHERE (?2 = '[]' OR EXISTS (SELECT 1 FROM json_each(?2) AS wanted \
+                                          WHERE wanted.value = projects.name COLLATE NOCASE)) \
                    AND projects.name <> '{global}' \
                    AND substr(projects.name, 1, length('{profile}')) <> '{profile}'{visible} \
-                 ORDER BY workspaces.name, projects.name \
+                 ORDER BY active DESC, workspaces.name, projects.name \
                  LIMIT ?1",
                 global = ai_memory_core::GLOBAL_SCOPE_PROJECT,
                 profile = ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX,
             ))?;
-            let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })?;
-            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            let mut rows = stmt.query(params_from_iter(bound.iter()))?;
+            let mut projects = ReadableProjects::default();
+            while let Some(row) = rows.next()? {
+                projects.names.push((row.get(0)?, row.get(1)?));
+                projects.total = usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
+            }
+            Ok(projects)
         })
         .await
     }

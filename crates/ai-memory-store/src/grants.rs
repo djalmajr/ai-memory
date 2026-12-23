@@ -1094,8 +1094,23 @@ mod tests {
         assert_eq!(listed(None, None).await.len(), 3, "the control sees both");
 
         let projects = |viewer, named: Option<&'static str>, limit| async move {
-            r.readable_projects(viewer, named, limit).await.unwrap()
+            r.readable_projects(viewer, named.as_slice(), limit)
+                .await
+                .unwrap()
+                .names
         };
+        // The count leaves out what the viewer cannot read, and is not cut.
+        let counted = r.readable_projects(Some(f.bob), &[], 0).await.unwrap();
+        assert_eq!(counted, crate::ReadableProjects::default());
+        let counted = r.readable_projects(Some(f.bob), &[], 1).await.unwrap();
+        assert_eq!((counted.names.len(), counted.total), (1, 1));
+        let counted = r.readable_projects(None, &[], 1).await.unwrap();
+        assert_eq!((counted.names.len(), counted.total), (1, 2));
+        // The last one written to comes first.
+        assert_eq!(counted.names[0].1, "personal");
+        page(&f.store, f.client, "notes/newer.md", "x").await;
+        assert_eq!(projects(None, None, 1).await[0].1, "client-work");
+
         let all = projects(None, None, 50).await;
         let own = projects(Some(f.bob), None, 1).await;
         assert!(all.len() >= 2, "{all:?}");
