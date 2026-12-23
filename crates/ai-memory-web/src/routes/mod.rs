@@ -59,6 +59,7 @@ pub(crate) fn proxy_read_unavailable() -> ai_memory_store::ScopeResolutionError 
 }
 
 mod agents;
+mod answer_guard;
 pub(crate) mod api;
 mod assistant;
 mod documentation;

@@ -5313,7 +5313,8 @@ impl ReaderPool {
     /// listing that shows sessions on their own: a server writes a page per
     /// session, and they would crowd every other page out. Like
     /// [`Self::recent_pages_global`] otherwise, and a named `scope` is still
-    /// held to `viewer`. Every condition applies before the cut to `limit`.
+    /// held to `viewer`. `filter` narrows the list further and never replaces
+    /// that check. Every condition applies before the cut to `limit`.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -5322,6 +5323,7 @@ impl ReaderPool {
         scope: Option<(WorkspaceId, ProjectId)>,
         limit: usize,
         viewer: Option<UserId>,
+        filter: PageFilter<'_>,
     ) -> StoreResult<Vec<PageHitWithMeta>> {
         self.recent_pages_kept(limit, viewer, |first| {
             let mut kept = format!(" AND NOT ({})", is_session_page_sql("pages.path"));
@@ -5334,7 +5336,52 @@ impl ReaderPool {
                 kept_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
                 kept_params.push(Value::Blob(project_id.as_bytes().to_vec()));
             }
+            let (filtered, filter_params) =
+                filter.sql("pages", numbered_placeholders(first + kept_params.len()));
+            kept.push_str(&filtered);
+            kept_params.extend(filter_params);
             (kept, kept_params)
+        })
+        .await
+    }
+
+    /// Up to `limit` projects `viewer` may read, as `(workspace, project)`
+    /// names in name order. `named` keeps only the projects with that name,
+    /// compared ASCII case-insensitively, whatever their workspace. The
+    /// reserved scopes (`_global` and the private profiles) are never listed.
+    /// The grant filter applies before the cut to `limit`; without a viewer
+    /// every project is listed.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn readable_projects(
+        &self,
+        viewer: Option<UserId>,
+        named: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<(String, String)>> {
+        let (visible, visible_params) = readable_repository_filter("projects.id", viewer, 3);
+        let mut bound = vec![
+            Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+            named.map_or(Value::Null, |name| Value::Text(name.to_owned())),
+        ];
+        bound.extend(visible_params);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT workspaces.name, projects.name FROM projects \
+                 JOIN workspaces ON workspaces.id = projects.workspace_id \
+                 WHERE (?2 IS NULL OR projects.name = ?2 COLLATE NOCASE) \
+                   AND projects.name <> '{global}' \
+                   AND substr(projects.name, 1, length('{profile}')) <> '{profile}'{visible} \
+                 ORDER BY workspaces.name, projects.name \
+                 LIMIT ?1",
+                global = ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                profile = ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX,
+            ))?;
+            let rows = stmt.query_map(params_from_iter(bound.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .await
     }

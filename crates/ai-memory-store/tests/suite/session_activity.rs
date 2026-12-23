@@ -548,3 +548,46 @@ async fn recent_sessions_order_every_project_by_newest_work() {
     let one = read(Some((ws(), proj_a())), 10, OwnerFilter::Unattributed).await;
     assert_eq!(recent_ids(&one), [(30, "proj-a"), (31, "proj-a")]);
 }
+
+/// A session page past its TTL is gone for every reader: its title does not
+/// come back through the session list, while a live page's does.
+#[tokio::test]
+async fn recent_sessions_leave_out_the_title_of_an_expired_page() {
+    let (_tmp, store) = open_seeded();
+    for (session, title, expires_at) in [
+        (30, "EXPIRED-TITLE", Some(ts(NOW))),
+        (31, "live title", None),
+    ] {
+        let session = ai_memory_core::SessionId::from_slice(&id(session)).unwrap();
+        store
+            .writer
+            .upsert_page(ai_memory_core::NewPage {
+                workspace_id: ws(),
+                project_id: proj_a(),
+                path: ai_memory_core::PagePath::new(format!("sessions/{session}.md")).unwrap(),
+                title: title.into(),
+                body: "summary".into(),
+                tier: ai_memory_core::Tier::Semantic,
+                frontmatter_json: serde_json::json!({}),
+                pinned: false,
+                links: Vec::new(),
+                author_id: None,
+                expires_at,
+                entities: Vec::new(),
+                evidence: Vec::new(),
+                trust_class: None,
+            })
+            .await
+            .unwrap();
+    }
+    let listed = store
+        .reader
+        .recent_sessions(Some((ws(), proj_a())), 10, None, OwnerFilter::Unattributed)
+        .await
+        .unwrap();
+    let titles: Vec<_> = listed
+        .iter()
+        .map(|s| (s.session_id.as_bytes()[15], s.page_title.as_deref()))
+        .collect();
+    assert_eq!(titles, [(30, None), (31, Some("live title"))]);
+}

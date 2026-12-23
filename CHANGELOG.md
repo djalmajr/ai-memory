@@ -12,6 +12,18 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- The web assistant answers from what it read. Before answering, the turn reads
+  the pages the answer depends on and only knew by title, and the final phase is
+  told which pages it has the text of. An answer that turns into a `<dados>`
+  block, a tool call or planning JSON is stopped before that text is sent and
+  written once more. Reaching the 8-step limit leads to an answer from what was
+  read instead of a `step_limit` error, a repeated call is not run again, and a
+  planning step that never ends is cut at 2000 tokens and asked for once more
+  with 8000. "Nothing found" goes back to the model once, until the turn has
+  both searched and listed. `recent` takes a `folder` such as `decisions/`, a
+  project's name works without its workspace when only one readable project has
+  it, and from a project's page `recent` and `search` say that they cover that
+  project and take `all_projects` to cover every readable one. (#70)
 - Added `llm_interactive_max_in_flight` (default 0, max 8, env
   `AI_MEMORY_LLM_INTERACTIVE_MAX_IN_FLIGHT`): the web assistant's turn and the
   synthesized answer of `memory_query` get permits and a waiting queue of their
