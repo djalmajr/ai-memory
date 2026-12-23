@@ -1058,6 +1058,70 @@ mod tests {
         );
     }
 
+    /// The folder of a listing narrows what the viewer may read, before the
+    /// limit, and the project list shows nobody a project they cannot open.
+    #[tokio::test]
+    async fn a_folder_listing_and_the_project_list_stay_inside_the_grant() {
+        let f = fixture().await;
+        let r = &f.store.reader;
+        for n in 0..5 {
+            page(&f.store, f.client, &format!("decisions/hidden-{n}.md"), "x").await;
+        }
+        page(&f.store, f.personal, "decisions/mine.md", "x").await;
+        page(&f.store, f.personal, "decisions-old/no.md", "x").await;
+        page(&f.store, f.personal, "notes/no.md", "x").await;
+        f.store
+            .writer
+            .grant_memory(f.bob, f.personal, GrantLevel::Read, None)
+            .await
+            .unwrap();
+        let listed = |viewer, scope| async move {
+            let filter = crate::PageFilter {
+                path_prefix: Some("decisions/"),
+                ..crate::PageFilter::default()
+            };
+            paths(
+                &r.recent_pages_without_sessions(scope, 3, viewer, filter)
+                    .await
+                    .unwrap(),
+                |h| h.path.as_str(),
+            )
+        };
+        let mine = vec!["decisions/mine.md".to_owned()];
+        assert_eq!(listed(Some(f.bob), None).await, mine);
+        assert_eq!(listed(Some(f.bob), Some((f.ws, f.personal))).await, mine);
+        assert!(listed(Some(f.bob), Some((f.ws, f.client))).await.is_empty());
+        assert_eq!(listed(None, None).await.len(), 3, "the control sees both");
+
+        let projects = |viewer, named: Option<&'static str>, limit| async move {
+            r.readable_projects(viewer, named.as_slice(), limit)
+                .await
+                .unwrap()
+                .names
+        };
+        // The count leaves out what the viewer cannot read, and is not cut.
+        let counted = r.readable_projects(Some(f.bob), &[], 0).await.unwrap();
+        assert_eq!(counted, crate::ReadableProjects::default());
+        let counted = r.readable_projects(Some(f.bob), &[], 1).await.unwrap();
+        assert_eq!((counted.names.len(), counted.total), (1, 1));
+        let counted = r.readable_projects(None, &[], 1).await.unwrap();
+        assert_eq!((counted.names.len(), counted.total), (1, 2));
+        // The last one written to comes first.
+        assert_eq!(counted.names[0].1, "personal");
+        page(&f.store, f.client, "notes/newer.md", "x").await;
+        assert_eq!(projects(None, None, 1).await[0].1, "client-work");
+
+        let all = projects(None, None, 50).await;
+        let own = projects(Some(f.bob), None, 1).await;
+        assert!(all.len() >= 2, "{all:?}");
+        assert_eq!(own.len(), 1, "{own:?}");
+        let hidden = all.iter().find(|project| **project != own[0]).unwrap();
+        assert!(!projects(Some(f.bob), None, 50).await.contains(hidden));
+        let name: &'static str = Box::leak(hidden.1.to_uppercase().into_boxed_str());
+        assert!(projects(Some(f.bob), Some(name), 50).await.is_empty());
+        assert_eq!(projects(None, Some(name), 50).await, vec![hidden.clone()]);
+    }
+
     #[tokio::test]
     async fn the_limit_counts_only_what_the_viewer_may_see() {
         // Filtering after LIMIT would hand bob a short page: of the first ten
