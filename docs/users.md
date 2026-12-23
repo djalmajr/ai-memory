@@ -920,12 +920,13 @@ ones who should keep access; nothing is granted automatically.
 
 ### Opt-in browser surfaces
 
-Two HTTP surfaces reuse the browser sign-in and are off unless `serve` is
-started with their runtime flag. Both need `--transport http`; machine bearers
+Three HTTP surfaces reuse the browser sign-in and are off unless `serve` is
+started with their runtime flag. All need `--transport http`; machine bearers
 and sessions that still owe a password change are refused, and every mutation
 needs the CSRF cookie/header pair.
 
 | Flag | Environment variable | What it serves |
 |---|---|---|
 | `--enable-session-management` | `AI_MEMORY_ENABLE_SESSION_MANAGEMENT=true` | Session inspection and purging of sessions the user owns. See [session-management.md](session-management.md). |
+| `--enable-page-management` | `AI_MEMORY_ENABLE_PAGE_MANAGEMENT=true` | Writing, patching and deleting pages where the user has write access, which is what confirming an assistant proposal calls. Exposes no session. `--enable-session-management` includes it. |
 | `--enable-self-service-keys` | `AI_MEMORY_ENABLE_SELF_SERVICE_KEYS=true` | Each user issues, lists, renames and revokes their own `aim_` keys, up to 20 active keys, labels of 1 to 128 characters. See [self-service-keys.md](self-service-keys.md). |

@@ -1543,6 +1543,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     if args.enable_session_management && !matches!(args.transport, TransportKind::Http) {
         anyhow::bail!("--enable-session-management requires --transport http");
     }
+    if args.enable_page_management && !matches!(args.transport, TransportKind::Http) {
+        anyhow::bail!("--enable-page-management requires --transport http");
+    }
     if args.enable_self_service_keys && !matches!(args.transport, TransportKind::Http) {
         anyhow::bail!("--enable-self-service-keys requires --transport http");
     }
@@ -2361,24 +2364,30 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             #[cfg(feature = "management-ui")]
             let management_ui_enabled = args.enable_management_ui;
             let router = if args.enable_session_management || management_ui_enabled {
+                router.merge(ai_memory_mcp::session_management::router(
+                    ai_memory_mcp::session_management::SessionManagementState {
+                        reader: store.reader.clone(),
+                        writer: store.writer.clone(),
+                        wiki: wiki.clone(),
+                    },
+                    auth_state.clone(),
+                ))
+            } else {
                 router
-                    .merge(ai_memory_mcp::session_management::router(
-                        ai_memory_mcp::session_management::SessionManagementState {
-                            reader: store.reader.clone(),
-                            writer: store.writer.clone(),
-                            wiki: wiki.clone(),
-                        },
-                        auth_state.clone(),
-                    ))
-                    .merge(ai_memory_mcp::page_management::router(
-                        ai_memory_mcp::page_management::PageManagementState {
-                            reader: store.reader.clone(),
-                            wiki: wiki.clone(),
-                            per_user_slots: config.slots.per_user,
-                            trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                        },
-                        auth_state.clone(),
-                    ))
+            };
+            let router = if args.enable_page_management
+                || args.enable_session_management
+                || management_ui_enabled
+            {
+                router.merge(ai_memory_mcp::page_management::router(
+                    ai_memory_mcp::page_management::PageManagementState {
+                        reader: store.reader.clone(),
+                        wiki: wiki.clone(),
+                        per_user_slots: config.slots.per_user,
+                        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+                    },
+                    auth_state.clone(),
+                ))
             } else {
                 router
             };

@@ -63,7 +63,7 @@ pub struct PageManagementState {
 
 /// Authenticated JSON routes for the opt-in management console. Browser
 /// cookies and CSRF use the existing human-auth middleware. Callers mount
-/// this under the same runtime switch as `session_management`.
+/// this under its own runtime switch, which `session_management` implies.
 pub fn router(state: PageManagementState, auth: Arc<AuthState>) -> Router {
     Router::new()
         .route("/management/v1/access", get(access))

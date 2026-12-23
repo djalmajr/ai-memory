@@ -12,6 +12,11 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
+  only the `/management/v1` page routes to signed-in browser users, so a shared
+  server can let people confirm the assistant's page proposals without exposing
+  sessions, which an Admin could inspect and purge. Off by default;
+  `--enable-session-management` still includes them. (#72)
 - The web assistant answers from what it read. Before answering, the turn reads
   the pages the answer depends on and only knew by title, and the final phase is
   told which pages it has the text of, in full or in part. An answer that turns
@@ -211,6 +216,21 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed the web assistant denying what nobody searched. A guessed page path that
+  does not exist, asked for again until the turn ended, led to "not found"
+  without one search: the engine now searches once before that answer. A page the
+  turn read and the answer names, by its path or by its title in quotation marks
+  or bold, is a source even when the model leaves it out, and an answer that ran
+  out of steps cites the pages it names instead of all it read. (#72)
+- Fixed the web assistant adding text when it was asked to correct or remove some.
+  The planning prompt called `propose_patch_page` an edit, although it only adds,
+  so the wrong sentence stayed on the page beside the new one. The
+  assistant also knows a page's date, kind and tags, names the project an
+  operation really applies to, and no longer writes "waiting for confirmation"
+  in a text that stays after the person confirmed. (#72)
+- Fixed the web assistant refusing a server operation without the reason. Someone
+  who is not an administrator and asked for a lint could read that no page about it
+  was found; the assistant now knows which operations are the administrator's. (#72)
 - Fixed what the web assistant takes for code and for a source. An invented
   `<dados>` block, tool call or planning JSON got through after a line that
   began with a code span of three backticks, after a fence left open inside a
