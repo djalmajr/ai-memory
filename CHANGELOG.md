@@ -217,11 +217,12 @@ version in [`docs/changelog/`](docs/changelog/):
   quote or a list item, and after a fence that quoted another one, which could
   also cut a legitimate answer. Code is now what CommonMark says it is, and the
   text still leaves as it arrives. A citation names a page by its full
-  `workspace/project/path`, or by its path when only one page read has it; it no
-  longer falls back to a page whose path ends the same way, which could belong to
-  another project. Only pages whose text the turn read are cited, so a search
-  excerpt is not a source, and an answer that ran out of steps cites both pages
-  when two projects have one at the same path.
+  `workspace/project/path`, by `project/path` or by its path; it no longer falls
+  back to a page whose path ends the same way, which could belong to another
+  project. When several pages read in the turn share the path, all of them are
+  sources: an answer that compared projects showed none. Only pages whose text
+  the turn read are cited, so a search excerpt is not a source, and an answer
+  that ran out of steps cites every page it read. (#71)
 - Fixed the assistant turn with models that follow the conversation's last
   message closely. The final phase now closes the conversation with an
   explicit request to answer, instead of ending on a `<dados>` block that
