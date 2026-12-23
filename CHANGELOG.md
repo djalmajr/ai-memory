@@ -219,8 +219,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed the web assistant denying what nobody searched. A guessed page path that
   does not exist, asked for again until the turn ended, led to "not found"
   without one search: the engine now searches once before that answer. A page the
-  turn read and the answer names, by its path or by its title in quotation marks
-  or bold, is a source even when the model leaves it out, and an answer that ran
+  turn read and the answer names, by its path or by a title of more than one word
+  in quotation marks, code or bold, is a source even when the model leaves it out, and an answer that ran
   out of steps cites the pages it names instead of all it read. (#72)
 - Fixed the web assistant adding text when it was asked to correct or remove some.
   The planning prompt called `propose_patch_page` an edit, although it only adds,
@@ -228,6 +228,10 @@ version in [`docs/changelog/`](docs/changelog/):
   assistant also knows a page's date, kind and tags, names the project an
   operation really applies to, and no longer writes "waiting for confirmation"
   in a text that stays after the person confirmed. (#72)
+- Fixed a confirmed page replacement losing the page's tags, kind, title, tier and
+  pin: `/management/v1/pages/write` with `expected_page_id` now changes the text
+  and keeps the rest, as a patch does. The assistant also no longer proposes to
+  replace a page it read only in part, which would erase the end of it. (#72)
 - Fixed the web assistant refusing a server operation without the reason. Someone
   who is not an administrator and asked for a lint could read that no page about it
   was found; the assistant now knows which operations are the administrator's. (#72)

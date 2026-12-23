@@ -787,6 +787,42 @@ fn transcription_service(config: &Config) -> Result<Option<Arc<TranscriptionServ
 ///
 /// The MCP admin gates read this to know that distinct operators are in play
 /// even when a proxied deployment never writes a `users` row.
+/// The `/management/v1` session and page routes the switches ask for. The page
+/// switch alone mounts no session route.
+fn management_routes(
+    args: &ServeArgs,
+    management_ui: bool,
+    store: &Store,
+    wiki: &Wiki,
+    config: &Config,
+    auth_state: &Arc<AuthState>,
+) -> axum::Router {
+    let sessions = args.enable_session_management || management_ui;
+    let mut router = axum::Router::new();
+    if sessions {
+        router = router.merge(ai_memory_mcp::session_management::router(
+            ai_memory_mcp::session_management::SessionManagementState {
+                reader: store.reader.clone(),
+                writer: store.writer.clone(),
+                wiki: wiki.clone(),
+            },
+            auth_state.clone(),
+        ));
+    }
+    if sessions || args.enable_page_management {
+        router = router.merge(ai_memory_mcp::page_management::router(
+            ai_memory_mcp::page_management::PageManagementState {
+                reader: store.reader.clone(),
+                wiki: wiki.clone(),
+                per_user_slots: config.slots.per_user,
+                trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
+            },
+            auth_state.clone(),
+        ));
+    }
+    router
+}
+
 fn trusted_proxy_identity_enabled(auth: &AuthSettings) -> bool {
     configured(auth.actor_proxy_bearer_token.as_ref())
 }
@@ -1921,7 +1957,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         }
         TransportKind::Http => {
             seed_active_project_fallback(&store.reader, &active_project).await;
-            let bind = args.bind.unwrap_or_else(|| config.bind.clone());
+            let bind = args.bind.clone().unwrap_or_else(|| config.bind.clone());
             let cancel = CancellationToken::new();
             let profile_notify = Arc::new(tokio::sync::Notify::new());
             let profile_task = tokio::spawn(run_profile_worker(
@@ -2363,34 +2399,14 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
             let management_ui_enabled = false;
             #[cfg(feature = "management-ui")]
             let management_ui_enabled = args.enable_management_ui;
-            let router = if args.enable_session_management || management_ui_enabled {
-                router.merge(ai_memory_mcp::session_management::router(
-                    ai_memory_mcp::session_management::SessionManagementState {
-                        reader: store.reader.clone(),
-                        writer: store.writer.clone(),
-                        wiki: wiki.clone(),
-                    },
-                    auth_state.clone(),
-                ))
-            } else {
-                router
-            };
-            let router = if args.enable_page_management
-                || args.enable_session_management
-                || management_ui_enabled
-            {
-                router.merge(ai_memory_mcp::page_management::router(
-                    ai_memory_mcp::page_management::PageManagementState {
-                        reader: store.reader.clone(),
-                        wiki: wiki.clone(),
-                        per_user_slots: config.slots.per_user,
-                        trusted_proxy_identity: trusted_proxy_identity_enabled(&config.auth),
-                    },
-                    auth_state.clone(),
-                ))
-            } else {
-                router
-            };
+            let router = router.merge(management_routes(
+                &args,
+                management_ui_enabled,
+                &store,
+                &wiki,
+                config,
+                &auth_state,
+            ));
             let router = if args.enable_self_service_keys || management_ui_enabled {
                 router.merge(ai_memory_mcp::self_service_keys::router(
                     ai_memory_mcp::self_service_keys::SelfServiceKeysState {
@@ -4431,6 +4447,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::cli::{Cli, Command};
     use ai_memory_core::{
         AgentKind, ApiCredentialId, NewObservation, NewSession, NewUser, ObservationKind, PagePath,
         Sanitized, Sanitizer, SessionId, Tier,
@@ -4439,6 +4456,7 @@ mod tests {
     use ai_memory_web::split_web_routers;
     use ai_memory_wiki::WritePageRequest;
     use axum::http::Request;
+    use clap::Parser as _;
     use secrecy::SecretString;
     use std::future::Future;
     use std::pin::Pin;
@@ -11682,6 +11700,46 @@ mod tests {
             .status(),
             StatusCode::UNAUTHORIZED
         );
+    }
+
+    #[tokio::test]
+    async fn page_management_alone_mounts_no_session_route() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let auth = Arc::new(AuthState::new(Some("secret".to_string())));
+        // Refused without a session is mounted; 404 is not.
+        for (switch, pages, sessions) in [
+            (None, false, false),
+            (Some("--enable-page-management"), true, false),
+            (Some("--enable-session-management"), true, true),
+        ] {
+            let line = ["ai-memory", "serve", "--transport", "http"];
+            let parsed = Cli::try_parse_from(line.into_iter().chain(switch)).unwrap();
+            let Command::Serve(args) = parsed.command else {
+                panic!("serve")
+            };
+            let config = Config::default();
+            // As in the server, a path of no route goes to the site's fallback.
+            let router = axum::Router::new()
+                .fallback(|| async { StatusCode::NOT_FOUND })
+                .merge(management_routes(
+                    &args, false, &store, &wiki, &config, &auth,
+                ));
+            for (uri, mounted) in [
+                ("/management/v1/access", pages),
+                ("/management/v1/projects", sessions),
+                ("/management/v1/sessions", sessions),
+            ] {
+                let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+                let status = router.clone().oneshot(request).await.unwrap().status();
+                assert_eq!(
+                    status != StatusCode::NOT_FOUND,
+                    mounted,
+                    "{switch:?} {uri}: {status}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

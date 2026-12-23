@@ -9,7 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use ai_memory_core::{ActorContext, AuthLevel, NewUser, ProjectId, UserId, UserRole, WorkspaceId};
+use ai_memory_core::{
+    ActorContext, AuthLevel, NewUser, ProjectId, Tier, UserId, UserRole, WorkspaceId,
+};
 use ai_memory_mcp::{
     HumanAuthRuntime,
     auth::AuthState,
@@ -18,7 +20,9 @@ use ai_memory_mcp::{
     server::{SlotDecision, place_slot_decision},
 };
 use ai_memory_store::{AccessMode, GrantLevel, Store, hash_session_secret};
-use ai_memory_wiki::{AdmissionChain, AdmissionOp, FailurePolicy, WebhookConfig, Wiki};
+use ai_memory_wiki::{
+    AdmissionChain, AdmissionOp, FailurePolicy, WebhookConfig, Wiki, WritePageRequest,
+};
 use axum::{
     Router,
     body::Body,
@@ -595,6 +599,62 @@ async fn create_only_twice_conflicts() {
         .await
         .unwrap();
     assert_eq!(versions.total, 1);
+}
+
+/// The assistant corrects a sentence by sending the page again: only the text
+/// may change. The body carries no metadata, so what the page had stays.
+#[tokio::test]
+async fn a_replacement_keeps_the_metadata_of_the_page() {
+    let h = harness().await;
+    let path = "decisions/kept.md";
+    let before = json!({
+        "kind": "decision",
+        "title": "Kept title",
+        "tags": ["alpha", "beta"],
+        "abstract": "What it says.",
+        "tier": "procedural",
+        "pinned": true,
+    });
+    h.wiki
+        .write_page(WritePageRequest {
+            workspace_id: h.ws,
+            project_id: h.secret,
+            path: page_path(path),
+            frontmatter: before.clone(),
+            body: "# Kept\n\nThe board is white.\n".into(),
+            tier: Tier::Procedural,
+            pinned: true,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+    let current = latest(&h, h.secret, path).await.unwrap();
+    let (status, _, _) = call(
+        &h,
+        Some(&h.writer),
+        "POST",
+        WRITE_URI,
+        json!({"workspace": "default", "project": "secret", "path": path,
+               "content": "# Kept\n\nThe board is green.\n",
+               "expected_page_id": current.to_string()}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let page = h.wiki.read_page(h.ws, h.secret, &page_path(path)).unwrap();
+    assert!(page.body.contains("green") && !page.body.contains("white"));
+    for (key, value) in before.as_object().unwrap() {
+        assert_eq!(&page.frontmatter[key], value, "{key}");
+    }
+    let meta = h.store.reader.page_meta("default", "secret", path);
+    let meta = meta.await.unwrap().unwrap();
+    assert_eq!((meta.tier.as_str(), meta.pinned), ("procedural", true));
+    assert_eq!(meta.kind, "decision");
 }
 
 #[tokio::test]

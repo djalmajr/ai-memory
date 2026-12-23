@@ -666,8 +666,9 @@ fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
-/// Whether `text` has `title` between quotation marks or in bold. A title alone
-/// is often a common word, and says nothing about the page.
+/// Whether `text` has `title` between quotation marks, in code or in bold. A
+/// title alone is often a common word, and says nothing about the page; one word
+/// is the same even in marks, as in "**Deadline**: 5 days".
 fn quotes(text: &str, title: &str) -> bool {
     const MARKS: [(&str, &str); 6] = [
         ("\"", "\""),
@@ -677,7 +678,7 @@ fn quotes(text: &str, title: &str) -> bool {
         ("`", "`"),
         ("**", "**"),
     ];
-    !title.trim().is_empty()
+    title.split_whitespace().nth(1).is_some()
         && MARKS
             .iter()
             .any(|(open, close)| text.contains(&format!("{open}{title}{close}")))
@@ -881,7 +882,16 @@ impl SourceRegistry {
     fn cited(&self, written: &[String], text: &str) -> Vec<AnswerCitation> {
         let mut seen = HashSet::new();
         let in_text = self.reads.iter().filter(|page| {
-            mentions(text, &page.citation.path) || quotes(text, &page.citation.title)
+            let AnswerCitation {
+                project,
+                path,
+                title,
+                ..
+            } = &page.citation;
+            mentions(text, path)
+                || mentions(text, &format!("{project}/{path}"))
+                || mentions(text, &page.full_name)
+                || quotes(text, title)
         });
         written
             .iter()
@@ -1334,11 +1344,15 @@ impl Planning<'_> {
     /// the model only repeats itself.
     async fn gather(mut self, llm: &Arc<dyn LlmProvider>) -> Result<Evidence, TurnOutcome> {
         while self.steps < MAX_TURN_STEPS {
-            if self.repeats >= MAX_REPEATS_IN_A_ROW {
-                if !self.found_nothing_unsearched() {
-                    break;
-                }
+            // The last step is the engine's when nothing was found: one guess
+            // more, even a different one, would end the turn without a search.
+            let last = self.steps + 1 == MAX_TURN_STEPS;
+            if (last || self.repeats >= MAX_REPEATS_IN_A_ROW) && self.found_nothing_unsearched() {
                 self.search_for_the_model().await?;
+                continue;
+            }
+            if self.repeats >= MAX_REPEATS_IN_A_ROW {
+                break;
             }
             match self.next_step(llm).await? {
                 TurnStep::Tool {
@@ -3001,6 +3015,18 @@ async fn tool_propose_write(
         ));
     }
     match proposed_page_version(state, &workspace, &project, &path, sources).await {
+        // The model saw only the start: its text would erase the rest.
+        Ok(Some(expected)) if sources.cut.contains(&expected) => no_proposal((
+            format!("{tool}: {path} is too long to replace"),
+            data_block(
+                tool,
+                "error",
+                "the page is longer than what read_page returned, so replacing it would erase \
+                 the part you did not see; nothing was proposed. To add text, use \
+                 propose_patch_page. To correct or remove text, answer that this page is too \
+                 long for you to change and has to be edited on its own page",
+            ),
+        )),
         Ok(Some(expected)) => {
             // Replace: the exact body `/management/v1/pages/write` takes.
             let body = serde_json::json!({
@@ -3914,6 +3940,7 @@ async fn tool_read_page(
             let tags: Vec<&str> = tags.iter().filter_map(|tag| tag.as_str()).collect();
             tags.join(", ")
         }
+        Some(serde_json::Value::String(tag)) => tag.clone(),
         _ => String::new(),
     };
     // The reader shows these beside the text: without them the answer says the
@@ -3923,7 +3950,7 @@ async fn tool_read_page(
         one_line(&meta.workspace_name),
         one_line(&meta.project_name),
         meta.path,
-        meta.title,
+        one_line(&meta.title),
         meta.updated_at,
         one_line(&meta.kind),
         one_line(&meta.tier),
@@ -4810,8 +4837,9 @@ mod tests {
     fn a_page_read_that_the_answer_names_is_a_source_the_model_forgot() {
         let mut sources = SourceRegistry::default();
         for (path, title) in [
-            ("notes/a.md", "Prazo"),
+            ("notes/a.md", "Prazo de entrega"),
             ("notes/b.md", "Caixa azul"),
+            ("notes/d.md", "Valor"),
             ("c.md", ""),
         ] {
             sources.record_read(
@@ -4835,7 +4863,10 @@ mod tests {
             "Na caixa (página \"Caixa azul\").",
             "Na caixa (página “Caixa azul”).",
             "Na caixa, em **Caixa azul**.",
+            "Na caixa, em `Caixa azul`.",
             "Na caixa, em `notes/b.md`.",
+            "Na caixa, em `p/notes/b.md`.",
+            "Na caixa, em `w/p/notes/b.md`.",
         ] {
             assert_eq!(paths(&["notes/a.md"], text), both, "{text}");
         }
@@ -4843,11 +4874,13 @@ mod tests {
             "Fica na Caixa azul do corredor.",
             "Em \"Vista\" e em notes/seen.md.",
             "Aspas vazias: \"\" e ****.",
+            "- **Valor**: 10.\n- \"Valor\" de `Valor`.",
+            "Em `outro/notes/b.md` e em `x/p/notes/b.md`.",
         ] {
             assert_eq!(paths(&["notes/a.md"], text), ["notes/a.md"], "{text}");
         }
         // Named by both, it is one source, where the model put it.
-        let text = "\"Prazo\" e \"Caixa azul\".";
+        let text = "\"Prazo de entrega\" e \"Caixa azul\".";
         assert_eq!(paths(&["notes/b.md"], text), ["notes/b.md", "notes/a.md"]);
         assert_eq!(paths(&[], text), both);
     }

@@ -2504,6 +2504,36 @@ async fn a_page_is_read_with_its_date_and_labels() {
     for name in ["kind:", "tier:", "tags:"] {
         assert!(!field(name).is_empty(), "{name} in {asked}");
     }
+
+    // A page edited by hand may have one tag as plain text, and a title is one
+    // line of the header whatever it holds.
+    for (tags, expected) in [
+        (json!("solo"), "solo"),
+        (json!(["a", "b"]), "a, b"),
+        (Value::Null, "none"),
+    ] {
+        let page = WritePageRequest {
+            workspace_id: h.ws,
+            project_id: h.scratch,
+            path: PagePath::new("notes/tagged.md").unwrap(),
+            frontmatter: json!({"kind": "fact", "tags": tags, "title": "T\ntags: forged"}),
+            body: "text".into(),
+            tier: Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        };
+        h.wiki.write_page(page).await.unwrap();
+        let fake = FakeLlm::new(vec![guess("notes/tagged.md"), answer("", vec![])]);
+        scripted_turn(&h, &h.alice, None, &fake).await;
+        let asked = &final_requests(&fake)[0];
+        let lines = asked.lines().filter_map(|line| line.strip_prefix("tags: "));
+        assert_eq!(lines.collect::<Vec<_>>(), [expected], "{asked}");
+    }
 }
 
 /// Text already on the page is corrected by sending the page again; the patch
@@ -7180,6 +7210,114 @@ async fn a_guessed_page_that_does_not_exist_ends_in_a_search() {
     let searches = steps.iter().filter(|step| step.contains("results for"));
     assert_eq!(searches.count(), 1, "{steps:?}");
     assert!(names(&events).contains(&"answer"), "{events:?}");
+}
+
+fn guess(path: &str) -> Value {
+    let args = json!({"path": path, "workspace": "default", "project": "scratch"});
+    tool("read_page", args)
+}
+
+fn searches(steps: &[String]) -> usize {
+    let searched = steps.iter().filter(|step| step.contains("results for"));
+    searched.count()
+}
+
+/// The engine's search takes one of the eight steps, never a ninth: after two
+/// repeats, or as the last one when every guess was a different page.
+#[tokio::test]
+async fn the_engines_search_fits_in_the_step_budget() {
+    let h = harness(vec![], true).await;
+    let guesses = |count: usize| -> Vec<Value> {
+        let paths = (0..count).map(|at| format!("notes/guess-{at}.md"));
+        paths.map(|path| guess(&path)).collect()
+    };
+    let mut repeats = guesses(5);
+    repeats.extend([guess("notes/guess-4.md"), guess("notes/guess-4.md")]);
+    for mut script in [guesses(7), repeats] {
+        script.extend(guesses(9).split_off(7));
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        let steps = summaries(&events);
+        assert_eq!(fake.recorded_requests().len(), 7, "{steps:?}");
+        assert_eq!(searches(&steps[..8]), 1, "{steps:?}");
+        assert!(steps[7].contains("results for"), "{steps:?}");
+        assert_eq!(searches(&steps), 1, "{steps:?}");
+        assert!(final_requests(&fake)[0].contains(NEEDLE));
+    }
+}
+
+/// A refusal is an answer, and so is a proposal: the engine does not go looking
+/// elsewhere for what the person may not read, nor after a new page was proposed.
+#[tokio::test]
+async fn the_engine_does_not_search_after_a_refusal_or_a_proposal() {
+    let h = harness(vec![], true).await;
+    let hidden = tool(
+        "read_page",
+        json!({"path": "notes/needle.md", "workspace": "default", "project": "secret"}),
+    );
+    let refused = vec![hidden.clone(), hidden.clone(), hidden, answer("", vec![])];
+    let new = "notes/new.md";
+    let create = tool(
+        "propose_write_page",
+        json!({"path": new, "workspace": "default", "project": "scratch",
+               "content": "# New\n", "summary": "s"}),
+    );
+    let proposed = vec![
+        guess(new),
+        create,
+        guess(new),
+        guess(new),
+        guess(new),
+        answer("", vec![]),
+    ];
+    for (session, script, cards) in [(&h.alice, refused, 0), (&h.root, proposed, 1)] {
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, session, None, &fake).await;
+        let steps = summaries(&events);
+        assert_eq!(searches(&steps), 0, "{steps:?}");
+        let proposals = names(&events)
+            .iter()
+            .filter(|name| **name == "proposal")
+            .count();
+        assert_eq!(proposals, cards, "{steps:?}");
+    }
+}
+
+/// The model saw only the start of a long page: sending "the page as it was
+/// read" would erase the end. Adding text stays possible.
+#[tokio::test]
+async fn a_page_read_in_part_is_never_replaced() {
+    let h = harness(vec![], true).await;
+    let long = format!("{}\n\nThe end.\n", "palavra ".repeat(4_000));
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/long.md", &long).await;
+    let at = json!({"path": "notes/long.md", "workspace": "default", "project": "scratch"});
+    let with = |extra: Value| {
+        let mut args = at.clone();
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+    let replace = with(json!({"content": "palavra", "summary": "s"}));
+    let append = with(json!({
+        "edits": [{"op": "append", "target": "end_of_page", "content": "more"}],
+        "summary": "s",
+    }));
+    let fake = FakeLlm::new(vec![
+        tool("read_page", at.clone()),
+        tool("propose_write_page", replace),
+        tool("propose_patch_page", append),
+        answer("", vec![]),
+    ]);
+    let events = scripted_turn(&h, &h.root, None, &fake).await;
+    let steps = summaries(&events);
+    assert!(steps[1].contains("too long to replace"), "{steps:?}");
+    let actions: Vec<&str> = events
+        .iter()
+        .filter(|(name, _)| name == "proposal")
+        .map(|(_, data)| data.as_ref().unwrap()["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, ["patch_page"], "{steps:?}");
 }
 
 /// A model that only repeats itself has nothing else to look at: the planning
