@@ -2126,8 +2126,9 @@ impl Consolidator {
             }
         }
         // The mark only decides what is kept, so rows stay as they always were
-        // while nothing is.
-        let row = if coverage_repaired && self.keep_map_results {
+        // while nothing is. While results are kept, good answers carry it too,
+        // because an unmarked row may be a repaired one from before.
+        let row = if self.keep_map_results {
             serde_json::to_string(&RepairedMapRow {
                 result: &result,
                 coverage_repaired,
@@ -2744,8 +2745,9 @@ struct KeptMapRows {
     observations: Vec<ObservationId>,
 }
 
-/// A stored map result the model did not fully give: it left an observation
-/// unaccounted and [`normalize_coverage`] filed it as without a durable fact.
+/// A map result stored while results are kept, marked with whether the model
+/// fully gave it. `true`: it left an observation unaccounted and
+/// [`normalize_coverage`] filed it as without a durable fact.
 /// The mark is a key beside the result's own, which readers of the plain
 /// [`ExtractionResult`] ignore, older binaries included. It is not a field of
 /// that type because the type is the reply schema sent to the model.
@@ -2756,11 +2758,11 @@ struct RepairedMapRow<'a> {
     coverage_repaired: bool,
 }
 
-/// The mark of a [`RepairedMapRow`]; a row without it is a normal answer.
+/// The mark of a [`RepairedMapRow`]. A row without it was written by an older
+/// binary or while results were not kept, and may hold a repaired answer.
 #[derive(serde::Deserialize)]
 struct MapRowMark {
-    #[serde(default)]
-    coverage_repaired: bool,
+    coverage_repaired: Option<bool>,
 }
 
 /// A greedy map block. The checkpoint fingerprint is derived from `parts`
@@ -3124,8 +3126,9 @@ fn split_on_record(
 /// [`Consolidator::map_block_with_coverage_recovery`] looks them up: the
 /// block's own usable row, otherwise those of its halves. An unusable row is
 /// never collected, so a block that had to be split after one leaves only its
-/// halves behind. Neither is a repaired one ([`RepairedMapRow`]): the round
-/// that recorded it may reuse it, but the next round asks the model again.
+/// halves behind. Neither is one marked as repaired or not marked at all
+/// ([`RepairedMapRow`]): the round that finds it may reuse it, but the next
+/// round asks the model again.
 fn collect_map_rows(
     cfg: &ChunkingConfig,
     checkpoints: &HashMap<String, String>,
@@ -3145,7 +3148,9 @@ fn collect_map_rows(
             .is_ok_and(|result| validate_extraction_result(&result, &allowed).is_ok())
     });
     if let Some(json) = usable {
-        if serde_json::from_str::<MapRowMark>(json).is_ok_and(|mark| !mark.coverage_repaired) {
+        if serde_json::from_str::<MapRowMark>(json)
+            .is_ok_and(|mark| mark.coverage_repaired == Some(false))
+        {
             rows.push(fingerprint);
             sources.extend(allowed);
         }

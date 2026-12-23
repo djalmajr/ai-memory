@@ -138,6 +138,7 @@ version in [`docs/changelog/`](docs/changelog/):
   and reports them in `map_results_prunable`, `map_results_pruned` and
   `map_result_prune_batches`. The kept rows hold text derived from the session
   and are included in backups. Sessions summarized in a single call gain nothing.
+  (#67)
 
 ### Changed
 - Made upstream's `provider_error` the only parser of provider retry hints
@@ -322,13 +323,14 @@ version in [`docs/changelog/`](docs/changelog/):
   summary that does not cite the session's last work now writes the rule-based
   page first. (#66)
 - Fixed `reorg` leaving a session's map-reduce checkpoints under the old project.
-  They now move with the session, so a resumed run reuses them.
+  They now move with the session, so a resumed run reuses them. (#67)
 - Fixed observation pruning leaving map-reduce checkpoints behind. Text derived
   from pruned observations is now deleted in the same transaction, and a summary
   that was running during the prune does not keep it after publishing its page.
+  (#67)
 - Fixed a session end that failed halfway and was delivered again, or replaced by
   the idle end, more than `min_resummary_interval_secs` later: the rule-based
-  page no longer replaces the LLM summary that already covers the session.
+  page no longer replaces the LLM summary that already covers the session. (#67)
 
 ### Security
 - Updated the vendored Git bindings to `git2` 0.22 for RUSTSEC-2026-0706.

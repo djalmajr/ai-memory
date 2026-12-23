@@ -3231,11 +3231,11 @@ fn never_accounting() -> Arc<StagedLlm> {
 }
 
 /// The exact row a one-observation reply that names nothing leaves.
-fn repaired_row(id: &str, marked: bool) -> String {
-    let mark = if marked {
-        r#","coverage_repaired":true"#
-    } else {
-        ""
+fn repaired_row(id: &str, mark: Option<bool>) -> String {
+    let mark = match mark {
+        Some(true) => r#","coverage_repaired":true"#,
+        Some(false) => r#","coverage_repaired":false"#,
+        None => "",
     };
     format!(r#"{{"extractions":[],"rationale":"","no_durable_fact_ids":["{id}"]{mark}}}"#)
 }
@@ -3645,7 +3645,7 @@ async fn a_repaired_answer_stays_marked_through_an_interrupted_round() {
         .ids()
         .await
         .iter()
-        .map(|id| repaired_row(id, true))
+        .map(|id| repaired_row(id, Some(true)))
         .collect();
     expected.sort();
     assert_eq!(recorded, expected);
@@ -3681,7 +3681,7 @@ async fn an_explicit_no_durable_fact_answer_is_kept() {
         assert_eq!(kept.len(), if split_from == 0 { 3 } else { 10 });
         assert!(
             kept.values()
-                .all(|json| !json.contains("coverage_repaired"))
+                .all(|json| json.ends_with(r#","coverage_repaired":false}"#))
         );
 
         s.add(11..=13).await;
@@ -3694,9 +3694,42 @@ async fn an_explicit_no_durable_fact_answer_is_kept() {
     }
 }
 
-/// With the switch off a repaired row has no mark, and a marked one left by a
-/// round with it on reads as the plain result. An older binary reads it with
-/// this same parser.
+/// Rows an interrupted round left before the switch was on carry no mark, so
+/// a failed answer among them looks like a good one. They serve the round that
+/// finds them and are asked again in the next; from then on reuse is as usual.
+#[tokio::test]
+async fn rows_from_before_the_switch_serve_one_round_and_are_not_kept() {
+    // Observations cited by the first page: failed answers, then good ones.
+    for (llm, rows, cited) in [
+        (never_accounting as fn() -> Arc<StagedLlm>, 10, 0),
+        (staged, 3, 10),
+    ] {
+        let s = GrowingSession::new().await;
+        let old = llm();
+        old.fail_final.store(true, Ordering::SeqCst);
+        s.try_round(false, &old).await.unwrap_err();
+        let recorded = s.rows().await;
+        assert_eq!(recorded.len(), rows);
+        for json in recorded.values() {
+            let plain: ExtractionResult = serde_json::from_str(json).unwrap();
+            assert_eq!(&serde_json::to_string(&plain).unwrap(), json);
+        }
+
+        let mut rounds = Vec::new();
+        for first_new in [11, 14, 17] {
+            let healthy = staged();
+            let page = s.try_round(true, &healthy).await.unwrap().page_id.unwrap();
+            rounds.push((healthy.calls().0, page_source_ids(&s.store, page).len()));
+            s.add(first_new..=first_new + 2).await;
+        }
+        // Map calls and observations cited, with 10, 13 and 16 in the session.
+        assert_eq!(rounds, [(0, cited), (4, 13), (1, 16)], "{rows} old rows");
+    }
+}
+
+/// With the switch off a repaired row has no mark, and one marked either way
+/// by a round with it on reads as the plain result. An older binary reads it
+/// with this same parser.
 #[tokio::test]
 async fn without_keeping_a_repaired_row_is_plain_and_a_marked_one_still_reads() {
     let s = GrowingSession::new().await;
@@ -3706,10 +3739,11 @@ async fn without_keeping_a_repaired_row_is_plain_and_a_marked_one_still_reads() 
     let ids = s.ids().await;
     let rows = s.rows().await;
     assert_eq!(rows.len(), ids.len());
-    for (fingerprint, json) in rows {
+    for (n, (fingerprint, json)) in rows.into_iter().enumerate() {
         let id = ids.iter().find(|id| json.contains(*id)).unwrap();
-        assert_eq!(json, repaired_row(id, false));
-        s.record(&fingerprint, &repaired_row(id, true)).await;
+        assert_eq!(json, repaired_row(id, None));
+        s.record(&fingerprint, &repaired_row(id, Some(n % 2 == 0)))
+            .await;
     }
 
     // Seven parents are asked; every single observation is on record.

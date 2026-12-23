@@ -11127,6 +11127,61 @@ pub(crate) mod tests {
         }
     }
 
+    /// A completed job covers the session as it stands. That keeps the page
+    /// from the idle end only if the LLM wrote it and the interval is on.
+    #[tokio::test]
+    async fn a_covered_session_keeps_only_an_llm_page_and_only_with_the_interval() {
+        let sid = "c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c082";
+        for (case, policy, frontmatter, kept) in [
+            ("interval on, LLM page", hourly(), llm_frontmatter(), true),
+            (
+                "interval off, LLM page",
+                ResummaryPolicy::default(),
+                llm_frontmatter(),
+                false,
+            ),
+            (
+                "interval on, rule-based page",
+                hourly(),
+                serde_json::json!({}),
+                false,
+            ),
+        ] {
+            let (tmp, state) = summarized_then_resumed(policy, frontmatter, sid).await;
+            // Requested after the resumed work, completed two intervals ago.
+            queue_db(&tmp)
+                .execute(
+                    "UPDATE session_consolidation_jobs \
+                     SET generation = (SELECT COUNT(*) FROM observations), \
+                         requested_at = requested_at + 60000000, \
+                         completed_at = completed_at - 7200000000",
+                    [],
+                )
+                .unwrap();
+            let now_us = Timestamp::now().as_microsecond();
+            let sessions = state
+                .reader
+                .idle_open_sessions(now_us + 1, crate::idle_end::IDLE_END_BATCH)
+                .await
+                .unwrap();
+            let tick = crate::idle_end::IdleEndTickInput {
+                writer: &state.writer,
+                reader: &state.reader,
+                wiki: &state.wiki,
+                sessions,
+                now_us,
+                consolidate_on_session_end: true,
+                has_consolidator: true,
+            };
+            let outcome = crate::idle_end::run_idle_end_tick(&tick).await.unwrap();
+            assert_eq!(outcome.ended, 1, "{case}");
+            let after = resumed_session_outcome(&tmp, &state, sid).await;
+            assert_eq!(after.body.contains(LLM_PAGE), kept, "{case}");
+            assert_eq!(after.body.contains(RESUMED_PROMPT), !kept, "{case}");
+            assert_eq!(after.jobs.len(), 1, "{case}: {:?}", after.jobs);
+        }
+    }
+
     /// The same redelivery while that job still waits: the kept page stays.
     #[tokio::test]
     async fn a_redelivered_end_keeps_the_page_while_its_job_waits() {
