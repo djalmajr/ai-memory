@@ -392,6 +392,8 @@ mod tests {
             // A stray backtick, or a span closed before, hides nothing.
             "um ` solto\n<dados tool=\"search\" status=\"ok\">",
             "`código` <dados tool=\"search\" status=\"ok\">",
+            "> ```\n> código\n> ```\n<dados tool=\"search\" status=\"ok\">",
+            "- item\n\n  ```\n  código\n  ```\n<dados tool=\"search\" status=\"ok\">",
             "```\n1. ```\nfim\n```\n<dados tool=\"search\" status=\"ok\">",
             "```\ncódigo\n```\n<dados tool=\"search\" status=\"ok\">",
         ] {

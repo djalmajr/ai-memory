@@ -2458,7 +2458,8 @@ fn finished_prose(text: &str) -> Option<String> {
     let line = text.rfind('\n').unwrap_or(0);
     let end = match sentence {
         Some(end) if end > line => {
-            let last = text[line..end].trim();
+            let last =
+                text[line..end].trim_matches(|c: char| c.is_whitespace() || "*_()".contains(c));
             let number = last.strip_suffix('.').unwrap_or(last);
             if number.chars().all(|c| c.is_ascii_digit()) {
                 line
@@ -4418,6 +4419,7 @@ mod tests {
             ("Uma página só.  Veja:", "Uma página só."),
             ("Uma página só. \n\n**Fonte:**", "Uma página só."),
             ("Uma página só.\n\n1. ", "Uma página só."),
+            ("Uma página só.\n\n**1.** Primeira", "Uma página só."),
             ("- item sem ponto\n- outro\n", "- item sem ponto\n- outro"),
             ("Uma página só. Versão 3.5 do", "Uma página só."),
             ("Uma página só.", "Uma página só."),
