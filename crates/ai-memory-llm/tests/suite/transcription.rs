@@ -268,3 +268,45 @@ fn formats_come_from_the_media_type_and_from_the_bytes() {
         assert_eq!(AudioFormat::sniff(bytes), expected, "{bytes:?}");
     }
 }
+
+/// The proxy variables are process-wide, so the client runs in a child.
+#[tokio::test]
+async fn an_environment_proxy_never_sees_the_key_or_the_recording() {
+    const TARGET: &str = "AI_MEMORY_TEST_TRANSCRIPTION_PROXY_TARGET";
+    if let Ok(target) = std::env::var(TARGET) {
+        let transcriber = Transcriber::new(&config(target)).unwrap();
+        assert_eq!(
+            transcriber.transcribe(AUDIO, AudioFormat::Ogg).await,
+            Ok("direct".to_owned())
+        );
+        return;
+    }
+    let speech = answering(vec![text("direct")]).await;
+    let proxy = answering(vec![text("intercepted")]).await;
+    let (target, proxy_url) = (speech.uri(), proxy.uri());
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "integration::transcription::an_environment_proxy_never_sees_the_key_or_the_recording",
+                "--test-threads=1",
+            ])
+            .env(TARGET, target)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "");
+        for name in ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] {
+            child.env(name, &proxy_url);
+        }
+        child.output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(proxy.received_requests().await.unwrap().is_empty());
+    assert_eq!(speech.received_requests().await.unwrap().len(), 1);
+}

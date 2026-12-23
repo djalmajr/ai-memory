@@ -196,6 +196,9 @@ impl Transcriber {
         let client = reqwest::Client::builder()
             .user_agent(crate::DEFAULT_USER_AGENT)
             .connect_timeout(CONNECT_TIMEOUT)
+            // An environment proxy would read the key and the recording of a
+            // plain `http://` service, loopback included.
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .build()

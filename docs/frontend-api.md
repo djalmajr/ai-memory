@@ -831,7 +831,7 @@ Errors carry a stable `code` beside `error`:
 | `502` | `service_failed` | the speech service failed, or its answer had no text |
 | `503` | `not_configured` | no speech service is configured |
 | `503` | `busy` | the service stayed busy after one retry, the server already has two recordings in flight, or this person already has one |
-| `504` | `timeout` | upload and transcription together took more than 60 seconds |
+| `504` | `timeout` | upload and transcription together took more than 60 seconds, or the upload stalled for 10 |
 
 `401` and `403` come from the shared sign-in and CSRF checks and have no
 `code`. The speech service's own message is never returned or logged. Closing

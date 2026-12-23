@@ -18,6 +18,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::Semaphore;
@@ -521,6 +522,29 @@ async fn the_time_limit_ends_the_call_and_frees_the_slot() {
         speech.state.hung_up.load(Ordering::SeqCst)
     })
     .await;
+    assert_eq!(record(&router, &h.alice).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_stalled_upload_gives_its_slot_back_before_the_time_limit() {
+    let h = harness(vec![], false).await;
+    let speech = Speech::start(vec![Answer::Text]).await;
+    let mut service = service(&speech.base_url);
+    assert_eq!(service.upload_idle_limit, Duration::from_secs(10));
+    service.upload_idle_limit = Duration::from_millis(200);
+    let router = mount(&h, Some(service));
+    let stalled = Body::from_stream(
+        futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(AUDIO))])
+            .chain(futures_util::stream::pending()),
+    );
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        send(&router, request(&h.alice, "audio/webm", stalled)),
+    )
+    .await
+    .expect("the stalled upload kept its slot");
+    assert_refused(&answer, StatusCode::GATEWAY_TIMEOUT, "timeout");
+    assert_eq!(speech.calls(), 0);
     assert_eq!(record(&router, &h.alice).await.0, StatusCode::OK);
 }
 

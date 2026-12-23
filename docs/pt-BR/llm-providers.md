@@ -569,7 +569,7 @@ transcription_model = "whisper-1"
 Esse serviço é separado do provedor de LLM: tem URL, modelo e chave próprios,
 funciona em um servidor sem LLM e não usa as vagas de concorrência do modelo de
 chat. A gravação (WebM, Ogg, MP4/M4A ou WAV) vai somente para essa URL,
-redirecionamentos são recusados, e o servidor não armazena nem registra em log a
+`HTTP_PROXY` e variáveis semelhantes são ignoradas, redirecionamentos são recusados, e o servidor não armazena nem registra em log a
 gravação ou o texto dela. Um serviço que responde `503` recebe mais uma tentativa
 depois de meio segundo. No máximo duas gravações são transcritas ao mesmo tempo,
 uma por pessoa. A rota, os limites e os códigos de erro estão na

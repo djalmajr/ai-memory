@@ -37,7 +37,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `rerank_timeout_secs` | `20` (`ai_memory_llm::reranker::RERANK_TIMEOUT`) | `AI_MEMORY_RERANK_TIMEOUT_SECS` | Seconds one rerank call may take before `memory_query` keeps the pre-rerank order. Must be at least 1. |
 | `transcription_base_url` | unset (transcription off) | `AI_MEMORY_TRANSCRIPTION_BASE_URL` | Root of the OpenAI-format speech service that turns a recording from the web assistant into text (`POST {base}/audio/transcriptions`). Set without `transcription_model`, it refuses startup. |
 | `transcription_model` | unset | `AI_MEMORY_TRANSCRIPTION_MODEL` | Model name sent with every recording. |
-| `transcription_api_key` | unset (no key sent) | `AI_MEMORY_TRANSCRIPTION_API_KEY` | Bearer key of the speech service. Sent only to `transcription_base_url`; never logged, printed or returned. |
+| `transcription_api_key` | unset (no key sent) | `AI_MEMORY_TRANSCRIPTION_API_KEY` | Bearer key of the speech service. Sent only to `transcription_base_url`, never through an environment proxy; never logged, printed or returned. |
 | `transcription_max_bytes` | `8388608` (8 MiB) | `AI_MEMORY_TRANSCRIPTION_MAX_BYTES` | Largest recording the server accepts. Accepted range 1 to 26214400 (25 MiB). |
 | `transcription_max_seconds` | `120` | `AI_MEMORY_TRANSCRIPTION_MAX_SECONDS` | Longest recording the interface lets a person make. The server reports it and does not measure the audio. Must be at least 1. |
 | `transcription_language` | unset | `AI_MEMORY_TRANSCRIPTION_LANGUAGE` | Language hint passed to the speech service, such as `pt`. |

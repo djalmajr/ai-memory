@@ -127,7 +127,7 @@ log_level = "info"
 # text through an OpenAI-format service (`POST {base}/audio/transcriptions`).
 # The recording is sent there and never stored. A base URL without a model
 # refuses startup. The key is optional and is sent only to that URL; redirects
-# are not followed. `transcription_language` is a hint such as "pt". Env
+# are not followed and proxy variables such as `HTTP_PROXY` are ignored. `transcription_language` is a hint such as "pt". Env
 # equivalents: `AI_MEMORY_TRANSCRIPTION_BASE_URL`, `AI_MEMORY_TRANSCRIPTION_MODEL`,
 # `AI_MEMORY_TRANSCRIPTION_API_KEY` and `AI_MEMORY_TRANSCRIPTION_LANGUAGE`.
 #   transcription_base_url = "http://127.0.0.1:8000/v1"

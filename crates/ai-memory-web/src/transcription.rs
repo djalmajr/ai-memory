@@ -13,6 +13,9 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 const MAX_CONCURRENT: usize = 2;
 /// Budget of one request: the upload, the call and its one retry.
 const TIME_LIMIT: Duration = Duration::from_secs(60);
+/// Longest wait for the next piece of an upload. A stalled connection holds a
+/// server slot, so it is let go well before the whole budget ends.
+const UPLOAD_IDLE_LIMIT: Duration = Duration::from_secs(10);
 
 /// Speech to text for `/api/v1/assistant/transcribe`.
 pub struct TranscriptionService {
@@ -20,6 +23,7 @@ pub struct TranscriptionService {
     pub(crate) max_bytes: usize,
     pub(crate) max_seconds: u32,
     pub(crate) time_limit: Duration,
+    pub(crate) upload_idle_limit: Duration,
     slots: Arc<Semaphore>,
     /// People with a recording in flight.
     people: Arc<Mutex<HashSet<String>>>,
@@ -36,6 +40,7 @@ impl TranscriptionService {
             max_bytes,
             max_seconds,
             time_limit: TIME_LIMIT,
+            upload_idle_limit: UPLOAD_IDLE_LIMIT,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT)),
             people: Arc::default(),
         }

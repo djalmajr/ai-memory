@@ -641,7 +641,7 @@ transcription_model = "whisper-1"
 This service is separate from the LLM provider: it has its own URL, model and
 key, works on a server with no LLM, and does not use the chat model's
 concurrency slots. The recording (WebM, Ogg, MP4/M4A or WAV) goes only to that
-URL, redirects are refused, and the server neither stores nor logs the
+URL, `HTTP_PROXY` and similar variables are ignored, redirects are refused, and the server neither stores nor logs the
 recording or its text. A service that answers `503` is tried once more after half
 a second. At most two recordings are transcribed at a time, one per person. The
 route, its limits and its error codes are in

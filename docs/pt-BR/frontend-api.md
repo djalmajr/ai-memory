@@ -823,7 +823,7 @@ Os erros trazem um `code` estável ao lado de `error`:
 | `502` | `service_failed` | o serviço de fala falhou, ou a resposta dele não tinha texto |
 | `503` | `not_configured` | nenhum serviço de fala está configurado |
 | `503` | `busy` | o serviço continuou ocupado depois de uma nova tentativa, o servidor já tem duas gravações em andamento, ou esta pessoa já tem uma |
-| `504` | `timeout` | envio e transcrição juntos passaram de 60 segundos |
+| `504` | `timeout` | envio e transcrição juntos passaram de 60 segundos, ou o envio parou por 10 |
 
 `401` e `403` vêm das verificações compartilhadas de login e CSRF e não têm
 `code`. A mensagem do próprio serviço de fala nunca é devolvida nem registrada em
