@@ -246,6 +246,11 @@ impl LlmProvider for FakeLlm {
                 model: "fake-1".into(),
                 completion_tokens: None,
             }),
+            down if down == json!("down") => Err(ai_memory_llm::LlmError::Provider {
+                status: 503,
+                body: "upstream".into(),
+                retry_after: None,
+            }),
             response => Ok(response),
         }
     }
@@ -8114,6 +8119,8 @@ async fn the_engine_reads_at_most_five_pages_before_the_answer() {
     let fake = FakeLlm::new(vec![
         tool("recent", json!({"folder": "decisions"})),
         json!({"missing": paths, "kind": "answer", "citations": []}),
+        // Asked which of the five answer, it names no other page.
+        answer("", vec![]),
     ]);
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     let steps = summaries(&events);
@@ -8524,6 +8531,367 @@ async fn the_step_limit_cites_both_pages_at_one_path() {
         .map(|citation| citation["project"].as_str().unwrap())
         .collect();
     assert_eq!(projects, ["scratch", DRAFTS]);
+}
+
+/// Two pages whose names share a word with the question of [`turn_body`], so
+/// the engine reads both on its own once a listing showed them.
+const ASKED_ABOUT: [&str; 2] = ["found/lost-needle.md", "found/needle-care.md"];
+/// What the model is told when the engine read pages for its answer.
+const READ_JUST_NOW: &str = "were read just now";
+
+async fn needle_harness() -> Harness {
+    let h = harness(vec![], true).await;
+    for path in ASKED_ABOUT {
+        seed_page(&h.wiki, h.ws, h.scratch, path, "in the haystack").await;
+    }
+    h
+}
+
+fn list_found() -> Value {
+    tool("recent", json!({"folder": "found"}))
+}
+
+fn cited_paths(events: &[(String, Option<Value>)]) -> Vec<String> {
+    let answer = answer_event(events);
+    let citations = answer["citations"].as_array().unwrap().iter();
+    citations
+        .map(|citation| citation["path"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The planning calls (1-based) whose last message is the request to decide
+/// again after the engine read.
+fn asked_again(fake: &FakeLlm) -> Vec<usize> {
+    let requests = fake.recorded_requests();
+    let asked = requests.iter().enumerate().filter(|(_, request)| {
+        let last = &request.messages.last().unwrap().content;
+        last.contains(READ_JUST_NOW)
+    });
+    asked.map(|(at, _)| at + 1).collect()
+}
+
+/// The model decided to answer before the engine read the pages: it decides
+/// again with their text, and only what it then lists is a source.
+#[tokio::test]
+async fn pages_the_engine_read_are_cited_by_the_model_that_saw_them() {
+    let h = needle_harness().await;
+    for first in [vec![], vec!["found/never.md"]] {
+        let fake = FakeLlm::new(vec![
+            list_found(),
+            answer("", first),
+            answer("", vec![ASKED_ABOUT[0]]),
+        ]);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        assert_eq!(
+            names(&events),
+            ["step", "step", "step", "delta", "answer", "done"]
+        );
+        assert_eq!(cited_paths(&events), [ASKED_ABOUT[0]]);
+        assert_eq!(fake.call_count(), 3);
+        assert_eq!(asked_again(&fake), [3]);
+        let last = fake.recorded_requests().remove(2).messages;
+        let shown = last.iter().filter(|m| m.content.contains("haystack"));
+        assert_eq!(shown.count(), 2, "both pages are above the request");
+    }
+}
+
+/// None of the pages answers: the model says so again, and there is no source.
+#[tokio::test]
+async fn pages_that_do_not_answer_are_never_sources() {
+    let h = needle_harness().await;
+    let fake = FakeLlm::new(vec![list_found(), answer("", vec![]), answer("", vec![])]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(cited_paths(&events), Vec::<String>::new());
+    assert_eq!(fake.call_count(), 3);
+    assert!(final_requests(&fake)[0].contains("haystack"));
+}
+
+/// The second decision may be a tool call. What the engine reads after it does
+/// not send the model back a second time.
+#[tokio::test]
+async fn the_model_decides_again_only_once_in_a_turn() {
+    let h = needle_harness().await;
+    let late = "later/needle-box.md";
+    seed_page(&h.wiki, h.ws, h.scratch, late, "a tin box").await;
+    let fake = FakeLlm::new(vec![
+        list_found(),
+        answer("", vec![]),
+        tool("recent", json!({"folder": "later"})),
+        answer("", vec![]),
+        answer("", vec![late]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    let steps = summaries(&events);
+    assert_eq!(steps.len(), 5, "{steps:?}");
+    assert!(steps[4].starts_with(&format!("read {late}")), "{steps:?}");
+    assert_eq!(asked_again(&fake), [3]);
+    assert_eq!(fake.call_count(), 4);
+    assert_eq!(cited_paths(&events), Vec::<String>::new());
+}
+
+/// A decision that cites a page the turn read stands, also when the engine
+/// read others for it or read the cited one itself.
+#[tokio::test]
+async fn an_answer_with_a_source_is_not_asked_again() {
+    let h = needle_harness().await;
+    let read = guess(ASKED_ABOUT[0]);
+    for (script, reads) in [(vec![read, list_found()], 1), (vec![list_found()], 2)] {
+        let calls = script.len() + 1;
+        let mut script = script;
+        script.push(answer("", vec!["found/never.md", ASKED_ABOUT[0]]));
+        script.push(answer("", vec![]));
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        assert_eq!(summaries(&events).len(), calls - 1 + reads);
+        assert_eq!(fake.call_count(), calls);
+        assert_eq!(cited_paths(&events), [ASKED_ABOUT[0]]);
+    }
+}
+
+/// The model read the page itself and cites nothing: the engine read nothing
+/// for this decision, so there is nothing new to decide on.
+#[tokio::test]
+async fn an_answer_the_engine_read_nothing_for_is_not_asked_again() {
+    let h = needle_harness().await;
+    let fake = FakeLlm::new(vec![
+        guess(ASKED_ABOUT[0]),
+        answer("", vec![]),
+        answer("", vec![ASKED_ABOUT[0]]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(summaries(&events).len(), 1);
+    assert_eq!(fake.call_count(), 2);
+    assert_eq!(cited_paths(&events), Vec::<String>::new());
+}
+
+/// The new decision fits in the eight steps. With none left the turn answers as
+/// it did, and a model that spends the last one on a tool, never saying which
+/// page answers, does not turn everything read into sources.
+#[tokio::test]
+async fn deciding_again_fits_in_the_step_budget() {
+    let h = needle_harness().await;
+    // The listing is a step too, and the engine reads two pages.
+    for (before, asked, limited) in [(4, vec![7], true), (5, vec![], false)] {
+        let search = |n: usize| tool("search", json!({"query": format!("zebra{n}")}));
+        let mut script: Vec<Value> = (0..before).map(search).collect();
+        script.push(list_found());
+        script.push(answer("", vec![]));
+        script.push(search(9));
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        assert_eq!(summaries(&events).len(), 8);
+        assert_eq!(asked_again(&fake), asked);
+        assert_eq!(fake.call_count(), 7);
+        assert!(!names(&events).contains(&"error"), "{events:?}");
+        assert_eq!(cited_paths(&events), Vec::<String>::new());
+        let sent = final_requests(&fake);
+        assert_eq!(sent[0].contains("ran out of steps"), limited);
+    }
+}
+
+/// Being sent back for something missing and deciding again after the engine
+/// read are two things: neither takes the place of the other, in any order.
+#[tokio::test]
+async fn deciding_again_and_being_sent_back_are_counted_apart() {
+    let h = needle_harness().await;
+    let lacking = json!({"missing": ["the price"], "kind": "answer", "citations": []});
+    let nothing = answer("", vec![]);
+    for (decisions, asked) in [
+        ([lacking.clone(), nothing.clone()], 4),
+        ([nothing, lacking], 3),
+    ] {
+        let mut script = vec![list_found()];
+        // The listing also shows no page about a price, so nothing is read
+        // for the decision that lacks it.
+        script.extend(decisions);
+        script.push(answer("", vec![ASKED_ABOUT[1]]));
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        assert_eq!(asked_again(&fake), [asked]);
+        let sent_back = fake.recorded_requests().iter().any(|request| {
+            let last = &request.messages.last().unwrap().content;
+            last.contains("still missing: the price")
+        });
+        assert!(sent_back);
+        assert_eq!(fake.call_count(), 4);
+        assert_eq!(cited_paths(&events), [ASKED_ABOUT[1]]);
+    }
+}
+
+/// The ways a planning step fails: no usable shape, cut twice, and an error of
+/// the provider.
+fn failures() -> [Vec<Value>; 3] {
+    [
+        vec![json!({"kind": "nonsense"})],
+        vec![json!("cut"), json!("cut")],
+        vec![json!("down")],
+    ]
+}
+
+/// The model had chosen to answer before it was asked for the sources. A step
+/// that fails after that, the first or a later one, leaves the answer standing
+/// with only the pages its text names.
+#[tokio::test]
+async fn a_failed_step_after_the_reads_still_answers() {
+    let h = needle_harness().await;
+    for failure in failures() {
+        for later in [vec![], vec![tool("recent", json!({"folder": "later"}))]] {
+            for (text, cited) in [
+                ("It is lost.", vec![]),
+                (ASKED_ABOUT[1], vec![ASKED_ABOUT[1]]),
+            ] {
+                let mut script = vec![list_found(), answer("", vec![])];
+                script.extend(later.clone());
+                script.extend(failure.clone());
+                let calls = script.len();
+                // Never asked for: the failure ends the planning.
+                script.push(answer("", vec![ASKED_ABOUT[0]]));
+                let fake = FakeLlm::new(script);
+                fake.set_deltas(vec![text.into()]);
+                let events = scripted_turn(&h, &h.alice, None, &fake).await;
+                let mut expected = vec!["step"; 3 + later.len()];
+                expected.extend(["delta", "answer", "done"]);
+                assert_eq!(names(&events), expected, "{failure:?}");
+                assert_eq!(fake.call_count(), calls);
+                assert_eq!(cited_paths(&events), cited);
+                let sent = final_requests(&fake);
+                assert_eq!(sent.len(), 1);
+                assert!(sent[0].contains("haystack"));
+                assert!(!sent[0].contains("ran out of steps"));
+            }
+        }
+    }
+}
+
+/// Before the model is asked for the sources, a step that fails ends the turn,
+/// also when the model had been sent back for something missing.
+#[tokio::test]
+async fn a_failed_step_before_the_reads_ends_the_turn() {
+    let h = needle_harness().await;
+    let lacking = json!({"missing": ["the price"], "kind": "answer", "citations": []});
+    for failure in failures() {
+        for before in [vec![list_found()], vec![list_found(), lacking.clone()]] {
+            let mut script = before;
+            script.extend(failure.clone());
+            script.push(answer("", vec![]));
+            let fake = FakeLlm::new(script);
+            let events = scripted_turn(&h, &h.alice, None, &fake).await;
+            assert_eq!(names(&events), ["step", "error", "done"], "{failure:?}");
+            let error = events[1].1.as_ref().unwrap();
+            assert_eq!(error["code"], "provider_error");
+            assert!(final_requests(&fake).is_empty());
+        }
+    }
+}
+
+/// Six pages the engine picks by their title, one more than it may read, and
+/// three it only reads when the model names them.
+async fn crowded_harness() -> (Harness, [&'static str; 3]) {
+    let h = harness(vec![], true).await;
+    for n in 0..6 {
+        let path = format!("found/needle-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "in the haystack").await;
+    }
+    let drawers = [
+        "found/drawer-a.md",
+        "found/drawer-b.md",
+        "found/drawer-c.md",
+    ];
+    for path in drawers {
+        seed_page(&h.wiki, h.ws, h.scratch, path, "a tin box").await;
+    }
+    (h, drawers)
+}
+
+/// How many reads of a turn were of a page picked by title, and which were of
+/// the others.
+fn reads_of(events: &[(String, Option<Value>)]) -> (usize, Vec<String>) {
+    let steps = summaries(events);
+    let read = steps.iter().filter_map(|step| step.strip_prefix("read "));
+    let (titled, named): (Vec<&str>, Vec<&str>) =
+        read.partition(|step| step.starts_with("found/needle-"));
+    let path = |step: &str| step[..step.find(".md").unwrap() + 3].to_owned();
+    (titled.len(), named.into_iter().map(path).collect())
+}
+
+/// The pages picked by title took the five reads. A page the model names after
+/// it saw them is read all the same, two at most, and no sixth one by title.
+#[tokio::test]
+async fn pages_named_after_the_reads_have_two_reads_more() {
+    let (h, drawers) = crowded_harness().await;
+    let missing = |paths: &[&str]| json!({"missing": paths, "kind": "answer", "citations": []});
+    for (second, read, cited) in [
+        (answer("", vec![drawers[0]]), 1, 1),
+        (missing(&drawers[..1]), 1, 0),
+        (missing(&drawers), 2, 0),
+        (answer("", drawers.to_vec()), 2, 2),
+        (answer("", vec![]), 0, 0),
+    ] {
+        let fake = FakeLlm::new(vec![list_found(), answer("", vec![]), second.clone()]);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        let (titled, named) = reads_of(&events);
+        assert_eq!(titled, 5, "{second}");
+        assert_eq!(named, drawers[..read], "{second}");
+        assert_eq!(cited_paths(&events), drawers[..cited], "{second}");
+        assert_eq!(fake.call_count(), 3);
+        assert_eq!(final_requests(&fake)[0].contains("a tin box"), read > 0);
+    }
+}
+
+/// The same reads are there when the steps run out after the model was asked.
+#[tokio::test]
+async fn pages_named_as_the_steps_run_out_have_the_two_reads() {
+    let (h, drawers) = crowded_harness().await;
+    let looking = |n: usize| {
+        json!({"missing": drawers, "kind": "tool", "tool": "search",
+               "args": {"query": format!("zebra{n}")}})
+    };
+    let fake = FakeLlm::new(vec![
+        list_found(),
+        answer("", vec![]),
+        looking(1),
+        looking(2),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(
+        reads_of(&events),
+        (5, drawers[..2].iter().map(ToString::to_string).collect())
+    );
+    assert_eq!(cited_paths(&events), Vec::<String>::new());
+    assert!(final_requests(&fake)[0].contains("ran out of steps"));
+}
+
+/// The first decision has no extra read: what it names counts in the five.
+#[tokio::test]
+async fn pages_named_before_the_reads_count_in_the_five() {
+    let (h, drawers) = crowded_harness().await;
+    let fake = FakeLlm::new(vec![list_found(), answer("", drawers.to_vec())]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(reads_of(&events), (2, drawers.map(String::from).to_vec()));
+    assert_eq!(cited_paths(&events), drawers);
+}
+
+/// A turn that proposed a change, or was refused a project, answers as before.
+#[tokio::test]
+async fn a_proposal_or_a_refusal_is_not_decided_again() {
+    let h = needle_harness().await;
+    let hidden = tool(
+        "read_page",
+        json!({"path": "notes/secret.md", "workspace": "default", "project": "secret"}),
+    );
+    let create = tool(
+        "propose_write_page",
+        json!({"path": "found/new.md", "workspace": "default", "project": "scratch",
+               "content": "# New\n", "summary": "s"}),
+    );
+    for (session, first) in [(&h.alice, hidden), (&h.root, create)] {
+        let fake = FakeLlm::new(vec![first, list_found(), answer("", vec![])]);
+        let events = scripted_turn(&h, session, None, &fake).await;
+        let steps = summaries(&events);
+        assert_eq!(steps.len(), 4, "the engine still reads: {steps:?}");
+        assert_eq!(fake.call_count(), 3, "{steps:?}");
+        assert_eq!(cited_paths(&events), Vec::<String>::new());
+    }
 }
 
 // ---------------------------------------------------------------------------
