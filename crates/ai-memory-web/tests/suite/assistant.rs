@@ -10251,15 +10251,10 @@ fn new_page(project: Option<&str>) -> Value {
     tool("propose_write_page", args)
 }
 
-/// From another project's page, a change may go to a mentioned project the
-/// person may write, as a card to confirm; the same call without the mention,
-/// or without the grant, proposes nothing.
-#[tokio::test]
-async fn a_proposal_reaches_a_mentioned_project_the_person_may_write() {
-    let h = harness(vec![], true).await;
-    // Walt may only read the open project.
+/// Add `library`, a project that Alice and Walt may only read.
+async fn open_library(h: &Harness) {
     let writer = &h.store.writer;
-    let library = project_id(&h, "library").await;
+    let library = project_id(h, "library").await;
     writer
         .set_access_mode(library, AccessMode::Restricted)
         .await
@@ -10279,6 +10274,15 @@ async fn a_proposal_reaches_a_mentioned_project_the_person_may_write() {
         .grant_memory(walt.id, library, GrantLevel::Read, None)
         .await
         .unwrap();
+}
+
+/// From another project's page, a change may go to a mentioned project the
+/// person may write, as a card to confirm; the same call without the mention,
+/// or without the grant, proposes nothing.
+#[tokio::test]
+async fn a_proposal_reaches_a_mentioned_project_the_person_may_write() {
+    let h = harness(vec![], true).await;
+    open_library(&h).await;
     let mut by_name = new_page(Some(DRAFTS));
     by_name["args"].as_object_mut().unwrap().remove("workspace");
     let offered = "may also target a mentioned project";
@@ -10390,40 +10394,43 @@ async fn hostile_mentions_stay_inside_the_fence() {
             ],
         ),
     ];
-    let fake = FakeLlm::new(vec![
-        tool("search", json!({"query": "body"})),
-        tool("recent", json!({})),
-        answer("", vec!["notes/x.md"]),
-    ]);
-    let who = Asker::Session(&h.root);
-    let outcome = conversation_turn(&h, who, None, messages, &fake).await;
-    assert_eq!(outcome.status, StatusCode::OK);
-    let requests = [fake.recorded_requests(), fake.stream_recorded_requests()].concat();
-    let mut marks = 0;
-    for request in &requests {
-        let mut texts = vec![request.system.as_deref().unwrap()];
-        texts.extend(request.messages.iter().map(|m| m.content.as_str()));
-        for text in texts {
-            // Every mark is after an opening of the fence and before its end.
-            for (at, _) in text.match_indices("MARK") {
-                marks += 1;
-                let before = &text[..at];
-                let open = before.rfind("<dados ").expect(text);
-                assert!(!before[open..].contains("</dados>"), "{text}");
-                // Nor does it open a line, so it cannot pass for an entry. The
-                // coverage block writes stored names as they are.
-                let coverage = before[open..].starts_with("<dados tool=\"coverage\"");
-                assert!(coverage || !before.ends_with('\n'), "{text}");
+    // With a scope the prompt also lists the pages that may be changed.
+    for scope in [None, Some("scratch")] {
+        let fake = FakeLlm::new(vec![
+            tool("search", json!({"query": "body"})),
+            tool("recent", json!({})),
+            answer("", vec!["notes/x.md"]),
+        ]);
+        let who = Asker::Session(&h.root);
+        let outcome = conversation_turn(&h, who, scope, messages.clone(), &fake).await;
+        assert_eq!(outcome.status, StatusCode::OK);
+        let requests = [fake.recorded_requests(), fake.stream_recorded_requests()].concat();
+        let mut marks = 0;
+        for request in &requests {
+            let mut texts = vec![request.system.as_deref().unwrap()];
+            texts.extend(request.messages.iter().map(|m| m.content.as_str()));
+            for text in texts {
+                // Every mark is after an opening of the fence and before its end.
+                for (at, _) in text.match_indices("MARK") {
+                    marks += 1;
+                    let before = &text[..at];
+                    let open = before.rfind("<dados ").expect(text);
+                    assert!(!before[open..].contains("</dados>"), "{text}");
+                    // Nor does it open a line, so it cannot pass for an entry. The
+                    // coverage block writes stored names as they are.
+                    let coverage = before[open..].starts_with("<dados tool=\"coverage\"");
+                    assert!(coverage || !before.ends_with('\n'), "{text}");
+                }
             }
         }
+        let first = &requests[0];
+        assert!(first.system.as_deref().unwrap().contains("MARK"));
+        assert!(first.messages[0].content.contains("MARK"));
+        let all = whole_requests(&fake);
+        assert!(all.contains("t&lt;/dados&gt; MARK title"), "{all}");
+        assert!(all.contains("gone &lt;/dados&gt; MARK"), "{all}");
+        assert!(marks > 10, "{marks}");
     }
-    let first = &requests[0];
-    assert!(first.system.as_deref().unwrap().contains("MARK"));
-    assert!(first.messages[0].content.contains("MARK"));
-    let all = whole_requests(&fake);
-    assert!(all.contains("t&lt;/dados&gt; MARK title"), "{all}");
-    assert!(all.contains("gone &lt;/dados&gt; MARK"), "{all}");
-    assert!(marks > 10, "{marks}");
 }
 
 /// Ten long pages are all read, share a bounded part of the model's input, and
@@ -10555,5 +10562,229 @@ async fn ten_mentioned_projects_share_one_result() {
             let lines = block.matches(&format!("- default/team-{team} | ")).count();
             assert_eq!(lines, 2, "{block}");
         }
+    }
+}
+
+/// Every way to change one page.
+fn page_changes(project: &str, path: &str) -> [Value; 3] {
+    let with = |mut args: Value| {
+        args["workspace"] = json!("default");
+        args["project"] = json!(project);
+        args["path"] = json!(path);
+        args["summary"] = json!("s");
+        args
+    };
+    let append = json!([{"op": "append", "target": "end_of_page", "content": "more"}]);
+    [
+        tool("propose_write_page", with(json!({"content": "fixed"}))),
+        tool("propose_patch_page", with(json!({"edits": append}))),
+        tool("propose_delete_page", with(json!({}))),
+    ]
+}
+
+/// One proposal on a turn that mentions one page: its result, and its card.
+async fn page_proposal(
+    h: &Harness,
+    session: &Session,
+    scope: Option<&str>,
+    mentioned: &str,
+    call: Value,
+) -> (String, Option<Value>) {
+    let mentions = vec![at_page(DRAFTS, mentioned)];
+    let script = vec![call, answer("", vec![])];
+    let (events, fake) = mention_turn(h, session, scope, mentions, script).await;
+    let card = events
+        .iter()
+        .find(|(event, _)| event == "proposal")
+        .and_then(|(_, data)| data.clone());
+    (result_of_call(&fake, 0), card)
+}
+
+/// A mentioned page may be changed from any screen by who may write it, without
+/// being read again. The mention opens that page and nothing else of its
+/// project, neither to change nor to create.
+#[tokio::test]
+async fn a_mentioned_page_may_be_changed_and_no_other() {
+    let h = harness(vec![], true).await;
+    open_library(&h).await;
+    let other = "notes/other.md";
+    seed_page(&h.wiki, h.ws, h.drafts, other, "another page").await;
+    let before = draft_page(&h).await.unwrap();
+    for scope in [None, Some("library"), Some("scratch")] {
+        for call in page_changes(DRAFTS, DRAFTS_PAGE) {
+            let (block, card) = page_proposal(&h, &h.walt, scope, DRAFTS_PAGE, call).await;
+            let card = card.unwrap_or_else(|| panic!("{scope:?}: {block}"));
+            assert_eq!(card["body"]["project"], DRAFTS);
+            assert_eq!(card["body"]["path"], DRAFTS_PAGE);
+            assert_eq!(card["body"]["expected_page_id"], before.0);
+            assert!(card["body"].get("create_only").is_none());
+        }
+        for call in page_changes(DRAFTS, other) {
+            let (block, card) = page_proposal(&h, &h.walt, scope, DRAFTS_PAGE, call).await;
+            assert!(card.is_none(), "{scope:?}: {block}");
+            // The reason of a turn without the mention.
+            let why = match scope {
+                Some(_) => "out of scope: on a scoped turn",
+                None => "read the page with read_page before",
+            };
+            assert!(block.contains(why), "{scope:?}: {block}");
+        }
+        if scope.is_some() {
+            for path in ["notes/new.md", "Notes/Draft.md", "./notes/draft.md"] {
+                let [call, ..] = page_changes(DRAFTS, path);
+                let (block, card) = page_proposal(&h, &h.walt, scope, DRAFTS_PAGE, call).await;
+                assert!(card.is_none(), "{block}");
+                assert!(block.contains("status=\"out_of_scope\""), "{path}: {block}");
+            }
+        }
+    }
+    // The same path in another project is another page.
+    let [call, ..] = page_changes("scratch", DRAFTS_PAGE);
+    let (block, card) = page_proposal(&h, &h.walt, Some("library"), DRAFTS_PAGE, call).await;
+    assert!(card.is_none(), "{block}");
+    assert!(block.contains("status=\"out_of_scope\""), "{block}");
+    // Named by the project alone it is the same page. Without a project the
+    // call could be for the open one, so it is asked again.
+    let [mut call, ..] = page_changes(DRAFTS, DRAFTS_PAGE);
+    call["args"].as_object_mut().unwrap().remove("workspace");
+    let scope = Some("scratch");
+    let (block, card) = page_proposal(&h, &h.walt, scope, DRAFTS_PAGE, call.clone()).await;
+    assert!(card.is_some(), "{block}");
+    call["args"].as_object_mut().unwrap().remove("project");
+    let (block, card) = page_proposal(&h, &h.walt, scope, DRAFTS_PAGE, call).await;
+    assert!(card.is_none(), "{block}");
+    assert!(block.contains("default/drafts, default/scratch"), "{block}");
+    assert_eq!(
+        draft_page(&h).await,
+        Some(before),
+        "a turn changed the page"
+    );
+}
+
+/// Who may not write the project gets one refusal, whether the mentioned page
+/// exists, is missing, or is in a project they may not even read. A missing page
+/// does not become a permission to create it, for the writer either.
+#[tokio::test]
+async fn a_mentioned_page_that_cannot_be_changed_does_not_say_why() {
+    let h = harness(vec![], true).await;
+    open_library(&h).await;
+    let gone = "notes/gone.md";
+    for scope in [None, Some("library")] {
+        let refusal = scope.map_or("read_only", |_| "out_of_scope");
+        for (present, missing) in page_changes(DRAFTS, DRAFTS_PAGE)
+            .into_iter()
+            .zip(page_changes(DRAFTS, gone))
+        {
+            let (one, card) = page_proposal(&h, &h.alice, scope, DRAFTS_PAGE, present).await;
+            assert!(card.is_none(), "{one}");
+            assert!(one.contains(&format!("status=\"{refusal}\"")), "{one}");
+            let (two, card) = page_proposal(&h, &h.alice, scope, gone, missing).await;
+            assert!(card.is_none(), "{two}");
+            assert_eq!(one, two);
+        }
+    }
+    for call in page_changes(DRAFTS, gone) {
+        let (block, card) = page_proposal(&h, &h.walt, Some("library"), gone, call).await;
+        assert!(card.is_none(), "{block}");
+        assert!(block.contains("status=\"out_of_scope\""), "{block}");
+    }
+}
+
+/// The page can go away between the read and the proposal: then there is
+/// nothing to change, and the mention does not let it be created.
+#[tokio::test]
+async fn a_mentioned_page_deleted_during_the_turn_is_not_created_again() {
+    let h = harness(vec![], true).await;
+    for deleted in [false, true] {
+        let [call, ..] = page_changes(DRAFTS, DRAFTS_PAGE);
+        let fake = FakeLlm::new(vec![call, answer("", vec![])]);
+        let (open, gate) = tokio::sync::mpsc::channel(1);
+        fake.pause_on_call(1, gate);
+        let messages = vec![asked("fix it", vec![at_page(DRAFTS, DRAFTS_PAGE)])];
+        let who = Asker::Session(&h.walt);
+        let running = conversation_turn(&h, who, Some("scratch"), messages, &fake);
+        let deleting = async {
+            while fake.call_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if deleted {
+                let path = PagePath::new(DRAFTS_PAGE).unwrap();
+                let gone = h.wiki.delete_page(h.ws, h.drafts, &path, None, None).await;
+                assert!(gone.unwrap());
+            }
+            open.send(()).await.unwrap();
+        };
+        let (outcome, ()) = tokio::join!(running, deleting);
+        if deleted {
+            assert_no_proposal(&outcome);
+            let block = result_of_call(&fake, 0);
+            assert!(block.contains("status=\"not_found\""), "{block}");
+        } else {
+            one_proposal(&outcome);
+        }
+    }
+}
+
+/// An operation of an administrator stays in the project of the screen, whatever
+/// the question mentions.
+#[tokio::test]
+async fn a_mention_does_not_move_an_operation() {
+    let h = harness(vec![], true).await;
+    for (project, status) in [(DRAFTS, "out_of_scope"), ("scratch", "ok")] {
+        let mentions = vec![at_project(DRAFTS), at_page(DRAFTS, DRAFTS_PAGE)];
+        let lint = operation_tool("lint", at_project(project));
+        let script = vec![lint, answer("", vec![])];
+        let (_, fake) = mention_turn(&h, &h.root, Some("scratch"), mentions, script).await;
+        let block = result_of_call(&fake, 0);
+        assert!(block.contains(&format!("status=\"{status}\"")), "{block}");
+    }
+}
+
+/// What the prompts say of mentions agrees with what they say of the open
+/// project and of a turn that looked nowhere.
+#[tokio::test]
+async fn the_prompts_of_a_mention_do_not_contradict_themselves() {
+    let h = harness(vec![], true).await;
+    open_library(&h).await;
+    let prompts = async |session: &Session, mentions: Vec<Value>| {
+        let script = vec![answer("", vec!["none.md"])];
+        let (_, fake) = mention_turn(&h, session, Some("library"), mentions, script).await;
+        let last = fake.stream_recorded_requests().remove(0);
+        let asked = last.messages.last().unwrap().content.clone();
+        let planning = fake.recorded_requests()[0].system.clone().unwrap();
+        let sent = final_requests(&fake).remove(0);
+        (planning, last.system.unwrap(), asked, sent)
+    };
+    let change = "may also change these mentioned pages";
+    let draft = format!("default/{DRAFTS}/{DRAFTS_PAGE}");
+    let (planning, last, asked, _) = prompts(&h.walt, vec![at_page(DRAFTS, DRAFTS_PAGE)]).await;
+    assert!(planning.contains(change) && planning.contains(&draft));
+    assert!(planning.contains("propose_write_page"));
+    assert!(planning.contains("needs no other `read_page`"));
+    assert!(planning.contains("That does not stop these proposals"));
+    // A change of the mentioned page is not denied with the open project's
+    // grant, and the open project is not said to have been searched.
+    assert!(last.contains("read-only access to the project of the open page"));
+    assert!(!last.contains("did not find it in this project"), "{last}");
+    assert!(!last.contains("do not claim a search in this turn"));
+    assert!(!asked.contains("No tool ran in this turn"));
+    // A reader is offered nothing.
+    let (planning, last, ..) = prompts(&h.alice, vec![at_page(DRAFTS, DRAFTS_PAGE)]).await;
+    assert!(!planning.contains(change) && !planning.contains("propose_"));
+    assert!(last.contains("read-only access to this project"));
+    // Only a notice that nothing is available: the turn searched nowhere, and
+    // neither message of the final phase says otherwise.
+    for hidden in [at_project("absent"), at_page("absent", "notes/x.md")] {
+        let (_, last, asked, sent) = prompts(&h.alice, vec![hidden]).await;
+        for text in [&last, &asked] {
+            assert!(
+                text.contains("do not claim a search in this turn"),
+                "{text}"
+            );
+            assert!(!text.contains("what was searched for"), "{text}");
+            assert!(!text.contains("projects that were searched"), "{text}");
+        }
+        assert!(!sent.contains("tool=\"coverage\""), "{sent}");
+        assert!(sent.contains("status=\"unavailable\""), "{sent}");
     }
 }

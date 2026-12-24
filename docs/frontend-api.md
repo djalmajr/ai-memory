@@ -877,6 +877,9 @@ ignores the list.
 - **`scope`** keeps meaning "here" and "this project". It is also where a proposal
   goes when it names no project. On a turn with a `scope`, a page proposal may
   also target a project mentioned in the last question that the person can write.
+  Mentioning a page there lets the turn propose a change to that page only: no
+  other page of its project, and no creation when the page does not exist.
+  Administrator operations stay in the project of the `scope`.
 - **Earlier questions** keep their mentions in the history sent to the model. Send
   them on every turn. Only those of the last question guide the turn.
 

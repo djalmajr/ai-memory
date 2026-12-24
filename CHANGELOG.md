@@ -19,9 +19,9 @@ version in [`docs/changelog/`](docs/changelog/):
   step and can be a source of the answer. With a mentioned project, `search` and
   `recent` cover only the mentioned ones unless told otherwise, and an empty
   result no longer brings in other projects. Page proposals may target a
-  mentioned project the person can write. A mention the person may not read
-  answers like one that does not exist. Requests without `mentions` are
-  unchanged. (#76)
+  mentioned project the person can write, or change a mentioned page of such a
+  project. A mention the person may not read answers like one that does not
+  exist. Requests without `mentions` are unchanged. (#76)
 - `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
   only the `/management/v1` page routes to signed-in browser users, so a shared
   server can let people confirm the assistant's page proposals without exposing

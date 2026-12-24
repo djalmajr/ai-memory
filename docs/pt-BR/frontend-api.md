@@ -871,7 +871,9 @@ ignora a lista.
 - **`scope`** continua a ser "aqui" e "este projeto". É também o destino de uma
   proposta que não nomeia projeto. Em um turno com `scope`, uma proposta de página
   também pode ter como alvo um projeto mencionado na última pergunta em que a
-  pessoa tenha escrita.
+  pessoa tenha escrita. Mencionar uma página permite propor mudança somente nela:
+  em nenhuma outra página do projeto dela, e sem criá-la quando não existe.
+  Operações de administrador ficam no projeto do `scope`.
 - **Perguntas anteriores** mantêm suas menções no histórico enviado ao modelo.
   Envie-as em todo turno. Só as da última pergunta guiam o turno.
 
