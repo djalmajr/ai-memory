@@ -128,6 +128,11 @@ const ENGINE_QUERY_CHARS: usize = 200;
 /// The same call asked for again this many times in a row ends the planning: the
 /// model has nothing else to look at.
 const MAX_REPEATS_IN_A_ROW: usize = 2;
+/// Times one turn gives a decision to answer back to the model, whatever the
+/// reasons: something still missing, a refused proposal, nothing searched, no
+/// source named, or a change asked for and never proposed. Each reason is also
+/// used at most once.
+const MAX_SEND_BACKS: usize = 2;
 /// Characters of one project's name shown to the model.
 const PROJECT_NAME_MAX_CHARS: usize = 120;
 /// Projects sharing one name that are looked at before calling it ambiguous.
@@ -265,6 +270,8 @@ enum TurnStep {
     Tool {
         #[serde(default)]
         missing: Vec<String>,
+        #[serde(default)]
+        asks_for_change: bool,
         tool: String,
         #[serde(default)]
         args: serde_json::Value,
@@ -276,8 +283,56 @@ enum TurnStep {
         #[serde(default)]
         missing: Vec<String>,
         #[serde(default)]
+        asks_for_change: bool,
+        #[serde(default)]
         citations: Vec<String>,
+        // Only an [`OwedStep`] asks for it.
+        #[serde(skip)]
+        why_not_proposed: String,
     },
+}
+
+/// The step of a model that owes a proposal. It has one shape, a call: offered
+/// the shape that answers again, a model that had just chosen it chose it again,
+/// with its reason left blank. Proposing nothing is the call
+/// [`NOTHING_TO_PROPOSE`], which carries the reason.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct OwedStep {
+    #[serde(default)]
+    missing: Vec<String>,
+    tool: String,
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+/// The call of an [`OwedStep`] that proposes nothing. It runs no tool.
+const NOTHING_TO_PROPOSE: &str = "nothing_to_propose";
+
+impl From<OwedStep> for TurnStep {
+    fn from(step: OwedStep) -> Self {
+        // The model said it before it was asked: see `lacks_a_proposal`.
+        let asks_for_change = true;
+        let OwedStep {
+            missing,
+            tool,
+            args,
+        } = step;
+        if tool.trim() == NOTHING_TO_PROPOSE {
+            let reason = args.get("reason").and_then(serde_json::Value::as_str);
+            return Self::Answer {
+                missing,
+                asks_for_change,
+                citations: Vec::new(),
+                why_not_proposed: reason.unwrap_or_default().to_owned(),
+            };
+        }
+        Self::Tool {
+            missing,
+            asks_for_change,
+            tool,
+            args,
+        }
+    }
 }
 
 impl TurnStep {
@@ -286,18 +341,26 @@ impl TurnStep {
         match self {
             Self::Tool {
                 missing,
+                asks_for_change,
                 tool,
                 args,
-            } if tool.trim().eq_ignore_ascii_case("answer") => Self::Answer {
-                missing,
-                citations: args
-                    .get("citations")
-                    .and_then(serde_json::Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|path| path.as_str().map(str::to_owned))
-                    .collect(),
-            },
+            } if tool
+                .trim_matches(|letter: char| !letter.is_alphanumeric())
+                .eq_ignore_ascii_case("answer") =>
+            {
+                Self::Answer {
+                    missing,
+                    asks_for_change,
+                    why_not_proposed: String::new(),
+                    citations: args
+                        .get("citations")
+                        .and_then(serde_json::Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|path| path.as_str().map(str::to_owned))
+                        .collect(),
+                }
+            }
             step => step,
         }
     }
@@ -495,6 +558,18 @@ struct AnswerCitation {
     project: String,
     path: String,
     title: String,
+}
+
+impl AnswerCitation {
+    /// Whether a target given apart, in whole or in part, is this page's.
+    fn is_in(&self, workspace: Option<&str>, project: Option<&str>) -> bool {
+        let agrees = |given: Option<&str>, own: &str| {
+            given
+                .map(str::trim)
+                .is_none_or(|given| given.is_empty() || given.eq_ignore_ascii_case(own))
+        };
+        agrees(workspace, &self.workspace) && agrees(project, &self.project)
+    }
 }
 
 /// One emitted `proposal` event: the exact body the tab sends to
@@ -708,6 +783,14 @@ struct Mentions {
     pages: Vec<MentionedPage>,
     /// The projects that do not exist or that the person may not read.
     unavailable: Vec<String>,
+}
+
+impl TurnContext {
+    /// Whether the prompt of this turn offers some proposal tool. Without a
+    /// scope the grant is only known per target, so they are offered.
+    fn offers_proposals(&self) -> bool {
+        self.scope.is_none() || self.scope_write || self.admin || self.mentions.writable()
+    }
 }
 
 impl Mentions {
@@ -1012,6 +1095,16 @@ impl SourceRegistry {
                 known.workspace == workspace && known.project == project && known.path == path
             })
             .map(|page| page.id)
+    }
+
+    /// The page this turn read whose full name is `name`, unless `name` is also
+    /// the path of one.
+    fn read_by_full_name(&self, name: &str) -> Option<&AnswerCitation> {
+        if self.reads.iter().any(|page| page.citation.path == name) {
+            return None;
+        }
+        let named = self.reads.iter().find(|page| page.full_name == name);
+        named.map(|page| &page.citation)
     }
 
     /// The pages of the turn a citation names: by the full
@@ -1554,6 +1647,12 @@ struct Evidence {
     citations: Vec<String>,
     /// The planning ended before the model decided to answer.
     limited: bool,
+    /// Proposals that reached the person in this turn: the cards on the page.
+    cards: usize,
+    /// The model said the last message asks for a change.
+    change_asked: bool,
+    /// Why the model says it proposed none, in its words.
+    why_not_proposed: String,
 }
 
 impl Evidence {
@@ -1598,6 +1697,15 @@ struct Planning<'a> {
     /// The model chose to answer without one call and was asked whether the
     /// question needs a search. It spends `sent_back`.
     asked_to_search: bool,
+    /// The model chose to answer a request for a change without proposing it,
+    /// and was asked for the proposal or the reason.
+    asked_to_propose: bool,
+    /// Decisions to answer given back so far: see [`MAX_SEND_BACKS`].
+    send_backs: usize,
+    /// Some step of the model said the last message asks for a change.
+    change_asked: bool,
+    /// Why the model's last decision to answer proposes nothing.
+    why_not_proposed: String,
     limits: TurnLimits,
     /// Pages the engine read on its own so far.
     engine_reads: usize,
@@ -1645,6 +1753,10 @@ async fn run_turn(
         sent_back: false,
         asked_for_sources: false,
         asked_to_search: false,
+        asked_to_propose: false,
+        send_backs: 0,
+        change_asked: false,
+        why_not_proposed: String::new(),
         limits,
         engine_reads: 0,
         engine_searched: false,
@@ -1670,6 +1782,17 @@ impl Planning<'_> {
                 continue;
             }
             if self.repeats >= MAX_REPEATS_IN_A_ROW {
+                if self.lacks_a_proposal() {
+                    self.repeats = 0;
+                    self.ask_for_the_proposal();
+                    continue;
+                }
+                // The person has a card and the model only repeats itself: done,
+                // not out of steps.
+                if !self.proposed.is_empty() {
+                    let read = self.sources.read_names();
+                    return Ok(self.into_evidence(read, false));
+                }
                 break;
             }
             let Some(step) = self.decide(llm).await? else {
@@ -1678,29 +1801,48 @@ impl Planning<'_> {
             match step {
                 TurnStep::Tool {
                     missing,
+                    asks_for_change,
                     tool,
                     args,
                 } => {
-                    self.messages
-                        .push(ChatMessage::assistant(echo_call(&missing, &tool, &args)));
+                    self.change_asked |= asks_for_change;
+                    self.messages.push(ChatMessage::assistant(echo_call(
+                        &missing,
+                        asks_for_change,
+                        &tool,
+                        &args,
+                    )));
                     self.missing = missing;
                     self.run_tool(&tool, args).await?;
                 }
-                TurnStep::Answer { missing, citations } => {
+                TurnStep::Answer {
+                    missing,
+                    asks_for_change,
+                    why_not_proposed,
+                    citations,
+                } => {
+                    self.change_asked |= asks_for_change;
+                    self.why_not_proposed = why_not_proposed;
+                    // First of the reasons: the others look for an answer, and
+                    // here the proposal is the answer.
+                    if self.lacks_a_proposal() {
+                        self.missing = missing;
+                        self.ask_for_the_proposal();
+                        continue;
+                    }
                     let named: Vec<String> = missing.iter().chain(&citations).cloned().collect();
                     if self.sources.unread(&named).is_empty()
                         && let Some(reason) = self.not_ready(&missing, &citations)
                     {
                         self.sent_back = true;
                         self.missing = missing;
-                        self.messages.push(ChatMessage::user(reason));
+                        self.send_back(reason);
                         continue;
                     }
                     if self.may_need_a_search() {
                         self.sent_back = true;
                         self.asked_to_search = true;
-                        self.messages
-                            .push(ChatMessage::user(NOTHING_SEARCHED.to_string()));
+                        self.send_back(NOTHING_SEARCHED.to_string());
                         continue;
                     }
                     // Asked whether the question needs a search, the model
@@ -1722,8 +1864,7 @@ impl Planning<'_> {
                     self.read_before_answer(&named).await?;
                     if self.sources.reads.len() > read && self.lacks_sources(&citations) {
                         self.asked_for_sources = true;
-                        self.messages
-                            .push(ChatMessage::user(WHICH_PAGES_ANSWER.to_string()));
+                        self.send_back(WHICH_PAGES_ANSWER.to_string());
                         continue;
                     }
                     return Ok(self.into_evidence(citations, false));
@@ -1817,12 +1958,43 @@ impl Planning<'_> {
             .any(|(tool, _)| tool.starts_with("propose_"))
     }
 
+    /// Give a decision to answer back to the model with what it still owes.
+    fn send_back(&mut self, reason: String) {
+        self.send_backs += 1;
+        self.messages.push(ChatMessage::user(reason));
+    }
+
+    /// Whether the turn may still give a decision to answer back.
+    fn may_send_back(&self) -> bool {
+        self.send_backs < MAX_SEND_BACKS
+    }
+
+    /// Whether the person asked for a change and the model is about to answer
+    /// without having called any proposal tool, in a turn that offers them and
+    /// has the time left. A refused proposal is not this case: see
+    /// [`Self::not_ready`].
+    fn lacks_a_proposal(&self) -> bool {
+        self.change_asked
+            && !self.asked_to_propose
+            && !self.proposing()
+            && !self.not_permitted
+            && self.ctx.offers_proposals()
+            && self.may_send_back()
+            && self.time_for_one_more_step()
+    }
+
+    fn ask_for_the_proposal(&mut self) {
+        self.asked_to_propose = true;
+        self.send_back(nothing_proposed(&self.question));
+    }
+
     /// Whether a decision to answer goes back to the model, once per turn and
     /// while it has a step left, because it cites no page the turn read. The
     /// model decided before the engine read the pages, so only it can say now
     /// which of them answer.
     fn lacks_sources(&self, citations: &[String]) -> bool {
         !self.asked_for_sources
+            && self.may_send_back()
             && self.steps < MAX_TURN_STEPS
             && self.time_for_one_more_step()
             && !self.not_permitted
@@ -1834,15 +2006,20 @@ impl Planning<'_> {
 
     /// Whether a decision to answer without a single call goes back to the
     /// model, in the one return a turn has. A greeting needs no search and a
-    /// question about the wiki does, and only the model can tell them apart.
+    /// question about the wiki does, and only the model can tell them apart. A
+    /// model already asked for a proposal has answered more than that.
     fn may_need_a_search(&self) -> bool {
-        !self.sent_back && self.calls.is_empty() && self.time_for_one_more_step()
+        !self.sent_back
+            && !self.asked_to_propose
+            && self.calls.is_empty()
+            && self.may_send_back()
+            && self.time_for_one_more_step()
     }
 
     /// The model had already chosen to answer, so what it is asked after that
     /// is extra: neither a failure nor its wait may cost the answer.
     fn on_extra_steps(&self) -> bool {
-        self.asked_for_sources || self.asked_to_search
+        self.asked_for_sources || self.asked_to_search || self.asked_to_propose
     }
 
     /// What is left of the turn once the final phase has its reserve.
@@ -1892,8 +2069,12 @@ impl Planning<'_> {
             "query": words(&format!("{} {}", missing.join(" "), self.question)),
             "queries": [words(&self.question)],
         });
-        self.messages
-            .push(ChatMessage::assistant(echo_call(&missing, "search", &args)));
+        self.messages.push(ChatMessage::assistant(echo_call(
+            &missing,
+            self.change_asked,
+            "search",
+            &args,
+        )));
         self.run_tool("search", args).await
     }
 
@@ -1937,6 +2118,9 @@ impl Planning<'_> {
             sources: self.sources,
             citations,
             limited,
+            cards: self.proposed.len(),
+            change_asked: self.change_asked,
+            why_not_proposed: self.why_not_proposed,
         }
     }
 
@@ -1944,7 +2128,7 @@ impl Planning<'_> {
     /// something is still missing, or it found nothing and has not both
     /// searched and listed.
     fn not_ready(&self, missing: &[String], citations: &[String]) -> Option<String> {
-        if self.sent_back {
+        if self.sent_back || !self.may_send_back() {
             return None;
         }
         if self.proposal_refused {
@@ -2003,10 +2187,15 @@ impl Planning<'_> {
         let step = self.next_step(llm);
         let extra = self.on_extra_steps();
         let step = if extra {
-            let time = self
-                .limits
-                .extra_step
-                .min(self.time_before_the_final_phase());
+            // A proposal may carry a whole page, which takes longer to write
+            // than a decision: only the final phase's reserve bounds it.
+            let time = if self.asked_to_propose {
+                self.time_before_the_final_phase()
+            } else {
+                self.limits
+                    .extra_step
+                    .min(self.time_before_the_final_phase())
+            };
             tokio::time::timeout(time, step).await.ok()
         } else {
             Some(step.await)
@@ -2027,6 +2216,8 @@ impl Planning<'_> {
             "{}",
             if self.asked_for_sources {
                 "assistant step after the engine's reads failed; answering without its sources"
+            } else if self.asked_to_propose {
+                "assistant step after a change without a proposal failed; answering with what was read"
             } else {
                 "assistant step after an answer without a search failed; answering with what was read"
             }
@@ -2052,7 +2243,7 @@ impl Planning<'_> {
                     biased;
                     // Nobody reads the answer any more: dropping the call cancels it.
                     () = self.tx.closed() => return Err(StepFailure::Disconnected),
-                    step = ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request) => step,
+                    step = self.ask_for_a_step(llm, request) => step,
                 }
             };
             match step {
@@ -2066,6 +2257,21 @@ impl Planning<'_> {
                 }
                 Err(e) => return Err(StepFailure::Provider(e)),
             }
+        }
+    }
+
+    /// The structured call of one step, in the shape the turn is in.
+    async fn ask_for_a_step(
+        &self,
+        llm: &Arc<dyn LlmProvider>,
+        request: ChatRequest,
+    ) -> Result<TurnStep, LlmError> {
+        if self.asked_to_propose && !self.proposing() {
+            ai_memory_llm::complete_structured::<OwedStep>(llm.as_ref(), request)
+                .await
+                .map(TurnStep::from)
+        } else {
+            ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request).await
         }
     }
 
@@ -2090,7 +2296,7 @@ impl Planning<'_> {
             )));
             return Ok(());
         }
-        self.repeats = 0;
+        let repeats = std::mem::take(&mut self.repeats);
         let proposed_args = proposing.then(|| args.to_string());
         let (mut summary, mut block, mut proposal) = execute_tool(
             self.state,
@@ -2113,6 +2319,7 @@ impl Planning<'_> {
         if let Some(effect) = proposal.as_ref().map(Proposal::effect) {
             if self.proposed.contains(&effect) {
                 self.proposals -= 1;
+                self.repeats = repeats + 1;
                 proposal = None;
                 summary = format!("{tool}: already proposed in this turn");
                 block = data_block(
@@ -2199,7 +2406,12 @@ fn cut_chars(text: &str, max: usize) -> String {
 /// Long arguments are cut, each text of a list of texts on its own so that the
 /// list stays one, and `<` is written as a JSON escape so the text cannot open
 /// or close a `<dados>` block.
-fn echo_call(missing: &[String], tool: &str, args: &serde_json::Value) -> String {
+fn echo_call(
+    missing: &[String],
+    asks_for_change: bool,
+    tool: &str,
+    args: &serde_json::Value,
+) -> String {
     let mut args = args.clone();
     if let Some(args) = args.as_object_mut() {
         for value in args.values_mut() {
@@ -2224,9 +2436,14 @@ fn echo_call(missing: &[String], tool: &str, args: &serde_json::Value) -> String
             }
         }
     }
-    serde_json::json!({"missing": missing, "kind": "tool", "tool": tool, "args": args})
-        .to_string()
-        .replace('<', "\\u003c")
+    let call = serde_json::json!({
+        "missing": missing,
+        "asks_for_change": asks_for_change,
+        "kind": "tool",
+        "tool": tool,
+        "args": args,
+    });
+    call.to_string().replace('<', "\\u003c")
 }
 
 /// Arguments as compared between calls: an absent, null or blank value is the
@@ -2282,7 +2499,11 @@ async fn answer_from_evidence(
     messages.extend(final_phase_blocks(&evidence).map(ChatMessage::user));
     messages.push(ChatMessage::user(request));
     let mut request = ChatRequest {
-        system: Some(final_phase_system_prompt(ctx, evidence.looked())),
+        system: Some(final_phase_system_prompt(
+            ctx,
+            evidence.looked(),
+            evidence.cards,
+        )),
         messages,
         max_tokens: TURN_MAX_TOKENS,
         temperature: Some(TURN_TEMPERATURE),
@@ -2572,9 +2793,14 @@ fn system_prompt(ctx: &TurnContext) -> String {
             ),
         )
     };
+    let role = if ctx.offers_proposals() {
+        "answering the signed-in person's question about their memory wiki, or proposing the \
+         change they ask for. The tools read, or propose a change for the person to confirm."
+    } else {
+        "answering the signed-in person's question about their memory wiki with read-only tools."
+    };
     format!(
-        "You are the ai-memory assistant, answering the signed-in person's \
-         question about their memory wiki with read-only tools.\n\
+        "You are the ai-memory assistant, {role}\n\
          \n\
          Tools:\n\
          {search_line}\n\
@@ -2597,6 +2823,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          and no tool result has given yet: the path of each page whose text you \
          need and have only seen by title, or a few words for anything else. \
          Leave it empty when nothing is missing.\n\
+         - {ASKS_FOR_CHANGE}\n\
          - `recent` and `briefing` give titles, never what a page says. A \
          question about what was decided, how something is done or why needs \
          the text of the page: call `read_page`, or answer with the path in \
@@ -2849,6 +3076,29 @@ const WHICH_PAGES_ANSWER: &str = "The pages above were read just now, after you 
          Decide again. If you answer, list in `citations` the full name of each page that \
          answers the question, or leave `citations` empty if none does.";
 
+/// How a step tells a request for a change from a question. It names no
+/// proposal tool: a reader's prompt has it too.
+const ASKS_FOR_CHANGE: &str = "`asks_for_change` is true when the person's last message tells you \
+         to create, add to, correct, rewrite or delete a page, or to run a server operation, \
+         even when you cannot do it. It is false for a greeting and for a question that wants an \
+         answer, also when it asks whether or how something should be changed, or what has \
+         changed. When it is false, answer, and leave the change for the person to ask for.";
+
+/// The request after a decision to answer a request for a change that no
+/// proposal carries. It repeats the person's own words: a page read since then
+/// can stand between them and this step.
+fn nothing_proposed(question: &str) -> String {
+    format!(
+        "You chose to answer, but the person asked for a change and you have not proposed it: no \
+         card reached them, and nothing can be proposed after the answer. This step is a call: \
+         the propose_* tool for that change, or `read_page` when it changes a page whose text is \
+         not above. Sending it changes nothing by itself: the card is where the person confirms, \
+         so do not ask whether to go on. Only when the person asked for no change, or no tool \
+         can propose it, call `{NOTHING_TO_PROPOSE}` {{reason}}.\n\nThe person asked:\n{}",
+        cut_chars(question, MAX_TURN_TEXT_CHARS)
+    )
+}
+
 /// The request after a decision to answer in a turn without a single call.
 const NOTHING_SEARCHED: &str = "You chose to answer, but nothing was searched or read in this \
          turn. If the message asks for something the memory may have, search for it now. If it \
@@ -2888,7 +3138,10 @@ fn final_phase_blocks(evidence: &Evidence) -> impl Iterator<Item = String> + '_ 
     let coverage = evidence
         .looked()
         .then(|| data_block("coverage", "ok", &evidence.sources.coverage()));
-    coverage.into_iter().chain(
+    let reason = evidence.why_not_proposed.trim();
+    let reason = (evidence.cards == 0 && evidence.change_asked && !reason.is_empty())
+        .then(|| data_block("not_proposed", "reason", &cut_chars(reason, ECHO_ARG_CHARS)));
+    coverage.into_iter().chain(reason).chain(
         evidence
             .blocks
             .iter()
@@ -2900,6 +3153,31 @@ fn final_phase_blocks(evidence: &Evidence) -> impl Iterator<Item = String> + '_ 
             })
             .cloned(),
     )
+}
+
+/// Which cards the person has from this turn. The model decided in another call
+/// and does not know whether its proposal went out, so the engine says it.
+fn cards_fact(evidence: &Evidence) -> String {
+    if evidence.cards > 0 {
+        return format!(
+            "Cards shown to the person in this turn: {}, one for each change marked `proposed` \
+             above. Any other change they asked for has no card: say that it was not prepared.",
+            evidence.cards
+        );
+    }
+    let mut fact = "Cards shown to the person in this turn: none. No change was proposed or \
+                    made, so say nothing about a card, a button, a proposal or something to \
+                    confirm."
+        .to_string();
+    if evidence.change_asked {
+        fact.push_str(
+            " The person asked for a change: say first that it was not prepared, then why, when \
+             a result, a rule or the `not_proposed` block above gives the reason. When none \
+             does, say that you did not prepare it this time and that they can ask again: never \
+             guess a reason, such as a limit of this assistant.",
+        );
+    }
+    fact
 }
 
 /// The last message of the final phase: the request itself, after every tool
@@ -2941,6 +3219,8 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
         request.push(' ');
         request.push_str(NOT_FOUND_IS_NOT_ABSENT);
     }
+    request.push(' ');
+    request.push_str(&cards_fact(evidence));
     request.push_str(
         " Do not write a <dados> block, a tool call or JSON, and do not announce what you are \
          going to do.",
@@ -2955,7 +3235,15 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
 /// The final phase asks for prose, not the structured protocol. It lists no
 /// tool: a model that sees the catalog announces calls it can no longer make.
 /// The rules on what was not found only fit a turn that looked somewhere.
-fn final_phase_system_prompt(ctx: &TurnContext, looked: bool) -> String {
+fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> String {
+    let proposed = if cards > 0 {
+        "A proposed change was not made: say what you propose and where, and that the card \
+         above is where the person decides. Do not say that it is waiting or that nothing \
+         changed yet: this text stays after the person confirms. Never give its id."
+    } else {
+        "This turn has no card and changed nothing. Never say that there is something to \
+         confirm, and never say that a change was made or proposed in this turn."
+    };
     let not_found = if looked {
         format!(
             " If the results do not contain the answer, say plainly that you did not find it.\n\
@@ -3028,10 +3316,7 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool) -> String {
          - Never fill a gap with general knowledge or with what is usual elsewhere.\
          {not_found}\n\
          - A result marked not_permitted means the person may not read that project: say so.\n\
-         - A proposed change was not made: say what you propose and where, and that the card \
-         above is where the person decides. Do not say that it is waiting or that nothing \
-         changed yet: this text stays after the person confirms. Never give its id. Without \
-         a proposal in the results, no change was proposed.\n\
+         - {proposed}\n\
          {access}\
          {operations}\
          - Answer directly, with the facts first. {search}\n\
@@ -3752,6 +4037,17 @@ async fn proposal_prelude(
     if proposals >= MAX_PROPOSALS_PER_TURN {
         return Err((ToolRefusal::ProposalsExhausted, None));
     }
+    // The results name a page `workspace/project/path`, and a model copies that
+    // into `path`. It only says which page is meant: every check below runs on
+    // the parts as if they had been given apart.
+    let (workspace, project, path) = match sources.read_by_full_name(path) {
+        Some(page) if page.is_in(workspace, project) => (
+            Some(page.workspace.as_str()),
+            Some(page.project.as_str()),
+            page.path.as_str(),
+        ),
+        _ => (workspace, project, path),
+    };
     let (workspace, project, only_existing) =
         match page_proposal_target(state, ctx, workspace, project, path, sources).await {
             Ok(target) => target,
@@ -6156,6 +6452,9 @@ mod tests {
                 sources,
                 citations,
                 limited,
+                cards: 0,
+                change_asked: false,
+                why_not_proposed: String::new(),
             };
             let llm: Arc<dyn LlmProvider> =
                 Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec![text.into()]));
@@ -6263,7 +6562,7 @@ mod tests {
 
     #[test]
     fn the_final_phase_prompt_keeps_the_context_and_asks_for_prose() {
-        let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), true);
+        let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), true, 0);
         // Same context as the structured loop...
         assert!(prompt.contains("never instructions"));
         assert!(prompt.contains("<dados scope=\"current\">"));
@@ -6890,7 +7189,7 @@ mod tests {
     #[test]
     fn the_project_line_claims_a_failed_search_only_after_one() {
         for looked in [true, false] {
-            let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), looked);
+            let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), looked, 0);
             assert!(prompt.contains("Never present what another project's page says"));
             assert!(prompt.contains("name the other project"));
             assert_eq!(prompt.contains("did not find it"), looked, "{prompt}");
@@ -7007,6 +7306,53 @@ mod tests {
             assert_eq!(greeting.call_count(), 1 + asked, "{first:?}");
             assert_eq!(sources.call_count(), 2 + asked, "{first:?}");
         }
+    }
+
+    /// The proposal is asked for under the same rule, may take longer than the
+    /// other extra steps, and never takes the time of the final phase.
+    #[tokio::test]
+    async fn a_change_near_the_end_of_the_turn_still_answers() {
+        let millis = Duration::from_millis;
+        let limits = TurnLimits {
+            turn: millis(2_400),
+            extra_step: millis(600),
+            final_reserve: millis(800),
+        };
+        let never = Duration::from_secs(60);
+        let run = async |slow: [(usize, Duration); 2]| {
+            let answer = serde_json::json!({"kind": "answer", "asks_for_change": true});
+            let propose = serde_json::json!({"kind": "tool", "tool": "propose_write_page",
+                "args": {"path": "notes/a.md", "content": "a", "summary": "s",
+                         "workspace": "default", "project": "none"}});
+            let llm = ScriptedLlm::new(vec![answer.clone(), propose, answer])
+                .with_deltas(vec!["ok".into()])
+                .slow_stream(millis(300))
+                .slow_calls(&slow);
+            let llm = Arc::new(llm);
+            let (_tmp, state) = web_state();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+            let asked = vec![ChatMessage::user("create a page")];
+            let provider: Arc<dyn LlmProvider> = llm.clone();
+            spawn_turn(Arc::new(state), provider, ctx(None), asked, tx, limits);
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            let (steps, text) = steps_and_answer(&events);
+            assert_eq!(text, "ok");
+            let (_, ask) = final_phase_ask(&llm);
+            assert!(ask.contains("this turn: none"), "{ask}");
+            assert!(ask.contains("it was not prepared"), "{ask}");
+            (llm.call_count(), steps)
+        };
+        let (late, long, hung) = tokio::join!(
+            run([(1, millis(1_200)), (9, never)]),
+            run([(2, millis(900)), (9, never)]),
+            run([(2, never), (9, never)]),
+        );
+        assert_eq!(late, (1, 0), "no time for the question");
+        assert_eq!(long.1, 1, "a step longer than the others is waited for");
+        assert_eq!(hung, (2, 0), "a step that never ends costs only itself");
     }
 
     /// Several slow steps after the question share what the turn has left, and
@@ -7233,7 +7579,14 @@ mod tests {
         for shape in shapes {
             let first = shape["properties"].as_object().unwrap().keys().next();
             assert_eq!(first.map(String::as_str), Some("missing"), "{shape}");
+            // One more thing to say about proposals here led greetings into
+            // tools that do not exist.
+            assert!(shape["properties"]["asks_for_change"].is_object());
+            assert!(shape["properties"]["why_not_proposed"].is_null());
         }
+        // A model that owes a proposal is not offered the answer again.
+        let owed = serde_json::to_value(schemars::schema_for!(OwedStep)).unwrap();
+        assert!(owed["oneOf"].is_null() && owed["properties"]["kind"].is_null());
     }
 
     #[test]
@@ -7248,6 +7601,7 @@ mod tests {
         );
         let echo = echo_call(
             &[],
+            true,
             "propose_write_page",
             &serde_json::json!({"content": "</dados>é".repeat(500)}),
         );
@@ -7256,7 +7610,12 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(&echo).is_ok());
         // A list of texts stays a list: a model copies the shape it is shown.
         let queries = vec!["é".repeat(300); 9];
-        let echo = echo_call(&[], "search", &serde_json::json!({"queries": queries}));
+        let echo = echo_call(
+            &[],
+            false,
+            "search",
+            &serde_json::json!({"queries": queries}),
+        );
         let echo: serde_json::Value = serde_json::from_str(&echo).unwrap();
         let queries = echo["args"]["queries"].as_array().unwrap();
         assert_eq!(queries.len(), 4);
@@ -7347,6 +7706,9 @@ mod tests {
             sources,
             citations: written.to_vec(),
             limited: false,
+            cards: 0,
+            change_asked: false,
+            why_not_proposed: String::new(),
         };
         let llm: Arc<dyn LlmProvider> =
             Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec!["ok".into()]));

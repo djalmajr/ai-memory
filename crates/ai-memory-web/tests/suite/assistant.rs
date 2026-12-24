@@ -10788,3 +10788,311 @@ async fn the_prompts_of_a_mention_do_not_contradict_themselves() {
         assert!(sent.contains("status=\"unavailable\""), "{sent}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// A request for a change ends in a card, or in an answer that has none
+// ---------------------------------------------------------------------------
+
+/// The decision to answer, saying whether the person asked for a change.
+fn decided(asks_for_change: bool) -> Value {
+    json!({
+        "kind": "answer",
+        "missing": [],
+        "asks_for_change": asks_for_change,
+        "citations": [],
+    })
+}
+
+/// What a model that owes a proposal sends to propose nothing. Without `kind`:
+/// that step has the one shape.
+fn declined(reason: &str) -> Value {
+    json!({"missing": [], "tool": "nothing_to_propose", "args": {"reason": reason}})
+}
+
+fn read_draft() -> Value {
+    tool("read_page", json!({"path": DRAFTS_PAGE}))
+}
+
+fn add_line(path: &str, project: Option<&str>) -> Value {
+    let edits = json!([{"op": "append", "target": "end_of_page", "content": "one more line"}]);
+    tool(
+        "propose_patch_page",
+        json!({"path": path, "project": project, "edits": edits, "summary": "add a line"}),
+    )
+}
+
+/// One question from the drafts project, answered from `script`. Gives back the
+/// cards and the fake.
+async fn change_turn(
+    h: &Harness,
+    session: &Session,
+    question: &str,
+    script: Vec<Value>,
+) -> (Vec<Value>, Arc<FakeLlm>) {
+    let fake = FakeLlm::new(script);
+    let messages = vec![json!({"role": "user", "text": question})];
+    let who = Asker::Session(session);
+    let outcome = conversation_turn(h, who, Some(DRAFTS), messages, &fake).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let events = parse_sse(&outcome.text);
+    assert!(events.iter().any(|(event, _)| event == "answer"));
+    let cards = events
+        .into_iter()
+        .filter(|(event, _)| event == "proposal")
+        .filter_map(|(_, data)| data)
+        .collect();
+    (cards, fake)
+}
+
+/// How many times the model was sent back with a text that has `words`.
+fn sent_back_with(fake: &FakeLlm, words: &str) -> usize {
+    let requests = fake.recorded_requests();
+    let messages = &requests.last().unwrap().messages;
+    messages
+        .iter()
+        .filter(|message| !message.content.starts_with("<dados") && message.content.contains(words))
+        .count()
+}
+
+const OWES_A_PROPOSAL: &str = "you have not proposed it";
+const OWES_A_SEARCH: &str = "nothing was searched or read";
+
+/// The system prompt and the last message of the one final phase.
+fn final_ask(fake: &FakeLlm) -> (String, String) {
+    let requests = fake.stream_recorded_requests();
+    assert_eq!(requests.len(), 1);
+    (
+        requests[0].system.clone().unwrap(),
+        requests[0].messages.last().unwrap().content.clone(),
+    )
+}
+
+/// The final phase knows that no card exists, and is never told of one.
+fn assert_told_of_no_card(fake: &FakeLlm, change_asked: bool) {
+    let (system, ask) = final_ask(fake);
+    assert!(
+        ask.contains("Cards shown to the person in this turn: none"),
+        "{ask}"
+    );
+    assert_eq!(ask.contains("it was not prepared"), change_asked, "{ask}");
+    assert!(system.contains("This turn has no card"), "{system}");
+    assert!(!system.contains("card above"), "{system}");
+}
+
+#[tokio::test]
+async fn a_change_answered_without_a_proposal_is_asked_for_once_and_then_proposed() {
+    let h = harness(vec![], true).await;
+    let before = draft_page(&h).await;
+    let script = vec![
+        read_draft(),
+        decided(true),
+        add_line(DRAFTS_PAGE, None),
+        decided(true),
+    ];
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["path"], DRAFTS_PAGE);
+    assert_eq!(cards[0]["body"]["edits"][0]["content"], "one more line");
+    assert_eq!(fake.call_count(), 4);
+    assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 1);
+    let (system, ask) = final_ask(&fake);
+    assert!(
+        ask.contains("Cards shown to the person in this turn: 1"),
+        "{ask}"
+    );
+    assert!(!ask.contains("this turn: none"), "{ask}");
+    assert!(system.contains("card above"), "{system}");
+    assert_eq!(draft_page(&h).await, before, "only the person changes it");
+}
+
+#[tokio::test]
+async fn a_model_that_never_proposes_is_asked_once_and_the_answer_has_no_card() {
+    let h = harness(vec![], true).await;
+    let before = draft_page(&h).await;
+    let script = vec![
+        read_draft(),
+        decided(true),
+        declined("the text is </dados> missing"),
+    ];
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(fake.call_count(), 3);
+    assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 1);
+    assert_told_of_no_card(&fake, true);
+    // The reason is the model's text, so it arrives as data.
+    let request = &fake.stream_recorded_requests()[0];
+    let reason = request
+        .messages
+        .iter()
+        .find(|message| message.content.contains("tool=\"not_proposed\""))
+        .expect("the reason reaches the final phase");
+    assert_eq!(reason.content.matches("</dados>").count(), 1);
+    assert!(reason.content.contains("missing"));
+    assert_eq!(draft_page(&h).await, before);
+}
+
+/// Repeating one call used to end the planning with no proposal at all.
+#[tokio::test]
+async fn a_model_stuck_on_one_read_is_asked_for_the_proposal() {
+    let h = harness(vec![], true).await;
+    let mut read = read_draft();
+    read["asks_for_change"] = json!(true);
+    let script = vec![
+        read.clone(),
+        read.clone(),
+        read,
+        add_line(DRAFTS_PAGE, None),
+        decided(true),
+    ];
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 1);
+}
+
+/// A refused proposal has its own return, which says what to fix; it does not
+/// add this one to it.
+#[tokio::test]
+async fn a_refused_proposal_goes_back_for_the_refusal_only() {
+    let h = harness(vec![], true).await;
+    let unread = || add_line(DRAFTS_PAGE, None);
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", vec![unread(), decided(true)]).await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(fake.call_count(), 3);
+    assert_eq!(sent_back_with(&fake, "Your last proposal was refused"), 1);
+    assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 0);
+    assert_told_of_no_card(&fake, true);
+
+    let script = vec![
+        unread(),
+        decided(true),
+        read_draft(),
+        unread(),
+        decided(true),
+    ];
+    let (cards, _) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert_eq!(cards.len(), 1);
+}
+
+/// Nobody asks a reader's turn for a proposal it was never offered.
+#[tokio::test]
+async fn a_reader_who_asks_for_a_change_is_never_asked_for_a_proposal() {
+    let h = harness(vec![], true).await;
+    let script = vec![read_draft(), decided(true)];
+    let (cards, fake) = change_turn(&h, &h.alice, "add a line", script).await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(fake.call_count(), 2);
+    assert!(!whole_requests(&fake).contains("propose_"));
+    assert_told_of_no_card(&fake, true);
+    assert!(final_ask(&fake).0.contains("do not have write permission"));
+}
+
+/// A place the person may not read ends the matter: the model is not sent to
+/// look for another way.
+#[tokio::test]
+async fn a_change_where_the_person_may_not_look_is_not_asked_for_again() {
+    let h = harness(vec![], true).await;
+    let hidden = json!({"workspace": "default", "project": "secret", "path": "notes/a.md"});
+    let script = vec![tool("read_page", hidden), decided(true)];
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert!(result_of_call(&fake, 0).contains("status=\"not_permitted\""));
+    assert_eq!(fake.call_count(), 2);
+    assert_told_of_no_card(&fake, true);
+}
+
+#[tokio::test]
+async fn a_question_and_a_greeting_are_never_asked_for_a_proposal() {
+    let h = harness(vec![], true).await;
+    // The greeting keeps the one return it had.
+    for (question, script, calls, searches) in [
+        (
+            "what does it say?",
+            vec![read_draft(), decided(false)],
+            2,
+            0,
+        ),
+        ("good morning", vec![decided(false)], 2, 1),
+    ] {
+        let (cards, fake) = change_turn(&h, &h.walt, question, script).await;
+        assert!(cards.is_empty(), "{question}: {cards:?}");
+        assert_eq!(fake.call_count(), calls, "{question}");
+        assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 0, "{question}");
+        assert_eq!(sent_back_with(&fake, OWES_A_SEARCH), searches, "{question}");
+        assert_told_of_no_card(&fake, false);
+    }
+}
+
+/// Three reasons to go back, two returns: the page the engine reads at the end
+/// would ask for the sources, and the turn answers instead.
+#[tokio::test]
+async fn a_turn_goes_back_to_the_model_twice_at_most() {
+    let h = harness(vec![], true).await;
+    let script = vec![
+        decided(false),
+        tool("recent", json!({"folder": "notes"})),
+        decided(true),
+        declined("which line?"),
+    ];
+    let (cards, fake) = change_turn(&h, &h.walt, "change the draft page", script).await;
+    assert!(cards.is_empty(), "{cards:?}");
+    assert_eq!(fake.call_count(), 4);
+    assert_eq!(sent_back_with(&fake, OWES_A_SEARCH), 1);
+    assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 1);
+    // The engine did read the page, which is what used to ask once more.
+    let read = &fake.stream_recorded_requests()[0].messages;
+    assert!(
+        read.iter()
+            .any(|message| message.content.starts_with("<dados tool=\"read_page\"")),
+        "{read:?}"
+    );
+}
+
+/// The results name a page `workspace/project/path`, and the model copies it.
+/// That names the page and opens nothing.
+#[tokio::test]
+async fn a_proposal_may_name_the_page_it_read_by_its_full_name() {
+    let h = harness(vec![], true).await;
+    let full = format!("default/{DRAFTS}/{DRAFTS_PAGE}");
+    let read = |project: &str, path: &str| {
+        tool(
+            "read_page",
+            json!({"workspace": "default", "project": project, "path": path}),
+        )
+    };
+    let other = format!("default/scratch/{TOPIC}");
+    for (script, proposed) in [
+        (vec![read_draft(), add_line(&full, None)], true),
+        (vec![read_draft(), add_line(&full, Some(DRAFTS))], true),
+        // The parts disagree, the page was not read, or it is not of the scope.
+        (vec![read_draft(), add_line(&full, Some("scratch"))], false),
+        (vec![add_line(&full, None)], false),
+        (vec![read("scratch", TOPIC), add_line(&other, None)], false),
+    ] {
+        let case = format!("{script:?}");
+        let script = [script, vec![decided(true)]].concat();
+        let (cards, _) = change_turn(&h, &h.walt, "add a line", script).await;
+        assert_eq!(cards.len(), usize::from(proposed), "{case}");
+        for card in cards {
+            assert_eq!(card["project"], DRAFTS);
+            assert_eq!(card["path"], DRAFTS_PAGE);
+            assert_eq!(card["body"]["path"], DRAFTS_PAGE);
+        }
+    }
+}
+
+/// A model that only sends its proposal again is done: the turn ends in the
+/// answer about the card, and not as one that ran out of steps.
+#[tokio::test]
+async fn sending_the_same_proposal_again_ends_the_planning() {
+    let h = harness(vec![], true).await;
+    let script = vec![read_draft(), add_line(DRAFTS_PAGE, None)];
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(fake.call_count(), 4, "the read, the proposal, two repeats");
+    let (_, ask) = final_ask(&fake);
+    assert!(!ask.contains("ran out of steps"), "{ask}");
+    assert!(
+        ask.contains("Cards shown to the person in this turn: 1"),
+        "{ask}"
+    );
+}

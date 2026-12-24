@@ -247,6 +247,19 @@ version in [`docs/changelog/`](docs/changelog/):
   does not cost the answer. It, and the question about which pages answer, are only
   asked with 60 seconds of the turn left, and the steps after them always leave 40
   seconds for the final answer. (#75)
+- Fixed the web assistant answering a request for a change with "confirm it in the
+  card above" when there was no card. Each step of the model now also says whether
+  the person's last message asks for a change. If it decides to answer such a
+  request without having called a proposal tool, the turn asks it once for the
+  proposal or for the reason there is none, and only where the person has a proposal
+  tool to use. The final answer is told how many cards the turn showed; with none, it
+  may not mention a card or something to confirm, and says that the change was not
+  prepared. A decision to answer goes back to the model at most twice in a turn,
+  whatever the reasons, always leaving 40 seconds for the final answer. A proposal
+  may name a page it read by its full name, `workspace/project/path`, under the same
+  permission checks, and a model that only repeats a proposal already sent ends the
+  planning. The content still comes from the model, and nothing changes until the
+  person confirms. (#77)
 - Fixed the web assistant not finding a page that says the same thing in other
   words. Its search across projects compared words only; with an embedder
   configured it now also compares meaning, in one query over the pages the person
