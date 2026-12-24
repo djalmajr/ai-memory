@@ -162,6 +162,24 @@ pub(crate) fn readable_repository_filter(
     (fragment, bound)
 }
 
+/// [`readable_repository_filter`] without the repository `excluded`, for a
+/// search of the others: left out before the limit, its pages take no place in
+/// the result. With `None` it is that filter, unchanged.
+fn readable_elsewhere_filter(
+    project_column: &str,
+    viewer: Option<UserId>,
+    excluded: Option<ProjectId>,
+    first_param: usize,
+) -> (String, Vec<Value>) {
+    let (mut fragment, mut bound) = readable_repository_filter(project_column, viewer, first_param);
+    if let Some(excluded) = excluded {
+        let param = first_param + bound.len();
+        fragment.push_str(&format!(" AND {project_column} <> ?{param}"));
+        bound.push(Value::Blob(excluded.as_bytes().to_vec()));
+    }
+    (fragment, bound)
+}
+
 /// [`readable_repository_filter`] with its three values written into the SQL
 /// instead of bound.
 ///
@@ -616,6 +634,25 @@ impl PageAuthority {
 
     fn adjust_rank(&self, rank: f64) -> f64 {
         apply_rank_multiplier(rank, self.factor)
+    }
+
+    /// `base` with the opt-in signals folded in, inside the one clamp every
+    /// page lives in. Without a signal it is `base`, untouched.
+    fn factor_with(
+        &self,
+        base: f64,
+        belief: Option<f64>,
+        feedback_penalty: Option<f64>,
+        query_signal: Option<f64>,
+    ) -> f64 {
+        match (belief, feedback_penalty, query_signal) {
+            (None, None, None) => base,
+            _ => self.capped(
+                (base + belief.unwrap_or(0.0) - feedback_penalty.unwrap_or(0.0)
+                    + query_signal.unwrap_or(0.0))
+                .clamp(0.55, 1.50),
+            ),
+        }
     }
 
     /// Effective multiplier when the query routed to session-recall
@@ -3599,15 +3636,30 @@ impl ReaderPool {
         limit: usize,
         viewer: Option<UserId>,
     ) -> StoreResult<Vec<PageHit>> {
+        let candidates = self
+            .search_page_candidates(query, authority_candidate_limit(limit), viewer, None)
+            .await?;
+        Ok(rerank_page_hits(candidates, limit))
+    }
+
+    /// The best `candidate_limit` full-text matches over every repository
+    /// `viewer` may read, `excluded` left out, before the authority adjustment.
+    async fn search_page_candidates(
+        &self,
+        query: String,
+        candidate_limit: usize,
+        viewer: Option<UserId>,
+        excluded: Option<ProjectId>,
+    ) -> StoreResult<Vec<(PageHit, PageAuthority)>> {
         let fts_query = normalize_fts_query(&query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(&query);
-        if fts_query.is_empty() || limit == 0 {
+        if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
-                readable_repository_filter("pages.project_id", viewer, 4);
+                readable_elsewhere_filter("pages.project_id", viewer, excluded, 4);
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
                         snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
@@ -3624,7 +3676,7 @@ impl ReaderPool {
             #[allow(clippy::cast_possible_wrap)]
             let mut bound = vec![
                 Value::Text(fts_query),
-                Value::Integer(authority_candidate_limit(limit) as i64),
+                Value::Integer(candidate_limit as i64),
                 Value::Integer(now_us()),
             ];
             bound.extend(visible_params.iter().cloned());
@@ -3700,7 +3752,7 @@ impl ReaderPool {
                 #[allow(clippy::cast_possible_wrap)]
                 let mut bound = vec![
                     Value::Text(cjk_query),
-                    Value::Integer(authority_candidate_limit(limit) as i64),
+                    Value::Integer(candidate_limit as i64),
                     Value::Integer(now_us()),
                 ];
                 bound.extend(visible_params);
@@ -3748,13 +3800,10 @@ impl ReaderPool {
                     ));
                 }
             }
-            Ok(rerank_page_hits(
-                fuse_page_candidate_streams(
-                    candidates,
-                    cjk_candidates,
-                    authority_candidate_limit(limit),
-                ),
-                limit,
+            Ok(fuse_page_candidate_streams(
+                candidates,
+                cjk_candidates,
+                candidate_limit,
             ))
         })
         .await
@@ -9671,6 +9720,327 @@ impl ReaderPool {
         })
     }
 
+    /// Search every repository `viewer` may read by words and by meaning: for
+    /// each query, the page FTS stream and the page-vector stream, fused with
+    /// the RRF and the authority adjustment of [`Self::hybrid_search_scopes`],
+    /// then merged by [`Self::merge_ranked_hits`].
+    ///
+    /// Unlike a scoped search over every project, the cost does not grow with
+    /// their number: each FTS stream is one query, and one scan of the stored
+    /// vectors serves all of `queries`. The entity, graph, observation and
+    /// abstract streams are per project and do not run here.
+    ///
+    /// `vectors` holds the embedding of each query, in the same order, `None`
+    /// for one that has none. One embedder makes them all: a vector of another
+    /// provider, model or dimension than the first is not compared. `viewer`
+    /// is as in [`Self::search_pages`], which a single query without a vector
+    /// is exactly. `excluded` leaves one project out, for a search of the
+    /// others.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error, including a query vector whose length
+    /// is not `dim`.
+    pub async fn search_everywhere(
+        &self,
+        queries: &[&str],
+        vectors: &[Option<VectorQuery<'_>>],
+        limit: usize,
+        viewer: Option<UserId>,
+        excluded: Option<ProjectId>,
+    ) -> StoreResult<Vec<PageHit>> {
+        let has_vectors = vectors.iter().any(Option::is_some);
+        let candidate_limit = authority_candidate_limit(limit);
+        if let ([query], false) = (queries, has_vectors) {
+            let candidates = self
+                .search_page_candidates((*query).to_owned(), candidate_limit, viewer, excluded)
+                .await?;
+            return Ok(rerank_page_hits(candidates, limit));
+        }
+        if candidate_limit == 0 {
+            return Ok(Vec::new());
+        }
+        // Side by side on two connections. One more for each query would take the
+        // whole pool from everyone else.
+        let by_words = async {
+            let mut streams = Vec::with_capacity(queries.len());
+            for query in queries {
+                let query = (*query).to_owned();
+                streams.push(
+                    self.search_page_candidates(query, candidate_limit, viewer, excluded)
+                        .await?,
+                );
+            }
+            Ok(streams)
+        };
+        let (word_streams, mut vector_streams) = tokio::try_join!(
+            by_words,
+            self.top_embedding_hits_everywhere(vectors, candidate_limit, viewer, excluded)
+        )?;
+        vector_streams.resize_with(queries.len(), Vec::new);
+
+        // RRF per query: score(d) = Σ 1/(k + rank_i(d)) over its two streams.
+        let contribution = |rank: usize| 1.0 / (60.0 + (rank + 1) as f64);
+        let mut pages: std::collections::HashMap<PageId, (PageHit, PageAuthority)> =
+            std::collections::HashMap::new();
+        let mut scores: Vec<std::collections::HashMap<PageId, f64>> =
+            Vec::with_capacity(queries.len());
+        for (by_words, by_meaning) in word_streams.into_iter().zip(&vector_streams) {
+            let mut fused: std::collections::HashMap<PageId, f64> =
+                std::collections::HashMap::new();
+            for (rank, (hit, authority)) in by_words.into_iter().enumerate() {
+                *fused.entry(hit.id).or_default() += contribution(rank);
+                pages.entry(hit.id).or_insert((hit, authority));
+            }
+            for (rank, id) in by_meaning.iter().enumerate() {
+                *fused.entry(*id).or_default() += contribution(rank);
+            }
+            scores.push(fused);
+        }
+        let undescribed: std::collections::HashSet<PageId> = vector_streams
+            .into_iter()
+            .flatten()
+            .filter(|id| !pages.contains_key(id))
+            .collect();
+        // A page superseded, expired or closed to the viewer since the scan is
+        // not described, and so leaves the result.
+        pages.extend(
+            self.describe_readable_pages(undescribed.into_iter().collect(), viewer)
+                .await?,
+        );
+
+        // The opt-in authority signals, read only when their weight is on.
+        let tuning = self.tuning;
+        let ids: Vec<PageId> = pages.keys().copied().collect();
+        let belief = if tuning.belief_authority_weight > 0.0 {
+            self.page_belief_inputs(&ids).await?
+        } else {
+            std::collections::HashMap::new()
+        };
+        let flagged = if tuning.feedback_demotion > 0.0 {
+            self.feedback_flagged_page_ids_in(None, ids.clone()).await?
+        } else {
+            std::collections::HashSet::new()
+        };
+        let signals = if tuning.query_signal_weight > 0.0 {
+            self.query_signals_for_pages_in(None, ids).await?
+        } else {
+            std::collections::HashMap::new()
+        };
+        let now = now_us();
+        let ranked = queries
+            .iter()
+            .zip(scores)
+            .map(|(query, fused)| {
+                let session_recall =
+                    tuning.session_recall_routing && is_session_recall_query(query);
+                fused
+                    .into_iter()
+                    .filter_map(|(id, score)| {
+                        let (hit, authority) = pages.get(&id)?;
+                        let belief_add = (tuning.belief_authority_weight > 0.0).then(|| {
+                            let inputs = belief.get(&id).copied().unwrap_or_default();
+                            tuning.belief_authority_weight * crate::belief::confidence(&inputs, now)
+                        });
+                        let signal_add = signals.get(&id).and_then(|rows| {
+                            crate::query_signals::query_signal_boost(
+                                rows,
+                                query,
+                                tuning.query_signal_weight,
+                            )
+                        });
+                        let factor = authority.factor_with(
+                            authority.factor_for(session_recall, tuning.session_recall_bonus),
+                            belief_add,
+                            flagged.contains(&id).then_some(tuning.feedback_demotion),
+                            signal_add,
+                        );
+                        Some(PageHit {
+                            rank: apply_rank_multiplier(-score, factor),
+                            ..hit.clone()
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        Ok(Self::merge_ranked_hits(ranked, limit))
+    }
+
+    /// Merge the ranked results of several ways of asking the same thing, without
+    /// repeating a page. A page keeps its best rank among them, the rule
+    /// [`Self::hybrid_search_scopes`] uses for a page several scopes return:
+    /// adding the ranks up would let a page that is middling for every wording bury
+    /// the one that a single wording finds first. The sum only breaks ties.
+    #[must_use]
+    pub fn merge_ranked_hits(lists: Vec<Vec<PageHit>>, limit: usize) -> Vec<PageHit> {
+        let mut merged: std::collections::HashMap<PageId, (PageHit, f64)> =
+            std::collections::HashMap::new();
+        for hit in lists.into_iter().flatten() {
+            match merged.entry(hit.id) {
+                std::collections::hash_map::Entry::Occupied(mut known) => {
+                    let (best, sum) = known.get_mut();
+                    *sum += hit.rank;
+                    if hit.rank < best.rank {
+                        *best = hit;
+                    }
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    let rank = hit.rank;
+                    slot.insert((hit, rank));
+                }
+            }
+        }
+        let mut merged: Vec<(PageHit, f64)> = merged.into_values().collect();
+        merged.sort_by(|(a, a_sum), (b, b_sum)| {
+            a.rank
+                .total_cmp(&b.rank)
+                .then_with(|| a_sum.total_cmp(b_sum))
+                .then_with(|| a.path.as_str().cmp(b.path.as_str()))
+                .then_with(|| a.id.as_bytes().cmp(b.id.as_bytes()))
+        });
+        merged.truncate(limit);
+        merged.into_iter().map(|(hit, _)| hit).collect()
+    }
+
+    /// The `limit` pages closest to each query vector, best first, over every
+    /// repository the viewer may read. One scan compares every vector, and the
+    /// grant, latest-version, expiry and embedder-identity filters are in its
+    /// SQL, so a page they exclude never takes a place in the result.
+    async fn top_embedding_hits_everywhere(
+        &self,
+        vectors: &[Option<VectorQuery<'_>>],
+        limit: usize,
+        viewer: Option<UserId>,
+        excluded: Option<ProjectId>,
+    ) -> StoreResult<Vec<Vec<PageId>>> {
+        let Some(identity) = vectors.iter().flatten().next().copied() else {
+            return Ok(Vec::new());
+        };
+        let dim = identity.dim;
+        let vectors: Vec<Option<Vec<f32>>> = vectors
+            .iter()
+            .map(|vector| {
+                vector
+                    .filter(|vector| {
+                        (vector.provider, vector.model, vector.dim)
+                            == (identity.provider, identity.model, dim)
+                    })
+                    .map(|vector| vector.vector.to_vec())
+            })
+            .collect();
+        let mut bound = vec![
+            Value::Text(identity.provider.to_owned()),
+            Value::Text(identity.model.to_owned()),
+            Value::Integer(i64::from(dim)),
+            Value::Integer(now_us()),
+        ];
+        let (visible, visible_params) =
+            readable_elsewhere_filter("pages.project_id", viewer, excluded, 5);
+        bound.extend(visible_params);
+        self.with_conn(move |conn| {
+            let sql = format!(
+                "SELECT page_embeddings.page_id, page_embeddings.vector \
+                 FROM page_embeddings \
+                 JOIN pages ON pages.id = page_embeddings.page_id \
+                 WHERE page_embeddings.provider = ?1 \
+                   AND page_embeddings.model = ?2 \
+                   AND page_embeddings.dim = ?3{latest}{not_expired}{visible}",
+                latest = latest_only("pages", false),
+                not_expired = not_expired("pages", "?4"),
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bound.iter()))?;
+            let mut streams: Vec<Vec<(PageId, f32)>> = vec![Vec::new(); vectors.len()];
+            while let Some(row) = rows.next()? {
+                let id =
+                    PageId::from_slice(row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?)?;
+                let stored = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
+                for (stream, vector) in streams.iter_mut().zip(&vectors) {
+                    let Some(vector) = vector else { continue };
+                    let score = dot_embedding_bytes(vector, stored, dim)?;
+                    if score.is_finite() {
+                        stream.push((id, score));
+                    }
+                }
+            }
+            let closest = |a: &(PageId, f32), b: &(PageId, f32)| {
+                b.1.total_cmp(&a.1)
+                    .then_with(|| a.0.as_bytes().cmp(b.0.as_bytes()))
+            };
+            Ok(streams
+                .into_iter()
+                .map(|mut stream| {
+                    if stream.len() > limit {
+                        stream.select_nth_unstable_by(limit, closest);
+                        stream.truncate(limit);
+                    }
+                    stream.sort_unstable_by(closest);
+                    stream.into_iter().map(|(id, _)| id).collect()
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// The hit and the authority of each page in `page_ids` that is current,
+    /// unexpired and readable by `viewer`, for pages no lexical stream
+    /// described. The rank is left at zero.
+    async fn describe_readable_pages(
+        &self,
+        page_ids: Vec<PageId>,
+        viewer: Option<UserId>,
+    ) -> StoreResult<Vec<(PageId, (PageHit, PageAuthority))>> {
+        if page_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.with_conn(move |conn| {
+            let (values_clause, mut bound) = id_values_clause(&page_ids);
+            bound.push(Value::Integer(now_us()));
+            let now_param = format!("?{}", bound.len());
+            let (visible, visible_params) =
+                readable_repository_filter("pages.project_id", viewer, bound.len() + 1);
+            bound.extend(visible_params);
+            let sql = format!(
+                "WITH requested(id) AS (VALUES {values_clause}) \
+                 SELECT pages.id, pages.path, pages.title, {descriptor}, pages.tier, \
+                        pages.pinned, pages.frontmatter_json, {kind_expr}, pages.trust_class \
+                 FROM requested \
+                 JOIN pages ON pages.id = requested.id \
+                 WHERE pages.is_latest = 1{not_expired}{visible}",
+                descriptor = page_descriptor_expr("pages.body", "pages.frontmatter_json"),
+                kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json"),
+                not_expired = not_expired("pages", &now_param),
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(params_from_iter(bound.iter()))?;
+            let mut out = Vec::with_capacity(page_ids.len());
+            while let Some(row) = rows.next()? {
+                let id = PageId::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+                let path: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let authority = PageAuthority::from_stored(
+                    &path,
+                    &row.get::<_, String>(7)?,
+                    &row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)? != 0,
+                    &row.get::<_, String>(6)?,
+                );
+                let hit = PageHit {
+                    id,
+                    path: PagePath::new(path)?,
+                    snippet: page_descriptor(&row.get::<_, String>(3)?, &title),
+                    title,
+                    rank: 0.0,
+                    superseded: false,
+                    pinned: false,
+                    trust_class: crate::ops::parse_trust_class_str(&row.get::<_, String>(8)?),
+                };
+                out.push((id, (hit, authority)));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// The streams [`Self::hybrid_search_scopes`] runs for a query, in the
     /// order `memory_query` reports them as `streams_active`.
     #[must_use]
@@ -10195,14 +10565,7 @@ impl ReaderPool {
                 } else {
                     None
                 };
-                let factor = match (belief_add, feedback_pen, signal_add) {
-                    (None, None, None) => base,
-                    _ => authority.capped(
-                        (base + belief_add.unwrap_or(0.0) - feedback_pen.unwrap_or(0.0)
-                            + signal_add.unwrap_or(0.0))
-                        .clamp(0.55, 1.50),
-                    ),
-                };
+                let factor = authority.factor_with(base, belief_add, feedback_pen, signal_add);
                 hit.rank = apply_rank_multiplier(hit.rank, factor);
                 // `fused` stays the raw RRF sum; without the multiplier
                 // beside it the explain could not account for the rank it
@@ -10404,20 +10767,37 @@ impl ReaderPool {
         project_id: ProjectId,
         page_ids: Vec<PageId>,
     ) -> StoreResult<std::collections::HashSet<PageId>> {
+        self.feedback_flagged_page_ids_in(Some((workspace_id, project_id)), page_ids)
+            .await
+    }
+
+    /// [`Self::feedback_flagged_page_ids`] for one project, or, with no scope, for pages of any
+    /// project: each row still counts only for a page of its own project.
+    async fn feedback_flagged_page_ids_in(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        page_ids: Vec<PageId>,
+    ) -> StoreResult<std::collections::HashSet<PageId>> {
         if page_ids.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
         self.with_conn(move |conn| {
             let (values_clause, mut sql_params) = id_values_clause(&page_ids);
-            sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
-            sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
+            let in_scope = match scope {
+                Some((workspace_id, project_id)) => {
+                    sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
+                    sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
+                    "f.workspace_id = ? AND f.project_id = ?"
+                }
+                None => "f.workspace_id = pg.workspace_id AND f.project_id = pg.project_id",
+            };
             let sql = format!(
                 "WITH requested(id) AS (VALUES {values_clause}) \
                  SELECT DISTINCT f.page_id \
                  FROM page_feedback f \
                  JOIN requested ON requested.id = f.page_id \
                  JOIN pages pg ON pg.id = f.page_id AND pg.is_latest = 1 \
-                 WHERE f.workspace_id = ? AND f.project_id = ? \
+                 WHERE {in_scope} \
                    AND f.kind IN ('stale', 'wrong')"
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -10449,20 +10829,38 @@ impl ReaderPool {
         page_ids: Vec<PageId>,
     ) -> StoreResult<std::collections::HashMap<PageId, Vec<crate::query_signals::QuerySignalRow>>>
     {
+        self.query_signals_for_pages_in(Some((workspace_id, project_id)), page_ids)
+            .await
+    }
+
+    /// [`Self::query_signals_for_pages`] for one project, or, with no scope, for pages of any
+    /// project: each row still counts only for a page of its own project.
+    async fn query_signals_for_pages_in(
+        &self,
+        scope: Option<(WorkspaceId, ProjectId)>,
+        page_ids: Vec<PageId>,
+    ) -> StoreResult<std::collections::HashMap<PageId, Vec<crate::query_signals::QuerySignalRow>>>
+    {
         if page_ids.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
         self.with_conn(move |conn| {
             let (values_clause, mut sql_params) = id_values_clause(&page_ids);
-            sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
-            sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
+            let in_scope = match scope {
+                Some((workspace_id, project_id)) => {
+                    sql_params.push(Value::Blob(workspace_id.as_bytes().to_vec()));
+                    sql_params.push(Value::Blob(project_id.as_bytes().to_vec()));
+                    "q.workspace_id = ? AND q.project_id = ?"
+                }
+                None => "q.workspace_id = pg.workspace_id AND q.project_id = pg.project_id",
+            };
             let sql = format!(
                 "WITH requested(id) AS (VALUES {values_clause}) \
                  SELECT q.page_id, q.query_text, q.signal_count \
                  FROM query_page_signals q \
                  JOIN requested ON requested.id = q.page_id \
                  JOIN pages pg ON pg.id = q.page_id AND pg.is_latest = 1 \
-                 WHERE q.workspace_id = ? AND q.project_id = ?"
+                 WHERE {in_scope}"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(sql_params.iter()), |row| {
@@ -20049,6 +20447,430 @@ mod tests {
         assert!(
             !by_path.contains_key("concepts/no-evidence.md"),
             "a page with no session evidence must be absent, not defaulted"
+        );
+    }
+
+    use super::{PageHit, VectorQuery, f32_vec_to_bytes};
+    use ai_memory_core::PageId;
+
+    /// One provider, model and dimension the query of these tests is made with.
+    fn unit_query(vector: &[f32]) -> VectorQuery<'_> {
+        VectorQuery {
+            vector,
+            provider: "fake",
+            model: "concepts",
+            dim: 4,
+        }
+    }
+
+    async fn embed_as(store: &Store, page: PageId, vector: &[f32], provider: &str, model: &str) {
+        store
+            .writer
+            .store_embedding(
+                page,
+                f32_vec_to_bytes(vector),
+                provider.into(),
+                model.into(),
+                u32::try_from(vector.len()).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+
+    fn hit_paths(hits: &[PageHit]) -> Vec<&str> {
+        hits.iter().map(|hit| hit.path.as_str()).collect()
+    }
+
+    /// More pages than the candidate window holds, each closer to the query
+    /// than the wanted one, and each excluded for one reason. A filter that is
+    /// missing, or that runs after the limit, leaves the wanted page out.
+    #[tokio::test]
+    async fn the_global_vector_scan_filters_before_its_limit() {
+        for excluded in [
+            "restricted",
+            "superseded",
+            "expired",
+            "provider",
+            "model",
+            "dimension",
+            "nothing",
+        ] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let store = Store::open(tmp.path()).unwrap();
+            let viewer = store
+                .writer
+                .create_human_user(
+                    ai_memory_core::NewUser {
+                        username: "reader".into(),
+                        name: None,
+                        email: None,
+                    },
+                    ai_memory_core::UserRole::User,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap();
+            let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+            let mut projects = Vec::new();
+            for name in ["open", "crowd"] {
+                let id = store.writer.get_or_create_project(ws, name, None).await;
+                projects.push(id.unwrap());
+            }
+            let wanted = store
+                .writer
+                .upsert_page(evidence_test_page(ws, projects[0], "notes/wanted.md"))
+                .await
+                .unwrap();
+            embed_as(&store, wanted, &[0.6, 0.8, 0.0, 0.0], "fake", "concepts").await;
+            for n in 0..25 {
+                // Versions of one page, or as many pages.
+                let path = match excluded {
+                    "superseded" => "notes/crowd.md".to_owned(),
+                    _ => format!("notes/crowd-{n}.md"),
+                };
+                let mut page = evidence_test_page(ws, projects[1], &path);
+                page.body = format!("version {n}");
+                page.expires_at = (excluded == "expired").then_some(jiff::Timestamp::UNIX_EPOCH);
+                let id = store.writer.upsert_page(page).await.unwrap();
+                let (provider, model) = match excluded {
+                    "provider" => ("another", "concepts"),
+                    "model" => ("fake", "another"),
+                    _ => ("fake", "concepts"),
+                };
+                let vector: &[f32] = match excluded {
+                    "dimension" => &[1.0, 0.0],
+                    _ => &[1.0, 0.0, 0.0, 0.0],
+                };
+                embed_as(&store, id, vector, provider, model).await;
+            }
+            match excluded {
+                "superseded" => {
+                    let page = evidence_test_page(ws, projects[1], "notes/crowd.md");
+                    store.writer.upsert_page(page).await.unwrap();
+                }
+                "restricted" => store
+                    .writer
+                    .set_access_mode(projects[1], crate::AccessMode::Restricted)
+                    .await
+                    .map(drop)
+                    .unwrap(),
+                _ => {}
+            }
+            let search = async |viewer| {
+                store
+                    .reader
+                    .search_everywhere(
+                        &["zebra"],
+                        &[Some(unit_query(&[1.0, 0.0, 0.0, 0.0]))],
+                        1,
+                        viewer,
+                        None,
+                    )
+                    .await
+                    .unwrap()
+            };
+            let hits = search(Some(viewer)).await;
+            if excluded == "nothing" {
+                assert_ne!(hit_paths(&hits), ["notes/wanted.md"], "the crowd is closer");
+            } else {
+                assert_eq!(hit_paths(&hits), ["notes/wanted.md"], "{excluded}");
+            }
+            if excluded == "restricted" {
+                // The control: nobody to filter by reads every repository.
+                assert_ne!(hit_paths(&search(None).await), ["notes/wanted.md"]);
+            }
+        }
+    }
+
+    /// What the scan found is checked again when it is described: a page closed,
+    /// superseded or expired in between leaves the result.
+    #[tokio::test]
+    async fn a_page_closed_after_the_scan_is_not_described() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let open = store.writer.get_or_create_project(ws, "open", None).await;
+        let open = open.unwrap();
+        let closed = store.writer.get_or_create_project(ws, "closed", None).await;
+        let closed = closed.unwrap();
+        store
+            .writer
+            .set_access_mode(closed, crate::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let write = async |project, path, expires_at, body: &str| {
+            let mut page = evidence_test_page(ws, project, path);
+            page.expires_at = expires_at;
+            page.body = body.into();
+            store.writer.upsert_page(page).await.unwrap()
+        };
+        let readable = write(open, "notes/readable.md", None, "a").await;
+        let superseded = write(open, "notes/moved.md", None, "a").await;
+        write(open, "notes/moved.md", None, "b").await;
+        let expired = write(
+            open,
+            "notes/expired.md",
+            Some(jiff::Timestamp::UNIX_EPOCH),
+            "a",
+        )
+        .await;
+        let hidden = write(closed, "notes/hidden.md", None, "a").await;
+        let ids = vec![readable, superseded, expired, hidden];
+        let described = async |viewer| -> Vec<PageId> {
+            let pages = store
+                .reader
+                .describe_readable_pages(ids.clone(), viewer)
+                .await
+                .unwrap();
+            pages.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(
+            described(Some(ai_memory_core::UserId::new())).await,
+            [readable]
+        );
+        let all = described(None).await;
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert!(all.contains(&readable) && all.contains(&hidden));
+    }
+
+    /// The page only one wording finds stays in the result beside pages that
+    /// are near every wording, and no page is repeated.
+    #[tokio::test]
+    async fn the_page_one_wording_finds_is_not_buried_by_the_others() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let project = store.writer.get_or_create_project(ws, "p", None).await;
+        let project = project.unwrap();
+        for n in 0..30_u8 {
+            let page = evidence_test_page(ws, project, &format!("notes/near-{n:02}.md"));
+            let id = store.writer.upsert_page(page).await.unwrap();
+            let near = 0.5 - f32::from(n) / 100.0;
+            embed_as(&store, id, &[near, near, near, 0.1], "fake", "concepts").await;
+        }
+        let page = evidence_test_page(ws, project, "notes/only.md");
+        let only = store.writer.upsert_page(page).await.unwrap();
+        embed_as(&store, only, &[0.0, 0.0, 0.0, 1.0], "fake", "concepts").await;
+
+        let vectors = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let search = async |wordings: usize| {
+            let vectors: Vec<_> = vectors[..wordings]
+                .iter()
+                .map(|vector| Some(unit_query(vector)))
+                .collect();
+            store
+                .reader
+                .search_everywhere(
+                    &["zebra", "yak", "xerus", "wombat"][..wordings],
+                    &vectors,
+                    3,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+        };
+        let hits = search(4).await;
+        let paths = hit_paths(&hits);
+        assert!(paths.contains(&"notes/only.md"), "{paths:?}");
+        assert_eq!(paths[0], "notes/near-00.md", "near all of them: {paths:?}");
+        assert_eq!(paths.len(), 3);
+        assert_eq!(
+            paths.iter().collect::<std::collections::HashSet<_>>().len(),
+            3
+        );
+        // The control: without the wording that finds it, it is not there.
+        assert!(!hit_paths(&search(3).await).contains(&"notes/only.md"));
+    }
+
+    /// Between pages with the same best rank, the one more wordings find comes
+    /// first; the sum of the ranks never puts a page before a better one.
+    #[test]
+    fn the_sum_of_the_ranks_only_breaks_a_tie_of_the_best_one() {
+        let hit = |path: &str, id: PageId, rank: f64| PageHit {
+            id,
+            path: PagePath::new(path).unwrap(),
+            title: String::new(),
+            snippet: String::new(),
+            rank,
+            superseded: false,
+            pinned: false,
+            trust_class: ai_memory_core::TrustClass::ModelGenerated,
+        };
+        let [once, often, middling] = [PageId::new(), PageId::new(), PageId::new()];
+        let merged = crate::ReaderPool::merge_ranked_hits(
+            vec![
+                vec![
+                    hit("a-once.md", once, -2.0),
+                    hit("b-mid.md", middling, -1.9),
+                ],
+                vec![
+                    hit("z-often.md", often, -2.0),
+                    hit("b-mid.md", middling, -1.9),
+                ],
+                vec![
+                    hit("b-mid.md", middling, -1.9),
+                    hit("z-often.md", often, -1.0),
+                ],
+            ],
+            10,
+        );
+        assert_eq!(hit_paths(&merged), ["z-often.md", "a-once.md", "b-mid.md"]);
+        assert_eq!(merged[0].rank, -2.0, "the best rank is kept, not the sum");
+        // The control: with equal sums too, the path decides.
+        let tied = vec![
+            vec![hit("b.md", once, -2.0)],
+            vec![hit("a.md", often, -2.0)],
+        ];
+        let tied = crate::ReaderPool::merge_ranked_hits(tied, 10);
+        assert_eq!(hit_paths(&tied), ["a.md", "b.md"]);
+    }
+
+    /// Without a vector one query keeps the order and the ranks of the global
+    /// full-text search, and several still find what each has.
+    #[tokio::test]
+    async fn without_vectors_the_global_search_is_the_full_text_one() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let project = store.writer.get_or_create_project(ws, "p", None).await;
+        let project = project.unwrap();
+        for (path, body) in [
+            ("notes/one.md", "zebra zebra"),
+            ("decisions/two.md", "a zebra and some longer text around it"),
+            ("sessions/three.md", "zebra yak"),
+            ("notes/four.md", "yak"),
+        ] {
+            let mut page = evidence_test_page(ws, project, path);
+            page.body = body.into();
+            store.writer.upsert_page(page).await.unwrap();
+        }
+        let ranked = |hits: Vec<PageHit>| -> Vec<(String, f64)> {
+            hits.into_iter()
+                .map(|hit| (hit.path.as_str().to_owned(), hit.rank))
+                .collect()
+        };
+        let plain = store.reader.search_pages("zebra".into(), 5, None).await;
+        let plain = ranked(plain.unwrap());
+        assert_eq!(plain.len(), 3);
+        for vectors in [&[] as &[Option<VectorQuery<'_>>], &[None]] {
+            let hits = store
+                .reader
+                .search_everywhere(&["zebra"], vectors, 5, None, None);
+            assert_eq!(ranked(hits.await.unwrap()), plain);
+        }
+        let both = store
+            .reader
+            .search_everywhere(&["zebra", "yak"], &[], 5, None, None);
+        assert_eq!(ranked(both.await.unwrap()).len(), 4);
+        // A project left out gives nothing, whatever matches in it.
+        for queries in [&["zebra"] as &[&str], &["zebra", "yak"]] {
+            let others = store
+                .reader
+                .search_everywhere(queries, &[], 5, None, Some(project));
+            assert!(others.await.unwrap().is_empty());
+        }
+        let none = store
+            .reader
+            .search_everywhere(&["zebra", "yak"], &[], 0, None, None);
+        assert!(none.await.unwrap().is_empty());
+    }
+
+    /// The global search applies the authority of the scoped one: a page marked
+    /// historical ranks under others that are farther from the query, and the
+    /// opt-in signals count once their weight is on.
+    #[tokio::test]
+    async fn the_global_search_applies_page_authority() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = Store::open(tmp.path()).unwrap();
+        let ws = store.writer.get_or_create_workspace("w").await.unwrap();
+        let project = store.writer.get_or_create_project(ws, "p", None).await;
+        let project = project.unwrap();
+        let other = store.writer.get_or_create_project(ws, "q", None).await;
+        let other = other.unwrap();
+        let mut ids = Vec::new();
+        for (path, tags) in [
+            ("notes/a.md", serde_json::json!(["historical"])),
+            ("notes/b.md", serde_json::json!([])),
+            ("notes/c.md", serde_json::json!([])),
+        ] {
+            let mut page = evidence_test_page(ws, project, path);
+            page.frontmatter_json = serde_json::json!({ "tags": tags });
+            let id = store.writer.upsert_page(page).await.unwrap();
+            // The historical page is the closest, then b, then c.
+            let near = 1.0 - ids.len() as f32 / 10.0;
+            embed_as(&store, id, &[near, 0.0, 0.0, 0.0], "fake", "concepts").await;
+            ids.push(id);
+        }
+        let search = async |store: &Store| -> Vec<String> {
+            let hits = store
+                .reader
+                .search_everywhere(
+                    &["zebraquux caddy"],
+                    &[Some(unit_query(&[1.0, 0.0, 0.0, 0.0]))],
+                    3,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            hits.iter().map(|hit| hit.path.as_str().into()).collect()
+        };
+        let plain = ["notes/b.md", "notes/c.md", "notes/a.md"];
+        assert_eq!(search(&store).await, plain);
+
+        let signal = async |project, session: &str| {
+            store
+                .writer
+                .record_query_page_signal(
+                    ws,
+                    project,
+                    ids[2],
+                    "zebraquux caddy".into(),
+                    Some(session.into()),
+                )
+                .await
+                .unwrap()
+        };
+        let signals = crate::RetrievalTuning {
+            query_signal_weight: 0.5,
+            ..Default::default()
+        };
+        // The writer keeps no signal for a page of another project.
+        assert_eq!(signal(other, "s0").await, 0);
+        store.reader.set_retrieval_tuning(signals);
+        assert_eq!(search(&store).await, plain);
+        signal(project, "s2").await;
+        signal(project, "s3").await;
+        store.reader.set_retrieval_tuning(signals);
+        assert_eq!(search(&store).await[0], "notes/c.md");
+
+        store
+            .writer
+            .record_page_feedback(
+                ws,
+                project,
+                PagePath::new("notes/b.md").unwrap(),
+                ai_memory_core::FeedbackKind::Stale,
+                None,
+                None,
+                crate::DecayParams::default(),
+            )
+            .await
+            .unwrap();
+        store.reader.set_retrieval_tuning(crate::RetrievalTuning {
+            feedback_demotion: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(
+            search(&store).await,
+            ["notes/c.md", "notes/a.md", "notes/b.md"]
         );
     }
 }
