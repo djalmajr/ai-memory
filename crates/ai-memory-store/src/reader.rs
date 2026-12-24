@@ -3175,6 +3175,8 @@ struct Inner {
     db_path: PathBuf,
     pool: Mutex<Pool>,
     in_flight: std::sync::Arc<tokio::sync::Semaphore>,
+    /// The one place of the search by name (see [`ReaderPool::names_place`]).
+    names: std::sync::Arc<tokio::sync::Semaphore>,
     soft_cap: usize,
 }
 
@@ -3287,6 +3289,7 @@ impl ReaderPool {
                     closed: false,
                 }),
                 in_flight: std::sync::Arc::new(tokio::sync::Semaphore::new(soft_cap.max(1))),
+                names: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
                 soft_cap: soft_cap.max(1),
             }),
             tuning: RetrievalTuning::default(),
@@ -3412,6 +3415,20 @@ impl ReaderPool {
         })
         .await
         .map_err(|e| StoreError::PoolPanic(e.to_string()))?
+    }
+
+    /// Wait for the only place of the search by name, which reads the names of
+    /// every page at each key press. With one at a time, people who type never
+    /// take the connections every other read needs.
+    ///
+    /// # Errors
+    /// [`StoreError::ReaderClosed`] if the pool no longer gives places.
+    pub(crate) async fn names_place(&self) -> StoreResult<tokio::sync::OwnedSemaphorePermit> {
+        let names = self.inner.names.clone();
+        names
+            .acquire_owned()
+            .await
+            .map_err(|_| StoreError::ReaderClosed)
     }
 
     /// The repository a managed run belongs to, or `None` when no such run

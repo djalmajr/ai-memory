@@ -6,6 +6,7 @@ mod documentation;
 mod graph;
 mod health;
 mod history_replay;
+mod names;
 mod operations;
 mod pending;
 mod recall_trace;

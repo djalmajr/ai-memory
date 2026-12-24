@@ -4,8 +4,8 @@ use std::{collections::HashMap, sync::Arc};
 
 use ai_memory_core::{ObservationKind, PagePath, ProjectId, SessionId, WorkspaceId};
 use ai_memory_store::{
-    BriefingSnapshot, HealthPage, ObservationOrder, ObservationPage, ObservationRecord, PageHit,
-    RelatedPage, ScopeCaller, ScopeName, ScopeResolutionError, SessionSummary,
+    BriefingSnapshot, HealthPage, NameQuery, ObservationOrder, ObservationPage, ObservationRecord,
+    PageHit, RelatedPage, ScopeCaller, ScopeName, ScopeResolutionError, SessionSummary,
     lookup_existing_scope_guarded_for_caller, resolve_many_existing_scopes_guarded_for_caller,
 };
 use axum::extract::{Path, Query, RawQuery, State};
@@ -44,6 +44,7 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             "/search",
             axum::routing::get(search_handler).post(search_post_handler),
         )
+        .route("/names", axum::routing::get(names_handler))
         .route(
             "/workspaces/{workspace}/projects/{project}/history/{*path}",
             axum::routing::get(history_handler),
@@ -722,6 +723,48 @@ async fn search_with_request(
     Ok(with_no_store(
         Json(enrich_hits(state, hits).await?).into_response(),
     ))
+}
+
+/// Projects and pages by name, for a list that follows what the person types.
+/// It reads what a global search reads: every repository the caller may read,
+/// and a trusted-proxy caller, who has no grants to filter by, is refused.
+async fn names_handler(
+    State(state): State<Arc<WebState>>,
+    viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
+    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
+    RawQuery(raw_query): RawQuery,
+) -> Result<Response, Response> {
+    let caller = super::scope_caller_from_extensions(auth, viewer);
+    if caller == ScopeCaller::ProxyUser {
+        return Err(scope_error_response(super::proxy_search_unavailable()));
+    }
+    let (query, limit) =
+        parse_names_query(raw_query.as_deref()).map_err(ApiFailure::into_response)?;
+    let found = state
+        .reader
+        .find_names(query, limit, caller.user_id())
+        .await
+        .map_err(internal_error)?;
+    Ok(with_no_store(Json(found).into_response()))
+}
+
+fn parse_names_query(raw_query: Option<&str>) -> ApiParseResult<(NameQuery, usize)> {
+    let (mut text, mut limit) = (String::new(), DEFAULT_NAMES_LIMIT);
+    for pair in raw_query.unwrap_or_default().split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match decode_query_component(key)?.as_str() {
+            "q" => text = decode_query_component(value)?,
+            "limit" => {
+                limit = decode_query_component(value)?
+                    .parse()
+                    .map_err(|_| ApiFailure::bad_request("limit must be an integer"))?;
+            }
+            _ => {}
+        }
+    }
+    let query = NameQuery::parse(&text)
+        .ok_or_else(|| ApiFailure::bad_request("q must have a letter or a number"))?;
+    Ok((query, limit.clamp(1, MAX_NAMES_LIMIT)))
 }
 
 #[allow(clippy::result_large_err)] // the handler error is the router's `Response`.
@@ -1729,6 +1772,8 @@ fn default_limit() -> usize {
     10
 }
 
+const DEFAULT_NAMES_LIMIT: usize = 8;
+const MAX_NAMES_LIMIT: usize = 50;
 const MAX_SEARCH_SCOPES: usize = 25;
 const MAX_QUERY_PATH_PREFIX_LEN: usize = 1_024;
 const MAX_QUERY_TAG_LEN: usize = 128;

@@ -502,7 +502,7 @@ const MAX_FTS_QUERY_BYTES: usize = 4_096;
 /// FTS5 syntax, which [`fts5_query_parses`] already degrades to the quoted
 /// bag of words. Borrows when neither applies, so the common query path
 /// allocates nothing.
-fn bounded_query_text(raw: &str) -> Cow<'_, str> {
+pub(crate) fn bounded_query_text(raw: &str) -> Cow<'_, str> {
     let bounded = &raw[..raw.floor_char_boundary(MAX_FTS_QUERY_BYTES)];
     if !bounded.contains('\0') {
         return Cow::Borrowed(bounded);

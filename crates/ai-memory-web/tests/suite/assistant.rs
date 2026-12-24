@@ -338,7 +338,7 @@ pub(super) struct Harness {
     pub(super) store: Store,
     pub(super) wiki: Wiki,
     pub(super) auth: Arc<AuthState>,
-    router: Router,
+    pub(super) router: Router,
     /// `None` when no provider was attached (the zero-LLM server).
     llm: Option<Arc<FakeLlm>>,
     pub(super) root: Session,
@@ -346,8 +346,8 @@ pub(super) struct Harness {
     alice_id: ai_memory_core::UserId,
     /// The writer beside Alice: same `drafts` project, write grant only.
     pub(super) walt: Session,
-    ws: WorkspaceId,
-    scratch: ProjectId,
+    pub(super) ws: WorkspaceId,
+    pub(super) scratch: ProjectId,
     drafts: ProjectId,
 }
 
@@ -478,7 +478,7 @@ pub(super) async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
 
 /// The production posture for `/api/v1`: dual-auth (session or bearer;
 /// session POSTs carry CSRF) on the whole protected router.
-fn mount_router(
+pub(super) fn mount_router(
     store: &Store,
     wiki: &Wiki,
     auth: &Arc<AuthState>,
@@ -632,7 +632,13 @@ async fn create_user(
 /// Seed a page through the wiki so the file is written to disk (the store
 /// `upsert_page` only indexes) — `read_page` needs the file. The `integration`
 /// module already allows the wiki-write clippy lint for fixtures.
-async fn seed_page(wiki: &Wiki, ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) {
+pub(super) async fn seed_page(
+    wiki: &Wiki,
+    ws: WorkspaceId,
+    proj: ProjectId,
+    path: &str,
+    body: &str,
+) {
     wiki.write_page(WritePageRequest {
         workspace_id: ws,
         project_id: proj,
@@ -697,14 +703,14 @@ fn turn_body(scope: Option<(&str, &str)>) -> Body {
     Body::from(serde_json::to_vec(&body).unwrap())
 }
 
-struct Outcome {
-    status: StatusCode,
-    text: String,
+pub(super) struct Outcome {
+    pub(super) status: StatusCode,
+    pub(super) text: String,
     content_type: Option<String>,
-    cache_control: Option<String>,
+    pub(super) cache_control: Option<String>,
 }
 
-async fn call(
+pub(super) async fn call(
     router: &Router,
     method: &str,
     uri: &str,
@@ -809,7 +815,7 @@ async fn turn_as_proxy(h: &Harness, body: Body) -> Outcome {
 
 /// A GET as the trusted-proxy bearer, with the actor header the identity
 /// proxy injects and, intentionally, no `AuthorizedViewer` extension.
-async fn search_as_proxy(h: &Harness, uri: &str) -> (StatusCode, String) {
+pub(super) async fn search_as_proxy(h: &Harness, uri: &str) -> (StatusCode, String) {
     let resp = h
         .router
         .clone()

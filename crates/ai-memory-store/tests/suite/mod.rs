@@ -20,6 +20,7 @@ mod idle_session_end;
 mod live_token_usage;
 mod most_recently_active_scope;
 mod multi_session;
+mod names;
 mod observation_prune;
 mod page_first_created;
 mod page_sources;

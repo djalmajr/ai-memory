@@ -335,6 +335,55 @@ Regras:
   página.
 - `rank`: **menor é melhor** em ambos os modos.
 
+### 4.5.1 Nomes
+
+```http
+GET /api/v1/names?q=<texto>&limit=<n>
+```
+
+Encontra projetos e páginas pelo nome enquanto a pessoa digita, para uma lista
+como a do "@" do assistente. O texto da página nunca entra na busca.
+
+```json
+{
+  "projects": [{ "workspace": "e2e-ws", "project": "estoque" }],
+  "pages": [
+    {
+      "workspace": "e2e-ws",
+      "project": "e2e-proj",
+      "path": "notes/x.md",
+      "title": "Página semeada do E2E"
+    }
+  ]
+}
+```
+
+- `q` é dividido em palavras em tudo que não é letra nem número, então aspas,
+  `OR` ou `*` não têm significado especial. Maiúsculas e acentos não contam:
+  `historico` encontra `histórico`. Um `q` sem letra nem número recebe `400`, e o
+  que passa de 4096 bytes é descartado, como na busca.
+- Toda palavra precisa ser o começo de uma palavra do título, do caminho, do
+  projeto ou do workspace da página, e cada uma pode casar com um deles:
+  `estoque cont` encontra a página `Contagem mensal` do projeto `estoque`. Um
+  projeto casa pelo próprio nome e pelo do workspace.
+- As páginas vêm nesta ordem: o título começa com o texto; o título tem todas as
+  palavras; o título e o caminho têm todas; as demais, que dependem do nome do
+  projeto ou do workspace. Em cada grupo, as páginas de sessão vêm por último e
+  as atualizadas mais recentemente, primeiro.
+- Os projetos cujo nome começa com o texto vêm primeiro e depois os outros; em
+  cada grupo, primeiro os de atividade mais recente.
+- `limit` vale para cada lista e é limitado a `1..=50`. Padrão `8`. Um valor que
+  não é um número inteiro recebe `400`.
+- Quem chama vê os projetos e as páginas que uma busca global cobre (§4.5), e
+  quem chega por um proxy confiável, que não pode fazer busca global, recebe o
+  mesmo `403`. A resposta é `Cache-Control: private, no-store`.
+- O servidor faz uma dessas buscas por vez; as outras esperam a vez. Espere uma
+  pausa na digitação e cancele o pedido que o próximo substitui.
+- Em texto escrito sem espaços entre as palavras, como o japonês, uma sequência
+  inteira é uma palavra: ela é encontrada pelo começo, não pelo meio. Em árabe,
+  uma palavra com artigo é encontrada digitando também o artigo, e os sinais de
+  vogal contam.
+
 ### 4.6 Recentes
 
 ```http
@@ -962,6 +1011,7 @@ e sem `code`.
   de sessão aceitam um `offset`; observações também relatam `total`.
 - Corpos de observações de sessão têm limite máximo por linha definido por `body_max_chars`
   (`200..=16384`, padrão `4000`) com um marcador visível de truncamento.
+- `GET /api/v1/names`: `limit` é limitado a `1..=50` para cada lista.
 - `POST /api/v1/search`: no máximo **25 escopos** por requisição.
 - Limite máximo do corpo HTTP: **10 MB** (compartilhado com o limite de corpo do MCP; você não
   atingirá isso no tráfego normal da API).
