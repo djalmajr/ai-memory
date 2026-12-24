@@ -228,6 +228,13 @@ version in [`docs/changelog/`](docs/changelog/):
   the answer is told to say what was searched for and that it may be written
   another way, never that it does not exist. `memory_query` with `global=true` and
   the search of the web UI across projects still compare words only. (#73)
+- Fixed the web assistant giving a right answer without its sources. When the model
+  chose to answer before the engine read the pages for it, nobody said which of
+  them the answer came from. The model now decides once more with their text in
+  front of it, and lists the pages that answer or none. That is one more model
+  call, only when the engine has just read a page and the decision cites none that
+  was read. The five pages the engine may read on its own now count for the whole
+  turn. (#74)
 - Fixed the web assistant denying what nobody searched. A guessed page path that
   does not exist, asked for again until the turn ended, led to "not found"
   without one search: the engine now searches once before that answer. A page the

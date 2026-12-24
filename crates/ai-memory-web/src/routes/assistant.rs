@@ -121,9 +121,9 @@ const MAX_REPEATS_IN_A_ROW: usize = 2;
 const PROJECT_NAME_MAX_CHARS: usize = 120;
 /// Projects sharing one name that are looked at before calling it ambiguous.
 const SAME_NAME_LIMIT: usize = 20;
-/// Pages the engine reads on its own between the planning loop and the answer.
-/// They take no model call, so they have a budget apart from
-/// [`MAX_TURN_STEPS`]: a turn that spent its steps still reads what it found.
+/// Pages the engine reads on its own in one turn, before the answer. They take
+/// no model call, so they have a budget apart from [`MAX_TURN_STEPS`]: a turn
+/// that spent its steps still reads what it found.
 const MAX_READS_BEFORE_ANSWER: usize = 5;
 /// Letters a word needs before it can tie a page's title to the question.
 const TITLE_WORD_MIN_CHARS: usize = 5;
@@ -1335,6 +1335,11 @@ struct Planning<'a> {
     proposal_refused: bool,
     /// The model was already sent back once from a decision to answer.
     sent_back: bool,
+    /// The model was already asked which of the pages the engine read for it
+    /// answer the question. Apart from `sent_back`: neither spends the other.
+    asked_for_sources: bool,
+    /// Pages the engine read on its own so far.
+    engine_reads: usize,
     /// The engine already searched on the model's behalf in this turn.
     engine_searched: bool,
     /// Calls in a row that had already run.
@@ -1369,6 +1374,8 @@ async fn run_turn(
         not_permitted: false,
         proposal_refused: false,
         sent_back: false,
+        asked_for_sources: false,
+        engine_reads: 0,
         engine_searched: false,
         repeats: 0,
     };
@@ -1421,32 +1428,62 @@ impl Planning<'_> {
                         self.search_for_the_model().await?;
                         continue;
                     }
+                    let read = self.sources.reads.len();
                     self.read_before_answer(&named).await?;
+                    if self.sources.reads.len() > read && self.lacks_sources(&citations) {
+                        self.asked_for_sources = true;
+                        self.messages
+                            .push(ChatMessage::user(WHICH_PAGES_ANSWER.to_string()));
+                        continue;
+                    }
                     return Ok(self.into_evidence(citations, false));
                 }
             }
         }
         let missing = std::mem::take(&mut self.missing);
         self.read_before_answer(&missing).await?;
-        let citations = self.sources.read_names();
+        // A model asked which pages answer, and that never said, vouched for
+        // none: only those the text names are sources then.
+        let citations = if self.asked_for_sources {
+            Vec::new()
+        } else {
+            self.sources.read_names()
+        };
         Ok(self.into_evidence(citations, true))
+    }
+
+    /// Whether the turn called a proposal tool, accepted or refused.
+    fn proposing(&self) -> bool {
+        self.calls
+            .iter()
+            .any(|(tool, _)| tool.starts_with("propose_"))
+    }
+
+    /// Whether a decision to answer goes back to the model, once per turn and
+    /// while it has a step left, because it cites no page the turn read. The
+    /// model decided before the engine read the pages, so only it can say now
+    /// which of them answer.
+    fn lacks_sources(&self, citations: &[String]) -> bool {
+        !self.asked_for_sources
+            && self.steps < MAX_TURN_STEPS
+            && !self.not_permitted
+            && !self.proposing()
+            && citations
+                .iter()
+                .all(|name| self.sources.read_as(name).is_empty())
     }
 
     /// Whether every call of the turn came back empty and none was a search: a
     /// guessed path that does not exist, asked for again. An answer now would
     /// deny what nobody searched. The engine searches at most once.
     fn found_nothing_unsearched(&self) -> bool {
-        let proposing = self
-            .calls
-            .iter()
-            .any(|(tool, _)| tool.starts_with("propose_"));
         !self.engine_searched
             && !self.calls.is_empty()
             && self.sources.searches.is_empty()
             && !self.sources.listed_entries
             && self.sources.reads.is_empty()
             && !self.not_permitted
-            && !proposing
+            && !self.proposing()
     }
 
     /// Search for what the model said was missing and never looked for, in its
@@ -1484,7 +1521,9 @@ impl Planning<'_> {
                 pages.push(page);
             }
         }
-        for page in pages.into_iter().take(MAX_READS_BEFORE_ANSWER) {
+        let left = MAX_READS_BEFORE_ANSWER.saturating_sub(self.engine_reads);
+        for page in pages.into_iter().take(left) {
+            self.engine_reads += 1;
             let args = serde_json::json!({
                 "path": page.path,
                 "workspace": page.workspace,
@@ -1537,12 +1576,8 @@ impl Planning<'_> {
                 escape_third_party(&missing.join("; "))
             ));
         }
-        let proposing = self
-            .calls
-            .iter()
-            .any(|(tool, _)| tool.starts_with("propose_"));
         let found = !citations.is_empty() || !self.sources.reads.is_empty();
-        if self.calls.is_empty() || proposing || self.not_permitted || found {
+        if self.calls.is_empty() || self.proposing() || self.not_permitted || found {
             return None;
         }
         if !self.sources.listed {
@@ -2240,6 +2275,12 @@ fn one_line(name: &str) -> String {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     cut_chars(&name, PROJECT_NAME_MAX_CHARS)
 }
+
+/// The request after the engine read pages for an answer that cites none of
+/// what was read.
+const WHICH_PAGES_ANSWER: &str = "The pages above were read just now, after you chose to answer. \
+         Decide again. If you answer, list in `citations` the full name of each page that \
+         answers the question, or leave `citations` empty if none does.";
 
 /// The request after a planning step was cut for running too long.
 const LONG_STEP_RETRY: &str = "Your last step was cut because it never ended. Write one step \
