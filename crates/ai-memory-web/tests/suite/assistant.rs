@@ -11219,6 +11219,261 @@ async fn a_turn_goes_back_to_the_model_twice_at_most() {
     );
 }
 
+/// The decision to answer, with sources.
+fn decided_from(asks_for_change: bool, citations: &[&str]) -> Value {
+    let mut step = decided(asks_for_change);
+    step["citations"] = json!(citations);
+    step
+}
+
+/// What a model sends when it said "a change" and the person asked for none.
+fn no_change_asked() -> Value {
+    json!({"missing": [], "tool": "nothing_to_propose", "args": {"asks_for_change": false}})
+}
+
+/// The same call in the shape of every other step.
+fn as_a_step(mut call: Value) -> Value {
+    call["kind"] = json!("tool");
+    call
+}
+
+/// A step no shape accepts: the model failed.
+fn failed_step() -> Value {
+    json!({"kind": "nonsense"})
+}
+
+/// One question like [`change_turn`]: the paths the answer cites, the steps the
+/// person saw and the fake.
+async fn sources_turn(
+    h: &Harness,
+    question: &str,
+    script: Vec<Value>,
+) -> (Vec<String>, Vec<String>, Arc<FakeLlm>) {
+    let fake = FakeLlm::new(script);
+    let messages = vec![json!({"role": "user", "text": question})];
+    let outcome =
+        conversation_turn(h, Asker::Session(&h.walt), Some(DRAFTS), messages, &fake).await;
+    let events = parse_sse(&outcome.text);
+    assert!(events.iter().all(|(event, _)| event != "proposal"));
+    let of = |name: &str| -> Vec<Value> {
+        let named = events.iter().filter(|(event, _)| event == name);
+        named.filter_map(|(_, data)| data.clone()).collect()
+    };
+    let answer = of("answer").pop().expect("the turn answers");
+    let cited = answer["citations"].as_array().unwrap().iter();
+    let cited = cited.map(|page| page["path"].as_str().unwrap().to_owned());
+    let steps = of("step").into_iter().map(|step| step.to_string());
+    (cited.collect(), steps.collect(), fake)
+}
+
+/// Everything the final phase received after the system prompt.
+fn final_messages(fake: &FakeLlm) -> String {
+    let requests = fake.stream_recorded_requests();
+    let messages = requests.last().unwrap().messages.iter();
+    messages
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What the model last says stands: a question it took for a change is answered
+/// as a question, with its sources, whichever way the model corrects itself.
+#[tokio::test]
+async fn a_question_taken_for_a_change_is_answered_as_a_question() {
+    let h = harness(vec![], true).await;
+    let mut marked = read_draft();
+    marked["asks_for_change"] = json!(true);
+    let mut in_words = no_change_asked();
+    in_words["args"]["asks_for_change"] = json!("false");
+    in_words["args"]["reason"] = json!("it only asks");
+    let from_draft = |asks| decided_from(asks, &[DRAFTS_PAGE]);
+    let mut unmarked = tool("recent", json!({"folder": "notes"}));
+    unmarked["asks_for_change"] = json!(false);
+    let unsaid = json!({"kind": "answer", "citations": [DRAFTS_PAGE]});
+    for (script, calls) in [
+        (vec![read_draft(), from_draft(true), no_change_asked()], 3),
+        (vec![read_draft(), from_draft(true), in_words], 3),
+        // Said in one step and taken back in the next, whichever that is.
+        (vec![marked.clone(), unmarked, unsaid], 3),
+        (vec![marked, from_draft(false)], 2),
+    ] {
+        let case = format!("{script:?}");
+        let question = "is it worth deleting the draft page?";
+        let (cited, _, fake) = sources_turn(&h, question, script).await;
+        assert_eq!(fake.call_count(), calls, "{case}");
+        assert_eq!(cited, [DRAFTS_PAGE], "{case}");
+        assert_told_of_no_card(&fake, false);
+        assert!(!final_messages(&fake).contains("not_proposed"), "{case}");
+    }
+}
+
+/// A step that leaves the field out says nothing about it.
+#[tokio::test]
+async fn a_step_that_does_not_say_leaves_the_request_standing() {
+    let h = harness(vec![], true).await;
+    let mut read = read_draft();
+    read["asks_for_change"] = json!(true);
+    let answer = json!({"kind": "answer", "citations": []});
+    let script = vec![read, answer, add_line(DRAFTS_PAGE, None), decided(true)];
+    let (cards, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 1);
+}
+
+/// The model may have been led by a page to say it, so neither the model nor
+/// the final phase hears from the engine that the person asked for a change.
+#[tokio::test]
+async fn the_engine_never_states_that_the_person_asked_for_a_change() {
+    let h = harness(vec![], true).await;
+    let question = "what does it say?";
+    let script = vec![read_draft(), decided(true), declined("a page said so")];
+    let (_, _, fake) = sources_turn(&h, question, script).await;
+    let (_, ask) = final_ask(&fake);
+    let requests = fake.recorded_requests();
+    let sent_back = &requests.last().unwrap().messages.last().unwrap().content;
+    for text in [&ask, sent_back] {
+        assert!(!text.contains("he person asked for a change"), "{text}");
+        assert!(text.ends_with(question), "the person's own words: {text}");
+    }
+    assert!(ask.contains("If the person's question below asks for a change"));
+    assert!(sent_back.contains("you said that the person asks for a change"));
+}
+
+/// Taken back before anything was looked at, the question still needs the
+/// search any other would be asked for.
+#[tokio::test]
+async fn a_question_taken_for_a_change_is_still_asked_for_a_search() {
+    let h = harness(vec![], true).await;
+    let change = vec![decided(true), declined("no such page")];
+    for (script, searches) in [
+        (vec![decided(true), no_change_asked(), decided(false)], 1),
+        (change, 0),
+    ] {
+        let (_, _, fake) = sources_turn(&h, "is it worth it?", script).await;
+        assert_eq!(sent_back_with(&fake, OWES_A_PROPOSAL), 1);
+        assert_eq!(sent_back_with(&fake, OWES_A_SEARCH), searches);
+    }
+}
+
+/// The sources of a decision given back stay when the next one lists none, or
+/// never comes; a new list replaces them.
+#[tokio::test]
+async fn an_answer_given_back_keeps_its_sources() {
+    let h = harness(vec![], true).await;
+    let listing = || tool("recent", json!({"folder": "notes"}));
+    let from_draft = || decided_from(true, &[DRAFTS_PAGE]);
+    let made = || declined("the page already says it");
+    let missing = {
+        let mut step = decided_from(false, &[DRAFTS_PAGE]);
+        step["missing"] = json!(["who wrote it"]);
+        step
+    };
+    let topic = json!({"workspace": "default", "project": "scratch", "path": TOPIC});
+    for (name, script, expected) in [
+        (
+            "declined",
+            vec![read_draft(), from_draft(), made()],
+            DRAFTS_PAGE,
+        ),
+        (
+            "failed",
+            vec![read_draft(), from_draft(), failed_step()],
+            DRAFTS_PAGE,
+        ),
+        // Known only from a listing when the model cited it.
+        (
+            "failed, unread",
+            vec![listing(), from_draft(), failed_step()],
+            DRAFTS_PAGE,
+        ),
+        (
+            "something missing",
+            vec![read_draft(), missing, decided(false)],
+            DRAFTS_PAGE,
+        ),
+        (
+            "a new list",
+            vec![
+                read_draft(),
+                tool("read_page", topic),
+                from_draft(),
+                add_line("notes/none.md", None),
+                decided_from(true, &[TOPIC]),
+                decided(true),
+            ],
+            TOPIC,
+        ),
+    ] {
+        let (cited, _, _) = sources_turn(&h, "add what it says", script).await;
+        assert_eq!(cited, [expected], "{name}");
+    }
+}
+
+/// After proposing nothing the model answers in the common shape: asked which
+/// pages it used, it can list them.
+#[tokio::test]
+async fn a_model_that_declined_can_still_list_its_sources() {
+    let h = harness(vec![], true).await;
+    let script = vec![
+        tool("recent", json!({"folder": "notes"})),
+        decided(true),
+        declined("WHICH-LINE"),
+        decided_from(true, &[DRAFTS_PAGE]),
+    ];
+    let (cited, _, fake) = sources_turn(&h, "change the draft page", script).await;
+    assert_eq!(fake.call_count(), 4);
+    assert_eq!(sent_back_with(&fake, "list in `citations`"), 1);
+    assert_eq!(cited, [DRAFTS_PAGE]);
+    assert!(final_messages(&fake).contains("WHICH-LINE"));
+}
+
+/// A reason given before a proposal is not the reason that one failed.
+#[tokio::test]
+async fn an_old_reason_is_not_told_after_a_later_proposal() {
+    let h = harness(vec![], true).await;
+    let script = vec![
+        tool("recent", json!({"folder": "notes"})),
+        decided(true),
+        declined("OLD-REASON"),
+        add_line("notes/none.md", None),
+        decided(true),
+    ];
+    let (_, _, fake) = sources_turn(&h, "change the draft page", script).await;
+    let sent = final_messages(&fake);
+    assert!(sent.contains("tool=\"propose_patch_page\""), "{sent}");
+    assert!(!sent.contains("OLD-REASON"), "{sent}");
+}
+
+/// The call that proposes nothing means the same after a refused proposal: it
+/// is no unknown tool, and its reason reaches the answer.
+#[tokio::test]
+async fn nothing_to_propose_is_understood_after_a_refused_proposal() {
+    let h = harness(vec![], true).await;
+    // The page was not read, which a model can fix.
+    let start = || {
+        let listing = tool("recent", json!({"folder": "notes"}));
+        vec![listing, decided(true), add_line(DRAFTS_PAGE, None)]
+    };
+    let gives_up = as_a_step(declined("THE-REASON"));
+    let script = [start(), vec![gives_up, decided(true)]].concat();
+    let (_, steps, fake) = sources_turn(&h, "add a line", script).await;
+    assert_eq!(steps.len(), 2, "the listing and the proposal: {steps:?}");
+    assert!(final_messages(&fake).contains("THE-REASON"));
+    assert_eq!(sent_back_with(&fake, "Your last proposal was refused"), 1);
+    assert_told_of_no_card(&fake, true);
+
+    // And when no change was asked for, nothing presses for one, nor tells the
+    // final phase of the one refused.
+    let script = [start(), vec![as_a_step(no_change_asked())]].concat();
+    let (_, steps, fake) = sources_turn(&h, "is a line missing?", script).await;
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(fake.call_count(), 4);
+    assert_eq!(sent_back_with(&fake, "Your last proposal was refused"), 0);
+    assert_told_of_no_card(&fake, false);
+    let sent = final_messages(&fake);
+    assert!(!sent.contains("tool=\"propose_"), "{sent}");
+}
+
 /// The results name a page `workspace/project/path`, and the model copies it.
 /// That names the page and opens nothing.
 #[tokio::test]
@@ -11232,12 +11487,19 @@ async fn a_proposal_may_name_the_page_it_read_by_its_full_name() {
         )
     };
     let other = format!("default/scratch/{TOPIC}");
+    let in_workspace = |workspace: &str| {
+        let mut call = add_line(&full, None);
+        call["args"]["workspace"] = json!(workspace);
+        call
+    };
     for (script, proposed) in [
         (vec![read_draft(), add_line(&full, None)], true),
         (vec![read_draft(), add_line(&full, Some(DRAFTS))], true),
         // The parts disagree, the page was not read, or it is not of the scope.
         (vec![read_draft(), add_line(&full, Some("scratch"))], false),
         (vec![add_line(&full, None)], false),
+        (vec![read_draft(), in_workspace("default")], true),
+        (vec![read_draft(), in_workspace("elsewhere")], false),
         (vec![read("scratch", TOPIC), add_line(&other, None)], false),
     ] {
         let case = format!("{script:?}");
@@ -11250,6 +11512,19 @@ async fn a_proposal_may_name_the_page_it_read_by_its_full_name() {
             assert_eq!(card["body"]["path"], DRAFTS_PAGE);
         }
     }
+}
+
+/// A page whose path is spelled like the full name of another is itself.
+#[tokio::test]
+async fn a_path_spelled_like_a_full_name_names_its_own_page() {
+    let h = harness(vec![], true).await;
+    let full = format!("default/{DRAFTS}/{DRAFTS_PAGE}");
+    seed_page(&h.wiki, h.ws, h.drafts, &full, "a page of its own").await;
+    let own = tool("read_page", json!({"path": full}));
+    let script = vec![read_draft(), own, add_line(&full, None), decided(true)];
+    let (cards, _) = change_turn(&h, &h.walt, "add a line", script).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["body"]["path"], full);
 }
 
 /// A model that only sends its proposal again is done: the turn ends in the
