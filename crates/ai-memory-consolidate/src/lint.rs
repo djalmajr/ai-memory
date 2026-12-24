@@ -730,6 +730,7 @@ async fn contradiction_pass(
         messages: vec![ChatMessage {
             role: Role::User,
             content: prompt,
+            images: Vec::new(),
         }],
         // Generous output budget so multi-finding reports don't
         // truncate mid-JSON. Same rationale as consolidator/bootstrap.

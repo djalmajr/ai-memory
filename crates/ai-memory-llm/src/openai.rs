@@ -11,13 +11,14 @@ use tracing::{info, warn};
 
 use crate::api_key_file::ApiKeyFile;
 use crate::error::{LlmError, LlmResult};
+use crate::images::{DataUrl, ensure_images_accepted, hide_image_data, hide_image_data_in_stream};
 use crate::provider::{DeltaStream, LlmProvider};
-use crate::response::{provider_error, response_json_limited};
+use crate::response::{ProviderFailure, response_json_limited};
 use reqwest::header::{HeaderName, HeaderValue};
 
 use crate::types::{
-    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, StructuredResponse,
-    Usage,
+    ChatMessage, ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort,
+    StructuredResponse, Usage,
 };
 
 /// Default OpenAI API base.
@@ -135,7 +136,37 @@ enum SseDispatch {
     Ignore,
 }
 
-fn dispatch_sse_event(event: SseEvent, status: u16) -> SseDispatch {
+/// Whether a gateway's `error` object says that no backend took the request,
+/// for lack of room, of any backend, or of an answer about the caller's quota.
+/// Any other type leaves the delivery uncertain.
+pub(crate) fn is_refusal_before_delivery(error: &serde_json::Value) -> bool {
+    matches!(
+        error.get("type").and_then(serde_json::Value::as_str),
+        Some(
+            "llm_capacity"
+                | "llm_backend_capacity"
+                | "llm_unavailable"
+                | "llm_media_capacity"
+                | "llm_session_capacity"
+                | "llm_cold_prefill_capacity"
+                | "quota_unavailable"
+        )
+    )
+}
+
+/// A refusal before delivery that arrived as the first event of a stream. An
+/// event carries no `Retry-After`, and its body is never cut, so the type stays
+/// readable in it.
+fn stream_refusal(body: String) -> LlmError {
+    LlmError::Capacity {
+        body,
+        retry_after_secs: 0,
+    }
+}
+
+/// `started` turns true at the first chunk of a completion: from then on a
+/// model has the request, and no later error is a refusal before delivery.
+fn dispatch_sse_event(event: SseEvent, status: u16, started: &mut bool) -> SseDispatch {
     let joined = event.data_lines.join("\n");
     // An `event: error` — with data, empty data, or whitespace-only data —
     // is the provider reporting a failure in-band: map it like `complete`
@@ -143,6 +174,12 @@ fn dispatch_sse_event(event: SseEvent, status: u16) -> SseDispatch {
     // delivered. This runs BEFORE the data-less ignore so an empty error
     // event is never swallowed.
     if event.event_name.as_deref() == Some("error") {
+        if !*started
+            && serde_json::from_str::<serde_json::Value>(&joined)
+                .is_ok_and(|value| value.get("error").is_some_and(is_refusal_before_delivery))
+        {
+            return SseDispatch::Fail(stream_refusal(joined));
+        }
         return SseDispatch::Fail(LlmError::Provider {
             status,
             body: if joined.trim().is_empty() {
@@ -166,12 +203,17 @@ fn dispatch_sse_event(event: SseEvent, status: u16) -> SseDispatch {
     match serde_json::from_str::<StreamDeltaChunk>(&joined) {
         Ok(chunk) => {
             if let Some(error) = chunk.error {
+                if !*started && is_refusal_before_delivery(&error) {
+                    let body = serde_json::json!({ "error": error }).to_string();
+                    return SseDispatch::Fail(stream_refusal(body));
+                }
                 return SseDispatch::Fail(LlmError::Provider {
                     status,
                     body: error.to_string(),
                     retry_after: None,
                 });
             }
+            *started |= !chunk.choices.is_empty();
             match chunk
                 .choices
                 .into_iter()
@@ -253,8 +295,9 @@ fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
             false,
             model,
             status,
+            false,
         ),
-        |(mut chunks, mut buf, mut event, done, model, status)| async move {
+        |(mut chunks, mut buf, mut event, done, model, status, mut started)| async move {
             if done {
                 return None;
             }
@@ -266,18 +309,22 @@ fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
                         // without its blank line) still dispatches; then
                         // the stream is truncated — it never said [DONE].
                         if !event.data_lines.is_empty() || event.event_name.is_some() {
-                            match dispatch_sse_event(std::mem::take(&mut event), status) {
+                            match dispatch_sse_event(
+                                std::mem::take(&mut event),
+                                status,
+                                &mut started,
+                            ) {
                                 SseDispatch::Done => return None,
                                 SseDispatch::Yield(text) => {
                                     return Some((
                                         Ok(text),
-                                        (chunks, buf, event, done, model, status),
+                                        (chunks, buf, event, done, model, status, started),
                                     ));
                                 }
                                 SseDispatch::Fail(error) => {
                                     return Some((
                                         Err(error),
-                                        (chunks, buf, event, true, model, status),
+                                        (chunks, buf, event, true, model, status, started),
                                     ));
                                 }
                                 SseDispatch::Ignore => {}
@@ -288,13 +335,13 @@ fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
                                 model: model.clone(),
                                 completion_tokens: None,
                             }),
-                            (chunks, buf, event, true, model, status),
+                            (chunks, buf, event, true, model, status, started),
                         ));
                     }
                     Err(error) => {
                         return Some((
                             Err(LlmError::from(error)),
-                            (chunks, buf, event, true, model, status),
+                            (chunks, buf, event, true, model, status, started),
                         ));
                     }
                 };
@@ -304,13 +351,19 @@ fn sse_delta_stream(response: reqwest::Response, model: String) -> DeltaStream {
                 }
                 if text.is_empty() {
                     // A blank line closes the event.
-                    match dispatch_sse_event(std::mem::take(&mut event), status) {
+                    match dispatch_sse_event(std::mem::take(&mut event), status, &mut started) {
                         SseDispatch::Done => return None,
                         SseDispatch::Yield(content) => {
-                            return Some((Ok(content), (chunks, buf, event, done, model, status)));
+                            return Some((
+                                Ok(content),
+                                (chunks, buf, event, done, model, status, started),
+                            ));
                         }
                         SseDispatch::Fail(error) => {
-                            return Some((Err(error), (chunks, buf, event, true, model, status)));
+                            return Some((
+                                Err(error),
+                                (chunks, buf, event, true, model, status, started),
+                            ));
                         }
                         SseDispatch::Ignore => {}
                     }
@@ -564,6 +617,9 @@ impl OpenAiProvider {
 
 #[derive(Debug, Serialize)]
 struct OpenAiRequest<'a> {
+    /// Not sent: tells the error path that the reply must not be repeated.
+    #[serde(skip)]
+    had_images: bool,
     model: &'a str,
     messages: Vec<OpenAiMsg<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -611,7 +667,45 @@ struct OpenAiReasoning {
 #[derive(Debug, Serialize)]
 struct OpenAiMsg<'a> {
     role: &'a str,
-    content: &'a str,
+    content: OpenAiContent<'a>,
+}
+
+/// A message's `content`: a plain string, or parts when it has images.
+/// <https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum OpenAiContent<'a> {
+    Text(&'a str),
+    Parts(Vec<OpenAiPart<'a>>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum OpenAiPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: OpenAiImageUrl<'a> },
+}
+
+#[derive(Debug, Serialize)]
+struct OpenAiImageUrl<'a> {
+    url: DataUrl<'a>,
+}
+
+impl<'a> OpenAiContent<'a> {
+    fn of(message: &'a ChatMessage) -> Self {
+        if message.images.is_empty() {
+            return Self::Text(&message.content);
+        }
+        let text = (!message.content.trim().is_empty()).then_some(OpenAiPart::Text {
+            text: &message.content,
+        });
+        let images = message.images.iter().map(|image| OpenAiPart::ImageUrl {
+            image_url: OpenAiImageUrl {
+                url: DataUrl(image),
+            },
+        });
+        Self::Parts(text.into_iter().chain(images).collect())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -675,6 +769,10 @@ impl LlmProvider for OpenAiProvider {
         &self.model
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
         self.complete_with_operation_id(request, LlmOperationId::new())
             .await
@@ -685,9 +783,11 @@ impl LlmProvider for OpenAiProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let response = self
             .post(&self.build_request(&request, None), operation_id)
-            .await?;
+            .await
+            .map_err(|error| hide_image_data(error, request.has_images()))?;
         Ok(self.to_chat_response(response))
     }
 
@@ -718,9 +818,12 @@ impl LlmProvider for OpenAiProvider {
         schema: serde_json::Value,
         operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
+        let had_images = request.has_images();
         let operation_id = operation_id.unwrap_or_default();
         self.complete_structured(request, schema, operation_id)
             .await
+            .map_err(|error| hide_image_data(error, had_images))
     }
 }
 
@@ -736,9 +839,11 @@ impl OpenAiProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<(ChatResponse, Option<String>)> {
+        ensure_images_accepted(self, &request)?;
         let response = self
             .post(&self.build_request(&request, None), operation_id)
-            .await?;
+            .await
+            .map_err(|error| hide_image_data(error, request.has_images()))?;
         let finish_reason = response
             .choices
             .first()
@@ -816,13 +921,13 @@ impl OpenAiProvider {
         if let Some(sys) = request.system.as_deref() {
             messages.push(OpenAiMsg {
                 role: "system",
-                content: sys,
+                content: OpenAiContent::Text(sys),
             });
         }
         for m in &request.messages {
             messages.push(OpenAiMsg {
                 role: m.role.as_str(),
-                content: &m.content,
+                content: OpenAiContent::of(m),
             });
         }
         // `Compat` backends (Ollama, vLLM, LM Studio, …) speak the
@@ -864,6 +969,7 @@ impl OpenAiProvider {
                 enable_thinking: false,
             });
         OpenAiRequest {
+            had_images: request.has_images(),
             model: &self.model,
             messages,
             stream: self.stream,
@@ -903,14 +1009,16 @@ impl OpenAiProvider {
         }
     }
 
-    async fn post<B: Serialize>(
+    async fn post(
         &self,
-        body: &B,
+        body: &OpenAiRequest<'_>,
         operation_id: LlmOperationId,
     ) -> LlmResult<OpenAiResponse> {
         let resp = self.send_resolved(body, &operation_id).await?;
         if !resp.status().is_success() {
-            return Err(provider_error(resp).await);
+            return Err(ProviderFailure::read(resp)
+                .await
+                .into_error(body.had_images));
         }
         response_json_limited::<OpenAiResponse>(resp).await
     }
@@ -918,9 +1026,9 @@ impl OpenAiProvider {
     /// Resolve the API key (including the key-file 401 retry) and send;
     /// status checking and body handling stay with the caller. Shared by
     /// `post` and `complete_stream` so both keep one transport contract.
-    async fn send_resolved<B: Serialize>(
+    async fn send_resolved(
         &self,
-        body: &B,
+        body: &OpenAiRequest<'_>,
         operation_id: &LlmOperationId,
     ) -> LlmResult<reqwest::Response> {
         match &self.api_key_file {
@@ -960,18 +1068,26 @@ impl OpenAiProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<DeltaStream> {
+        ensure_images_accepted(self, &request)?;
+        let had_images = request.has_images();
         let mut body = self.build_request(&request, None);
         body.stream = Some(true);
-        let resp = self.send_resolved(&body, &operation_id).await?;
+        let resp = self
+            .send_resolved(&body, &operation_id)
+            .await
+            .map_err(|error| hide_image_data(error, had_images))?;
         if !resp.status().is_success() {
-            return Err(provider_error(resp).await);
+            return Err(ProviderFailure::read(resp).await.into_error(had_images));
         }
-        Ok(sse_delta_stream(resp, self.model.clone()))
+        Ok(hide_image_data_in_stream(
+            sse_delta_stream(resp, self.model.clone()),
+            had_images,
+        ))
     }
 
-    async fn send<B: Serialize>(
+    async fn send(
         &self,
-        body: &B,
+        body: &OpenAiRequest<'_>,
         operation_id: &LlmOperationId,
         api_key: &SecretString,
     ) -> LlmResult<reqwest::Response> {
@@ -1060,41 +1176,9 @@ impl OpenAiProvider {
         };
         let status = response.status();
         if !status.is_success() && status != reqwest::StatusCode::UNAUTHORIZED {
-            // `provider_error` is the one reader of the provider's retry
-            // hint; the typed rejections below only reclassify its result.
-            let error = match provider_error(response).await {
-                // Exhausted quota needs the quota cooldown, with no delayed
-                // rate-limit replay, even when the provider reports it as 429.
-                error if error.is_quota_exhausted() => error,
-                LlmError::Provider {
-                    body, retry_after, ..
-                } if status == reqwest::StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited {
-                    body,
-                    retry_after_secs: retry_after.map(whole_seconds_rounded_up),
-                },
-                LlmError::Provider {
-                    body,
-                    retry_after: Some(retry_after),
-                    ..
-                } if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    && serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .is_some_and(|value| {
-                            matches!(
-                                value
-                                    .pointer("/error/type")
-                                    .and_then(serde_json::Value::as_str),
-                                Some("llm_capacity" | "llm_backend_capacity" | "llm_unavailable")
-                            )
-                        }) =>
-                {
-                    LlmError::Capacity {
-                        body,
-                        retry_after_secs: whole_seconds_rounded_up(retry_after),
-                    }
-                }
-                error => error,
-            };
+            let error = ProviderFailure::read(response)
+                .await
+                .into_chat_completions_error(body.had_images);
             warn!(
                 operation_id = %operation_id,
                 status = status.as_u16(),
@@ -1152,7 +1236,7 @@ fn insert_request_metadata(headers: &mut ExtraHeaders, operation_id: &LlmOperati
 /// rounded up so a sub-second hint never becomes an immediate replay.
 /// Saturates: the hint is provider-controlled, and a wrapped sum would turn
 /// the longest possible delay into a zero-second one.
-fn whole_seconds_rounded_up(delay: Duration) -> u64 {
+pub(crate) fn whole_seconds_rounded_up(delay: Duration) -> u64 {
     delay
         .as_secs()
         .saturating_add(u64::from(delay.subsec_nanos() > 0))
@@ -1403,6 +1487,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "hi".to_string(),
+                images: Vec::new(),
             }],
             max_tokens: 256,
             temperature: None,
@@ -1807,6 +1892,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "x".into(),
+                images: Vec::new(),
             }],
             max_tokens: 64_000,
             temperature: None,
@@ -1827,6 +1913,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "x".into(),
+                images: Vec::new(),
             }],
             max_tokens: 256,
             temperature: Some(0.2),
@@ -1847,6 +1934,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "x".into(),
+                images: Vec::new(),
             }],
             max_tokens: 64_000,
             temperature: Some(0.2),
@@ -1868,6 +1956,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "x".into(),
+                images: Vec::new(),
             }],
             max_tokens: 256,
             temperature: Some(0.2),
@@ -1895,6 +1984,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "x".into(),
+                images: Vec::new(),
             }],
             max_tokens: 64_000,
             temperature: Some(0.2),
@@ -2050,6 +2140,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: "x".into(),
+                images: Vec::new(),
             }],
             max_tokens: 64_000,
             temperature: None,
@@ -2569,6 +2660,11 @@ mod tests {
     const UNAVAILABLE: &str =
         r#"{"error":{"type":"llm_unavailable","message":"no backend is ready"}}"#;
 
+    /// What a gateway that could not read the caller's quota answers. The
+    /// message holds a phrase that means exhausted quota elsewhere.
+    const QUOTA_UNAVAILABLE: &str =
+        r#"{"error":{"type":"quota_unavailable","message":"could not check the monthly quota"}}"#;
+
     #[tokio::test]
     async fn only_a_typed_503_with_retry_after_is_a_refusal_before_delivery() {
         for (status, retry_after, body, refused) in [
@@ -2578,6 +2674,32 @@ mod tests {
                 true,
                 r#"{"error":{"type":"llm_backend_capacity"}}"#,
                 true,
+            ),
+            (
+                503,
+                true,
+                r#"{"error":{"type":"llm_media_capacity"}}"#,
+                true,
+            ),
+            (
+                503,
+                true,
+                r#"{"error":{"type":"llm_session_capacity"}}"#,
+                true,
+            ),
+            (
+                503,
+                true,
+                r#"{"error":{"type":"llm_cold_prefill_capacity"}}"#,
+                true,
+            ),
+            (503, true, QUOTA_UNAVAILABLE, true),
+            (503, false, QUOTA_UNAVAILABLE, false),
+            (
+                503,
+                true,
+                r#"{"error":{"type":"token_metering_unavailable"}}"#,
+                false,
             ),
             (503, false, UNAVAILABLE, false),
             (502, true, UNAVAILABLE, false),

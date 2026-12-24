@@ -35,6 +35,18 @@ pub trait LlmProvider: Send + Sync {
     /// The model identifier this provider will hit.
     fn model(&self) -> &str;
 
+    /// Whether a user message's images reach the model.
+    ///
+    /// This reports what the provider can send, not what the configured model
+    /// can see. A provider that returns `false`, the default, refuses a
+    /// request with images with
+    /// [`LlmError::ImagesUnsupported`](crate::LlmError::ImagesUnsupported)
+    /// before any network call. A wrapper must forward its inner provider's
+    /// answer.
+    fn supports_images(&self) -> bool {
+        false
+    }
+
     /// Plain text completion.
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse>;
 

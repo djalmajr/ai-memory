@@ -295,6 +295,7 @@ impl QaEngine {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: user,
+                images: Vec::new(),
             }],
             max_tokens: ANSWER_MAX_TOKENS,
             temperature: Some(0.0),
@@ -318,6 +319,7 @@ impl QaEngine {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: grade_user_prompt(question, gold, candidate),
+                images: Vec::new(),
             }],
             max_tokens: GRADE_MAX_TOKENS,
             temperature: Some(0.0),

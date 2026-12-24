@@ -810,6 +810,7 @@ pub async fn run_auto_improve_review(
                 messages: vec![ChatMessage {
                     role: Role::User,
                     content: prompt_input.prompt,
+                    images: Vec::new(),
                 }],
                 max_tokens: DEFAULT_REVIEW_MAX_TOKENS,
                 temperature: Some(0.1),

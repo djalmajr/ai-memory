@@ -311,6 +311,7 @@ pub async fn run_experience_review(
         messages: vec![ChatMessage {
             role: Role::User,
             content: prompt,
+            images: Vec::new(),
         }],
         max_tokens: REVIEW_MAX_TOKENS,
         temperature: Some(0.1),

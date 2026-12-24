@@ -33,6 +33,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{FailoverClass, LlmError, LlmResult};
 use crate::health::CandidateHealth;
+use crate::images::ensure_images_accepted;
 use crate::provider::{DeltaStream, LlmProvider};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
 
@@ -94,6 +95,24 @@ struct CandidateState {
 struct CandidateEntry {
     candidate: Candidate,
     state: Mutex<CandidateState>,
+}
+
+impl CandidateEntry {
+    /// Whether the request has images this candidate cannot send. Skipping it
+    /// is not a failure: its circuit and health stay as they were, and the
+    /// error of an exhausted chain covers only the candidates that could
+    /// have answered.
+    fn cannot_take(&self, request: &ChatRequest) -> bool {
+        let skip = request.has_images() && !self.candidate.inner.supports_images();
+        if skip {
+            debug!(
+                provider = self.candidate.provider,
+                model = %self.candidate.model,
+                "llm fallback candidate skipped: it does not accept images"
+            );
+        }
+        skip
+    }
 }
 
 struct CandidateFailure {
@@ -395,11 +414,23 @@ impl LlmProvider for FallbackLlmProvider {
             .map_or("", |entry| entry.candidate.model.as_str())
     }
 
+    /// The primary's answer: a reserve without image support is skipped for a
+    /// request with images, and one with it does not make up for the primary.
+    fn supports_images(&self) -> bool {
+        self.entries
+            .first()
+            .is_some_and(|entry| entry.candidate.inner.supports_images())
+    }
+
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let mut attempted = 0usize;
         let mut summary = Vec::new();
         let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
+            if entry.cannot_take(&request) {
+                continue;
+            }
             if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
                 summary.push(description);
                 transport_unreachable &= skipped_for_transport;
@@ -431,10 +462,14 @@ impl LlmProvider for FallbackLlmProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let mut attempted = 0usize;
         let mut summary = Vec::new();
         let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
+            if entry.cannot_take(&request) {
+                continue;
+            }
             if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
                 summary.push(description);
                 transport_unreachable &= skipped_for_transport;
@@ -495,10 +530,14 @@ impl LlmProvider for FallbackLlmProvider {
         schema: serde_json::Value,
         operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         let mut attempted = 0usize;
         let mut summary = Vec::new();
         let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
+            if entry.cannot_take(&request) {
+                continue;
+            }
             if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
                 summary.push(description);
                 transport_unreachable &= skipped_for_transport;
@@ -540,10 +579,14 @@ impl LlmProvider for FallbackLlmProvider {
         // to the caller instead of silently restarting generation (and is
         // not recorded as a candidate error; the call succeeded as far as
         // the chain is concerned).
+        ensure_images_accepted(self, &request)?;
         let mut attempted = 0usize;
         let mut summary = Vec::new();
         let mut transport_unreachable = !self.entries.is_empty();
         for (i, entry) in self.entries.iter().enumerate() {
+            if entry.cannot_take(&request) {
+                continue;
+            }
             if let Some((description, skipped_for_transport)) = self.skipped_candidate(i) {
                 summary.push(description);
                 transport_unreachable &= skipped_for_transport;

@@ -204,6 +204,7 @@ impl Reranker for LlmReranker {
             messages: vec![ChatMessage {
                 role: Role::User,
                 content: serde_json::to_string(&input)?,
+                images: Vec::new(),
             }],
             // One small JSON object per candidate; 4K is generous even
             // for 30 candidates plus a reasoning model's overhead.

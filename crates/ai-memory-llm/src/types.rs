@@ -5,6 +5,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::images::ChatImage;
+
 /// Identifier shared by every HTTP attempt for one logical LLM operation.
 ///
 /// Fresh per operation: the caller of one LLM operation (a consolidation
@@ -217,6 +219,11 @@ pub struct ChatMessage {
     pub role: Role,
     /// Message text.
     pub content: String,
+    /// Images sent with the text. Only a user message may carry them, and only
+    /// to a provider that reports [`supports_images`](crate::LlmProvider::supports_images).
+    /// Never serialized: only a provider's own request body carries image data.
+    #[serde(skip)]
+    pub images: Vec<ChatImage>,
 }
 
 impl ChatMessage {
@@ -226,7 +233,15 @@ impl ChatMessage {
         Self {
             role: Role::User,
             content: content.into(),
+            images: Vec::new(),
         }
+    }
+
+    /// Attach images to a user message.
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<ChatImage>) -> Self {
+        self.images = images;
+        self
     }
 
     /// Convenience constructor.
@@ -235,6 +250,7 @@ impl ChatMessage {
         Self {
             role: Role::Assistant,
             content: content.into(),
+            images: Vec::new(),
         }
     }
 }
@@ -262,6 +278,21 @@ impl ChatRequest {
             max_tokens: 1024,
             temperature: None,
         }
+    }
+
+    /// Number of images attached to the messages.
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|message| message.images.len())
+            .sum()
+    }
+
+    /// Whether any message carries an image.
+    #[must_use]
+    pub fn has_images(&self) -> bool {
+        self.image_count() > 0
     }
 
     /// Override the max-tokens cap.

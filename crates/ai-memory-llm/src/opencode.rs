@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::AnthropicProvider;
 use crate::error::{LlmError, LlmResult};
+use crate::images::ensure_images_accepted;
 use crate::openai::{
     STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas, normalize_openai_base,
 };
@@ -165,6 +166,7 @@ impl LlmProvider for OpenCodeProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         match self.api() {
             OpenCodeApi::ChatCompletions => {
                 self.chat_completions
@@ -207,6 +209,7 @@ impl LlmProvider for OpenCodeProvider {
         schema: serde_json::Value,
         operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         let operation_id = operation_id.unwrap_or_default();
         match self.api() {
             OpenCodeApi::ChatCompletions => {

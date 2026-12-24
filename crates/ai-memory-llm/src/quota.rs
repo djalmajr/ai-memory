@@ -12,7 +12,10 @@
 //!
 //! Only the bounded body that [`crate::LlmError::Provider`] already carries
 //! (at most 1 KiB, secrets scrubbed) is inspected, and the result is a
-//! boolean: no part of the body leaves this module.
+//! boolean: no part of the body leaves this module. Two decisions need the
+//! whole body, before the cut: that an error is `quota_unavailable`, and every
+//! one about a request with images, whose body is not kept
+//! (`ProviderFailure` in `response.rs`).
 
 /// Case-insensitive markers that identify credit, quota, billing or disabled
 /// account failures in a provider error body. Every entry is a provider's
@@ -74,11 +77,24 @@ pub(crate) fn is_quota_exhaustion(status: u16, body: &str) -> bool {
     if !(400..=599).contains(&status) || body.is_empty() {
         return false;
     }
+    // A gateway that could not read the quota says nothing about how much is
+    // left, whatever words its message uses.
+    if is_quota_unavailable(body) {
+        return false;
+    }
     let lower = body.to_ascii_lowercase();
     if QUOTA_MARKERS.iter().any(|marker| lower.contains(marker)) {
         return true;
     }
     gemini_daily_or_zero_quota(&lower)
+}
+
+/// Whether `body` is a gateway's `quota_unavailable` error. Only the whole body
+/// can tell: cut, it is no longer JSON.
+pub(crate) fn is_quota_unavailable(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+        value.pointer("/error/type").and_then(|kind| kind.as_str()) == Some("quota_unavailable")
+    })
 }
 
 /// Gemini answers both a per-minute rate limit and an exhausted daily (or

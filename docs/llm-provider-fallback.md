@@ -163,7 +163,8 @@ both.
 | --- | --- | --- |
 | 429 with `Retry-After` | No immediate failover | The admission wrapper waits for the requested delay and retries once. |
 | 429 without `Retry-After` | No immediate failover | No server delay is known; the caller receives the error. |
-| 503 with `Retry-After` and error type `llm_capacity`, `llm_backend_capacity` or `llm_unavailable` | Yes | The gateway refused the request before any model took it: no room, or no backend at all. |
+| 503 with `Retry-After` and error type `llm_capacity`, `llm_backend_capacity`, `llm_media_capacity`, `llm_session_capacity`, `llm_cold_prefill_capacity`, `llm_unavailable` or `quota_unavailable` | Yes | The gateway refused the request before any model took it: no room, no backend at all, or no way to check the caller's quota. |
+| One of those error types in a stream that opened with 200, before any chunk of the answer | Yes | The same refusal, without a header. |
 | 503 without `Retry-After`, or with any other body | No immediate failover | Delivery may have happened, as below. |
 | Connection failure | Yes | No request reached the HTTP endpoint. |
 | Timeout, 499, 502, other 5xx | No immediate failover | Delivery may have happened. The admission wrapper waits at least 60 s plus jitter and replays at most once. |
@@ -187,7 +188,9 @@ circuit. Restarting the server clears circuits. The implementation
 uses no durable circuit state and no separate forced request deadline.
 
 The error type is `error.type` in the JSON body of an OpenAI-compatible
-endpoint. The call that gets the refusal is the one the next candidate answers,
+endpoint. `quota_unavailable` is a failed quota check, not an exhausted quota, so it
+gets the short cooldown, whatever its message says. The type is read from the whole
+body, before it is cut to 1 KiB. The call that gets the refusal is the one the next candidate answers,
 with no wait. Without another candidate the caller gets the error at once; a 503
 of any other kind is replayed after 60 to 75 seconds first.
 
@@ -201,6 +204,14 @@ When every candidate fails at the HTTP transport layer or remains in a circuit
 opened by that failure, the durable SessionEnd queue uses the same bounded
 outage backoff and passive recovery as for an unreachable direct provider.
 The chain still returns immediately to callers that do not use the durable queue.
+
+## Requests with images
+
+The chain accepts images when its primary does. If the primary does not, the
+chain refuses the request, even with a fallback that could take it. When the
+primary fails over, a fallback without image support is skipped: it is not called,
+its circuit and health do not change, and the aggregate error leaves it out. The
+image goes to the next fallback that accepts images.
 
 ## Credit and quota exhaustion
 
@@ -216,7 +227,8 @@ ran.
 that are safe to retry immediately. The quota check lives in
 `crates/ai-memory-llm/src/quota.rs`. It reads only the bounded error body that
 `LlmError::Provider` already carries (at most 1 KiB, with secrets scrubbed),
-returns a boolean, and logs no part of the body.
+returns a boolean, and logs no part of the body. For a request with images it reads
+the whole body, because none of it is kept.
 
 | Provider | Signal treated as `QuotaExhausted` |
 | --- | --- |

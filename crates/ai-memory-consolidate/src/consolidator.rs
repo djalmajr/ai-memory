@@ -3007,6 +3007,7 @@ fn build_map_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: render_map_user(session_id, chunk_no, total_chunks, parts),
+            images: Vec::new(),
         }],
         max_tokens: MAP_MAX_OUTPUT_TOKENS,
         temperature: Some(0.2),
@@ -3206,6 +3207,7 @@ fn build_reduce_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: user,
+            images: Vec::new(),
         }],
         max_tokens: REDUCE_MAX_OUTPUT_TOKENS,
         temperature: Some(0.2),
@@ -3376,6 +3378,7 @@ fn build_final_request_single(
         messages: vec![ChatMessage {
             role: Role::User,
             content: user,
+            images: Vec::new(),
         }],
         max_tokens: budgets.max_output_tokens,
         temperature: Some(0.2),
@@ -4086,6 +4089,7 @@ fn assemble_batch_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: buf,
+            images: Vec::new(),
         }],
         max_tokens: budgets.max_output_tokens,
         temperature: Some(0.2),
@@ -4232,6 +4236,7 @@ fn assemble_single_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: buf,
+            images: Vec::new(),
         }],
         max_tokens: budgets.max_output_tokens,
         temperature: Some(0.2),

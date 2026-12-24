@@ -10359,6 +10359,7 @@ fn build_explore_request(
         messages: vec![ai_memory_llm::ChatMessage {
             role: ai_memory_llm::Role::User,
             content: user,
+            images: Vec::new(),
         }],
         // memory_explore returns prose, not JSON, so a truncated
         // response is degraded but not unparseable. Still generous
@@ -10707,6 +10708,7 @@ fn prepare_answer_request<'a>(
         messages: vec![ai_memory_llm::ChatMessage {
             role: ai_memory_llm::Role::User,
             content: user,
+            images: Vec::new(),
         }],
         max_tokens: output,
         temperature: Some(0.1),
@@ -10764,6 +10766,7 @@ fn build_answer_request<'a>(
         messages: vec![ai_memory_llm::ChatMessage {
             role: ai_memory_llm::Role::User,
             content: user,
+            images: Vec::new(),
         }],
         // Base budget scaled by the reasoning tier; `Minimal` keeps 2_000
         // (byte-identical to the pre-tier answer path).

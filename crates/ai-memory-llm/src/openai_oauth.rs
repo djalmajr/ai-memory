@@ -18,6 +18,7 @@ use tracing::info;
 use crate::auth_file::now_ms;
 use crate::codex_responses::{CodexResponsesAuth, post_codex_responses};
 use crate::error::{LlmError, LlmResult};
+use crate::images::ensure_images_accepted;
 use crate::openai::{STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas};
 use crate::provider::LlmProvider;
 use crate::stored_token::{StoredOAuthToken, credential_endpoint, refresh_grant};
@@ -236,6 +237,7 @@ impl LlmProvider for OpenAiOAuthProvider {
     }
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let response = self
             .post(&build_request(
                 &self.model,
@@ -264,6 +266,7 @@ impl LlmProvider for OpenAiOAuthProvider {
         mut schema: serde_json::Value,
         _operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         enforce_strict_object_schemas(&mut schema);
         let response_format = CodexText {
             format: CodexTextFormat::JsonSchema {

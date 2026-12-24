@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 use crate::auth::CodexAuth;
 use crate::codex_responses::{CODEX_RESPONSES_URL, CodexResponsesAuth, post_codex_responses};
 use crate::error::{LlmError, LlmResult};
+use crate::images::ensure_images_accepted;
 use crate::openai::{STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas};
 use crate::openai_oauth::{
     CodexResponsesRequest, CodexText, CodexTextFormat, build_request, into_chat_response,
@@ -181,6 +182,7 @@ impl LlmProvider for CodexProvider {
     }
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let response = self
             .post(&build_request(
                 &self.model,
@@ -209,6 +211,7 @@ impl LlmProvider for CodexProvider {
         mut schema: serde_json::Value,
         _operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         enforce_strict_object_schemas(&mut schema);
         let response = self
             .post(&build_request(
