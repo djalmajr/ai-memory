@@ -9,6 +9,10 @@
 //! immediately without trying the rest of the chain. Exhausted credit or quota
 //! also advances and opens a longer cooldown.
 //!
+//! The error that ends the chain is the answering candidate's own, untouched.
+//! That an earlier candidate was out with a 503 is noted beside it, for a
+//! caller that runs the call in [`crate::noting_earlier_outage`].
+//!
 //! A fast-retryable failure or retry hint opens a circuit for at least
 //! [`CIRCUIT_COOLDOWN`]; exhausted credit or quota keeps the candidate out for the
 //! longer quota cooldown ([`DEFAULT_QUOTA_COOLDOWN`] unless configured). When
@@ -83,6 +87,8 @@ struct CandidateState {
     /// Why the circuit was last opened, for health reporting.
     circuit_reason: Option<FailoverClass>,
     circuit_transport_unreachable: bool,
+    /// The circuit was last opened by a non-quota HTTP 503.
+    circuit_provider_unavailable: bool,
 }
 
 struct CandidateEntry {
@@ -93,6 +99,7 @@ struct CandidateEntry {
 struct CandidateFailure {
     description: String,
     quota_until: Option<Instant>,
+    provider_unavailable: bool,
 }
 
 /// Ordered LLM provider fallback chain.
@@ -171,6 +178,7 @@ impl FallbackLlmProvider {
             state.circuit_open_until = None;
             state.circuit_reason = None;
             state.circuit_transport_unreachable = false;
+            state.circuit_provider_unavailable = false;
         }
         let previous = self
             .last_selected
@@ -219,6 +227,7 @@ impl FallbackLlmProvider {
                     state.circuit_open_until = Some(deadline);
                     state.circuit_reason = Some(class);
                     state.circuit_transport_unreachable = err.is_transport_unreachable();
+                    state.circuit_provider_unavailable = err.is_provider_unavailable();
                 }
             }
             cooldown.is_some() && !circuit_was_open
@@ -295,6 +304,7 @@ impl FallbackLlmProvider {
         CandidateFailure {
             description,
             quota_until,
+            provider_unavailable: err.is_provider_unavailable(),
         }
     }
 
@@ -320,9 +330,17 @@ impl FallbackLlmProvider {
                 ),
                 quota_until: (state.circuit_reason == Some(FailoverClass::QuotaExhausted))
                     .then_some(until),
+                provider_unavailable: state.circuit_provider_unavailable,
             },
             state.circuit_transport_unreachable,
         ))
+    }
+
+    /// Tell a caller that asked for it whether one of the candidates that
+    /// failed so far is out with a 503. The error of the next one does not say,
+    /// nor does the one the admission guard puts in place of an exhausted chain.
+    fn note_earlier_outage(failures: &[CandidateFailure]) {
+        crate::outage::note(failures.iter().any(|failure| failure.provider_unavailable));
     }
 
     fn exhausted(
@@ -330,12 +348,14 @@ impl FallbackLlmProvider {
         failures: Vec<CandidateFailure>,
         transport_unreachable: bool,
     ) -> LlmError {
+        Self::note_earlier_outage(&failures);
         let quota_until = if failures.iter().all(|failure| failure.quota_until.is_some()) {
             let deadlines = failures.iter().filter_map(|failure| failure.quota_until);
             deadlines.clone().min().zip(deadlines.max())
         } else {
             None
         };
+        let provider_unavailable = failures.iter().any(|failure| failure.provider_unavailable);
         let summary = failures
             .into_iter()
             .map(|failure| failure.description)
@@ -352,7 +372,11 @@ impl FallbackLlmProvider {
                 restart_retry_after: last.saturating_duration_since(now),
             }
         } else {
-            LlmError::AllCandidatesFailed { attempted, summary }
+            LlmError::AllCandidatesFailed {
+                attempted,
+                summary,
+                provider_unavailable,
+            }
         }
     }
 }
@@ -382,6 +406,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry.candidate.inner.complete(request.clone()).await {
                 Ok(response) => {
                     self.record_success(i);
@@ -416,6 +441,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry
                 .candidate
                 .inner
@@ -479,6 +505,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry
                 .candidate
                 .inner
@@ -523,6 +550,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry.candidate.inner.complete_stream(request.clone()).await {
                 Ok(mut stream) => {
                     use futures_util::StreamExt;
@@ -952,7 +980,9 @@ mod tests {
             .await
             .expect_err("every candidate failed");
         match &err {
-            LlmError::AllCandidatesFailed { attempted, summary } => {
+            LlmError::AllCandidatesFailed {
+                attempted, summary, ..
+            } => {
                 assert_eq!(*attempted, 2);
                 assert!(summary.contains("primary/m1"));
                 assert!(summary.contains("secondary/m2"));
@@ -1863,5 +1893,321 @@ mod tests {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(first.call_count(), 1);
         assert_eq!(second.call_count(), 0, "no failover after a delta");
+    }
+
+    /// A chain over HTTP: each entry is a server and the model asked of it.
+    fn http_chain(candidates: &[(String, &'static str)]) -> FallbackLlmProvider {
+        FallbackLlmProvider::new(
+            candidates
+                .iter()
+                .map(|(url, model)| {
+                    let provider = crate::OpenAiCompatProvider::new(url.clone(), None, *model)
+                        .unwrap()
+                        .with_timeout_secs(5);
+                    Candidate::new("openai-compat", *model, Arc::new(provider))
+                })
+                .collect(),
+        )
+    }
+
+    async fn answering(response: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn no_backend(status: u16) -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(status)
+            .insert_header("Retry-After", "5")
+            .set_body_json(serde_json::json!({
+                "error": {"type": "llm_unavailable", "message": "no backend is ready"}
+            }))
+    }
+
+    fn json_answer() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "model": "reserve",
+            "choices": [{
+                "message": {"role": "assistant", "content": "{\"ok\":true}"},
+                "finish_reason": "stop"
+            }]
+        }))
+    }
+
+    async fn bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .map(|request| request.body_json().unwrap())
+            .collect()
+    }
+
+    /// The call that finds the primary without a backend is the one the
+    /// reserve answers, behind the admission guard and without its wait.
+    #[tokio::test]
+    async fn the_request_that_finds_no_backend_goes_to_the_reserve_at_once() {
+        let primary = answering(no_backend(503)).await;
+        let reserve = answering(json_answer()).await;
+        let chain = Arc::new(http_chain(&[
+            (primary.uri(), "primary"),
+            (reserve.uri(), "reserve"),
+        ]));
+        let admitted = crate::AdmittedLlmProvider::new(chain.clone(), None, None).unwrap();
+        let schema = serde_json::json!({"type": "object", "properties": {}});
+        let ask = || {
+            admitted
+                .complete_structured_raw(ChatRequest::user_prompt("the question"), schema.clone())
+        };
+        let started = Instant::now();
+        assert_eq!(ask().await.unwrap(), serde_json::json!({"ok": true}));
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let (mut refused, mut served) = (bodies(&primary).await, bodies(&reserve).await);
+        assert_eq!((refused.len(), served.len()), (1, 1));
+        assert_eq!(refused[0]["model"], "primary");
+        assert_eq!(served[0]["model"], "reserve");
+        for body in refused.iter_mut().chain(&mut served) {
+            body.as_object_mut().unwrap().remove("model");
+        }
+        assert!(refused[0].to_string().contains("the question"));
+        assert_eq!(refused, served, "the same request, for another model");
+
+        // The circuit opened: the next call does not ask the primary.
+        let health = chain.candidate_health();
+        assert!(health[0].circuit_open_until.is_some());
+        assert_eq!(health[0].circuit_reason.as_deref(), Some("transient"));
+        ask().await.unwrap();
+        assert_eq!(bodies(&primary).await.len(), 1);
+        assert_eq!(bodies(&reserve).await.len(), 2);
+    }
+
+    /// A 502 may have reached the model, whatever its body says.
+    #[tokio::test]
+    async fn a_502_with_the_same_body_never_reaches_the_reserve() {
+        let primary = answering(no_backend(502)).await;
+        let reserve = answering(json_answer()).await;
+        let chain = http_chain(&[(primary.uri(), "primary"), (reserve.uri(), "reserve")]);
+        let error = chain
+            .complete(ChatRequest::user_prompt("hi"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.http_status(), Some(502));
+        assert!(bodies(&reserve).await.is_empty());
+    }
+
+    /// An exhausted chain is an outage of the provider while a 503 takes part
+    /// in it, asked now or skipped by the circuit that 503 opened.
+    #[tokio::test]
+    async fn an_exhausted_chain_says_whether_a_503_took_part() {
+        let first = answering(no_backend(503)).await;
+        let second = answering(no_backend(503)).await;
+        let no_credit = answering(wiremock::ResponseTemplate::new(402)).await;
+        let refusing = || "http://127.0.0.1:0/v1".to_owned();
+        for (chain, unavailable) in [
+            (vec![(first.uri(), "a"), (second.uri(), "b")], true),
+            (vec![(first.uri(), "a"), (refusing(), "b")], true),
+            (vec![(refusing(), "a"), (first.uri(), "b")], true),
+            (vec![(first.uri(), "a"), (no_credit.uri(), "b")], true),
+            (vec![(refusing(), "a"), (no_credit.uri(), "b")], false),
+        ] {
+            let provider = http_chain(&chain);
+            for asked in [2, 0] {
+                let error = provider
+                    .complete(ChatRequest::user_prompt("hi"))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(error, LlmError::AllCandidatesFailed { attempted, .. } if attempted == asked),
+                    "{chain:?}: {error:?}"
+                );
+                assert_eq!(
+                    error.is_provider_unavailable(),
+                    unavailable,
+                    "{chain:?} {asked}"
+                );
+                assert!(!error.is_fast_retryable(), "{chain:?}");
+            }
+        }
+    }
+
+    /// One call through each of the four chain methods: the error it ended
+    /// with, if any, and whether an earlier candidate was noted as out.
+    async fn four_calls(chain: &FallbackLlmProvider) -> Vec<(Option<LlmError>, bool)> {
+        use futures_util::StreamExt;
+        let ask = || ChatRequest::user_prompt("hi");
+        let schema = serde_json::json!({"type": "object", "properties": {}});
+        let id = LlmOperationId::new;
+        let plain = crate::noting_earlier_outage(chain.complete(ask())).await;
+        let with_id =
+            crate::noting_earlier_outage(chain.complete_with_operation_id(ask(), id())).await;
+        let structured =
+            crate::noting_earlier_outage(chain.complete_structured_raw(ask(), schema)).await;
+        let streamed = crate::noting_earlier_outage(async {
+            let mut stream = chain.complete_stream(ask()).await?;
+            stream.next().await.transpose()
+        })
+        .await;
+        vec![
+            (plain.0.err(), plain.1),
+            (with_id.0.err(), with_id.1),
+            (structured.0.err(), structured.1),
+            (streamed.0.err(), streamed.1),
+        ]
+    }
+
+    /// What a reserve may answer that stops the chain, over HTTP.
+    fn own_failures() -> Vec<(&'static str, wiremock::ResponseTemplate)> {
+        let completion = |content: &str, finish: &str| {
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "reserve",
+                "choices": [{
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": finish
+                }]
+            }))
+        };
+        let refusal = |status| {
+            wiremock::ResponseTemplate::new(status)
+                .set_body_json(serde_json::json!({"error": {"message": "the reserve's text"}}))
+        };
+        vec![
+            ("400", refusal(400)),
+            ("401", refusal(401)),
+            ("502", refusal(502)),
+            (
+                "timeout",
+                completion("{}", "stop").set_delay(Duration::from_secs(30)),
+            ),
+            ("truncated", completion("{\"ok\":", "length")),
+            ("invalid json", completion("not json at all", "stop")),
+        ]
+    }
+
+    /// A reserve that fails on its own ends the call with its own error, told
+    /// apart only by the note that the primary was out, whether the primary
+    /// refused this call or was skipped by the circuit its 503 opened.
+    #[tokio::test]
+    async fn a_reserve_failure_keeps_its_error_and_notes_the_primary_out() {
+        for (name, answer) in own_failures() {
+            let primary = answering(no_backend(503)).await;
+            let reserve = answering(answer).await;
+            let build = |url: String, model| {
+                let provider = crate::OpenAiCompatProvider::new(url, None, model)
+                    .unwrap()
+                    .with_timeout_secs(1);
+                Candidate::new("openai-compat", model, Arc::new(provider))
+            };
+            let chain = FallbackLlmProvider::new(vec![
+                build(primary.uri(), "primary"),
+                build(reserve.uri(), "reserve"),
+            ]);
+            let alone = FallbackLlmProvider::new(vec![build(reserve.uri(), "reserve")]);
+            let (chained, direct) = tokio::join!(four_calls(&chain), four_calls(&alone));
+            // Only a structured call reads the text as JSON or needs it whole.
+            let structured_only = matches!(name, "truncated" | "invalid json");
+            assert!(chained[2].0.is_some(), "{name}");
+            for (path, (chained, direct)) in chained.iter().zip(&direct).enumerate() {
+                let Some(error) = &chained.0 else {
+                    assert!(structured_only && path != 2, "{name}/{path} must fail");
+                    continue;
+                };
+                let expected = direct.0.as_ref().expect("the reserve alone fails too");
+                assert_eq!(error.class(), expected.class(), "{name}/{path}");
+                assert_eq!(error.http_status(), expected.http_status(), "{name}/{path}");
+                assert_eq!(error.to_string(), expected.to_string(), "{name}/{path}");
+                assert_eq!(
+                    std::mem::discriminant(error),
+                    std::mem::discriminant(expected),
+                    "{name}/{path}"
+                );
+                assert!(!error.is_provider_unavailable(), "{name}/{path}");
+                assert!(!error.should_fail_over(), "{name}/{path}");
+                assert!(chained.1, "{name}/{path}: the primary was out");
+                assert!(!direct.1, "{name}/{path}: nothing came before it");
+            }
+            assert_eq!(bodies(&primary).await.len(), 1, "then its circuit is open");
+        }
+    }
+
+    /// Every method notes the primary's own 503, not only the circuit it opens.
+    #[tokio::test]
+    async fn each_method_notes_the_503_it_was_answered() {
+        for method in 0..4 {
+            let refusing = LlmError::Provider {
+                status: 400,
+                body: "too long".into(),
+                retry_after: None,
+            };
+            let out = LlmError::Capacity {
+                body: String::new(),
+                retry_after_secs: 1,
+            };
+            let chain = FallbackLlmProvider::new(vec![
+                Candidate::new("a", "m", Arc::new(ScriptedLlm::err("a", "m", out))),
+                Candidate::new("b", "m", Arc::new(ScriptedLlm::err("b", "m", refusing))),
+            ]);
+            let ask = ChatRequest::user_prompt("hi");
+            let (error, noted) = crate::noting_earlier_outage(async {
+                match method {
+                    0 => chain.complete(ask).await.err(),
+                    1 => chain
+                        .complete_with_operation_id(ask, LlmOperationId::new())
+                        .await
+                        .err(),
+                    2 => chain
+                        .complete_structured_raw(ask, serde_json::json!({}))
+                        .await
+                        .err(),
+                    _ => chain.complete_stream(ask).await.err(),
+                }
+            })
+            .await;
+            assert_eq!(error.unwrap().http_status(), Some(400));
+            assert!(noted, "method {method}");
+        }
+    }
+
+    /// Only a 503 is an outage of the route, and the note is of the last call.
+    #[tokio::test]
+    async fn the_note_is_only_for_a_503_before_the_last_call() {
+        let failing = |status| {
+            let error = LlmError::Provider {
+                status,
+                body: String::new(),
+                retry_after: None,
+            };
+            Candidate::new("b", "m", Arc::new(ScriptedLlm::err("b", "m", error)))
+        };
+        let no_credit = FallbackLlmProvider::new(vec![failing(402), failing(400)]);
+        let out = LlmError::Capacity {
+            body: String::new(),
+            retry_after_secs: 1,
+        };
+        let primary_out = FallbackLlmProvider::new(vec![
+            Candidate::new("a", "m", Arc::new(ScriptedLlm::err("a", "m", out))),
+            failing(400),
+        ]);
+        let ask = || ChatRequest::user_prompt("hi");
+        let noted = |first, second| {
+            crate::noting_earlier_outage(async move {
+                let _: (&FallbackLlmProvider, &FallbackLlmProvider) = (first, second);
+                first.complete(ask()).await.unwrap_err();
+                second.complete(ask()).await.unwrap_err();
+            })
+        };
+        assert!(!noted(&primary_out, &no_credit).await.1);
+        assert!(noted(&no_credit, &primary_out).await.1);
+
+        // Two callers at once: each keeps its own note, and one that asked for
+        // none disturbs nobody.
+        let (out, credit, _) = tokio::join!(
+            noted(&no_credit, &primary_out),
+            noted(&primary_out, &no_credit),
+            primary_out.complete(ask()),
+        );
+        assert!(out.1 && !credit.1);
     }
 }

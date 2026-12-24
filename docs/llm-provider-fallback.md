@@ -57,7 +57,8 @@ The following describes the original global fallback chain.
 ## Goals
 
 - Fail over immediately only when delivery is known to be safe to repeat:
-  connection failure or a capacity 503 carrying `Retry-After`.
+  connection failure, or a 503 carrying `Retry-After` whose typed body says that
+  no backend took the request.
 - Fail over when a provider reports exhausted credit, quota or billing.
 - Preserve the original request, JSON schema, and logical operation id on every
   candidate attempt.
@@ -162,7 +163,8 @@ both.
 | --- | --- | --- |
 | 429 with `Retry-After` | No immediate failover | The admission wrapper waits for the requested delay and retries once. |
 | 429 without `Retry-After` | No immediate failover | No server delay is known; the caller receives the error. |
-| 503 with `Retry-After` | Yes | Explicit capacity response before model admission. |
+| 503 with `Retry-After` and error type `llm_capacity`, `llm_backend_capacity` or `llm_unavailable` | Yes | The gateway refused the request before any model took it: no room, or no backend at all. |
+| 503 without `Retry-After`, or with any other body | No immediate failover | Delivery may have happened, as below. |
 | Connection failure | Yes | No request reached the HTTP endpoint. |
 | Timeout, 499, 502, other 5xx | No immediate failover | Delivery may have happened. The admission wrapper waits at least 60 s plus jitter and replays at most once. |
 | 400 / 401 / 403 / 404 / 422 | No | Usually request, capability, model, or credential configuration. |
@@ -183,6 +185,11 @@ one hour. If overlapping requests fail, the circuit keeps the later deadline.
 Other candidates remain eligible. A successful response closes that candidate's
 circuit. Restarting the server clears circuits. The implementation
 uses no durable circuit state and no separate forced request deadline.
+
+The error type is `error.type` in the JSON body of an OpenAI-compatible
+endpoint. The call that gets the refusal is the one the next candidate answers,
+with no wait. Without another candidate the caller gets the error at once; a 503
+of any other kind is replayed after 60 to 75 seconds first.
 
 If every eligible candidate fails, the wrapper returns a bounded aggregate
 error containing provider/model labels and error classes, never response bodies
@@ -271,16 +278,45 @@ for each further 503 in a row. A longer provider retry hint replaces the step,
 up to 600 seconds. `[consolidation] outage_pause_initial_secs` (default `60`)
 sets the first pause and `outage_pause_max_secs` (default `600`) sets both
 limits; the pause doubles from one to the other. A written page, or a model answer that is truncated, empty
-or unreadable, ends the run of 503s. A fallback chain that reports every
-candidate as failed does not count as this outage.
+or unreadable, ends the run of 503s, unless an earlier candidate is out with one.
+
+A fallback chain with every candidate out counts as this outage when at least
+one of them is out with a 503, answered now or still holding its circuit open.
+The others are then out for a refused connection, exhausted quota or an open
+circuit, which also pass.
+
+A fallback can also end the chain with an error of its own while a candidate
+before it is out with a 503: a rejected request, an invalid credential, a 502, a
+timeout, a connection it drops, or a truncated or unreadable answer. The same
+goes for an answer that the consolidator refuses, such as map-reduce evidence
+that cites observations it was not shown or that never gets short enough. The
+queue counts all of these as an outage too and pauses, and such an answer does
+not end the run of 503s. The caller gets the fallback's error unchanged. That
+the earlier candidate was out is noted beside it, and only the queue reads the
+note, so every other caller sees the same class, status and text as without it.
+With no 503 before it, the error alone decides: a request rejected by the only
+provider ends the session at once.
+
+When the admission wrapper replays a 502 or a timeout and the replay finds every
+candidate out, the queue counts a 503 of either try, from any candidate. That
+session is charged as for a fallback's own failure, since the first try may have
+reached the model.
 
 Only the first 503 of a run charges the job an attempt. Later ones return it to
-the queue without a charge. The failed session is due again after twice the
-pause, so sessions that were already waiting go first. A session ends as failed
-after 5 charged attempts. Its rule-based page remains, or replaces an older LLM
-summary that does not cite the session's last work; an LLM summary that cites
-it, or a page the agent wrote, stays. The pause is kept in memory, so a
-restarted server probes at once.
+the queue without a charge. A fallback's own failure always charges one, because
+the same request may fail there every time; the attempt that reaches the limit
+ends the session with the fallback's error. The stored error then ends in
+`after=earlier-provider-503`, and a later success does not queue that session
+again. A map-reduce refusal that repeats from recorded stages, with no call to a
+model, ends the session before the limit. A 502, a timeout, a dropped connection
+or a bad answer may have reached the fallback's model, so each of those attempts
+can cost another call to it, or two when the admission wrapper replays a 502 or
+a timeout. The failed session is due again after twice the pause, so sessions
+that were already waiting go first. A session ends as failed after 5 charged
+attempts. Its rule-based page remains, or replaces an older LLM summary that
+does not cite the session's last work; an LLM summary that cites it, or a page
+the agent wrote, stays. The pause is kept in memory, so a restarted server
+probes at once.
 
 Example, Anthropic as primary with OpenAI taking over when the Anthropic
 balance runs out:
@@ -344,7 +380,11 @@ stays down yields one line, not one per call.
    Verify each provider credit/quota body advances (unit fixtures in `quota.rs`, real providers
    against a local mock in `tests/suite/fallback_provider.rs`), that the
    exhausted candidate is skipped for the quota window and probed after it,
-   and that a plain invalid-key `401` does not advance.
+   and that a plain invalid-key `401` does not advance. Verify that a typed 503
+   advances only with `Retry-After`, that a 502 with the same body does not, and
+   that queued sessions wait while every candidate is out with a 503, or while
+   the primary is and the fallback fails on its own, and then only up to the
+   attempt limit.
 4. Verify an open circuit skips only its `(provider, model)` candidate and a
    success closes it.
 5. Test configuration validation, including missing/empty profiles and missing

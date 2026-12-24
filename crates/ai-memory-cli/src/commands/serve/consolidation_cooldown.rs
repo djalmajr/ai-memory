@@ -142,13 +142,21 @@ impl ConsolidationCooldown {
     /// streak is one for the first outage and grows for each consecutive one.
     /// This deadline is deliberately process-local: a restart must probe the
     /// provider immediately instead of inheriting an outage deadline.
-    pub(super) fn outage_pause(&mut self, error: &LlmError) -> Option<(Duration, u32)> {
-        if !error.is_provider_unavailable() {
+    ///
+    /// `error` is `None` when the consolidator refused the answer instead.
+    /// `fallback_failure` says that the failure is a fallback's own, given
+    /// while a candidate before it was out with a 503: the route is out all the
+    /// same.
+    pub(super) fn outage_pause(
+        &mut self,
+        error: Option<&LlmError>,
+        fallback_failure: bool,
+    ) -> Option<(Duration, u32)> {
+        if !fallback_failure && !error.is_some_and(LlmError::is_provider_unavailable) {
             return None;
         }
-        let delay = self
-            .outage_pause
-            .delay(self.outage_streak, error.retry_after().unwrap_or_default());
+        let retry_hint = error.and_then(LlmError::retry_after).unwrap_or_default();
+        let delay = self.outage_pause.delay(self.outage_streak, retry_hint);
         self.outage_streak = self.outage_streak.saturating_add(1);
         self.outage_retry_at = Some(tokio::time::Instant::now() + delay);
         Some((delay, self.outage_streak))
@@ -286,7 +294,10 @@ mod tests {
             let mut cooldown = open(initial, max);
             for seconds in expected {
                 assert_eq!(
-                    cooldown.outage_pause(&unavailable(None)).unwrap().0,
+                    cooldown
+                        .outage_pause(Some(&unavailable(None)), false)
+                        .unwrap()
+                        .0,
                     Duration::from_secs(seconds),
                     "{initial}..{max}"
                 );
@@ -297,7 +308,7 @@ mod tests {
         for (max, hint, expected) in [(45, 90, 45), (3600, 1800, 1800), (3600, 7200, 3600)] {
             assert_eq!(
                 open(10, max)
-                    .outage_pause(&unavailable(Some(Duration::from_secs(hint))))
+                    .outage_pause(Some(&unavailable(Some(Duration::from_secs(hint)))), false)
                     .unwrap()
                     .0,
                 Duration::from_secs(expected),
@@ -307,7 +318,9 @@ mod tests {
         // A long streak keeps the maximum instead of overflowing.
         let mut cooldown = open(60, 600);
         for _ in 0..100 {
-            cooldown.outage_pause(&unavailable(None)).unwrap();
+            cooldown
+                .outage_pause(Some(&unavailable(None)), false)
+                .unwrap();
         }
         assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(600)));
     }
@@ -357,7 +370,7 @@ mod tests {
             status: Some(503),
         };
         for (index, expected) in [60, 120, 240, 480, 600, 600].into_iter().enumerate() {
-            let (delay, streak) = cooldown.outage_pause(&error).unwrap();
+            let (delay, streak) = cooldown.outage_pause(Some(&error), false).unwrap();
             assert_eq!(delay, Duration::from_secs(expected));
             assert_eq!(streak, u32::try_from(index).unwrap() + 1);
             assert_eq!(
@@ -385,7 +398,7 @@ mod tests {
             class: "provider",
             status: Some(503),
         };
-        let (outage, _) = cooldown.outage_pause(&error).unwrap();
+        let (outage, _) = cooldown.outage_pause(Some(&error), false).unwrap();
         assert_eq!(outage, Duration::from_secs(60));
         assert_eq!(cooldown.remaining(0), Some(billing));
 
@@ -408,7 +421,7 @@ mod tests {
             body: "overloaded".into(),
             retry_after: Some(Duration::from_secs(90)),
         };
-        let (delay, streak) = cooldown.outage_pause(&error).unwrap();
+        let (delay, streak) = cooldown.outage_pause(Some(&error), false).unwrap();
         assert_eq!(delay, Duration::from_secs(90));
         assert_eq!(streak, 1);
         assert_eq!(cooldown.remaining(0), Some(Duration::from_secs(90)));
@@ -435,7 +448,7 @@ mod tests {
             retry_after: Some(Duration::from_secs(3600)),
         };
         assert_eq!(
-            capped.outage_pause(&huge).unwrap().0,
+            capped.outage_pause(Some(&huge), false).unwrap().0,
             Duration::from_secs(600)
         );
     }

@@ -216,6 +216,28 @@ version in [`docs/changelog/`](docs/changelog/):
   that cannot be read only logs at debug and never blocks boot. (#31)
 
 ### Fixed
+- Fixed `[[llm_fallbacks]]` not answering the request that finds the primary out. A
+  gateway with no backend ready answers 503 with `Retry-After` and the error type
+  `llm_unavailable`; that request now goes to the next candidate at once, where it
+  used to wait at least 60 seconds, ask the primary again and fail. Without a
+  fallback it fails at once, with no second try after that wait. A 503 without
+  `Retry-After` or with another type, and any 502, are handled as before. Queued
+  session summaries now wait when every candidate is out and at least one of them
+  with a 503; a chain in that state used to end the session as failed. They also
+  wait when a fallback fails on its own, by rejecting the request, timing out,
+  dropping the connection or answering badly, while a candidate before it is out
+  with a 503. An answer that the consolidation refuses counts as a bad one. Each
+  such failure spends one of the session's 5 attempts, and the last one ends it with
+  the fallback's error; a later success does not queue it again. (#75)
+- Fixed the web assistant saying that it searched and found nothing when it had not
+  searched. A decision to answer without a single tool call now goes back to the
+  model once, to search if the message asks for something the memory may have. That
+  is one more model call for a greeting too. If nothing was searched after that,
+  the final answer is told so and may not claim a search in that turn, though it may
+  repeat what earlier messages say. A failure of that call
+  does not cost the answer. It, and the question about which pages answer, are only
+  asked with 60 seconds of the turn left, and the steps after them always leave 40
+  seconds for the final answer. (#75)
 - Fixed the web assistant not finding a page that says the same thing in other
   words. Its search across projects compared words only; with an embedder
   configured it now also compares meaning, in one query over the pages the person

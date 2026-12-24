@@ -952,6 +952,12 @@ fn is_transport_unreachable_session_consolidation_error(
 /// chain exhausted solely by transport failures also stays on the durable
 /// queue's backoff.
 ///
+/// The worker does not end the job on a fallback's own failure, or on an answer
+/// of it that the consolidator refuses, while an earlier candidate is out with
+/// a 503 (`ai_memory_llm::noting_earlier_outage`). That pauses the queue as an
+/// outage too, but every such failure spends an attempt, and the last one ends
+/// the job with that error.
+///
 /// The admission guard's errors follow the same split. Its pre-send input
 /// limit (`InputLimit`) never fits, and for ambiguous deliveries (a timeout,
 /// 499, or 5xx after send) the admission provider already made its one
@@ -985,6 +991,16 @@ fn is_terminal_session_consolidation_error(
         | ai_memory_consolidate::ConsolidatorError::IncompleteCoverage(_)
         | ai_memory_consolidate::ConsolidatorError::ChunkDoesNotFit => true,
         _ => false,
+    }
+}
+
+/// Whether the provider that took the last call failed on its own, or gave an
+/// answer that the consolidator refuses. A 503 is an outage instead, and a
+/// store or wiki failure is not the provider's.
+fn is_answering_provider_failure(error: &ai_memory_consolidate::ConsolidatorError) -> bool {
+    match error {
+        ai_memory_consolidate::ConsolidatorError::Llm(llm) => !llm.is_provider_unavailable(),
+        refused => is_terminal_session_consolidation_error(refused),
     }
 }
 
@@ -1179,6 +1195,14 @@ async fn page_before_final_failure(
     None
 }
 
+/// Added to the stored error of a fallback's own failure while a candidate
+/// before it was out with a 503. The store gives the bare text of a transport
+/// failure 12 attempts and queues such a job again after a success. A
+/// connection that the fallback drops has the same class and status, but it may
+/// have been billed: the text has to differ, so that it gets the 5 attempts of
+/// any other failure and a job it ended stays ended.
+const FALLBACK_FAILURE_DURING_OUTAGE: &str = " after=earlier-provider-503";
+
 async fn run_session_consolidation_worker(
     writer: WriterHandle,
     reader: ReaderPool,
@@ -1233,9 +1257,11 @@ async fn run_session_consolidation_worker(
         // the session was open or lands during the completion: the write is
         // conditional on the page version read before the check.
         let actor = session_consolidation_actor(&reader, session_id).await;
-        let consolidation = consolidator.consolidate_session_keeping_agent_page(session_id, actor);
+        let consolidation = ai_memory_llm::noting_earlier_outage(
+            consolidator.consolidate_session_keeping_agent_page(session_id, actor),
+        );
         tokio::pin!(consolidation);
-        let result = tokio::select! {
+        let (result, earlier_outage) = tokio::select! {
             () = cancel.cancelled() => {
                 if let Err(error) = writer.release_session_consolidation(job).await {
                     tracing::warn!(%error, %session_id, generation, "failed to release session consolidation during shutdown");
@@ -1318,84 +1344,97 @@ async fn run_session_consolidation_worker(
             }
             Err(error) => {
                 let now = jiff::Timestamp::now().as_microsecond();
-                if let ai_memory_consolidate::ConsolidatorError::Llm(llm) = &error {
-                    if matches!(
-                        llm,
+                let llm = match &error {
+                    ai_memory_consolidate::ConsolidatorError::Llm(llm) => Some(llm),
+                    _ => None,
+                };
+                // A fallback's bad answer says nothing about the candidate
+                // before it, which is still out.
+                let answered = matches!(
+                    llm,
+                    Some(
                         ai_memory_llm::LlmError::TruncatedResponse { .. }
                             | ai_memory_llm::LlmError::EmptyContent { .. }
                             | ai_memory_llm::LlmError::UnexpectedShape(_)
                             | ai_memory_llm::LlmError::Serde(_)
-                    ) {
-                        billing_cooldown.clear_outage();
+                    )
+                );
+                if answered && !earlier_outage {
+                    billing_cooldown.clear_outage();
+                }
+                let fallback_failure = earlier_outage && is_answering_provider_failure(&error);
+                if let Some((delay, streak)) = billing_cooldown.outage_pause(llm, fallback_failure)
+                {
+                    // This session may get the same failure from the fallback
+                    // every time: each one spends an attempt, so the wait ends.
+                    let charged = streak == 1 || fallback_failure;
+                    let attempt_spent = charged && job.attempt_spent();
+                    let retry_delay = delay.saturating_mul(2);
+                    let retry_at = now
+                        .saturating_add(i64::try_from(retry_delay.as_micros()).unwrap_or(i64::MAX));
+                    let mut summary = ai_memory_consolidate::redacted_error_summary(&error);
+                    if fallback_failure {
+                        summary.push_str(FALLBACK_FAILURE_DURING_OUTAGE);
                     }
-                    if let Some((delay, streak)) = billing_cooldown.outage_pause(llm) {
-                        let first_in_streak = streak == 1;
-                        let attempt_spent = first_in_streak && job.attempt_spent();
-                        let retry_delay = delay.saturating_mul(2);
-                        let retry_at = now.saturating_add(
-                            i64::try_from(retry_delay.as_micros()).unwrap_or(i64::MAX),
-                        );
-                        let summary = ai_memory_consolidate::redacted_error_summary(&error);
-                        let is_final = if first_in_streak {
-                            job.failure_is_final(&summary, Some(retry_at))
-                        } else {
-                            job.deferral_is_final()
-                        };
-                        let rule_based_page_written = if is_final {
-                            match page_before_final_failure(
-                                &reader,
-                                &writer,
-                                consolidator.wiki(),
-                                &job,
-                                &summary,
-                            )
+                    let is_final = if charged {
+                        job.failure_is_final(&summary, Some(retry_at))
+                    } else {
+                        job.deferral_is_final()
+                    };
+                    let rule_based_page_written = if is_final {
+                        match page_before_final_failure(
+                            &reader,
+                            &writer,
+                            consolidator.wiki(),
+                            &job,
+                            &summary,
+                        )
+                        .await
+                        {
+                            Some(written) => written,
+                            None => continue,
+                        }
+                    } else {
+                        false
+                    };
+                    let settled = if charged {
+                        writer
+                            .fail_session_consolidation(job, summary, Some(retry_at))
                             .await
-                            {
-                                Some(written) => written,
-                                None => continue,
-                            }
-                        } else {
-                            false
-                        };
-                        let settled = if first_in_streak {
-                            writer
-                                .fail_session_consolidation(job, summary, Some(retry_at))
-                                .await
-                        } else {
-                            writer
-                                .defer_session_consolidation(job, summary, retry_at)
-                                .await
-                        };
-                        match settled {
-                            Ok(ended) => {
-                                tracing::warn!(
-                                    cooldown_secs = delay.as_secs(),
-                                    streak,
-                                    session = %session_id,
-                                    generation,
-                                    attempt_spent,
-                                    "provider outage paused queued session consolidation",
-                                );
-                                if ended {
-                                    tracing::error!(
-                                        error_summary = %ai_memory_consolidate::redacted_error_summary(&error),
-                                        session = %session_id,
-                                        generation,
-                                        attempts,
-                                        rule_based_page_written,
-                                        "queued LLM consolidation gave up; this job wrote no LLM summary",
-                                    );
-                                }
-                            }
-                            Err(store_error) => tracing::warn!(
-                                error = %store_error,
+                    } else {
+                        writer
+                            .defer_session_consolidation(job, summary, retry_at)
+                            .await
+                    };
+                    match settled {
+                        Ok(ended) => {
+                            tracing::warn!(
+                                cooldown_secs = delay.as_secs(),
+                                streak,
                                 session = %session_id,
                                 generation,
-                                "failed to persist provider-outage queue settlement",
-                            ),
+                                attempt_spent,
+                                "provider outage paused queued session consolidation",
+                            );
+                            if ended {
+                                tracing::error!(
+                                    error_summary = %ai_memory_consolidate::redacted_error_summary(&error),
+                                    session = %session_id,
+                                    generation,
+                                    attempts,
+                                    rule_based_page_written,
+                                    "queued LLM consolidation gave up; this job wrote no LLM summary",
+                                );
+                            }
                         }
-                        continue;
+                        Err(store_error) => tracing::warn!(
+                            error = %store_error,
+                            session = %session_id,
+                            generation,
+                            "failed to persist provider-outage queue settlement",
+                        ),
                     }
+                    continue;
                 }
                 let billing_delays = match &error {
                     ai_memory_consolidate::ConsolidatorError::Llm(llm) => {
@@ -6353,6 +6392,7 @@ mod tests {
             ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
                 attempted: 1,
                 summary: "mixed provider failure".into(),
+                provider_unavailable: false,
             }),
             ConsolidatorError::Llm(LlmError::Serde("missing field `title`".into())),
             ConsolidatorError::Llm(LlmError::UnexpectedShape("no tool block".into())),
@@ -6420,6 +6460,11 @@ mod tests {
                 status: 502,
                 body: "bad gateway".into(),
                 retry_after: None,
+            }),
+            ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
+                attempted: 0,
+                summary: "every candidate out, one with a 503".into(),
+                provider_unavailable: true,
             }),
             ConsolidatorError::Llm(LlmError::Http(connect)),
             // Exhausted credit or quota: not retried in place, but kept on
@@ -8337,6 +8382,536 @@ mod tests {
         wait_for_test_settled(&store, &calls, 7).await;
         stop_test_worker(cancel, worker).await;
         assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+
+    #[test]
+    fn only_the_providers_own_failures_count_as_a_fallbacks() {
+        use ai_memory_consolidate::ConsolidatorError;
+        let session = SessionId::new();
+        let provider = |status| {
+            ConsolidatorError::Llm(ai_memory_llm::LlmError::Provider {
+                status,
+                body: String::new(),
+                retry_after: None,
+            })
+        };
+        for error in [
+            provider(400),
+            provider(502),
+            ConsolidatorError::Serde("x".into()),
+            ConsolidatorError::UngroundedExtractions("x".into()),
+            ConsolidatorError::IncompleteCoverage("x".into()),
+            ConsolidatorError::ChunkDoesNotFit,
+        ] {
+            assert!(is_answering_provider_failure(&error), "{error:?}");
+        }
+        for error in [
+            provider(503),
+            ConsolidatorError::Memory(ai_memory_core::MemoryError::InvalidPagePath("x".into())),
+            ConsolidatorError::Store(ai_memory_store::StoreError::InvalidState("x".into())),
+            ConsolidatorError::Wiki(ai_memory_wiki::WikiError::Io(std::io::Error::other("x"))),
+            ConsolidatorError::SessionNotFound(session),
+            ConsolidatorError::EmptySession(session),
+            ConsolidatorError::SessionPageContended(session),
+        ] {
+            assert!(!is_answering_provider_failure(&error), "{error:?}");
+        }
+    }
+
+    /// Not an HTTP status: see [`refusing_gateway`].
+    const HANGS: u16 = 0;
+
+    /// A loopback gateway that answers every request with `status` and `body`,
+    /// and counts the requests. A 503 carries `Retry-After`; on any other
+    /// status it would open the circuit, and the provider would not be asked.
+    /// With [`HANGS`] as its status it accepts the request and never answers.
+    async fn refusing_gateway(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        changing_gateway(status, status, body).await
+    }
+
+    /// [`refusing_gateway`] whose first answer has another status.
+    async fn changing_gateway(
+        first: u16,
+        status: u16,
+        body: &'static str,
+    ) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            let asked_before = counted.fetch_add(1, Ordering::SeqCst) > 0;
+            let status = if asked_before { status } else { first };
+            async move {
+                if status == HANGS {
+                    std::future::pending::<()>().await;
+                }
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert("content-type", "application/json".parse().unwrap());
+                if status == 503 {
+                    headers.insert("retry-after", "5".parse().unwrap());
+                }
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    headers,
+                    body,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = if status == HANGS { "hangs/v1" } else { "v1" };
+        let url = format!("http://{}/{path}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, calls)
+    }
+
+    /// A loopback gateway that reads each request whole, sends `answer` and
+    /// closes the connection, and counts the requests.
+    async fn cutting_gateway(answer: &'static str) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let whole = |request: &[u8]| {
+                    let text = String::from_utf8_lossy(request).to_lowercase();
+                    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+                        return false;
+                    };
+                    let (_, length) = head.split_once("content-length:").unwrap();
+                    let length: usize = length.lines().next().unwrap().trim().parse().unwrap();
+                    request.len() >= head.len() + 4 + length
+                };
+                while !whole(&request) {
+                    assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (url, calls)
+    }
+
+    /// What a provider sends before the connection breaks: nothing, or an
+    /// answer shorter than it said.
+    const CUT_ANSWERS: [&str; 2] = [
+        "",
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 900\r\n\r\n{",
+    ];
+
+    /// How [`map_reduce_gateway`] answers a reduce call.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reduce {
+        /// Citing an observation that nobody showed it, as in the map calls.
+        AndMapUngrounded,
+        /// The same, after good map answers.
+        Ungrounded,
+        /// Grounded, and longer than what it was given.
+        Longer,
+    }
+
+    /// A gateway whose map-reduce answers the consolidator refuses.
+    async fn map_reduce_gateway(reduce: Reduce) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let app = axum::Router::new().fallback(move |request: String| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let is_reduce = request.contains("You are the reduce stage");
+                let shown: Vec<String> = request
+                    .split(if is_reduce {
+                        "observation_ids: "
+                    } else {
+                        "--- observation "
+                    })
+                    .skip(1)
+                    .filter_map(|part| part.get(..36))
+                    .filter(|id| id.parse::<uuid::Uuid>().is_ok())
+                    .map(str::to_owned)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+                let grounded = if is_reduce {
+                    reduce == Reduce::Longer
+                } else {
+                    reduce != Reduce::AndMapUngrounded
+                };
+                let cited = if grounded {
+                    shown
+                } else {
+                    vec![uuid::Uuid::nil().to_string()]
+                };
+                let extraction = serde_json::json!({
+                    "observation_ids": cited, "kind": "fact", "title": "t", "summary": "s",
+                    "body_markdown": "z".repeat(1_900), "confidence": 0.9,
+                });
+                let content = serde_json::json!({"extractions": vec![extraction; 10]});
+                axum::Json(serde_json::json!({"model": "m", "choices": [{
+                    "message": {"role": "assistant", "content": content.to_string()},
+                    "finish_reason": "stop",
+                }]}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, calls)
+    }
+
+    /// Two queued sessions meet the providers at `urls`: the queue row of the
+    /// first once it was tried, and that of the second after the pause.
+    async fn sessions_through_providers(urls: &[String]) -> [(String, u32); 2] {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let first = enqueue_test_session(&store, workspace, project).await;
+        let second = enqueue_test_session(&store, workspace, project).await;
+        let mut providers: Vec<Arc<dyn LlmProvider>> = Vec::new();
+        for url in urls {
+            let mut provider =
+                ai_memory_llm::OpenAiCompatProvider::new(url.clone(), None, "m").unwrap();
+            if url.ends_with("/hangs/v1") {
+                // Only here: the moving test clock could cut a real answer.
+                provider = provider.with_timeout_secs(20);
+            }
+            providers.push(Arc::new(provider));
+        }
+        let chain: Arc<dyn LlmProvider> = if providers.len() == 1 {
+            providers.remove(0)
+        } else {
+            let candidates = providers
+                .into_iter()
+                .map(|provider| ai_memory_llm::Candidate::new("openai-compat", "m", provider));
+            Arc::new(ai_memory_llm::FallbackLlmProvider::new(
+                candidates.collect(),
+            ))
+        };
+        // As `serve` builds it: the whole chain behind the admission guard.
+        let admitted = ai_memory_llm::AdmittedLlmProvider::new(chain, None, None).unwrap();
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(admitted),
+            workspace,
+            project,
+        ));
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            Arc::new(tokio::sync::Notify::new()),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+        let mut rows = Vec::new();
+        for session in [first, second] {
+            loop {
+                let (state, attempts, _, last_error) = test_job_row(&store, session);
+                if let Some(error) = last_error.filter(|_| state != "running") {
+                    // The store reads this text: alone, a provider keeps it.
+                    assert!(urls.len() > 1 || !error.contains("after="), "{error}");
+                    rows.push((state, attempts));
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the session was never tried: {state}/{attempts}"
+                );
+                tokio::time::advance(Duration::from_secs(1)).await;
+                real_test_sleep(Duration::from_millis(5)).await;
+            }
+        }
+        stop_test_worker(cancel, worker).await;
+        rows.try_into().unwrap()
+    }
+
+    /// With every provider out, the sessions wait. Only the first one spends an
+    /// attempt, whether the later one asks again or finds the circuits open.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_while_no_provider_has_a_backend() {
+        const NO_BACKEND: &str = r#"{"error":{"type":"llm_unavailable","message":"no backend"}}"#;
+        let waiting = [("pending".to_owned(), 1), ("pending".to_owned(), 0)];
+
+        let (alone, alone_calls) = refusing_gateway(503, NO_BACKEND).await;
+        assert_eq!(sessions_through_providers(&[alone]).await, waiting);
+        assert!(alone_calls.load(Ordering::SeqCst) >= 2);
+
+        let (primary, primary_calls) = refusing_gateway(503, NO_BACKEND).await;
+        let (reserve, reserve_calls) = refusing_gateway(503, NO_BACKEND).await;
+        let both = [primary.clone(), reserve];
+        assert_eq!(sessions_through_providers(&both).await, waiting);
+        for calls in [&primary_calls, &reserve_calls] {
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "then its circuit is open");
+        }
+
+        // Nothing can listen on port 0, so the connection fails at once: the
+        // moving test clock never turns it into a timeout.
+        let unreachable = [primary.clone(), "http://127.0.0.1:0/v1".to_owned()];
+        assert_eq!(sessions_through_providers(&unreachable).await, waiting);
+
+        // The reserve answers 502, and 503 when the guard asks again: the guard
+        // puts its own error in place of the exhausted chain.
+        let (late, late_calls) = changing_gateway(502, 503, NO_BACKEND).await;
+        let unreachable = ["http://127.0.0.1:0/v1".to_owned(), late];
+        assert_eq!(sessions_through_providers(&unreachable).await, waiting);
+        assert_eq!(late_calls.load(Ordering::SeqCst), 2);
+
+        // Alone, a provider that rejects the request ends the session at once.
+        let (rejecting, _) = refusing_gateway(400, "{}").await;
+        let [first, _] = sessions_through_providers(&[rejecting]).await;
+        assert_eq!(first, ("failed".to_owned(), 1));
+    }
+
+    /// A completion whose `content` stopped for the reason `finish`.
+    macro_rules! completion {
+        ($content:literal, $finish:literal) => {
+            concat!(
+                r#"{"model":"m","choices":[{"message":{"role":"assistant","content":""#,
+                $content,
+                r#""},"finish_reason":""#,
+                $finish,
+                r#""}]}"#
+            )
+        };
+    }
+
+    /// The primary has no backend and the reserve fails on its own: the session
+    /// waits, and each such failure spends one of its attempts. The same answer
+    /// with no 503 before it ends the session, as ever.
+    async fn exercise_failing_reserve(status: u16, body: &'static str) {
+        exercise_failing_reserve_at(refusing_gateway(status, body).await).await;
+    }
+
+    async fn exercise_failing_reserve_at((reserve, calls): (String, Arc<AtomicUsize>)) {
+        const NO_BACKEND: &str = r#"{"error":{"type":"llm_unavailable","message":"no backend"}}"#;
+        let (primary, _) = refusing_gateway(503, NO_BACKEND).await;
+        let rows = sessions_through_providers(&[primary, reserve.clone()]).await;
+        assert_eq!(
+            rows,
+            [("pending".to_owned(), 1), ("pending".to_owned(), 1)],
+            "the reserve was asked for each session, and each paid for it"
+        );
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+
+        let [first, _] = sessions_through_providers(&[reserve]).await;
+        assert_eq!(first, ("failed".to_owned(), 1), "with no 503 before it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_answers_400() {
+        exercise_failing_reserve(400, "{}").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_answers_401() {
+        exercise_failing_reserve(401, "{}").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_answers_502() {
+        exercise_failing_reserve(502, "{}").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_is_truncated() {
+        exercise_failing_reserve(200, completion!("{", "length")).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_answers_invalid_json() {
+        exercise_failing_reserve(200, completion!("not json", "stop")).await;
+    }
+
+    /// Valid JSON that is not a session page: the chain counts it as answered.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_answers_another_shape() {
+        exercise_failing_reserve(200, completion!("[]", "stop")).await;
+    }
+
+    /// A reserve that never answers: the guard replays it once, then gives up.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_times_out() {
+        exercise_failing_reserve(HANGS, "").await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_when_the_reserve_cuts_the_connection() {
+        for answer in CUT_ANSWERS {
+            exercise_failing_reserve_at(cutting_gateway(answer).await).await;
+        }
+    }
+
+    /// The wait has an end: the fifth refusal of the reserve ends the session
+    /// with the reserve's error, and nothing asks the reserve again. The pause
+    /// grows meanwhile, since the reserve's answers do not end the outage.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_gives_up_on_a_reserve_that_always_refuses() {
+        for (status, body, error) in [
+            (400, "{}", "class=provider status=400"),
+            (
+                200,
+                completion!("{", "length"),
+                "class=truncated-response status=none",
+            ),
+        ] {
+            let reserve = refusing_gateway(status, body).await;
+            exercise_reserve_that_never_works(reserve, error, false).await;
+        }
+    }
+
+    /// The store gives the same text without a 503 before it 12 attempts, and
+    /// queues such a session again after a success.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_gives_up_on_a_reserve_that_always_cuts_the_connection() {
+        for answer in CUT_ANSWERS {
+            let reserve = cutting_gateway(answer).await;
+            exercise_reserve_that_never_works(reserve, "class=http status=none", false).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_gives_up_on_a_reserve_that_invents_references() {
+        let reserve = map_reduce_gateway(Reduce::AndMapUngrounded).await;
+        exercise_reserve_that_never_works(reserve, "class=ungrounded-extractions", true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_gives_up_on_a_reserve_whose_evidence_never_fits() {
+        let reserve = map_reduce_gateway(Reduce::Ungrounded).await;
+        exercise_reserve_that_never_works(reserve, "class=chunk-does-not-fit", true).await;
+    }
+
+    /// Every stage of this round was recorded, so the second one meets the same
+    /// refusal without asking anyone: more waiting could not change it.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_ends_a_refusal_that_repeats_without_a_call() {
+        let reserve = map_reduce_gateway(Reduce::Longer).await;
+        exercise_reserve_until(reserve, "class=chunk-does-not-fit", true, 2).await;
+    }
+
+    async fn exercise_reserve_that_never_works(
+        reserve: (String, Arc<AtomicUsize>),
+        error: &str,
+        map_reduce: bool,
+    ) {
+        // The attempts the queue allows, written out.
+        exercise_reserve_until(reserve, error, map_reduce, 5).await;
+    }
+
+    /// The session waits after each failure and ends on attempt `last`.
+    async fn exercise_reserve_until(
+        (reserve, reserve_calls): (String, Arc<AtomicUsize>),
+        error: &str,
+        map_reduce: bool,
+        last: u32,
+    ) {
+        const NO_BACKEND: &str = r#"{"error":{"type":"llm_unavailable","message":"no backend"}}"#;
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let session = if map_reduce {
+            let scope = (workspace, project);
+            large_checkpointed_session(&store, scope).await.0
+        } else {
+            enqueue_test_session(&store, workspace, project).await
+        };
+        let (primary, primary_calls) = refusing_gateway(503, NO_BACKEND).await;
+        let candidates = [primary, reserve].map(|url| {
+            let provider = ai_memory_llm::OpenAiCompatProvider::new(url, None, "m").unwrap();
+            ai_memory_llm::Candidate::new("openai-compat", "m", Arc::new(provider))
+        });
+        let chain = ai_memory_llm::FallbackLlmProvider::new(candidates.into());
+        let consolidator = Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(ai_memory_llm::AdmittedLlmProvider::new(Arc::new(chain), None, None).unwrap()),
+            workspace,
+            project,
+        )
+        .with_prompt_limits(9_000, 32_000, 0.8)
+        .with_chunking(if map_reduce { 6_000 } else { 0 }, 0.8);
+        let consolidator = Arc::new(consolidator);
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            notify.clone(),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        let mut asked = 0;
+        let waits = [(1, 60), (2, 120), (3, 240), (4, 480)];
+        for (attempt, pause) in waits.into_iter().filter(|(attempt, _)| *attempt < last) {
+            wait_for_test_row(&store, session, "pending", attempt).await;
+            let asked_before = std::mem::replace(&mut asked, reserve_calls.load(Ordering::SeqCst));
+            assert!(asked > asked_before && (map_reduce || asked == asked_before + 1));
+            let (_, _, due, last_error) = test_job_row(&store, session);
+            assert!(last_error.unwrap().contains(error));
+            let wait = due - jiff::Timestamp::now().as_microsecond();
+            let twice = 2 * pause * 1_000_000;
+            assert!(
+                (twice - 30_000_000..=twice).contains(&wait),
+                "attempt {attempt} waits twice {pause}s: {wait}"
+            );
+            advance_test_queue_time(
+                &store,
+                &notify,
+                Duration::from_secs(2 * u64::try_from(pause).unwrap() + 1),
+            )
+            .await;
+        }
+        wait_for_test_row(&store, session, "failed", last).await;
+        let asked_again = reserve_calls.load(Ordering::SeqCst) > asked;
+        assert_eq!(asked_again, last == 5);
+        assert!(
+            test_job_row(&store, session).3.unwrap().contains(error),
+            "the session ends with the reserve's error"
+        );
+        asked = reserve_calls.load(Ordering::SeqCst);
+        // What the worker does after a page is written.
+        let now = jiff::Timestamp::now().as_microsecond();
+        let requeue = store
+            .writer
+            .requeue_transport_failed_session_consolidations(now, 10);
+        assert_eq!(requeue.await.unwrap(), 0, "a session it ended stays ended");
+        for _ in 0..5 {
+            advance_test_queue_time(&store, &notify, Duration::from_secs(1200)).await;
+            real_test_sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(test_job_row(&store, session).0, "failed");
+        assert_eq!(reserve_calls.load(Ordering::SeqCst), asked);
+        assert_eq!(primary_calls.load(Ordering::SeqCst), 1, "its circuit held");
+        stop_test_worker(cancel, worker).await;
     }
 
     /// Sessions that always get 503 are older than two healthy ones.
