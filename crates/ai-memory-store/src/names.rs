@@ -496,10 +496,11 @@ mod tests {
             "the place was given back during the read"
         );
         finish.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), next)
-            .await
-            .expect("the place was not given back")
-            .unwrap();
+        let given_back = tokio::time::timeout(Duration::from_secs(5), next).await;
+        assert!(
+            matches!(given_back, Ok(Ok(_))),
+            "the place was not given back"
+        );
     }
 
     #[test]
