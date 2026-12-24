@@ -1045,6 +1045,11 @@ pub(crate) fn mcp_config_path_with(
         McpClient::Zed => {
             let config_dir = if cfg!(target_os = "macos") {
                 home()?.join(".config")
+            } else if let Some(roaming) =
+                env("APPDATA").filter(|value| cfg!(windows) && !value.is_empty())
+            {
+                // Before the Known Folder API, as for Claude Desktop.
+                PathBuf::from(roaming)
             } else {
                 dirs::config_dir().context("could not locate user config directory for Zed")?
             };

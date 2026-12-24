@@ -244,6 +244,8 @@ version in [`docs/changelog/`](docs/changelog/):
   job. (#18)
 
 ### Fixed
+- Fixed `install-mcp --client zed` on Windows ignoring a relocated `%APPDATA%`, or
+  failing when the system could not name the folder.
 - Fixed a store that applied the fork's V117 (`agent_message_cursor_indexes`)
   being refused after upstream took the same number. At boot only that exact
   history row, matched by version, name and checksum, is forgotten, so upstream's
