@@ -9,6 +9,10 @@
 //! immediately without trying the rest of the chain. Exhausted credit or quota
 //! also advances and opens a longer cooldown.
 //!
+//! The error that ends the chain is the answering candidate's own, untouched.
+//! That an earlier candidate was out with a 503 is noted beside it, for a
+//! caller that runs the call in [`crate::noting_earlier_outage`].
+//!
 //! A fast-retryable failure or retry hint opens a circuit for at least
 //! [`CIRCUIT_COOLDOWN`]; exhausted credit or quota keeps the candidate out for the
 //! longer quota cooldown ([`DEFAULT_QUOTA_COOLDOWN`] unless configured). When
@@ -332,6 +336,12 @@ impl FallbackLlmProvider {
         ))
     }
 
+    /// Tell a caller that asked for it whether a candidate before the one about
+    /// to be called is out with a 503. That candidate's own error does not say.
+    fn note_earlier_outage(failures: &[CandidateFailure]) {
+        crate::outage::note(failures.iter().any(|failure| failure.provider_unavailable));
+    }
+
     fn exhausted(
         attempted: usize,
         failures: Vec<CandidateFailure>,
@@ -394,6 +404,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry.candidate.inner.complete(request.clone()).await {
                 Ok(response) => {
                     self.record_success(i);
@@ -428,6 +439,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry
                 .candidate
                 .inner
@@ -491,6 +503,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry
                 .candidate
                 .inner
@@ -535,6 +548,7 @@ impl LlmProvider for FallbackLlmProvider {
                 continue;
             }
             attempted += 1;
+            Self::note_earlier_outage(&summary);
             match entry.candidate.inner.complete_stream(request.clone()).await {
                 Ok(mut stream) => {
                     use futures_util::StreamExt;
@@ -2015,5 +2029,183 @@ mod tests {
                 assert!(!error.is_fast_retryable(), "{chain:?}");
             }
         }
+    }
+
+    /// One call through each of the four chain methods: the error it ended
+    /// with, if any, and whether an earlier candidate was noted as out.
+    async fn four_calls(chain: &FallbackLlmProvider) -> Vec<(Option<LlmError>, bool)> {
+        use futures_util::StreamExt;
+        let ask = || ChatRequest::user_prompt("hi");
+        let schema = serde_json::json!({"type": "object", "properties": {}});
+        let id = LlmOperationId::new;
+        let plain = crate::noting_earlier_outage(chain.complete(ask())).await;
+        let with_id =
+            crate::noting_earlier_outage(chain.complete_with_operation_id(ask(), id())).await;
+        let structured =
+            crate::noting_earlier_outage(chain.complete_structured_raw(ask(), schema)).await;
+        let streamed = crate::noting_earlier_outage(async {
+            let mut stream = chain.complete_stream(ask()).await?;
+            stream.next().await.transpose()
+        })
+        .await;
+        vec![
+            (plain.0.err(), plain.1),
+            (with_id.0.err(), with_id.1),
+            (structured.0.err(), structured.1),
+            (streamed.0.err(), streamed.1),
+        ]
+    }
+
+    /// What a reserve may answer that stops the chain, over HTTP.
+    fn own_failures() -> Vec<(&'static str, wiremock::ResponseTemplate)> {
+        let completion = |content: &str, finish: &str| {
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "model": "reserve",
+                "choices": [{
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": finish
+                }]
+            }))
+        };
+        let refusal = |status| {
+            wiremock::ResponseTemplate::new(status)
+                .set_body_json(serde_json::json!({"error": {"message": "the reserve's text"}}))
+        };
+        vec![
+            ("400", refusal(400)),
+            ("401", refusal(401)),
+            ("502", refusal(502)),
+            (
+                "timeout",
+                completion("{}", "stop").set_delay(Duration::from_secs(30)),
+            ),
+            ("truncated", completion("{\"ok\":", "length")),
+            ("invalid json", completion("not json at all", "stop")),
+        ]
+    }
+
+    /// A reserve that fails on its own ends the call with its own error, told
+    /// apart only by the note that the primary was out, whether the primary
+    /// refused this call or was skipped by the circuit its 503 opened.
+    #[tokio::test]
+    async fn a_reserve_failure_keeps_its_error_and_notes_the_primary_out() {
+        for (name, answer) in own_failures() {
+            let primary = answering(no_backend(503)).await;
+            let reserve = answering(answer).await;
+            let build = |url: String, model| {
+                let provider = crate::OpenAiCompatProvider::new(url, None, model)
+                    .unwrap()
+                    .with_timeout_secs(1);
+                Candidate::new("openai-compat", model, Arc::new(provider))
+            };
+            let chain = FallbackLlmProvider::new(vec![
+                build(primary.uri(), "primary"),
+                build(reserve.uri(), "reserve"),
+            ]);
+            let alone = FallbackLlmProvider::new(vec![build(reserve.uri(), "reserve")]);
+            let (chained, direct) = tokio::join!(four_calls(&chain), four_calls(&alone));
+            // Only a structured call reads the text as JSON or needs it whole.
+            let structured_only = matches!(name, "truncated" | "invalid json");
+            assert!(chained[2].0.is_some(), "{name}");
+            for (path, (chained, direct)) in chained.iter().zip(&direct).enumerate() {
+                let Some(error) = &chained.0 else {
+                    assert!(structured_only && path != 2, "{name}/{path} must fail");
+                    continue;
+                };
+                let expected = direct.0.as_ref().expect("the reserve alone fails too");
+                assert_eq!(error.class(), expected.class(), "{name}/{path}");
+                assert_eq!(error.http_status(), expected.http_status(), "{name}/{path}");
+                assert_eq!(error.to_string(), expected.to_string(), "{name}/{path}");
+                assert_eq!(
+                    std::mem::discriminant(error),
+                    std::mem::discriminant(expected),
+                    "{name}/{path}"
+                );
+                assert!(!error.is_provider_unavailable(), "{name}/{path}");
+                assert!(!error.should_fail_over(), "{name}/{path}");
+                assert!(chained.1, "{name}/{path}: the primary was out");
+                assert!(!direct.1, "{name}/{path}: nothing came before it");
+            }
+            assert_eq!(bodies(&primary).await.len(), 1, "then its circuit is open");
+        }
+    }
+
+    /// Every method notes the primary's own 503, not only the circuit it opens.
+    #[tokio::test]
+    async fn each_method_notes_the_503_it_was_answered() {
+        for method in 0..4 {
+            let refusing = LlmError::Provider {
+                status: 400,
+                body: "too long".into(),
+                retry_after: None,
+            };
+            let out = LlmError::Capacity {
+                body: String::new(),
+                retry_after_secs: 1,
+            };
+            let chain = FallbackLlmProvider::new(vec![
+                Candidate::new("a", "m", Arc::new(ScriptedLlm::err("a", "m", out))),
+                Candidate::new("b", "m", Arc::new(ScriptedLlm::err("b", "m", refusing))),
+            ]);
+            let ask = ChatRequest::user_prompt("hi");
+            let (error, noted) = crate::noting_earlier_outage(async {
+                match method {
+                    0 => chain.complete(ask).await.err(),
+                    1 => chain
+                        .complete_with_operation_id(ask, LlmOperationId::new())
+                        .await
+                        .err(),
+                    2 => chain
+                        .complete_structured_raw(ask, serde_json::json!({}))
+                        .await
+                        .err(),
+                    _ => chain.complete_stream(ask).await.err(),
+                }
+            })
+            .await;
+            assert_eq!(error.unwrap().http_status(), Some(400));
+            assert!(noted, "method {method}");
+        }
+    }
+
+    /// Only a 503 is an outage of the route, and the note is of the last call.
+    #[tokio::test]
+    async fn the_note_is_only_for_a_503_before_the_last_call() {
+        let failing = |status| {
+            let error = LlmError::Provider {
+                status,
+                body: String::new(),
+                retry_after: None,
+            };
+            Candidate::new("b", "m", Arc::new(ScriptedLlm::err("b", "m", error)))
+        };
+        let no_credit = FallbackLlmProvider::new(vec![failing(402), failing(400)]);
+        let out = LlmError::Capacity {
+            body: String::new(),
+            retry_after_secs: 1,
+        };
+        let primary_out = FallbackLlmProvider::new(vec![
+            Candidate::new("a", "m", Arc::new(ScriptedLlm::err("a", "m", out))),
+            failing(400),
+        ]);
+        let ask = || ChatRequest::user_prompt("hi");
+        let noted = |first, second| {
+            crate::noting_earlier_outage(async move {
+                let _: (&FallbackLlmProvider, &FallbackLlmProvider) = (first, second);
+                first.complete(ask()).await.unwrap_err();
+                second.complete(ask()).await.unwrap_err();
+            })
+        };
+        assert!(!noted(&primary_out, &no_credit).await.1);
+        assert!(noted(&no_credit, &primary_out).await.1);
+
+        // Two callers at once: each keeps its own note, and one that asked for
+        // none disturbs nobody.
+        let (out, credit, _) = tokio::join!(
+            noted(&no_credit, &primary_out),
+            noted(&primary_out, &no_credit),
+            primary_out.complete(ask()),
+        );
+        assert!(out.1 && !credit.1);
     }
 }

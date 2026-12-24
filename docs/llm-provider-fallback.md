@@ -278,22 +278,34 @@ for each further 503 in a row. A longer provider retry hint replaces the step,
 up to 600 seconds. `[consolidation] outage_pause_initial_secs` (default `60`)
 sets the first pause and `outage_pause_max_secs` (default `600`) sets both
 limits; the pause doubles from one to the other. A written page, or a model answer that is truncated, empty
-or unreadable, ends the run of 503s.
+or unreadable, ends the run of 503s, unless an earlier candidate is out with one.
 
 A fallback chain with every candidate out counts as this outage when at least
 one of them is out with a 503, answered now or still holding its circuit open.
 The others are then out for a refused connection, exhausted quota or an open
-circuit, which also pass. When a candidate ends the chain with another error,
-such as a rejected request or a timeout, that error decides what happens to the
-session.
+circuit, which also pass.
+
+A fallback can also end the chain with an error of its own while a candidate
+before it is out with a 503: a rejected request, an invalid credential, a 502, a
+timeout, or a truncated or unreadable answer. The queue counts that as an outage
+too and pauses, and such an answer does not end the run of 503s. The caller gets
+the fallback's error unchanged. That the earlier candidate was out is noted
+beside it, and only the queue reads the note, so every other caller sees the
+same class, status and text as without it. With no 503 before it, the error
+alone decides: a request rejected by the only provider ends the session at once.
 
 Only the first 503 of a run charges the job an attempt. Later ones return it to
-the queue without a charge. The failed session is due again after twice the
-pause, so sessions that were already waiting go first. A session ends as failed
-after 5 charged attempts. Its rule-based page remains, or replaces an older LLM
-summary that does not cite the session's last work; an LLM summary that cites
-it, or a page the agent wrote, stays. The pause is kept in memory, so a
-restarted server probes at once.
+the queue without a charge. A fallback's own failure always charges one, because
+the same request may fail there every time; the attempt that reaches the limit
+ends the session with the fallback's error. A 502, a timeout or a bad answer may
+have reached the fallback's model, so each of those attempts can cost another
+call to it, or two when the admission wrapper replays a 502 or a timeout. The
+failed session is due again after twice the pause, so sessions that were
+already waiting go first. A session ends as failed after 5 charged attempts.
+Its rule-based page remains, or replaces an older LLM summary that does not
+cite the session's last work; an LLM summary that cites it, or a page the agent
+wrote, stays. The pause is kept in memory, so a restarted server probes at
+once.
 
 Example, Anthropic as primary with OpenAI taking over when the Anthropic
 balance runs out:
@@ -359,7 +371,9 @@ stays down yields one line, not one per call.
    exhausted candidate is skipped for the quota window and probed after it,
    and that a plain invalid-key `401` does not advance. Verify that a typed 503
    advances only with `Retry-After`, that a 502 with the same body does not, and
-   that queued sessions wait while every candidate is out with a 503.
+   that queued sessions wait while every candidate is out with a 503, or while
+   the primary is and the fallback fails on its own, and then only up to the
+   attempt limit.
 4. Verify an open circuit skips only its `(provider, model)` candidate and a
    success closes it.
 5. Test configuration validation, including missing/empty profiles and missing
