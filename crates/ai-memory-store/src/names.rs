@@ -158,6 +158,9 @@ impl ReaderPool {
     /// `viewer` is as in [`Self::search_pages`]: `None` reads every repository,
     /// so never pass it for a caller that is neither a user nor unrestricted.
     ///
+    /// One search runs at a time; the others wait without a connection, and one
+    /// abandoned while it waits never runs.
+    ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn find_names(
@@ -166,7 +169,10 @@ impl ReaderPool {
         limit: usize,
         viewer: Option<UserId>,
     ) -> StoreResult<NameMatches> {
+        let place = self.names_place().await?;
         self.with_conn(move |conn| {
+            // Held until the read ends, also when the caller has gone away.
+            let _place = place;
             // One snapshot, so the pages are read under the grants just checked.
             let snapshot = conn.unchecked_transaction()?;
             find_names(&snapshot, &query, limit, viewer)
@@ -336,4 +342,44 @@ fn expired_pages(conn: &Connection) -> StoreResult<HashSet<i64>> {
         conn.prepare_cached("SELECT rowid FROM pages WHERE is_latest = 1 AND expires_at <= ?1")?;
     let rows = stmt.query_map([now_us()], |row| row.get(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A search by name waits for its place without holding a connection, and
+    /// gives the place back when it ends or is abandoned while it waits.
+    #[tokio::test]
+    async fn one_search_at_a_time_and_no_connection_while_waiting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::Store::open(tmp.path()).unwrap();
+        let reader = &store.reader;
+        let find = || reader.find_names(NameQuery::parse("a").unwrap(), 8, None);
+
+        let taken = reader.names_place().await.unwrap();
+        let mut waiting = Vec::new();
+        for _ in 0..16 {
+            let mut search = Box::pin(find());
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), &mut search)
+                    .await
+                    .is_err(),
+                "a second search ran"
+            );
+            waiting.push(search);
+        }
+        // Every other read goes on.
+        tokio::time::timeout(Duration::from_secs(5), reader.with_conn(|_| Ok(())))
+            .await
+            .expect("the searches took the connections")
+            .unwrap();
+
+        drop(waiting);
+        drop(taken);
+        find().await.unwrap();
+        find().await.unwrap();
+    }
 }

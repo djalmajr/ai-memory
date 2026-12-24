@@ -385,6 +385,8 @@ such as the assistant's "@". The text of a page is never searched.
 - The caller sees the projects and pages a global search covers (§4.5), and a
   trusted-proxy caller, who cannot search globally, gets the same `403`. The
   response is `Cache-Control: private, no-store`.
+- A server runs one of these searches at a time; the others wait their turn, so
+  wait for a pause in typing and abort the request the next one replaces.
 - In text written without spaces between words, such as Japanese, a whole run is
   one word: it is found by its start, not from the middle. In Arabic, a word with
   the article is found by typing the article too, and vowel marks count.

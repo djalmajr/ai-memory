@@ -377,6 +377,8 @@ como a do "@" do assistente. O texto da página nunca entra na busca.
 - Quem chama vê os projetos e as páginas que uma busca global cobre (§4.5), e
   quem chega por um proxy confiável, que não pode fazer busca global, recebe o
   mesmo `403`. A resposta é `Cache-Control: private, no-store`.
+- O servidor faz uma dessas buscas por vez; as outras esperam a vez. Espere uma
+  pausa na digitação e cancele o pedido que o próximo substitui.
 - Em texto escrito sem espaços entre as palavras, como o japonês, uma sequência
   inteira é uma palavra: ela é encontrada pelo começo, não pelo meio. Em árabe,
   uma palavra com artigo é encontrada digitando também o artigo, e os sinais de

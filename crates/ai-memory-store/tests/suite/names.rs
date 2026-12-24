@@ -300,6 +300,16 @@ async fn only_the_current_unexpired_version_is_found() {
     assert_eq!(found.pages.len(), 1);
     assert_eq!(found.pages[0].title, "Nome novo");
     assert_eq!(f.page_paths("venc").await, ["notes/next.md"]);
+
+    // An expired page is not activity of its project either.
+    f.page(("w", "older"), "a.md", "A", 1).await;
+    f.write(("w", "gone"), "b.md", "B", "x", Some(now - hour))
+        .await;
+    f.page(("w", "newer"), "c.md", "C", 2).await;
+    assert_eq!(
+        f.project_names("w").await[1..],
+        ["w/newer", "w/older", "w/gone"]
+    );
 }
 
 #[tokio::test]
@@ -519,6 +529,18 @@ async fn only_what_the_viewer_may_read_is_found() {
     );
 }
 
+/// Only what is under `sessions/` is a session page.
+#[tokio::test]
+async fn a_folder_called_sessions_elsewhere_is_not_a_session() {
+    let f = Fixture::new();
+    f.page(("w", "p"), "notes/sessions/a.md", "Plano", 1).await;
+    f.page(("w", "p"), "sessions/b.md", "Plano", 2).await;
+    assert_eq!(
+        f.page_paths("plano").await,
+        ["notes/sessions/a.md", "sessions/b.md"]
+    );
+}
+
 /// Text without spaces between words is one word, found by its start.
 #[tokio::test]
 async fn other_scripts_are_found_by_the_start_of_a_run() {
@@ -526,11 +548,15 @@ async fn other_scripts_are_found_by_the_start_of_a_run() {
     f.page(("w", "p"), "a/ja.md", "東京タワーの記録 がく", 1)
         .await;
     f.page(("w", "p"), "a/ar.md", "سجل المبيعات", 2).await;
+    f.page(("w", "p"), "a/el.md", "Οδος", 3).await;
     for (text, expected) in [
         ("東京", "a/ja.md"),
         ("がく", "a/ja.md"),
         ("سجل", "a/ar.md"),
         ("المبي", "a/ar.md"),
+        // The Greek sigma of a word's end is the same letter.
+        ("οδοσ", "a/el.md"),
+        ("ΟΔΟΣ", "a/el.md"),
     ] {
         assert_eq!(f.page_paths(text).await, [expected], "{text}");
     }
