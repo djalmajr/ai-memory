@@ -293,6 +293,16 @@ impl LlmError {
         self.http_status() == Some(503) && !self.is_quota_exhausted() && !quota_on_replay
     }
 
+    /// Whether a fallback chain ended with no candidate left to ask.
+    pub(crate) const fn is_exhausted_chain(&self) -> bool {
+        matches!(
+            self,
+            Self::AllCandidatesFailed { .. }
+                | Self::FallbackTransportUnreachable { .. }
+                | Self::FallbackQuotaExhausted { .. }
+        )
+    }
+
     /// Whether an ordered fallback chain should try its next candidate:
     /// a pre-send connection failure, explicit capacity, or exhausted credit/quota.
     #[must_use]

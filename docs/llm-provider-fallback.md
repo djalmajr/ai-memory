@@ -287,25 +287,36 @@ circuit, which also pass.
 
 A fallback can also end the chain with an error of its own while a candidate
 before it is out with a 503: a rejected request, an invalid credential, a 502, a
-timeout, or a truncated or unreadable answer. The queue counts that as an outage
-too and pauses, and such an answer does not end the run of 503s. The caller gets
-the fallback's error unchanged. That the earlier candidate was out is noted
-beside it, and only the queue reads the note, so every other caller sees the
-same class, status and text as without it. With no 503 before it, the error
-alone decides: a request rejected by the only provider ends the session at once.
+timeout, a connection it drops, or a truncated or unreadable answer. The same
+goes for an answer that the consolidator refuses, such as map-reduce evidence
+that cites observations it was not shown or that never gets short enough. The
+queue counts all of these as an outage too and pauses, and such an answer does
+not end the run of 503s. The caller gets the fallback's error unchanged. That
+the earlier candidate was out is noted beside it, and only the queue reads the
+note, so every other caller sees the same class, status and text as without it.
+With no 503 before it, the error alone decides: a request rejected by the only
+provider ends the session at once.
+
+When the admission wrapper replays a 502 or a timeout and the replay finds every
+candidate out, the queue counts a 503 of either try, from any candidate. That
+session is charged as for a fallback's own failure, since the first try may have
+reached the model.
 
 Only the first 503 of a run charges the job an attempt. Later ones return it to
 the queue without a charge. A fallback's own failure always charges one, because
 the same request may fail there every time; the attempt that reaches the limit
-ends the session with the fallback's error. A 502, a timeout or a bad answer may
-have reached the fallback's model, so each of those attempts can cost another
-call to it, or two when the admission wrapper replays a 502 or a timeout. The
-failed session is due again after twice the pause, so sessions that were
-already waiting go first. A session ends as failed after 5 charged attempts.
-Its rule-based page remains, or replaces an older LLM summary that does not
-cite the session's last work; an LLM summary that cites it, or a page the agent
-wrote, stays. The pause is kept in memory, so a restarted server probes at
-once.
+ends the session with the fallback's error. The stored error then ends in
+`after=earlier-provider-503`, and a later success does not queue that session
+again. A map-reduce refusal that repeats from recorded stages, with no call to a
+model, ends the session before the limit. A 502, a timeout, a dropped connection
+or a bad answer may have reached the fallback's model, so each of those attempts
+can cost another call to it, or two when the admission wrapper replays a 502 or
+a timeout. The failed session is due again after twice the pause, so sessions
+that were already waiting go first. A session ends as failed after 5 charged
+attempts. Its rule-based page remains, or replaces an older LLM summary that
+does not cite the session's last work; an LLM summary that cites it, or a page
+the agent wrote, stays. The pause is kept in memory, so a restarted server
+probes at once.
 
 Example, Anthropic as primary with OpenAI taking over when the Anthropic
 balance runs out:
