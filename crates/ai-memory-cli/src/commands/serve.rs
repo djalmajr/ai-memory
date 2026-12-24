@@ -6353,6 +6353,7 @@ mod tests {
             ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
                 attempted: 1,
                 summary: "mixed provider failure".into(),
+                provider_unavailable: false,
             }),
             ConsolidatorError::Llm(LlmError::Serde("missing field `title`".into())),
             ConsolidatorError::Llm(LlmError::UnexpectedShape("no tool block".into())),
@@ -6420,6 +6421,11 @@ mod tests {
                 status: 502,
                 body: "bad gateway".into(),
                 retry_after: None,
+            }),
+            ConsolidatorError::Llm(LlmError::AllCandidatesFailed {
+                attempted: 0,
+                summary: "every candidate out, one with a 503".into(),
+                provider_unavailable: true,
             }),
             ConsolidatorError::Llm(LlmError::Http(connect)),
             // Exhausted credit or quota: not retried in place, but kept on
@@ -8337,6 +8343,131 @@ mod tests {
         wait_for_test_settled(&store, &calls, 7).await;
         stop_test_worker(cancel, worker).await;
         assert_eq!(calls.load(Ordering::SeqCst), 7);
+    }
+
+    /// A loopback gateway that answers every request with `status`, a
+    /// `Retry-After` and `body`, and counts the requests.
+    async fn refusing_gateway(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let app = axum::Router::new().fallback(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move {
+                (
+                    axum::http::StatusCode::from_u16(status).unwrap(),
+                    [("retry-after", "5"), ("content-type", "application/json")],
+                    body,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, calls)
+    }
+
+    /// Two queued sessions meet the providers at `urls`: the queue row of the
+    /// first once it was tried, and that of the second after the pause.
+    async fn sessions_through_providers(urls: &[String]) -> [(String, u32); 2] {
+        let _clock = hold_test_clock();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let workspace = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let project = store
+            .writer
+            .get_or_create_project(workspace, "test", None)
+            .await
+            .unwrap();
+        let first = enqueue_test_session(&store, workspace, project).await;
+        let second = enqueue_test_session(&store, workspace, project).await;
+        let mut providers: Vec<Arc<dyn LlmProvider>> = Vec::new();
+        for url in urls {
+            let provider = ai_memory_llm::OpenAiCompatProvider::new(url.clone(), None, "m");
+            providers.push(Arc::new(provider.unwrap()));
+        }
+        let chain: Arc<dyn LlmProvider> = if providers.len() == 1 {
+            providers.remove(0)
+        } else {
+            let candidates = providers
+                .into_iter()
+                .map(|provider| ai_memory_llm::Candidate::new("openai-compat", "m", provider));
+            Arc::new(ai_memory_llm::FallbackLlmProvider::new(
+                candidates.collect(),
+            ))
+        };
+        // As `serve` builds it: the whole chain behind the admission guard.
+        let admitted = ai_memory_llm::AdmittedLlmProvider::new(chain, None, None).unwrap();
+        let consolidator = Arc::new(Consolidator::new(
+            store.reader.clone(),
+            store.writer.clone(),
+            Wiki::new(tmp.path(), store.writer.clone()).unwrap(),
+            Arc::new(admitted),
+            workspace,
+            project,
+        ));
+        let cancel = CancellationToken::new();
+        let worker = tokio::spawn(run_session_consolidation_worker(
+            store.writer.clone(),
+            store.reader.clone(),
+            consolidator,
+            test_consolidation_cooldown(&store),
+            Arc::new(tokio::sync::Notify::new()),
+            cancel.child_token(),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        let deadline = std::time::Instant::now() + TEST_REAL_DEADLINE;
+        let mut rows = Vec::new();
+        for session in [first, second] {
+            loop {
+                let (state, attempts, _, last_error) = test_job_row(&store, session);
+                if last_error.is_some() && state != "running" {
+                    rows.push((state, attempts));
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the session was never tried: {state}/{attempts}"
+                );
+                tokio::time::advance(Duration::from_secs(1)).await;
+                real_test_sleep(Duration::from_millis(5)).await;
+            }
+        }
+        stop_test_worker(cancel, worker).await;
+        rows.try_into().unwrap()
+    }
+
+    /// With every provider out, the sessions wait. Only the first one spends an
+    /// attempt, whether the later one asks again or finds the circuits open.
+    #[tokio::test(start_paused = true)]
+    async fn session_end_worker_waits_while_no_provider_has_a_backend() {
+        const NO_BACKEND: &str = r#"{"error":{"type":"llm_unavailable","message":"no backend"}}"#;
+        let waiting = [("pending".to_owned(), 1), ("pending".to_owned(), 0)];
+
+        let (alone, alone_calls) = refusing_gateway(503, NO_BACKEND).await;
+        assert_eq!(sessions_through_providers(&[alone]).await, waiting);
+        assert!(alone_calls.load(Ordering::SeqCst) >= 2);
+
+        let (primary, primary_calls) = refusing_gateway(503, NO_BACKEND).await;
+        let (reserve, reserve_calls) = refusing_gateway(503, NO_BACKEND).await;
+        let both = [primary.clone(), reserve];
+        assert_eq!(sessions_through_providers(&both).await, waiting);
+        for calls in [&primary_calls, &reserve_calls] {
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "then its circuit is open");
+        }
+
+        // Nothing can listen on port 0, so the connection fails at once: the
+        // moving test clock never turns it into a timeout.
+        let unreachable = [primary.clone(), "http://127.0.0.1:0/v1".to_owned()];
+        assert_eq!(sessions_through_providers(&unreachable).await, waiting);
+
+        // A reserve that rejects the request itself is not an outage.
+        let (rejecting, _) = refusing_gateway(400, "{}").await;
+        let [first, _] = sessions_through_providers(&[primary, rejecting]).await;
+        assert_eq!(first, ("failed".to_owned(), 1));
     }
 
     /// Sessions that always get 503 are older than two healthy ones.

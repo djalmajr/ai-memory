@@ -35,7 +35,8 @@ pub enum LlmError {
         retry_after_secs: Option<u64>,
     },
 
-    /// A 503 explicitly marked as admission/capacity by Retry-After.
+    /// A 503 refused before delivery: its Retry-After and its typed body say
+    /// that no backend took the request, for lack of room or of any backend.
     #[error("provider error 503: {body}")]
     Capacity {
         /// Bounded response body.
@@ -131,6 +132,10 @@ pub enum LlmError {
         /// Bounded `provider/model: class[ status]` summary, one entry per
         /// attempt, joined with `"; "`.
         summary: String,
+        /// At least one candidate is out with a non-quota HTTP 503, answered
+        /// now or holding its circuit open. The others are out for a cause
+        /// that also passes, since nothing else advances the chain.
+        provider_unavailable: bool,
     },
 
     /// The chain was exhausted solely by transient HTTP transport errors
@@ -266,10 +271,18 @@ impl LlmError {
     /// this prompt deterministically. HTTP 503 covers direct provider,
     /// capacity and ambiguous-retry failures; exhausted quota keeps its own
     /// billing semantics, including one reported only by the replay of an
-    /// ambiguous request. Other 5xx statuses and transport timeouts do not
-    /// prove a route-wide outage.
+    /// ambiguous request. An exhausted fallback chain counts when a 503 took
+    /// part in it. Other 5xx statuses and transport timeouts do not prove a
+    /// route-wide outage.
     #[must_use]
     pub fn is_provider_unavailable(&self) -> bool {
+        if let Self::AllCandidatesFailed {
+            provider_unavailable,
+            ..
+        } = self
+        {
+            return *provider_unavailable;
+        }
         let quota_on_replay = matches!(
             self,
             Self::AmbiguousRetryExhausted {
@@ -562,6 +575,7 @@ mod tests {
             !LlmError::AllCandidatesFailed {
                 attempted: 2,
                 summary: String::new(),
+                provider_unavailable: true,
             }
             .is_transient()
         );
@@ -616,6 +630,7 @@ mod tests {
                 LlmError::AllCandidatesFailed {
                     attempted: 1,
                     summary: String::new(),
+                    provider_unavailable: false,
                 },
                 "all-candidates-failed",
             ),

@@ -1084,7 +1084,7 @@ impl OpenAiProvider {
                                 value
                                     .pointer("/error/type")
                                     .and_then(serde_json::Value::as_str),
-                                Some("llm_capacity" | "llm_backend_capacity")
+                                Some("llm_capacity" | "llm_backend_capacity" | "llm_unavailable")
                             )
                         }) =>
                 {
@@ -2563,5 +2563,83 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// What a gateway with no backend at all answers.
+    const UNAVAILABLE: &str =
+        r#"{"error":{"type":"llm_unavailable","message":"no backend is ready"}}"#;
+
+    #[tokio::test]
+    async fn only_a_typed_503_with_retry_after_is_a_refusal_before_delivery() {
+        for (status, retry_after, body, refused) in [
+            (503, true, UNAVAILABLE, true),
+            (
+                503,
+                true,
+                r#"{"error":{"type":"llm_backend_capacity"}}"#,
+                true,
+            ),
+            (503, false, UNAVAILABLE, false),
+            (502, true, UNAVAILABLE, false),
+            (500, true, UNAVAILABLE, false),
+            (504, true, UNAVAILABLE, false),
+            (503, true, r#"{"error":{"type":"server_error"}}"#, false),
+            (503, true, r#"{"error":{"type":"LLM_UNAVAILABLE"}}"#, false),
+            (
+                503,
+                true,
+                r#"{"error":{"message":"llm_unavailable"}}"#,
+                false,
+            ),
+            (503, true, r#"{"error":{"type":503}}"#, false),
+            (503, true, r#"{"error":"llm_unavailable"}"#, false),
+            (503, true, r#"{"type":"llm_unavailable"}"#, false),
+            (503, true, r#"{"error":{"type":"llm_unavailable""#, false),
+            (503, true, "", false),
+        ] {
+            let mut response = ResponseTemplate::new(status).set_body_raw(body, "application/json");
+            if retry_after {
+                response = response.insert_header("Retry-After", "5");
+            }
+            let error = compat_error_for(response).await;
+            let case = format!("{status} retry_after={retry_after} {body}");
+            assert_eq!(error.should_fail_over(), refused, "{case}: {error:?}");
+            assert_eq!(error.is_ambiguous_delivery(), !refused, "{case}: {error:?}");
+            assert_eq!(error.http_status(), Some(status), "{case}");
+            if refused {
+                assert_eq!(error.class(), "capacity", "{case}");
+            }
+        }
+    }
+
+    /// With no other candidate, the refusal ends the call at once instead of
+    /// being quarantined and replayed.
+    #[tokio::test]
+    async fn an_unavailable_gateway_without_a_reserve_fails_without_waiting() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "5")
+                    .set_body_raw(UNAVAILABLE, "application/json"),
+            )
+            .mount(&server)
+            .await;
+        let provider = OpenAiProvider::new(SecretString::from("sk-test"), "model-x")
+            .unwrap()
+            .with_dialect(RequestDialect::Compat)
+            .with_base_url(server.uri());
+        let admitted =
+            crate::AdmittedLlmProvider::new(std::sync::Arc::new(provider), None, None).unwrap();
+        let started = std::time::Instant::now();
+        let error = admitted
+            .complete(ChatRequest::user_prompt("hi"))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        println!("time to the error: {elapsed:?} ({})", error.class());
+        assert!(error.is_provider_unavailable(), "{error:?}");
+        assert!(elapsed < std::time::Duration::from_secs(10), "{elapsed:?}");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 }

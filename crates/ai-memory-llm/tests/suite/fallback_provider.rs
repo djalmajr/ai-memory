@@ -198,7 +198,7 @@ async fn capacity_requires_gateway_code_and_retry_after_on_the_wire() {
         (None, "llm_capacity", false),
         (Some("1"), "llm_capacity", true),
         (Some("1"), "llm_backend_capacity", true),
-        (Some("1"), "llm_unavailable", false),
+        (Some("1"), "llm_unavailable", true),
         (Some("1"), "generic_failure", false),
     ] {
         let server = MockServer::start().await;
