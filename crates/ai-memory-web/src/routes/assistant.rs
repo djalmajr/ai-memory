@@ -560,16 +560,11 @@ struct AnswerCitation {
     title: String,
 }
 
-impl AnswerCitation {
-    /// Whether a target given apart, in whole or in part, is this page's.
-    fn is_in(&self, workspace: Option<&str>, project: Option<&str>) -> bool {
-        let agrees = |given: Option<&str>, own: &str| {
-            given
-                .map(str::trim)
-                .is_none_or(|given| given.is_empty() || given.eq_ignore_ascii_case(own))
-        };
-        agrees(workspace, &self.workspace) && agrees(project, &self.project)
-    }
+/// Whether a workspace or project given apart, if it was, is `own`.
+fn agrees(given: Option<&str>, own: &str) -> bool {
+    given
+        .map(str::trim)
+        .is_none_or(|given| given.is_empty() || given.eq_ignore_ascii_case(own))
 }
 
 /// One emitted `proposal` event: the exact body the tab sends to
@@ -797,6 +792,20 @@ impl Mentions {
     /// Whether a proposal may leave the project of the scope.
     fn writable(&self) -> bool {
         self.projects.iter().any(|known| known.write) || self.pages.iter().any(|page| page.write)
+    }
+
+    /// The mentioned page whose full name is `name`, as sent: a model shown only
+    /// that the page is not available copies it too.
+    fn page_by_full_name(&self, name: &str) -> Option<(&str, &str, &str)> {
+        self.pages.iter().find_map(|MentionedPage { mention, .. }| {
+            let path = mention.path.as_deref()?;
+            let full = format!("{}/{}/{path}", mention.workspace, mention.project);
+            (portable_page_key(&full) == portable_page_key(name)).then_some((
+                mention.workspace.as_str(),
+                mention.project.as_str(),
+                path,
+            ))
+        })
     }
 
     /// Whether the last question mentions something.
@@ -3914,6 +3923,14 @@ async fn page_proposal_target(
             return Ok((known.workspace.clone(), known.project.clone(), false));
         }
     }
+    if let Some(scope) = &ctx.scope
+        && given(project).is_none()
+    {
+        let projects = mentioned_elsewhere(state, ctx, scope, path).await;
+        if !projects.is_empty() {
+            return Err(ToolRefusal::AmbiguousProject(projects));
+        }
+    }
     // Without a scope any project the person may write is a target already.
     if let Some(scope) = &ctx.scope
         && let Some((workspace, project)) = mentioned_page_target(
@@ -3932,9 +3949,51 @@ async fn page_proposal_target(
     Ok((workspace, project, false))
 }
 
+/// The projects a page call that names none may be for, when its path is that of
+/// a page mentioned in a project other than the scope's: those of the mentions,
+/// as sent, and the scope. It looks at the mention and not at what reading it
+/// gave, so a page that is read-only, missing or hidden is asked about in the
+/// words of one that may be changed, and never becomes a new page of the scope.
+async fn mentioned_elsewhere(
+    state: &WebState,
+    ctx: &TurnContext,
+    scope: &TurnScopeIds,
+    path: &str,
+) -> Vec<String> {
+    let key = portable_page_key(path);
+    let mut names = Vec::new();
+    for MentionedPage { mention, .. } in &ctx.mentions.pages {
+        let (workspace, project) = (&mention.workspace, &mention.project);
+        let of_page = mention.path.as_deref().unwrap_or_default();
+        if portable_page_key(of_page) != key
+            && portable_page_key(&format!("{project}/{of_page}")) != key
+        {
+            continue;
+        }
+        // By ids, so an alias of the scope is the scope. One that does not
+        // resolve is another project, whatever the reason.
+        let ids = grant_target(state, ctx, workspace, project).await;
+        if ids.is_ok_and(|(_, id)| id == scope.project_id) {
+            continue;
+        }
+        let name = format!("{}/{}", one_line(workspace), one_line(project));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        names.push(format!(
+            "{}/{}",
+            one_line(&scope.workspace),
+            one_line(&scope.project)
+        ));
+    }
+    names
+}
+
 /// The project of the mentioned page at `path` that the call names, when the
 /// turn read the page and the person may write there. The project is compared by
-/// ids. Named by half, or not at all, it must not be mistaken for the scope.
+/// ids. Named without its workspace, it must not be mistaken for the scope.
 async fn mentioned_page_target(
     state: &WebState,
     ctx: &TurnContext,
@@ -3958,18 +4017,16 @@ async fn mentioned_page_target(
                 .await
                 .is_ok_and(|(_, named)| named == id),
             (None, Some(project)) => page.project.eq_ignore_ascii_case(project),
-            (Some(workspace), None) => page.workspace.eq_ignore_ascii_case(workspace),
-            (None, None) => true,
+            // Asked about before: see `mentioned_elsewhere`.
+            (_, None) => false,
         };
         if named {
             found.push((page.workspace.clone(), page.project.clone()));
         }
     }
     let scope_named = match (&workspace, &project) {
-        (Some(_), Some(_)) => false,
         (None, Some(project)) => scope.project.eq_ignore_ascii_case(project),
-        (Some(workspace), None) => scope.workspace.eq_ignore_ascii_case(workspace),
-        (None, None) => true,
+        _ => false,
     };
     if !found.is_empty() && scope_named {
         found.push((scope.workspace.clone(), scope.project.clone()));
@@ -4040,12 +4097,22 @@ async fn proposal_prelude(
     // The results name a page `workspace/project/path`, and a model copies that
     // into `path`. It only says which page is meant: every check below runs on
     // the parts as if they had been given apart.
-    let (workspace, project, path) = match sources.read_by_full_name(path) {
-        Some(page) if page.is_in(workspace, project) => (
-            Some(page.workspace.as_str()),
-            Some(page.project.as_str()),
-            page.path.as_str(),
-        ),
+    let named = sources
+        .read_by_full_name(path)
+        .map(|page| {
+            (
+                page.workspace.as_str(),
+                page.project.as_str(),
+                page.path.as_str(),
+            )
+        })
+        .or_else(|| ctx.mentions.page_by_full_name(path));
+    let (workspace, project, path) = match named {
+        Some((of_workspace, of_project, path))
+            if agrees(workspace, of_workspace) && agrees(project, of_project) =>
+        {
+            (Some(of_workspace), Some(of_project), path)
+        }
         _ => (workspace, project, path),
     };
     let (workspace, project, only_existing) =

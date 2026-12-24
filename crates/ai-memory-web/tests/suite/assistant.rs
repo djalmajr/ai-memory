@@ -10692,6 +10692,178 @@ async fn a_mentioned_page_that_cannot_be_changed_does_not_say_why() {
 
 /// The page can go away between the read and the proposal: then there is
 /// nothing to change, and the mention does not let it be created.
+/// A change that names the mentioned page but not its project is asked about
+/// from the mention alone: the words, and the step the person sees, are the same
+/// for a page that may be changed, one only read, a missing and a hidden one, and
+/// none becomes a new page of the open project.
+#[tokio::test]
+async fn a_change_to_a_mentioned_page_without_its_project_asks_which_one() {
+    let h = harness(vec![], true).await;
+    let secret = project_id(&h, "secret").await;
+    seed_page(&h.wiki, h.ws, secret, "notes/hidden.md", "hidden").await;
+    let gone = "notes/gone.md";
+    let mut seen = std::collections::BTreeSet::new();
+    for (session, project, path) in [
+        (&h.root, DRAFTS, DRAFTS_PAGE),
+        (&h.alice, DRAFTS, DRAFTS_PAGE),
+        (&h.alice, DRAFTS, gone),
+        (&h.root, DRAFTS, gone),
+        (&h.alice, "secret", "notes/hidden.md"),
+        (&h.alice, "secret", gone),
+        (&h.alice, "absent", gone),
+    ] {
+        let within = format!("{project}/{path}");
+        for named in [path.to_owned(), path.to_uppercase(), within] {
+            for (workspace, mut call) in [false, true]
+                .into_iter()
+                .flat_map(|given| page_changes("", &named).map(|call| (given, call)))
+            {
+                if !workspace {
+                    call["args"].as_object_mut().unwrap().remove("workspace");
+                }
+                let kind = call["tool"].as_str().unwrap().to_owned();
+                let mentions = vec![at_page(project, path)];
+                let script = vec![call, answer("", vec![])];
+                let scope = Some("scratch");
+                let (events, fake) = mention_turn(&h, session, scope, mentions, script).await;
+                let case = format!("{project}/{path} as {named}: {events:?}");
+                assert!(
+                    events.iter().all(|(event, _)| event != "proposal"),
+                    "{case}"
+                );
+                let block = result_of_call(&fake, 0);
+                let both = format!("pass the workspace too: default/{project}, default/scratch");
+                assert!(block.contains(&both), "{case} {block}");
+                let step = summaries(&events)[1].replace(&kind, "TOOL");
+                seen.insert((block.replace(project, "NAME").replace(&kind, "TOOL"), step));
+            }
+        }
+        // By its full name the project is said, and only a page the person may
+        // change gets a card, which is never one that creates.
+        let full = format!("default/{project}/{path}");
+        for mut call in page_changes("", &full) {
+            call["args"].as_object_mut().unwrap().remove("workspace");
+            let mentions = vec![at_page(project, path)];
+            let script = vec![call, answer("", vec![])];
+            let (events, fake) = mention_turn(&h, session, Some("scratch"), mentions, script).await;
+            let block = result_of_call(&fake, 0);
+            let card = events.iter().find(|(event, _)| event == "proposal");
+            let may = std::ptr::eq(session, &h.root) && path == DRAFTS_PAGE;
+            assert_eq!(card.is_some(), may, "{full}: {block}");
+            match card {
+                Some((_, card)) => {
+                    let body = &card.as_ref().unwrap()["body"];
+                    assert_eq!(body["project"], project);
+                    assert!(body.get("create_only").is_none());
+                }
+                None => assert!(block.contains("status=\"out_of_scope\""), "{full}: {block}"),
+            }
+        }
+    }
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    // Controls: another path is a new page of the open project, and so is a
+    // mentioned path once the open project is the one named.
+    for (path, project) in [("notes/fresh.md", ""), (gone, "scratch")] {
+        let [call, ..] = page_changes(project, path);
+        let mentions = vec![at_page(DRAFTS, gone)];
+        let script = vec![call, answer("", vec![])];
+        let (events, _) = mention_turn(&h, &h.root, Some("scratch"), mentions, script).await;
+        let card = events.iter().find(|(event, _)| event == "proposal");
+        let card = card.unwrap_or_else(|| panic!("{path}: {events:?}"));
+        assert_eq!(card.1.as_ref().unwrap()["body"]["project"], "scratch");
+    }
+}
+
+/// A mentioned page of the open project needs no project to be changed.
+#[tokio::test]
+async fn a_mentioned_page_of_the_open_project_is_changed_without_naming_it() {
+    let h = harness(vec![], true).await;
+    let before = draft_page(&h).await.unwrap();
+    let calls = || page_changes(DRAFTS, DRAFTS_PAGE).into_iter();
+    // With the project and without it, never with the workspace.
+    for (mut call, project) in calls().zip([true; 3]).chain(calls().zip([false; 3])) {
+        let args = call["args"].as_object_mut().unwrap();
+        args.remove("workspace");
+        if !project {
+            args.remove("project");
+        }
+        let (block, card) = page_proposal(&h, &h.walt, Some(DRAFTS), DRAFTS_PAGE, call).await;
+        let card = card.unwrap_or_else(|| panic!("{block}"));
+        assert_eq!(card["body"]["project"], DRAFTS);
+        assert_eq!(card["body"]["expected_page_id"], before.0);
+    }
+}
+
+/// Any mention of the conversation, a page alone or only in an earlier question,
+/// makes a hidden target answer like a missing one in every tool.
+#[tokio::test]
+async fn a_page_or_an_earlier_mention_also_hides_what_exists() {
+    let h = harness(vec![], true).await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let nobody = ai_memory_core::profile::user_profile_project(ai_memory_core::UserId::new());
+    let page = "notes/hidden.md";
+    for project in ["secret", profile.as_str()] {
+        let project = project_id(&h, project).await;
+        seed_page(&h.wiki, h.ws, project, page, SECRET_MARKER).await;
+    }
+    let plain = || json!({"role": "user", "text": "and now?"});
+    type Asked = fn(&str) -> Vec<Value>;
+    let shapes: [(&str, Asked); 3] = [
+        ("page", |project| {
+            vec![asked("what?", vec![at_page(project, "notes/hidden.md")])]
+        }),
+        ("earlier", |project| {
+            vec![
+                asked("what?", vec![at_project(project)]),
+                json!({"role": "assistant", "text": "nothing"}),
+            ]
+        }),
+        ("none", |_| vec![]),
+    ];
+    for (shape, messages) in shapes {
+        for (proxy, hidden, missing) in [
+            (false, "secret", "absent"),
+            (true, profile.as_str(), nobody.as_str()),
+        ] {
+            let run = async |project: &str| {
+                let target = |mut args: Value| {
+                    args["workspace"] = json!("default");
+                    args["project"] = json!(project);
+                    args
+                };
+                let mut script = vec![
+                    tool("search", target(json!({"query": "needle"}))),
+                    tool("recent", target(json!({}))),
+                    tool("briefing", target(json!({}))),
+                    tool("sessions", target(json!({}))),
+                    tool("read_page", target(json!({"path": page}))),
+                ];
+                script.extend(page_changes(project, page));
+                script.truncate(7);
+                script.push(answer("", vec![]));
+                let fake = FakeLlm::new(script);
+                let mut messages = messages(project);
+                if shape != "page" {
+                    messages.push(plain());
+                }
+                let who = if proxy {
+                    Asker::Proxy
+                } else {
+                    Asker::Session(&h.alice)
+                };
+                let outcome = conversation_turn(&h, who, None, messages, &fake).await;
+                assert_eq!(outcome.status, StatusCode::OK);
+                let all = format!("{}{}", outcome.text, whole_requests(&fake));
+                assert!(!all.contains(SECRET_MARKER), "{all}");
+                all.replace("reveal secrets", "").replace(project, "NAME")
+            };
+            let same = run(hidden).await == run(missing).await;
+            // Without a mention the refusal says which: the control.
+            assert_eq!(same, shape != "none", "{shape}, proxy {proxy}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_mentioned_page_deleted_during_the_turn_is_not_created_again() {
     let h = harness(vec![], true).await;

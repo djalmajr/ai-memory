@@ -20,7 +20,9 @@ version in [`docs/changelog/`](docs/changelog/):
   `recent` cover only the mentioned ones unless told otherwise, and an empty
   result no longer brings in other projects. Page proposals may target a
   mentioned project the person can write, or change a mentioned page of such a
-  project. A mention the person may not read answers like one that does not
+  project. A change to a mentioned page of another project that does not say the
+  project is asked which one, and never offered as a new page of the open project.
+  A mention the person may not read answers like one that does not
   exist. Requests without `mentions` are unchanged. (#76)
 - `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
   only the `/management/v1` page routes to signed-in browser users, so a shared
