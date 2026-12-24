@@ -12,6 +12,16 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- The web assistant accepts projects and pages the person mentions with "@".
+  Each question of `POST /api/v1/assistant/turn` takes up to 10 `mentions`
+  (`{"workspace", "project", "path"?}`), and `GET /api/v1/assistant/status`
+  reports `"mentions": true`. A mentioned page is read before the model's first
+  step and can be a source of the answer. With a mentioned project, `search` and
+  `recent` cover only the mentioned ones unless told otherwise, and an empty
+  result no longer brings in other projects. Page proposals may target a
+  mentioned project the person can write. A mention the person may not read
+  answers like one that does not exist. Requests without `mentions` are
+  unchanged. (#76)
 - `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
   only the `/management/v1` page routes to signed-in browser users, so a shared
   server can let people confirm the assistant's page proposals without exposing
