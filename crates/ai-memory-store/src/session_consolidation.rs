@@ -66,9 +66,8 @@ impl ResummaryPolicy {
 /// session's last completed round, never on a job already waiting, so ending a
 /// session over and over cannot move its summary further away.
 ///
-/// A round reopened for a late reply no longer reads as completed. When it was
-/// the session's only one, its waiting row carries the time that round set,
-/// which is taken as it is, never extended.
+/// A round reopened for a late reply is pending again but keeps the time it
+/// completed (see [`reopen_completed`]), so it still counts here.
 fn due_at(
     conn: &Connection,
     session_id: SessionId,
@@ -81,23 +80,15 @@ fn due_at(
     let last = conn
         .query_row(
             "SELECT generation, completed_at FROM session_consolidation_jobs \
-             WHERE session_id = ?1 AND state = 'completed' AND completed_at IS NOT NULL \
+             WHERE session_id = ?1 AND state IN ('completed', 'pending') \
+               AND completed_at IS NOT NULL \
              ORDER BY completed_at DESC, generation DESC LIMIT 1",
             params![session_id.as_bytes()],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?;
-    let Some((generation, completed_at)) = last else {
-        let waiting: Option<i64> = conn.query_row(
-            "SELECT MAX(next_attempt_at) FROM session_consolidation_jobs \
-             WHERE session_id = ?1 AND state = 'pending' AND attempts = 0 AND last_error IS NULL",
-            params![session_id.as_bytes()],
-            |row| row.get(0),
-        )?;
-        return Ok(waiting.map_or(now, |due| due.max(now)));
-    };
-    Ok(policy
-        .earliest_after(generation, completed_at)
+    Ok(last
+        .and_then(|(generation, completed_at)| policy.earliest_after(generation, completed_at))
         .map_or(now, |earliest| earliest.max(now)))
 }
 
@@ -472,11 +463,14 @@ fn enqueue_eligible_in_tx(
     // A newer pending generation subsumes an older one because consolidation
     // reads the session's current observations. Running work keeps its lease:
     // it may already have read the older snapshot, so the new generation must
-    // still run afterward.
+    // still run afterward. A round reopened for a late reply did complete: it
+    // goes back to that, with its time, for the next end to count from.
     let supersede_sql = format!(
         "UPDATE session_consolidation_jobs \
-         SET state = 'superseded', completed_at = ?1, claim_id = NULL, \
-             last_error = 'superseded by a newer observation generation' \
+         SET state = iif(completed_at IS NULL, 'superseded', 'completed'), \
+             completed_at = coalesce(completed_at, ?1), claim_id = NULL, \
+             last_error = iif(completed_at IS NULL, \
+                 'superseded by a newer observation generation', NULL) \
          WHERE session_id = ?2 AND state = 'pending' \
            AND generation < {supersede_bound_sql}"
     );
@@ -539,6 +533,9 @@ pub(crate) fn refresh_late_reply(
 ///
 /// Only a successful pass can hand a missed request a fresh retry budget.
 /// A newer end or checkpoint owns its own queue entry and covers the reply.
+///
+/// `completed_at` stays: it is when the session was last summarized, which
+/// [`due_at`] counts from. Claiming the row clears it.
 fn reopen_completed(
     tx: &Transaction<'_>,
     session_id: SessionId,
@@ -549,7 +546,7 @@ fn reopen_completed(
         &format!(
             "UPDATE session_consolidation_jobs AS job \
              SET state = 'pending', next_attempt_at = ?3, started_at = NULL, \
-                 completed_at = NULL, attempts = 0 \
+                 attempts = 0 \
              WHERE session_id = ?1 AND generation = ?2 AND state = 'completed' \
                AND EXISTS (SELECT 1 FROM sessions \
                    WHERE id = ?1 AND ended_at IS NOT NULL AND ended_observation_count = ?2 \
@@ -2309,6 +2306,43 @@ mod tests {
                 assert_eq!(last.next_attempt_at, last.requested_at);
             }
         }
+    }
+
+    /// The reopened round is the one that counts, not an older one, also after
+    /// a newer end has taken its place in the queue.
+    #[tokio::test]
+    async fn a_late_reply_keeps_the_time_of_the_last_of_several_rounds() {
+        let policy = ResummaryPolicy::new(HOUR, 1);
+        let (tmp, store, ws, proj, session) = summarized_session(policy).await;
+        raw(&tmp)
+            .execute(
+                "UPDATE session_consolidation_jobs SET completed_at = completed_at - ?1",
+                [2 * HOUR_MICROS],
+            )
+            .unwrap();
+        resume_and_end(&store, ws, proj, session).await;
+        let job = claim_at(&store, Timestamp::now().as_microsecond()).await;
+        store
+            .writer
+            .complete_session_consolidation(job)
+            .await
+            .unwrap();
+        let second = rows(&tmp)[1].completed_at.unwrap();
+
+        late_reply(&store, ws, proj, session).await;
+        assert_eq!(rows(&tmp)[1].state, "pending");
+        assert_eq!(rows(&tmp)[1].next_attempt_at, second + HOUR_MICROS);
+
+        for newest in [2, 3] {
+            resume_and_end(&store, ws, proj, session).await;
+            let rows = rows(&tmp);
+            assert_eq!(rows[newest].state, "pending");
+            assert_eq!(rows[newest].next_attempt_at, second + HOUR_MICROS);
+            assert_eq!(rows[1].state, "completed");
+            assert_eq!(rows[1].completed_at, Some(second));
+        }
+        // An ordinary waiting job is still dropped by a newer one.
+        assert_eq!(rows(&tmp)[2].state, "superseded");
     }
 
     /// The same when the reply lands while the round that missed it still runs:
