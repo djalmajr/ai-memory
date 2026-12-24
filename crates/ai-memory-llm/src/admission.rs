@@ -377,13 +377,22 @@ impl AdmittedLlmProvider {
                 // The first failure may have reached the model. Even a safe
                 // capacity response on the replay must not escape to an
                 // outer retry loop, which would turn this into a third call.
+                let earlier_outage = crate::outage::noted();
                 tokio::time::sleep(delay).await;
                 match action().await {
                     Ok(value) => Ok(value),
-                    Err(last) => Err(LlmError::AmbiguousRetryExhausted {
-                        class: last.class(),
-                        status: last.http_status(),
-                    }),
+                    Err(last) => {
+                        // The error below cannot say that a chain ended with
+                        // no candidate left, so a 503 of the first try stays
+                        // noted when the replay met none.
+                        if earlier_outage && last.is_exhausted_chain() {
+                            crate::outage::note(true);
+                        }
+                        Err(LlmError::AmbiguousRetryExhausted {
+                            class: last.class(),
+                            status: last.http_status(),
+                        })
+                    }
                 }
             }
             Err(error) if error.retry_after_secs().is_some() => {
@@ -1196,6 +1205,67 @@ mod tests {
         })
         .await;
         assert!(!noted, "a refused call reached no candidate");
+    }
+
+    /// Answers its first call with a 502 after a 503 of an earlier candidate,
+    /// and the replay with `last`, before which nothing was out.
+    struct OutThenLast(std::sync::Mutex<Vec<(bool, LlmError)>>);
+
+    #[async_trait]
+    impl LlmProvider for OutThenLast {
+        fn name(&self) -> &'static str {
+            "out-then-last"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+            let (earlier_outage, error) = self.0.lock().unwrap().pop().unwrap();
+            crate::outage::note(earlier_outage);
+            Err(error)
+        }
+        async fn complete_structured_raw(
+            &self,
+            _request: ChatRequest,
+            _schema: serde_json::Value,
+        ) -> LlmResult<serde_json::Value> {
+            unreachable!("the test asks for text")
+        }
+    }
+
+    /// The guard's error does not say that the replay left no candidate, so a
+    /// 503 of either try is noted. A replay that got an answer keeps its own.
+    #[tokio::test]
+    async fn a_503_of_either_try_is_noted_when_the_replay_exhausts_the_chain() {
+        let provider = |status| LlmError::Provider {
+            status,
+            body: String::new(),
+            retry_after: None,
+        };
+        let exhausted = || LlmError::FallbackTransportUnreachable {
+            attempted: 2,
+            summary: String::new(),
+        };
+        for (earlier_outage, last, expected) in [
+            (true, exhausted(), true),
+            (false, exhausted(), false),
+            (true, provider(400), false),
+        ] {
+            let case = format!("{earlier_outage} {last:?}");
+            let script = vec![(false, last), (earlier_outage, provider(502))];
+            let inner = OutThenLast(std::sync::Mutex::new(script));
+            let mut guard = AdmittedLlmProvider::new(Arc::new(inner), None, None).unwrap();
+            guard.ambiguous_cooldown = Duration::from_millis(1);
+            guard.jitter_max_secs = 1;
+            let asked = guard.complete(ChatRequest::user_prompt("x"));
+            let (result, noted) = crate::noting_earlier_outage(asked).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(error, LlmError::AmbiguousRetryExhausted { .. }),
+                "{case}: {error:?}"
+            );
+            assert_eq!(noted, expected, "{case}");
+        }
     }
 
     // Mutation captured: a second ambiguous failure must not escape as a
