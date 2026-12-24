@@ -11,7 +11,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
-use ai_memory_core::UserId;
 use rusqlite::{Connection, params, params_from_iter};
 use serde::Serialize;
 
@@ -167,8 +166,9 @@ impl ReaderPool {
         &self,
         query: NameQuery,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<NameMatches> {
+        let viewer = viewer.into();
         let place = self.names_place().await?;
         self.with_conn(move |conn| {
             // Held until the read ends, also when the caller has gone away.
@@ -185,7 +185,7 @@ fn find_names(
     conn: &Connection,
     query: &NameQuery,
     limit: usize,
-    viewer: Option<UserId>,
+    viewer: crate::ScopeCaller,
 ) -> StoreResult<NameMatches> {
     let scopes = readable_scopes(conn, query, viewer)?;
     let expired = expired_pages(conn)?;
@@ -306,7 +306,7 @@ fn page_group(query: &NameQuery, title: &str, path: &str, in_scope: &[bool]) -> 
 fn readable_scopes(
     conn: &Connection,
     query: &NameQuery,
-    viewer: Option<UserId>,
+    viewer: crate::ScopeCaller,
 ) -> StoreResult<Vec<Scope>> {
     let (visible, bound) = readable_repository_filter("p.id", viewer, 1);
     let mut stmt = conn.prepare_cached(&format!(

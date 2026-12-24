@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use ai_memory_core::lower_hex;
 use serde_json::{Value, json};
 
 use crate::e2e_support::hermetic;
@@ -75,6 +76,50 @@ fn external_capture_owner_suppresses_only_the_opted_in_process() {
             "owner={owner:?}"
         );
     }
+}
+
+/// The provider's temporary checkout is never a user session. Even a read-only
+/// handoff lookup can register its project on the server.
+#[cfg(unix)]
+#[tokio::test]
+async fn cursor_provider_invocations_do_not_deliver_or_request_hook_context() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use ai_memory_llm::{ChatRequest, CursorAgentProvider, CursorAuth, LlmProvider};
+
+    let root = tempfile::tempdir().unwrap();
+    let agent = root.path().join("agent");
+    std::fs::write(
+        &agent,
+        r#"#!/bin/sh
+set -eu
+for event in session-start user-prompt-submit session-end; do
+    printf '{"conversation_id":"provider-test","workspace_roots":["%s"],"prompt":"hello"}' "$PWD" |
+        "$CURSOR_TEST_BIN" --data-dir "$HOME/data" hook --agent cursor --event "$event" --server-url "$CURSOR_TEST_SERVER" >/dev/null
+done
+# Older hook clients recognize capture ownership alone.
+test -n "${AI_MEMORY_CAPTURE_OWNER:-}"
+printf 'OK\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (server, stop, served) = serve_one_request("{}");
+    let env = [
+        ("HOME".into(), root.path().into()),
+        ("CURSOR_TEST_BIN".into(), BIN.into()),
+        ("CURSOR_TEST_SERVER".into(), server.into()),
+    ];
+    let provider = CursorAgentProvider::new(CursorAuth::new(agent, root.path(), &env), "default");
+    let result = provider.complete(ChatRequest::user_prompt("hello")).await;
+    stop.store(true, Ordering::Release);
+    let request = served.join().unwrap();
+    assert_eq!(result.unwrap().text, "OK");
+    assert!(
+        request.is_none(),
+        "provider hook contacted the server: {request:?}"
+    );
+    assert!(!root.path().join("data/hook-spool").exists());
 }
 
 #[test]
@@ -438,7 +483,7 @@ mod slow {
                 event,
                 event_id
             ]);
-            let key = format!("{:x}", Sha256::digest(identity.to_string().as_bytes()));
+            let key = lower_hex(Sha256::digest(identity.to_string().as_bytes()));
             let mut url = reqwest::Url::parse(&format!("{}/hook", self.base)).unwrap();
             url.query_pairs_mut().extend_pairs([
                 ("event", event),

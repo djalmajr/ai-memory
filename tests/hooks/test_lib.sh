@@ -23,7 +23,7 @@ export HOME
 CALLER_SPOOL="${AI_MEMORY_DATA_DIR:-${XDG_DATA_HOME:-$ORIG_HOME/.local/share}/ai-memory}/hook-spool"
 unset AI_MEMORY_DATA_DIR XDG_DATA_HOME XDG_CONFIG_HOME XDG_STATE_HOME XDG_CACHE_HOME
 unset AI_MEMORY_RUN_ID AI_MEMORY_MANAGED_WORKSTREAM_ID AI_MEMORY_MANAGED_WORKSTREAM_NAME
-unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER
+unset AI_MEMORY_AUTO_HANDOFF AI_MEMORY_LINEAGE AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_INTERNAL_PROVIDER
 HTTP_PID=""
 trap '[ -z "$HTTP_PID" ] || { kill "$HTTP_PID" 2>/dev/null || true; wait "$HTTP_PID" 2>/dev/null || true; }; rm -rf "$TMP"; HOME=$ORIG_HOME' EXIT
 
@@ -230,9 +230,50 @@ PAYLOAD='{"session_id":"x","cwd":"/home/u/foo","tool":"Read"}'
 assert_eq "extract cwd from payload"     "/home/u/foo" "$(ai_memory_extract_cwd "$PAYLOAD")"
 assert_eq "extract cwd from empty json"  ""            "$(ai_memory_extract_cwd '{}')"
 PAYLOAD_NESTED='{"session_id":"x","cwd":"/home/u/root","tool_input":{"cwd":"/tmp/nested"}}'
-assert_eq "extract cwd prefers first match" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
+assert_eq "extract cwd keeps the outer cwd before tool input" "/home/u/root" "$(ai_memory_extract_cwd "$PAYLOAD_NESTED")"
+PAYLOAD_NESTED_FIRST='{"tool_input":{"cwd":"/tmp/nested"},"cwd":"/home/u/root"}'
+assert_eq "extract cwd keeps the outer cwd after tool input" "/home/u/root" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_FIRST")"
+assert_eq "extract cwd ignores a tool result when the event has no cwd" "" \
+    "$(ai_memory_extract_cwd '{"tool_response":[{"cwd":"/tmp/nested"}]}')"
+PAYLOAD_OLD_CURSOR='{"tool_input":{"workspace_roots":["/tmp/nested"]},"cwd":"","workspace_roots":["/home/u/root"]}'
+assert_eq "extract cwd takes only outer roots when cwd is blank" "/home/u/root" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_OLD_CURSOR")"
+assert_eq "extract cwd ignores nested roots when the event has no roots" "" \
+    "$(ai_memory_extract_cwd '{"cursor_version":"1","cwd":"","tool_input":{"workspace_roots":["/tmp/nested"]}}')"
 PAYLOAD_AGY='{"conversationId":"x","workspacePaths":["/home/u/agy","/tmp/other"]}'
 assert_eq "extract cwd from antigravity workspacePaths" "/home/u/agy" "$(ai_memory_extract_cwd "$PAYLOAD_AGY")"
+# Antigravity documents `cwd` as the agent's default command directory and
+# `workspacePaths` as the mounted workspaces; a tool call on a file outside
+# the repository moves `cwd` to that file's directory, so `workspacePaths[0]`
+# wins and `cwd` is only the fallback (#2888).
+PAYLOAD_AGY_OUTSIDE='{"conversationId":"x","cwd":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102","workspacePaths":["/home/u/agy"],"toolCall":{"name":"read_file","args":{"Path":"/home/u/.gemini/antigravity-cli/brain/x/.system_generated/steps/102/output.txt"}}}'
+assert_eq "extract cwd prefers antigravity workspacePaths over tool cwd" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_OUTSIDE")"
+PAYLOAD_AGY_EMPTY_PATHS='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths is empty" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_EMPTY_PATHS")"
+PAYLOAD_AGY_BLANK_PATH='{"conversationId":"x","cwd":"/home/u/agy","workspacePaths":[""]}'
+assert_eq "extract cwd falls back to cwd when antigravity workspacePaths[0] is blank" "/home/u/agy" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_BLANK_PATH")"
+PAYLOAD_AGY_NO_WORKSPACE='{"conversationId":"x","cwd":""}'
+assert_eq "extract cwd is empty for an antigravity conversation with no workspace" "" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_AGY_NO_WORKSPACE")"
+# Only the payload's own key outranks `cwd`, as in the native hook: the same
+# name inside a tool argument or result, or quoted in a string, must not move
+# the event to another project. The control has both; the top-level one wins.
+PAYLOAD_NESTED_PATHS='{"session_id":"x","cwd":"/home/u/proj-a","tool_input":{"workspacePaths":["/home/u/proj-b"]},"tool_response":[{"workspacePaths":["/home/u/proj-b"]}]}'
+assert_eq "extract cwd ignores workspacePaths nested in a tool call" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_PATHS")"
+PAYLOAD_NESTED_ROOTS='{"cursor_version":"1","cwd":"/home/u/proj-a","tool_input":{"workspace_roots":["/home/u/proj-b"]}}'
+assert_eq "extract cwd ignores cursor workspace_roots nested in a tool call" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NESTED_ROOTS")"
+PAYLOAD_QUOTED_PATHS='{"cwd":"/home/u/proj-a","prompt":"say \"workspacePaths\": [\"/home/u/proj-b\"] }"}'
+assert_eq "extract cwd ignores workspacePaths quoted in a string" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_QUOTED_PATHS")"
+PAYLOAD_BOTH_PATHS='{"tool_input":{"workspacePaths":["/home/u/proj-b"]},"cwd":"/home/u/moved","note":"} \" {","workspacePaths" : [ "/home/u/proj-a"]}'
+assert_eq "extract cwd finds the top-level workspacePaths after a nested one" "/home/u/proj-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_BOTH_PATHS")"
 PAYLOAD_WINDOWS='{"session_id":"x","cwd":"C:\\dev\\myproject"}'
 assert_eq "extract cwd unescapes Windows JSON path" 'C:\dev\myproject' \
     "$(ai_memory_extract_cwd "$PAYLOAD_WINDOWS")"
@@ -245,6 +286,43 @@ assert_eq "extract cwd from cursor workspace_roots" "/home/u/cur" \
 PAYLOAD_CURSOR_TOOL='{"session_id":"x","cwd":"","hook_event_name":"postToolUse","workspace_roots":["/home/u/cur"]}'
 assert_eq "extract cwd falls through cursor empty cwd" "/home/u/cur" \
     "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_TOOL")"
+# Cursor tool events with a non-empty per-command `cwd` alongside
+# `workspace_roots` must prefer `workspace_roots[0]`, falling back to `cwd`
+# only when `workspace_roots` is missing or empty (#2546).
+PAYLOAD_CURSOR_TOOL_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd prefers cursor workspace_roots over tool cwd" "/checkouts/repo-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_TOOL_CWD")"
+PAYLOAD_CURSOR_SHELL_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"beforeShellExecution","cursor_version":"2026.11.01","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd prefers cursor workspace_roots over shell cwd" "/checkouts/repo-a" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_SHELL_CWD")"
+PAYLOAD_CURSOR_EMPTY_ROOTS_CWD='{"session_id":"x","cwd":"/home/u/.config/foo","hook_event_name":"postToolUse","cursor_version":"2026.11.01","workspace_roots":[]}'
+assert_eq "extract cwd falls back to cwd when cursor workspace_roots is empty" "/home/u/.config/foo" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_CURSOR_EMPTY_ROOTS_CWD")"
+# Codex 0.166+ reports a tool call's `workdir` as `cwd` and runs the hook in
+# the session's directory (openai/codex #57198, #57203). A workdir in no
+# repository and under no marker routes by the hook's own directory; a
+# workdir inside a checkout keeps its cwd. Mirrors codex_session_cwd_for_tool.
+CODEX_SESSION="$TMP/codex/api"
+mkdir -p "$CODEX_SESSION/.git" "$CODEX_SESSION/crates/core" "$TMP/codex/scratch1" \
+    "$TMP/codex/web/.git" "$TMP/codex/notes"
+printf 'project = "notes"\n' > "$TMP/codex/notes/.ai-memory.toml"
+codex_cwd() { (cd "$CODEX_SESSION" && ai_memory_codex_tool_cwd "$1"); }
+assert_eq "codex scratch workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/scratch1")"
+assert_eq "codex removed workdir routes by the session directory" "$CODEX_SESSION" \
+    "$(codex_cwd "$TMP/codex/removed/build")"
+assert_eq "codex workdir inside the session checkout keeps its cwd" "$CODEX_SESSION/crates/core" \
+    "$(codex_cwd "$CODEX_SESSION/crates/core")"
+assert_eq "codex workdir in another checkout keeps its cwd" "$TMP/codex/web" \
+    "$(codex_cwd "$TMP/codex/web")"
+assert_eq "codex workdir under a marker keeps its cwd" "$TMP/codex/notes" \
+    "$(codex_cwd "$TMP/codex/notes")"
+assert_eq "codex session directory reported as-is" "$CODEX_SESSION" \
+    "$(codex_cwd "$CODEX_SESSION")"
+assert_eq "codex empty cwd stays empty" "" "$(codex_cwd "")"
+PAYLOAD_NON_CURSOR_BOTH='{"session_id":"x","cwd":"/home/u/.config/foo","workspace_roots":["/checkouts/repo-a"]}'
+assert_eq "extract cwd keeps cwd for non-cursor payload" "/home/u/.config/foo" \
+    "$(ai_memory_extract_cwd "$PAYLOAD_NON_CURSOR_BOTH")"
 # A large tool result must not make extraction quadratic in the payload
 # size: `${payload#*"key"}` pinned a CPU for minutes at a few hundred KB (#870).
 BIG=$(awk 'BEGIN { for (i = 0; i < 262144; i++) printf "x" }')
@@ -407,6 +485,15 @@ PS_HOME_STATIC=$(grep -Fq '$userHome = if ($env:HOME)' hooks/lib/ai-memory-hook.
     && ! grep -Eq '\$home[[:space:]]*=' hooks/lib/ai-memory-hook.ps1 \
     && printf 'ok' || printf 'missing')
 assert_eq "powershell marker helper avoids read-only HOME" "ok" "$PS_HOME_STATIC"
+
+# #2180: the launcher's automation stamp must reach the server from both
+# bundles, or a Windows automation session's prompts are harvested into the
+# operator's cross-project profile. Static, like the other PowerShell pins.
+PS_SESSION_ORIGIN_STATIC=$(grep -Fq 'session_origin=automation' hooks/_lib.sh \
+    && grep -Fq '$env:AI_MEMORY_SESSION_ORIGIN.Trim() -ceq '\''automation'\''' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq 'session_origin=automation' hooks/lib/ai-memory-hook.ps1 \
+    && printf 'ok' || printf 'missing')
+assert_eq "both hook bundles forward an automation session origin" "ok" "$PS_SESSION_ORIGIN_STATIC"
 # The guard's own behaviour is exercised by the Windows-only Rust test
 # (`powershell_server_routed.rs`); this pins that the hook entry point calls
 # it before it builds the query, on every platform the shell suite runs.
@@ -436,11 +523,11 @@ assert_eq "json_string escapes a control byte as a \u escape" "yes" "$CTRL_ESCAP
 
 # --- marker_qs --------------------------------------------------------
 QS=$(ai_memory_marker_qs "$TMP/a/b/c")
-assert_eq "marker_qs single key" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=deep&profile_contribute=1&profile_consume=1" "$QS"
+assert_eq "marker_qs single key" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=deep&profile_contribute=1&profile_consume=1&extra_scopes=" "$QS"
 
 printf 'workspace = "ws1"\nproject = "p1"\nproject_strategy = "repo-root"\n' >"$TMP/a/b/.ai-memory.toml"
 QS2=$(ai_memory_marker_qs "$TMP/a/b/c")
-assert_eq "closer marker wins" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=ws1&project=p1&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1" "$QS2"
+assert_eq "closer marker wins" "&cwd=$(ai_memory_url_encode "$TMP/a/b/c")&workspace=ws1&project=p1&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" "$QS2"
 
 QS3=$(ai_memory_marker_qs "$TMP/nonexistent")
 assert_eq "no marker -> cwd only" "&cwd=$(ai_memory_url_encode "$TMP/nonexistent")" "$QS3"
@@ -578,8 +665,18 @@ printf '[messaging]\ninbox_notice_on_prompt = true\n' >"$TMP/inbox-scope/inner/.
 assert_eq "inbox-notice-only marker is a settings boundary" \
     "$TMP/inbox-scope/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/inbox-scope/inner")"
+mkdir -p "$TMP/attach-scope/inner"
+printf 'workspace = "acme"\n' >"$TMP/attach-scope/.ai-memory.toml"
+printf '[workstream]\nattach_direct_launches = true\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "workstream-attach-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
+printf '[retrieval]\ndefault_result_limit = 5\n' >"$TMP/attach-scope/inner/.ai-memory.toml"
+assert_eq "retrieval-only marker is a settings boundary" \
+    "$TMP/attach-scope/inner/.ai-memory.toml" \
+    "$(ai_memory_find_settings_marker "$TMP/attach-scope/inner")"
 assert_eq "capture-only marker: marker_qs forwards the OUTER scope" \
-    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&workspace=acme&project=infra&project_src=marker&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
 
 # --- repository identity (#708) ----------------------------------------
@@ -598,24 +695,24 @@ if command -v git >/dev/null 2>&1; then
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'project = "mine"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: a declared project routes by name" \
-        "&cwd=$ID_CWD&project=mine&project_src=marker&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&project=mine&project_src=marker&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'project = "mine"\nidentity = "Acme/Platform"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: an explicit identity outranks the project" \
-        "&cwd=$ID_CWD&project=mine&project_src=marker&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&project=mine&project_src=marker&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     # #1033: either explicit style rides along with a remote identity only.
     printf 'identity_style = "path"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: the path style rides along with the remote" \
-        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=path&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=path&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'identity_style = "host_path"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: the host-path opt-out rides along with the remote" \
-        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=host_path&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode git.example.test/acme/api)&identity_src=git_remote&identity_style=host_path&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     printf 'identity_style = "path"\nidentity = "Acme/Platform"\n' >"$TMP/idrepo/.ai-memory.toml"
     assert_eq "identity: a declared identity sends no style" \
-        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1" \
+        "&cwd=$ID_CWD&identity=$(ai_memory_url_encode acme/platform)&identity_src=explicit&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$(ai_memory_marker_qs "$TMP/idrepo")"
     rm -rf "$TMP/idrepo"
 fi
@@ -627,7 +724,7 @@ printf '[briefing]\ninject_on_session_start = true\n' >"$TMP/scope/inner/.ai-mem
 assert_eq "briefing-only marker is a settings boundary, not transparent" \
     "" "$(ai_memory_parse_toml_key "$(ai_memory_find_settings_marker "$TMP/scope/inner")" workspace)"
 assert_eq "marker_qs stops at the briefing-only boundary" \
-    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
 
 # A marker that only sets `[profile]` keys is a settings boundary too, and
@@ -638,10 +735,10 @@ printf '[profile]\ncontribute = false\nconsume = "no"\n' >"$TMP/profile-only/inn
 assert_eq "profile-only marker is a settings boundary" \
     "$TMP/profile-only/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/profile-only/inner")"
 assert_eq "marker_qs forwards [profile] contribute and consume" \
-    "&cwd=$(ai_memory_url_encode "$TMP/profile-only/inner")&profile_contribute=0&profile_consume=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/profile-only/inner")&profile_contribute=0&profile_consume=0&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/profile-only/inner")"
 assert_eq "marker_qs sends explicit [profile] defaults when a marker omits the keys" \
-    "&cwd=$(ai_memory_url_encode "$TMP/profile-only")&workspace=outer&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/profile-only")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/profile-only")"
 # AI_MEMORY_AUTO_HANDOFF=off opts this execution out of the automatic handoff
 # (#1951); only an explicit falsy value is forwarded, next to the managed run.
@@ -651,6 +748,53 @@ assert_eq "auto handoff off is forwarded" "&auto_handoff=0" \
 assert_eq "auto handoff on sends nothing" "" "$(AI_MEMORY_AUTO_HANDOFF=on ai_memory_managed_qs)"
 assert_eq "auto handoff rides with the managed run" "&managed_run=r1&auto_handoff=0" \
     "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=0 ai_memory_managed_qs)"
+
+# AI_MEMORY_LINEAGE keeps an automatic handoff inside its conversation (#2702):
+# a valid key is forwarded (trimmed, percent-encoded) after every other
+# invocation flag; unset or blank is silent; an invalid key is dropped with one
+# stderr line that never echoes the value, and the hook carries on.
+assert_eq "lineage unset sends nothing" "" "$(ai_memory_managed_qs)"
+assert_eq "a blank lineage sends nothing" "" "$(AI_MEMORY_LINEAGE='  ' ai_memory_managed_qs 2>&1)"
+assert_eq "a valid lineage is forwarded" "&lineage=orca%3Abot-7.chat_42" \
+    "$(AI_MEMORY_LINEAGE=' orca:bot-7.chat_42 ' ai_memory_managed_qs)"
+assert_eq "lineage rides after the managed run and auto-handoff flag" \
+    "&managed_run=r1&auto_handoff=0&lineage=conv-1" \
+    "$(AI_MEMORY_RUN_ID=r1 AI_MEMORY_AUTO_HANDOFF=off AI_MEMORY_LINEAGE=conv-1 ai_memory_managed_qs)"
+_ai_long=$(printf '%0129d' 0)
+assert_eq "a 128-character lineage is accepted" "&lineage=$(printf '%0128d' 0)" \
+    "$(AI_MEMORY_LINEAGE="$(printf '%0128d' 0)" ai_memory_managed_qs)"
+for _ai_bad in 'has space' 'semi;colon' 'slash/x' "$_ai_long"; do
+    assert_eq "invalid lineage '$_ai_bad' sends nothing" "" \
+        "$(AI_MEMORY_LINEAGE="$_ai_bad" ai_memory_managed_qs 2>/dev/null)"
+    _ai_err=$(AI_MEMORY_LINEAGE="$_ai_bad" ai_memory_managed_qs 2>&1 >/dev/null)
+    case "$_ai_err" in
+        *"$_ai_bad"*) _ai_echoed=yes ;;
+        *) _ai_echoed=no ;;
+    esac
+    assert_eq "invalid lineage '$_ai_bad' is diagnosed once without its value" \
+        "1 AI_MEMORY_LINEAGE no" \
+        "$(printf '%s\n' "$_ai_err" | grep -c .) $(printf '%s' "$_ai_err" | grep -o AI_MEMORY_LINEAGE | head -n 1) $_ai_echoed"
+done
+
+# A harness that trusts $PWD reports the symlinked checkout; the run boundary
+# also gets the resolved one, and only then.
+mkdir -p "$TMP/run-cwd/real"
+ln -s real "$TMP/run-cwd/link"
+RUN_CWD_REAL=$(cd "$TMP/run-cwd/real" && pwd -P)
+# Git Bash without symlink rights copies the directory instead.
+if [ -L "$TMP/run-cwd/link" ]; then
+    assert_eq "managed run adds the resolved checkout for a symlinked cwd" \
+        "&managed_run=r1&managed_cwd=$(ai_memory_url_encode "$RUN_CWD_REAL")" \
+        "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$TMP/run-cwd/link")"
+fi
+assert_eq "managed run sends no resolved checkout when it is the reported one" \
+    "&managed_run=r1" "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$RUN_CWD_REAL")"
+assert_eq "managed run never respells a Windows cwd" \
+    "&managed_run=r1" "$(cd "$TMP/run-cwd" && { mkdir -p 'C:' 2>/dev/null || true; } && AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs 'C:/')"
+assert_eq "managed run ignores a cwd that cannot be entered" \
+    "&managed_run=r1" "$(AI_MEMORY_RUN_ID=r1 ai_memory_managed_qs "$TMP/run-cwd/missing")"
+assert_eq "a direct launch sends no resolved checkout" "" \
+    "$(ai_memory_managed_qs "$TMP/run-cwd/link")"
 
 # AI_MEMORY_SESSION_ORIGIN=automation marks an orchestrator-launched session so
 # the profile harvester can skip its prompts (#2180); only the recognised token
@@ -673,13 +817,13 @@ printf 'workspace = "outer"\n[handoff]\ndeliver_on_session_start = ""\n' >"$TMP/
 assert_eq "handoff-only marker is a settings boundary" \
     "$TMP/handoff-off/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/handoff-off/inner")"
 assert_eq "marker_qs forwards the [handoff] opt-out" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off/inner")&profile_contribute=1&profile_consume=1&handoff=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off/inner")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=0" \
     "$(ai_memory_marker_qs "$TMP/handoff-off/inner")"
 assert_eq "marker_qs omits handoff for a sibling project without the key" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off")&workspace=outer&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-off")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/handoff-off")"
 assert_eq "marker_qs forwards a declared handoff opt-in" \
-    "&cwd=$(ai_memory_url_encode "$TMP/handoff-on")&profile_contribute=1&profile_consume=1&handoff=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/handoff-on")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=1" \
     "$(ai_memory_marker_qs "$TMP/handoff-on")"
 # [recovery] uses the same key without opting out of handoffs.
 mkdir -p "$TMP/recovery-off/inner" "$TMP/recovery-on"
@@ -689,15 +833,38 @@ printf '[recovery]\ndeliver_on_session_start = true\n' >"$TMP/recovery-on/.ai-me
 assert_eq "recovery-only marker is a settings boundary" \
     "$TMP/recovery-off/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/recovery-off/inner")"
 assert_eq "marker_qs forwards recovery without disabling handoff" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-off/inner")&profile_contribute=1&profile_consume=1&recovery=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-off/inner")&profile_contribute=1&profile_consume=1&extra_scopes=&recovery=0" \
     "$(ai_memory_marker_qs "$TMP/recovery-off/inner")"
 assert_eq "marker_qs forwards a declared recovery opt-in" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&recovery=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&extra_scopes=&recovery=1" \
     "$(ai_memory_marker_qs "$TMP/recovery-on")"
 printf '[handoff]\ndeliver_on_session_start = false\n[recovery]\ndeliver_on_session_start = false\n' >"$TMP/recovery-on/.ai-memory.toml"
 assert_eq "marker_qs forwards independent handoff and recovery opt-outs" \
-    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&handoff=0&recovery=0" \
+    "&cwd=$(ai_memory_url_encode "$TMP/recovery-on")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=0&recovery=0" \
     "$(ai_memory_marker_qs "$TMP/recovery-on")"
+# `[recall] extra_scopes` (#2696): forwarded verbatim (URL-encoded) once a
+# marker resolves, empty when the key is absent so removing it clears the
+# stored list, and the key alone makes a marker a settings boundary. The
+# `[briefing] include_extra_scopes` opt-in rides with the brief query.
+mkdir -p "$TMP/extra-scopes/inner"
+printf 'workspace = "outer"\n' >"$TMP/extra-scopes/.ai-memory.toml"
+printf '[recall]\nextra_scopes = "default/org-context, acme/shared" # org\n[briefing]\ninject_on_session_start = true\ninclude_extra_scopes = true\n' \
+    >"$TMP/extra-scopes/inner/.ai-memory.toml"
+assert_eq "extra_scopes marker is a settings boundary" \
+    "$TMP/extra-scopes/inner/.ai-memory.toml" "$(ai_memory_find_settings_marker "$TMP/extra-scopes/inner")"
+assert_eq "marker_qs forwards [recall] extra_scopes" \
+    "&cwd=$(ai_memory_url_encode "$TMP/extra-scopes/inner")&profile_contribute=1&profile_consume=1&extra_scopes=default%2Forg-context%2C%20acme%2Fshared" \
+    "$(ai_memory_marker_qs "$TMP/extra-scopes/inner")"
+assert_eq "briefing query forwards [briefing] include_extra_scopes" \
+    "&briefing=true&briefing_extra_scopes=true" "$(ai_memory_briefing_qs "$TMP/extra-scopes/inner")"
+assert_eq "a resolved marker without extra_scopes clears it" \
+    "&cwd=$(ai_memory_url_encode "$TMP/extra-scopes")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
+    "$(ai_memory_marker_qs "$TMP/extra-scopes")"
+XS_PS=$(grep -Fq '&extra_scopes=$([uri]::EscapeDataString($extraScopes))' hooks/lib/ai-memory-hook.ps1 \
+    && grep -Fq '&briefing_extra_scopes=$([uri]::EscapeDataString($includeExtra))' hooks/lib/ai-memory-hook.ps1 \
+    && grep -q '"extra_scopes", "include_extra_scopes"' hooks/lib/ai-memory-hook.ps1 \
+    && printf 'ok' || printf 'missing')
+assert_eq "powershell forwards [recall] extra_scopes and the brief opt-in (static)" "ok" "$XS_PS"
 # `[briefing] inject_on_subagent_start` alone is a settings boundary too, and
 # only the subagent-start query forwards it; the session-start opt-in stays
 # its own.
@@ -748,7 +915,7 @@ if [ -n "$PSH" ]; then
     PS_REC_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
         ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_REC_CWD'")
     case "$PS_REC_QS" in
-        *"&profile_contribute=1&profile_consume=1&recovery=0"*) PS_RECOVERY="ok" ;;
+        *"&profile_contribute=1&profile_consume=1&extra_scopes=&recovery=0"*) PS_RECOVERY="ok" ;;
         *) PS_RECOVERY="got: $PS_REC_QS" ;;
     esac
     case "$PS_REC_QS" in
@@ -761,14 +928,22 @@ if [ -n "$PSH" ]; then
     PS_HAND_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
         ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_HAND_CWD'")
     assert_eq "powershell forwards a declared handoff opt-in" \
-        "&cwd=$(ai_memory_url_encode "$PS_HAND_CWD")&profile_contribute=1&profile_consume=1&handoff=1" \
+        "&cwd=$(ai_memory_url_encode "$PS_HAND_CWD")&profile_contribute=1&profile_consume=1&extra_scopes=&handoff=1" \
         "$PS_HAND_QS"
     PS_EMPTY_CWD=$(host_path "$TMP/ps-handoff-empty")
     PS_EMPTY_QS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
         ". '$PS_LIB'; Get-AiMemoryMarkerQuery -Cwd '$PS_EMPTY_CWD'")
     assert_eq "powershell treats an exact empty delivery value as absent" \
-        "&cwd=$(ai_memory_url_encode "$PS_EMPTY_CWD")&workspace=outer&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$PS_EMPTY_CWD")&workspace=outer&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$PS_EMPTY_QS"
+fi
+if [ -n "$PSH" ]; then
+    PS_XS_CWD=$(host_path "$TMP/extra-scopes/inner")
+    PS_XS=$(HOME="$TMP" "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+        ". '$PS_LIB'; (Get-AiMemoryMarkerQuery -Cwd '$PS_XS_CWD') + '|' + (Get-AiMemoryBriefingQuery -Cwd '$PS_XS_CWD')")
+    assert_eq "powershell forwards [recall] extra_scopes and the brief opt-in" \
+        "&cwd=$(ai_memory_url_encode "$PS_XS_CWD")&profile_contribute=1&profile_consume=1&extra_scopes=default%2Forg-context%2C%20acme%2Fshared|&briefing=true&briefing_extra_scopes=true" \
+        "$PS_XS"
 fi
 if [ -n "$PSH" ]; then
     PS_SUB_CWD=$(host_path "$TMP/subagent-only/inner")
@@ -829,7 +1004,7 @@ if command -v git >/dev/null 2>&1; then
     printf 'workspace = "oss"\nproject_strategy = "repo-root"\n' >"$REPO/.ai-memory.toml"
     QSR=$(ai_memory_marker_qs "$REPO/crates/cli")
     assert_eq "repo-root: subdir resolves to repo basename" \
-        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$QSR"
 
     rm -f "$REPO/.ai-memory.toml"
@@ -844,7 +1019,7 @@ if command -v git >/dev/null 2>&1; then
         >"$REPO/.ai-memory.toml"
     QSO=$(ai_memory_marker_qs "$REPO/crates/cli")
     assert_eq "marker project strategy overrides env default" \
-        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=basename&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=basename&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$QSO"
     unset AI_MEMORY_PROJECT_STRATEGY
 
@@ -861,7 +1036,7 @@ if command -v git >/dev/null 2>&1; then
     if git -C "$REPO" worktree add -q "$WT" >/dev/null 2>&1; then
         QSW=$(ai_memory_marker_qs "$WT")
         assert_eq "repo-root: out-of-tree worktree collapses to main repo" \
-            "&cwd=$(ai_memory_url_encode "$WT")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1" \
+            "&cwd=$(ai_memory_url_encode "$WT")&workspace=oss&project=acme-api&project_src=repo-root&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" \
             "$QSW"
     fi
 
@@ -870,7 +1045,7 @@ if command -v git >/dev/null 2>&1; then
         >"$REPO/.ai-memory.toml"
     QSP=$(ai_memory_marker_qs "$REPO/crates/cli")
     assert_eq "explicit project pin beats repo-root" \
-        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1" \
+        "&cwd=$(ai_memory_url_encode "$REPO/crates/cli")&workspace=oss&project=pinned&project_src=marker&project_strategy=repo-root&profile_contribute=1&profile_consume=1&extra_scopes=" \
         "$QSP"
 
     PSH=""
@@ -931,6 +1106,62 @@ MAC_AUTH=$(
 assert_eq "auth header follows the macOS state directory" \
     "$MAC_HOME/Library/Application Support/ai-memory/auth-header" "$MAC_AUTH"
 
+# SECURITY.md promises the data dir is 0700 independent of umask. The shell
+# bundle creates it with `mkdir -p` like the native writer's
+# `create_private_dir`, so every missing directory it creates is made under
+# umask 077: a caller's permissive umask must not leave the spool, the
+# briefing markers or the session-id bridge traversable by other accounts.
+# An existing directory belongs to the operator and keeps its mode.
+PRIVATE_BIN="$TMP/private-bin"
+mkdir -p "$PRIVATE_BIN"
+PRIVATE_REAL_MKDIR=$(command -v mkdir)
+PRIVATE_UMASK_LOG="$TMP/private-mkdir.umask"
+: >"$PRIVATE_UMASK_LOG"
+cat >"$PRIVATE_BIN/mkdir" <<EOF
+#!/bin/sh
+printf '%s\\n' "\$(umask)" >>"$PRIVATE_UMASK_LOG"
+exec "$PRIVATE_REAL_MKDIR" "\$@"
+EOF
+chmod +x "$PRIVATE_BIN/mkdir"
+PRIVATE_DATA="$TMP/private-state"
+(
+    umask 022
+    AI_MEMORY_DATA_DIR="$PRIVATE_DATA"
+    PATH="$PRIVATE_BIN:$PATH"
+    export AI_MEMORY_DATA_DIR PATH
+    ai_memory_spool_event 'http://127.0.0.1:1/hook?event=stop&agent=cursor' '{"e":"private"}'
+    ai_memory_mark_briefed "$PRIVATE_DATA/briefed/k1"
+    ai_memory_session_id_qs stoptest session-start '{}' >/dev/null
+)
+assert_eq "spool, briefed and hook-state dirs are created under umask 077" "0" \
+    "$(grep -cv '^0*77$' "$PRIVATE_UMASK_LOG" 2>/dev/null || true)"
+assert_eq "every creation site used the private mkdir" "3" \
+    "$(wc -l <"$PRIVATE_UMASK_LOG" | tr -d ' ')"
+assert_eq "briefing marker written inside the private state dir" "1" \
+    "$([ -f "$PRIVATE_DATA/briefed/k1" ] && printf 1 || printf 0)"
+PRIVATE_EXISTING="$TMP/private-existing"
+mkdir -p "$PRIVATE_EXISTING"
+chmod 755 "$PRIVATE_EXISTING"
+(
+    umask 022
+    AI_MEMORY_DATA_DIR="$PRIVATE_EXISTING"
+    export AI_MEMORY_DATA_DIR
+    ai_memory_spool_event 'http://127.0.0.1:1/hook?event=stop&agent=cursor' '{"e":"existing"}'
+)
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *)
+        assert_eq "a new spool state dir is owner-only" "drwx------" \
+            "$(ls -ld "$PRIVATE_DATA" | cut -c1-10)"
+        assert_eq "its briefing and session-id dirs are owner-only" "drwx------ drwx------" \
+            "$(ls -ld "$PRIVATE_DATA/briefed" "$PRIVATE_DATA/hook-state" 2>/dev/null | cut -c1-10 | tr '\n' ' ' | sed 's/ $//')"
+        assert_eq "an existing widened state dir keeps its mode" "drwxr-xr-x" \
+            "$(ls -ld "$PRIVATE_EXISTING" | cut -c1-10)"
+        assert_eq "its spool dir is still owner-only" "drwx------" \
+            "$(ls -ld "$PRIVATE_EXISTING/hook-spool" | cut -c1-10)"
+        ;;
+esac
+
 # The spool dir follows the data dir, which the harness pins inside $TMP.
 AI_MEMORY_DATA_DIR="$TMP/spool-data"
 export AI_MEMORY_DATA_DIR
@@ -961,6 +1192,25 @@ assert_eq "spool entry is 0600" "600" \
        if [ -r "$SPOOL_FILE" ] && [ ! -x "$SPOOL_FILE" ]; then printf '600'; else printf 'other'; fi)"
 assert_eq "spool filename is <ms>-<pid>-<seq>.json" "ok" \
     "$(basename "$SPOOL_FILE" | grep -Eq '^[0-9]{13}-[0-9]+-[0-9a-f]{16}\.json$' && printf ok || printf bad)"
+
+# The spool cap SECURITY.md documents (at most 10,000 entries, the same cap
+# `hook_spool.rs` enforces for the native writer through `MAX_SPOOL_FILES`)
+# holds for the script writer too: a spool already at the cap drops the new
+# event instead of growing without bound while the server stays unreachable.
+# Expiry stays the drain's job, so nothing here touches a queued entry.
+AI_MEMORY_DATA_DIR="$TMP/spool-capped"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_SPOOL_MAX_FILES=2
+export AI_MEMORY_SPOOL_MAX_FILES
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":1}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":2}'
+ai_memory_spool_event "http://127.0.0.1:1/hook?event=stop&agent=cursor" '{"n":3}'
+assert_eq "a spool at the cap refuses the new event" "2" \
+    "$(ls "$TMP/spool-capped/hook-spool/"*.json 2>/dev/null | wc -l | tr -d ' ')"
+unset AI_MEMORY_SPOOL_MAX_FILES
+
+AI_MEMORY_DATA_DIR="$TMP/spool-data"
+export AI_MEMORY_DATA_DIR
 
 # A `\uXXXX` escape means a richer serializer wrote the entry (the native
 # binary). The shell reader declines it rather than mangling the payload, so
@@ -1130,6 +1380,32 @@ else
     printf '  skip powershell spool behavioral probe (pwsh unavailable)\n'
 fi
 
+# --- Windows wrapper volume-token hand-off (boundary 10m) --------------
+# The wrapper copies the volume's root bearer to a host file so the native
+# host commands can authenticate. scripts/check-native-packaging.sh asserts
+# the POSIX wrapper's copy is mode 600 and never in argv; this asserts the
+# Windows wrapper's copy is owner-only, so a read grant inherited from above
+# the data dir (a sandbox group on %LOCALAPPDATA%) does not reach a bearer
+# that spooled hook entries then carry. Static first — no pwsh needed — then
+# a behavioral probe where pwsh exists.
+PS_WRAPPER="$(dirname "$0")/../../bin/ai-memory.ps1"
+PS_TOKEN_STATIC=$(grep -Fq 'function Set-AiMemoryOwnerOnlyAcl' "$PS_WRAPPER" \
+    && grep -Fq '/inheritance:r /grant:r' "$PS_WRAPPER" \
+    && grep -Fq '$Mode = if ($Directory) { "700" } else { "600" }' "$PS_WRAPPER" \
+    && grep -Fq '[IO.FileShare]::None' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $Temporary -Directory $false' "$PS_WRAPPER" \
+    && grep -Fq 'Set-AiMemoryOwnerOnlyAcl -Path $StageDir -Directory $true' "$PS_WRAPPER" \
+    && printf ok || printf bad)
+assert_eq "windows wrapper restricts its token copy to the owner (static)" "ok" "$PS_TOKEN_STATIC"
+
+if command -v pwsh >/dev/null 2>&1; then
+    PS_WRAPPER_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_wrapper_token_ps.ps1" "$(host_path "$PS_WRAPPER")" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_WRAPPER_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p' | head -1))) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL windows wrapper token behavioral probe\n%s\n' "$PS_WRAPPER_OUT"; }
+else
+    printf '  skip windows wrapper token behavioral probe (pwsh unavailable)\n'
+fi
+
 # --- external capture ownership (AI_MEMORY_CAPTURE_OWNER) -------------
 # A wrapper, extension or managed launcher that already produces this
 # session's capture events announces itself with AI_MEMORY_CAPTURE_OWNER.
@@ -1209,8 +1485,20 @@ assert_eq "owner: still no POST"               "0" "$(owner_posts)"
 assert_eq "owner: the handoff GET offers the baton (claim=0)" "1" \
     "$(awk '/^GET .*\/handoff\?.*claim=0/{n++} END{print n+0}' "$CURL_LOG")"
 
+# A provider-owned SessionStart has no context recipient. Even an offer-only
+# GET would register the temporary project on the server.
+HANDOFF=$(AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_get_start_handoff '{}' "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
+assert_eq "internal provider: no context is delivered" "" "$HANDOFF"
+assert_eq "internal provider: no additional GET" "1" "$(owner_requests)"
+
 # 2b. Claim control: with no owner the same handoff GET claims (no claim=0).
 unset AI_MEMORY_CAPTURE_OWNER
+owner_case internal_provider_only
+printf '%s' '{"e":"provider-only"}' \
+    | AI_MEMORY_INTERNAL_PROVIDER=cursor ai_memory_post_hook "http://127.0.0.1:49374/hook?event=post-tool-use&agent=cursor" >/dev/null 2>&1
+assert_eq "internal provider without owner: post_hook sends nothing" "0" "$(owner_requests)"
+assert_eq "internal provider without owner: post_hook spools nothing" "0" "$(owner_spooled)"
+
 owner_case claim_control
 HANDOFF=$(set +e; ai_memory_get_handoff "http://127.0.0.1:49374/handoff?agent=cursor&cwd=%2Fwork")
 assert_eq "no owner: handoff GET still delivered" "HANDOFF BODY" "$HANDOFF"
@@ -1501,6 +1789,9 @@ if command -v pwsh >/dev/null 2>&1; then
     PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_grok_ps.ps1" "$PS_LIB" 2>&1) \
         && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
         || { FAIL=$((FAIL + 1)); printf '  FAIL grok ps behavioral probe\n%s\n' "$PS_OUT"; }
+    PS_OUT=$(pwsh -NoProfile -File "$(dirname "$0")/test_cwd_ps.ps1" "$PS_LIB" 2>&1) \
+        && PASS=$((PASS + $(printf '%s\n' "$PS_OUT" | sed -n 's/.*checks=\([0-9]*\).*/\1/p') )) \
+        || { FAIL=$((FAIL + 1)); printf '  FAIL cwd ps behavioral probe\n%s\n' "$PS_OUT"; }
 else
     printf '  skip grok ps behavioral probe (pwsh unavailable)\n'
 fi
@@ -1525,7 +1816,7 @@ assert_eq "a server-only marker is a settings boundary" \
     "$TMP/server-only/inner/.ai-memory.toml" \
     "$(ai_memory_find_settings_marker "$TMP/server-only/inner")"
 assert_eq "an unrouted repository is unchanged" \
-    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1" \
+    "&cwd=$(ai_memory_url_encode "$TMP/scope/inner")&profile_contribute=1&profile_consume=1&extra_scopes=" \
     "$(ai_memory_marker_qs "$TMP/scope/inner")"
 
 AI_MEMORY_DATA_DIR="$TMP/routed-data"
@@ -2099,6 +2390,20 @@ run_devin_hook hooks/devin/session-end.sh "$DEVIN_BARE" "   	" set ""
 assert_eq "devin sh whitespace pin clears slot on session-end" "missing" \
     "$([ -e "$DEVIN_SLOT" ] && printf present || printf missing)"
 
+printf '  new-slot \r\n' >"$DEVIN_SLOT"
+printf ' old-slot\r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+assert_eq "devin sh keeps a fallback after a different ID is retired" "yes" \
+    "$(curl_hook_lines | grep -Fq '&session_id=new-slot' && printf yes || printf no)"
+printf '  new-slot \r\n' >"$DEVIN_SLOT.retired"
+run_devin_hook hooks/devin/post-tool-use.sh "$DEVIN_BARE"
+_am_after_retirement=$(ai_memory_read_session_id "$DEVIN_SLOT")
+assert_eq "devin sh replaces a retired fallback" "yes" \
+    "$([ "${_am_after_retirement#devin-}" != "$_am_after_retirement" ] && printf yes || printf no)"
+assert_eq "devin sh atomic fallback leaves no temp file" "none" \
+    "$(find "$(dirname "$DEVIN_SLOT")" -name 'devin-session-id.tmp.*' | head -n 1 | grep -q . && printf leftover || printf none)"
+rm -f "$DEVIN_SLOT.retired"
+
 # 5. Every Devin POSIX script forwards payloads consistently.
 DEVIN_SCRIPT_COUNT=0
 for _am_devin_script in hooks/devin/*.sh; do
@@ -2166,7 +2471,236 @@ if [ -n "$PSH" ]; then
     ps_devin_hook session-end "$PS_NATIVE" "ps-pin-1" set external
     assert_eq "powershell devin pinned native owned end clears slot" "missing" \
         "$([ -e "$PS_DEVIN_SLOT" ] && printf present || printf missing)"
+
+    PS_ORIGIN_LOG="$TMP/ps-session-origin.log"
+    ps_origin_hook() {
+        _po_set="$1"; _po_val="${2-}"
+        rm -f "$PS_ORIGIN_LOG"
+        printf '%s' "$PS_NATIVE" | (
+            unset AI_MEMORY_SESSION_ID AI_MEMORY_CAPTURE_OWNER AI_MEMORY_SESSION_ORIGIN
+            if [ "$_po_set" = "set" ]; then
+                AI_MEMORY_SESSION_ORIGIN="$_po_val"
+                export AI_MEMORY_SESSION_ORIGIN
+            fi
+            HOME="$TMP"
+            USERPROFILE="$TMP"
+            AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-origin-data")"
+            AI_MEMORY_TEST_LOG="$(host_path "$PS_ORIGIN_LOG")"
+            export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_LOG
+            "$PSH" -NoProfile -ExecutionPolicy Bypass -Command \
+                ". '$PS_LIB'; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) Add-Content -LiteralPath \$env:AI_MEMORY_TEST_LOG -Value ('{0} {1}' -f \$Method.ToUpperInvariant(), \$Uri); return \$null }; Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'"
+        ) >/dev/null 2>&1 || true
+    }
+    ps_origin_hook set "automation"
+    assert_eq "powershell forwards AI_MEMORY_SESSION_ORIGIN=automation" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    ps_origin_hook set " automation "
+    assert_eq "powershell trims outer whitespace on AI_MEMORY_SESSION_ORIGIN" "yes" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq '&session_origin=automation' && printf yes || printf no)"
+    for _po_neg in "Automation" "auto mation" "interactive"; do
+        ps_origin_hook set "$_po_neg"
+        assert_eq "powershell rejects AI_MEMORY_SESSION_ORIGIN=$_po_neg" "no" \
+            "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+    done
+    ps_origin_hook unset
+    assert_eq "powershell omits session_origin when AI_MEMORY_SESSION_ORIGIN is unset" "no" \
+        "$(grep 'POST ' "$PS_ORIGIN_LOG" 2>/dev/null | grep -Fq 'session_origin=' && printf yes || printf no)"
+
+    # Issue #2617: forcing CP850 on [Console]::OutputEncoding before dot-sourcing
+    # hooks/lib/ai-memory-hook.ps1 must still emit valid BOM-less UTF-8 JSON on
+    # stdout with zero 0x1A bytes for non-ASCII arrows/em-dashes/emoji/CJK.
+    PS_CP850_OUT="$TMP/ps-cp850-stdout.bin"
+    PS_CP850_PAYLOAD="{\"session_id\":\"ps-cp850\",\"cwd\":\"$PS_DEVIN_REPO_ESC\"}"
+    PS_CP850_HANDOFF='a → b — decisões 🧠 中文'
+    (
+        HOME="$TMP"
+        USERPROFILE="$TMP"
+        AI_MEMORY_DATA_DIR="$(host_path "$TMP/ps-cp850-data")"
+        AI_MEMORY_TEST_PAYLOAD="$PS_CP850_PAYLOAD"
+        AI_MEMORY_TEST_HANDOFF="$PS_CP850_HANDOFF"
+        export HOME USERPROFILE AI_MEMORY_DATA_DIR AI_MEMORY_TEST_PAYLOAD AI_MEMORY_TEST_HANDOFF
+        "$PSH" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \
+            "try { [System.Text.Encoding]::RegisterProvider([System.Text.CodePagesEncodingProvider]::Instance) } catch { }; [Console]::OutputEncoding = [System.Text.Encoding]::GetEncoding(850); . '$PS_LIB'; function Read-AiMemoryStdin { \$env:AI_MEMORY_TEST_PAYLOAD }; function Invoke-WebRequest { param([switch] \$UseBasicParsing, [switch] \$NoProxy, [int] \$TimeoutSec, [int] \$MaximumRedirection, [string] \$Method = 'Get', [string] \$Uri, \$Headers, [string] \$ContentType, \$Body) if (\$Method -eq 'Post') { return [pscustomobject]@{ StatusCode = 202; Content = '' } }; return [pscustomobject]@{ StatusCode = 200; Content = \$env:AI_MEMORY_TEST_HANDOFF } }; Invoke-AiMemoryHook -Event 'session-start' -Agent 'claude-code' -FetchHandoff -SessionStartEnvelope" \
+            >"$PS_CP850_OUT"
+    )
+    PS_CP850_CHECK=$("$HTTP_PYTHON" - "$(host_path "$PS_CP850_OUT")" "$PS_CP850_HANDOFF" <<'PY'
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+expected = sys.argv[2]
+if raw.startswith(b"\xef\xbb\xbf"):
+    print("has-bom")
+elif b"\x1a" in raw:
+    print("has-0x1a")
+else:
+    data = json.loads(raw.decode("utf-8"))
+    actual = data.get("hookSpecificOutput", {}).get("additionalContext")
+    print("ok" if actual == expected else f"mismatch:{actual!r}")
+PY
+    )
+    assert_eq "powershell CP850 stdout round-trips UTF-8 JSON without BOM or 0x1A" "ok" "$PS_CP850_CHECK"
 fi
+
+# Static UTF-8 stdout & BOM/CRLF contract for PowerShell hook scripts (#2617).
+PS_UTF8_STATIC=$("$HTTP_PYTHON" - <<'PY'
+import glob, sys
+
+lib_bytes = open("hooks/lib/ai-memory-hook.ps1", "rb").read()
+if lib_bytes.startswith(b"\xef\xbb\xbf") or b"\xef\xbb\xbf" in lib_bytes or b"\r" in lib_bytes:
+    print("bad-lib-bytes"); sys.exit(0)
+lib = lib_bytes.decode("utf-8")
+if "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }" not in lib:
+    print("missing-output-encoding"); sys.exit(0)
+if "function Write-AiMemoryStdout {" not in lib:
+    print("missing-helper"); sys.exit(0)
+if lib.count('-ContentType "application/json; charset=utf-8"') != 2:
+    print("missing-charset-utf8"); sys.exit(0)
+if lib.count(r"(?m)^[\s\uFEFF]*server\s*=") != 2:
+    print("missing-escaped-bom-regex"); sys.exit(0)
+
+outside = []
+in_helper = False
+for line in lib.splitlines():
+    if line.startswith("function Write-AiMemoryStdout {"):
+        in_helper = True
+        continue
+    if in_helper:
+        if line == "}":
+            in_helper = False
+        continue
+    outside.append(line)
+outside_text = "\n".join(outside)
+if "[Console]::Out.Write" in outside_text:
+    print("raw-console-out-in-lib"); sys.exit(0)
+
+for p in sorted(glob.glob("hooks/**/*.ps1", recursive=True)):
+    p = p.replace("\\", "/")  # glob yields OS separators; normalize for the lib exclusion on Windows
+    b = open(p, "rb").read()
+    if b.startswith(b"\xef\xbb\xbf") or b"\r" in b:
+        print(f"bom-or-crlf:{p}"); sys.exit(0)
+    if p != "hooks/lib/ai-memory-hook.ps1" and b"[Console]::Out.Write" in b:
+        print(f"raw-console-out:{p}"); sys.exit(0)
+
+print("ok")
+PY
+)
+assert_eq "powershell hooks use Write-AiMemoryStdout without raw Console::Out.Write, BOM, or CRLF" "ok" "$PS_UTF8_STATIC"
+
+# --- invariant #5: the capture deadlines the boundary inventory cites ------
+# `docs/security-boundaries.md` row 11c cites these exact budgets and recorded
+# "none" in its test column, so nothing failed when one of them moved. The
+# POSIX capture path is 0.2s; the 1.0s context fetch and the 2.0s detached
+# drain are the separate, larger-budget paths the row names. The PowerShell
+# bundle is the recorded Windows-only exception at 3s (capture POST, spool
+# drain) and 2s (briefing, handoff).
+count_in() {
+    # `-c` counts lines, and `|| true` keeps a budget that disappeared a
+    # reported failure under `set -e` instead of a silent exit.
+    grep -c -F -- "$2" "$1" 2>/dev/null || true
+}
+LIB_SH="$(dirname "$0")/../../hooks/_lib.sh"
+LIB_PS="$(dirname "$0")/../../hooks/lib/ai-memory-hook.ps1"
+assert_eq "posix capture POST budget stays 0.2s" "2" "$(count_in "$LIB_SH" '--max-time 0.2')"
+assert_eq "posix context-fetch budget stays 1.0s" "2" "$(count_in "$LIB_SH" '--max-time 1.0')"
+assert_eq "posix detached drain budget stays 2.0s" "2" "$(count_in "$LIB_SH" '--max-time 2.0')"
+assert_eq "powershell capture and spool-drain budget stays 3s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 3')"
+assert_eq "powershell briefing and handoff budget stays 2s" "2" "$(count_in "$LIB_PS" '-TimeoutSec 2')"
+
+# --- invariant: the env-token bearer never becomes a curl argv ------------
+# `AI_MEMORY_AUTH_TOKEN` used to be interpolated into an inline
+# `-H "Authorization: Bearer ..."`, which `ps` shows for the life of the POST.
+# Both capture sites stage the bearer in a 0600 file that the `-H @file`
+# branch reads (#552); there is no inline fallback for a read-only data dir.
+assert_eq "no capture call passes an inline bearer" "0" "$(count_in "$LIB_SH" '-H "Authorization: Bearer')"
+assert_eq "both capture sites stage a bearer header" "2" "$(count_in "$LIB_SH" 'Authorization: Bearer %s')"
+# A read-only data dir used to fall back to an inline `-H` header, which puts
+# the bearer in curl's argv; the fallback is gone, so the file branch is the
+# only way the env-token bearer travels.
+assert_eq "no capture site keeps an inline bearer fallback" "0" "$(count_in "$LIB_SH" '_aminline="Authorization: Bearer $AI_MEMORY_AUTH_TOKEN"')"
+assert_eq "no capture site carries an inline header variable" "0" "$(count_in "$LIB_SH" '_aminline')"
+
+ENVTOK_DIR="$TMP/env-token"
+mkdir -p "$ENVTOK_DIR"
+AI_MEMORY_DATA_DIR="$ENVTOK_DIR"
+export AI_MEMORY_DATA_DIR
+AI_MEMORY_AUTH_TOKEN="argv-fixture"
+export AI_MEMORY_AUTH_TOKEN
+ENVTOK_STAGED=$(ai_memory_env_token_header_file)
+assert_eq "the env token stages a header path" "1" "$([ -n "$ENVTOK_STAGED" ] && printf 1 || printf 0)"
+assert_eq "the staged header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_STAGED" 2>/dev/null || printf missing)"
+# Git Bash maps NTFS ACLs onto a synthetic mode, so `ls -l` cannot show 0600.
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the staged header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_STAGED" 2>/dev/null | cut -c1-10)" ;;
+esac
+rm -f "$ENVTOK_STAGED"
+
+# A data dir the hook cannot create or write used to put the bearer on
+# curl's argv; it now stages the header through mktemp under TMPDIR (#2933).
+ENVTOK_TMPDIR="$TMP/env-token-tmpdir"
+mkdir -p "$ENVTOK_TMPDIR"
+# A path under a regular file can never be created, so neither capture site
+# nor the spool can make the data dir appear mid-test.
+: >"$TMP/env-token-not-a-dir"
+AI_MEMORY_DATA_DIR="$TMP/env-token-not-a-dir/data"
+ENVTOK_FALLBACK=$(TMPDIR="$ENVTOK_TMPDIR" ai_memory_env_token_header_file)
+assert_eq "an unwritable data dir stages the header under TMPDIR" "$ENVTOK_TMPDIR" "$(dirname "${ENVTOK_FALLBACK:-/none/x}")"
+assert_eq "the TMPDIR header carries the bearer" "Authorization: Bearer argv-fixture" "$(cat "$ENVTOK_FALLBACK" 2>/dev/null || printf missing)"
+case "$(command uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) ;;
+    *) assert_eq "the TMPDIR header is owner-only" "-rw-------" "$(ls -l "$ENVTOK_FALLBACK" 2>/dev/null | cut -c1-10)" ;;
+esac
+rm -f "$ENVTOK_FALLBACK"
+
+# End to end: both capture sites send the env bearer through `-H @file` with
+# no data dir, never as an argv header, and clean the staged file up.
+rm -f "$FAKE_CURL_LOG"
+printf '{}' | TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+    ai_memory_post_hook 'http://memory.test/hook?event=post-tool-use&agent=claude-code'
+TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+    ai_memory_get_handoff 'http://memory.test/handoff?session_id=s&cwd=/work' >/dev/null || true
+assert_eq "both capture sites ran without a writable data dir" "2" "$(wc -l <"$FAKE_CURL_LOG" | tr -d ' ')"
+assert_eq "no capture site put the env bearer on argv" "0" "$(grep -c 'argv-fixture' "$FAKE_CURL_LOG")"
+assert_eq "both capture sites read a staged header file" "2" "$(grep -c -- "-H @$ENVTOK_TMPDIR/ai-memory-auth\." "$FAKE_CURL_LOG")"
+assert_eq "the staged TMPDIR headers were removed" "0" "$(find "$ENVTOK_TMPDIR" -type f | wc -l | tr -d ' ')"
+
+# A data dir that passes `-w` and still refuses the write, as a sandbox or a
+# full disk does, must reach the TMPDIR file too: the POST used to go out
+# with no credential. A directory in the header file's place fails the open,
+# and `/dev/full` fails the write after it. The control is the plain writable
+# data dir, which keeps using its own file.
+ENVTOK_DENIED="$TMP/env-token-denied"
+mkdir -p "$ENVTOK_DENIED"
+AI_MEMORY_DATA_DIR="$ENVTOK_DENIED"
+export AI_MEMORY_DATA_DIR
+for ENVTOK_CASE in open write none; do
+    ENVTOK_WANT="$ENVTOK_TMPDIR/ai-memory-auth."
+    case "$ENVTOK_CASE" in
+        open) mkdir "$ENVTOK_DENIED/auth-header.$$" ;;
+        write)
+            [ -c /dev/full ] || continue
+            ln -s /dev/full "$ENVTOK_DENIED/auth-header.$$"
+            ;;
+        none) ENVTOK_WANT="$ENVTOK_DENIED/auth-header." ;;
+    esac
+    rm -f "$FAKE_CURL_LOG"
+    printf '{}' | TMPDIR="$ENVTOK_TMPDIR" PATH="$FAKE_CURL_BIN:$PATH" AI_MEMORY_CURL_LOG="$FAKE_CURL_LOG" \
+        ai_memory_post_hook 'http://memory.test/hook?event=post-tool-use&agent=claude-code'
+    assert_eq "header write refused at $ENVTOK_CASE: the POST is authenticated" "1" \
+        "$(grep -c -- "-H @$ENVTOK_WANT" "$FAKE_CURL_LOG")"
+    assert_eq "header write refused at $ENVTOK_CASE: the bearer stays off argv" "0" "$(grep -c 'argv-fixture' "$FAKE_CURL_LOG")"
+    [ "$ENVTOK_CASE" != open ] || rmdir "$ENVTOK_DENIED/auth-header.$$"
+    assert_eq "header write refused at $ENVTOK_CASE: no header file is left" "" \
+        "$(find "$ENVTOK_TMPDIR" "$ENVTOK_DENIED" -name '*auth*' ! -type d)"
+done
+
+# A fetch curl cannot complete returns early; it must still remove the header.
+mkdir -p "$TMP/failing-curl"
+printf '#!/bin/sh\nexit 7\n' >"$TMP/failing-curl/curl"
+chmod +x "$TMP/failing-curl/curl"
+PATH="$TMP/failing-curl:$PATH" ai_memory_get_handoff 'http://memory.test/handoff?session_id=s&cwd=/work' >/dev/null && ENVTOK_RC=0 || ENVTOK_RC=$?
+assert_eq "a failed handoff fetch keeps curl's exit code" "7" "$ENVTOK_RC"
+assert_eq "a failed handoff fetch leaves no header file" "" "$(find "$ENVTOK_DENIED" -name 'auth-header.*')"
+unset AI_MEMORY_DATA_DIR AI_MEMORY_AUTH_TOKEN
 
 # --- summary ----------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

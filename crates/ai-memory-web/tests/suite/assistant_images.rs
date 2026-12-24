@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use ai_memory_llm::{ChatImage, ChatRequest, ImageMediaType, LlmProvider};
+use ai_memory_llm::{
+    AdmittedLlmProvider, Candidate, ChatImage, ChatRequest, FallbackLlmProvider, ImageMediaType,
+    LlmProvider, LlmProviders, LlmSchedulerConfig, LlmSlotScheduler, ProviderHealth,
+};
 use ai_memory_mcp::human_auth::{CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
 use ai_memory_mcp::require_dual_auth;
 use axum::Router;
@@ -39,6 +42,10 @@ macro_rules! fixture {
 
 /// The surface as `serve` mounts it, before the sign-in layer.
 fn unprotected(h: &Harness, llm: Option<Arc<FakeLlm>>, images: bool) -> Router {
+    unprotected_over(h, llm.map(|llm| llm as Arc<dyn LlmProvider>), images)
+}
+
+fn unprotected_over(h: &Harness, llm: Option<Arc<dyn LlmProvider>>, images: bool) -> Router {
     let spec = WebMountSpec {
         enable_api: true,
         web_ui_dir: None,
@@ -50,7 +57,7 @@ fn unprotected(h: &Harness, llm: Option<Arc<FakeLlm>>, images: bool) -> Router {
         recall: Recall::default(),
         runtime: None,
         health: None,
-        llm: llm.map(|llm| llm as Arc<dyn LlmProvider>),
+        llm,
     };
     let assistant = AssistantInputs {
         transcription: None,
@@ -63,10 +70,34 @@ fn unprotected(h: &Harness, llm: Option<Arc<FakeLlm>>, images: bool) -> Router {
 }
 
 fn mount(h: &Harness, llm: Option<Arc<FakeLlm>>, images: bool) -> Router {
-    unprotected(h, llm, images).layer(axum::middleware::from_fn_with_state(
+    protect(h, unprotected(h, llm, images))
+}
+
+fn protect(h: &Harness, router: Router) -> Router {
+    router.layer(axum::middleware::from_fn_with_state(
         h.auth.clone(),
         require_dual_auth,
     ))
+}
+
+/// `provider` under the wrappers `serve` puts over a configured one: slots over
+/// health over admission over the fallback chain.
+fn as_served(provider: Arc<FakeLlm>) -> Arc<dyn LlmProvider> {
+    let chain = FallbackLlmProvider::new(vec![Candidate::new("fake", "fake-1", provider)]);
+    let admitted = AdmittedLlmProvider::new(Arc::new(chain), None, None)
+        .unwrap()
+        .with_interactive_lane(1);
+    ProviderHealth::default()
+        .wrap_llm_providers_scheduled(
+            LlmProviders {
+                default: Some(Arc::new(admitted)),
+                ..LlmProviders::default()
+            },
+            None,
+            LlmSlotScheduler::new(LlmSchedulerConfig::default()),
+        )
+        .default
+        .unwrap()
 }
 
 fn image(media_type: &str, bytes: &[u8]) -> Value {
@@ -193,6 +224,63 @@ async fn the_status_offers_images_only_when_they_are_on_and_the_provider_takes_t
         let case = format!("on={on} provider={provider:?}: {body}");
         assert_eq!(body.get("images"), offered.then_some(&limits), "{case}");
     }
+}
+
+/// Every wrapper of the server's stack must hand on what the assistant asks of
+/// the provider: whether it takes images, the images, and the live stream.
+#[tokio::test]
+async fn images_and_the_live_answer_survive_the_stack_serve_builds() {
+    let h = harness(vec![], true).await;
+    let status_of = async |router: &Router| -> Value {
+        let mut get = request(Some(&h.alice), Body::empty());
+        *get.method_mut() = axum::http::Method::GET;
+        *get.uri_mut() = "/api/v1/assistant/status".parse().unwrap();
+        let (status, text) = send(router, get).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        serde_json::from_str(&text).unwrap()
+    };
+    let messages = [question("what is it?", vec![png()])];
+
+    let fake = seeing(vec![about_images(true)]);
+    let opening = "A small picture. ".repeat(20);
+    fake.set_streams(vec![vec![opening.clone(), "It is ".into(), "red.".into()]]);
+    let router = protect(
+        &h,
+        unprotected_over(&h, Some(as_served(fake.clone())), true),
+    );
+    assert_eq!(status_of(&router).await["images"]["max_count"], 4);
+    let (status, text) = send(&router, request(Some(&h.alice), body_of(None, &messages))).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let events = parse_sse(&text);
+    let names: Vec<&str> = events.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["delta", "delta", "delta", "answer", "done"],
+        "{text}"
+    );
+    let answered = events[3].1.as_ref().unwrap();
+    assert_eq!(answered["text"], format!("{opening}It is red."));
+    // One planning call and one stream, both with the picture.
+    assert_eq!(fake.recorded_requests().len(), 1);
+    assert_eq!(fake.stream_recorded_requests().len(), 1);
+    for sent in all_requests(&fake) {
+        assert_eq!(
+            sent.messages[0].images,
+            [ChatImage::new(ImageMediaType::Png, PNG)]
+        );
+    }
+
+    // Control: a provider that takes none is still told apart, and refused by
+    // the code the page knows.
+    let blind = FakeLlm::new(vec![decided(false)]);
+    let router = protect(
+        &h,
+        unprotected_over(&h, Some(as_served(blind.clone())), true),
+    );
+    assert!(status_of(&router).await.get("images").is_none());
+    let answer = send(&router, request(Some(&h.alice), body_of(None, &messages))).await;
+    assert_code(&answer, StatusCode::BAD_REQUEST, "images_unavailable");
+    assert!(all_requests(&blind).is_empty());
 }
 
 #[tokio::test]

@@ -11,24 +11,28 @@ em uma máquina de laboratório pessoal (homelab) onde erros são mais difíceis
 | `purge-project --confirm` | ✅ sim | os dados do único projeto, **além de** qualquer observação carimbada em um projeto diferente por uma das sessões deste projeto (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que as sessões deste projeto tenham criado ou aceitado | não | Exclui a raiz da wiki com namespace por UUID e os segmentos brutos do workstream. Recusa com `409` enquanto um workstream gerenciado sob o projeto mantiver um lease de execução ativo; `--force` substitui. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `purge-session --session-id --confirm` | ✅ sim | os dados da única sessão, **além de** qualquer observação carimbada em um projeto diferente por esta sessão (em cascata, independentemente do `project_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um projeto diferente que esta sessão tenha criado ou aceitado | não | Exclui uma sessão por UUID: sua linha, suas observações, os handoffs que ela **criou**, sua página `sessions/<id>.md` e cada versão substituída, seus embeddings e suas execuções de auto-aprimoramento. Escopo estrito: uma sessão que não pertença ao espaço de trabalho/projeto nomeado resulta em um `404` e nada é excluído. Handoffs que a sessão apenas *aceitou* são mantidos: esse texto pertence à sessão que o escreveu. Exclusão lógica por padrão; `--compact` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). Sem `--confirm`, ele pré-visualiza as mesmas contagens, incluindo as entre projetos, antes de recusar (veja abaixo). |
 | `handoffs --expire-all --confirm` | ✅ sim | não (apenas mudança de estado) | não (mas nada é destruído) | Marca cada handoff **aberto** no escopo como `expired` para que pare de ser oferecido a um agente. Linhas, resumos e proveniência são mantidos e permanecem visíveis no log de auditoria. Ao contrário da varredura automática, ele **não** poupa handoffs manuais ou de outro diretório. Um backlog restante é composto exatamente por esses, portanto, respeitar as isenções não limparia nada. `--older-than-days N` mantém bastões recentes. Escopo do proprietário: nunca toca no bastão de outro usuário. |
-| `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualização exclusiva de coluna em `projects.name`. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. |
+| `rename-project --from --to` | ✅ sim | não | sim (renomear de volta) | Atualiza `projects.name` e resolve novamente os links que nomeiam a coordenada antiga ou a nova do projeto. O diretório em disco é indexado por `project_id` (UUID), portanto, a renomeação nunca move um arquivo. Recusa escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) nas duas direções. |
 | `repair-split --project-id --from-project-id` | ✅ sim | não | parcialmente (renomear de volta; a identidade permanece movida) | Move a identidade de repositório de um projeto vazio para o projeto que contém as sessões do checkout e arquiva o vazio (#1993). Recusa quando o vazio tem sessões, páginas ou uma execução ativa. |
-| `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualização exclusiva de coluna em `workspaces.name`; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. |
+| `/admin/rename-workspace` | ✅ sim | não | sim (renomear de volta) | Atualiza `workspaces.name` e resolve novamente os links que nomeiam o nome antigo ou o novo do espaço de trabalho; atualiza manifestos de escopo `_meta.md` e cria pontos de verificação na árvore da wiki. Recusa o espaço de trabalho `default`. |
 | `/admin/delete-workspace` | ✅ sim | o espaço de trabalho e cada projeto filho, **além de** qualquer observação carimbada em um espaço de trabalho diferente por uma das sessões deste espaço de trabalho (em cascata, independentemente do `workspace_id` da própria observação), e anula (não exclui) a referência de sessão em qualquer handoff em um espaço de trabalho diferente que as sessões deste espaço de trabalho tenham criado ou aceitado | não | Executa a admissão `purge_workspace` primeiro, exclui linhas do SQLite em uma única cascata, remove o diretório do espaço de trabalho com chave UUID e segmentos brutos do workstream gerenciado, relata falhas parciais do sistema de arquivos e despacha notificação de espelho após o trabalho durável. Exclusão lógica por padrão; `"compact": true` adicionalmente reconstrói os índices FTS e executa `VACUUM` (veja abaixo). `"dry_run": true` pré-visualiza as mesmas contagens, incluindo as entre espaços de trabalho, sem excluir nada (veja abaixo). |
 | `move-project --confirm` | ✅ sim | origem apenas no caso de mesclagem (um webhook `purge_project` com política `Reject` ainda pode abortar a desmontagem de origem deixando tudo intacto) | não | Destino novo → **movimentação real** sem perdas (recarimbar `workspace_id`, manter `project_id`, renomear o diretório): sessões/observações/handoffs + histórico sobrevivem. Destino com um projeto de mesmo nome → **mesclagem com cópia e expurgo (copy+purge merge)**: apenas as páginas mais recentes migram. Um projeto de destino existente com o mesmo nome torna isso uma **mesclagem com cópia e expurgo**, o que exclui as sessões, observações, handoffs e versões de página mais antigas da origem: agora também precisa de `--allow-lossy-merge`, e sem ele o servidor responde `409` nomeando as contagens que descartaria (#1713). |
 | `merge-project [--confirm]` | ✅ sim | não | não | Reparação de identidade sem perdas no mesmo espaço de trabalho. O padrão é uma simulação (dry run) na transação do escritor. `--confirm` recarimba cada linha que carrega histórico e remove a origem somente após os arquivos de destino serem instalados; sessões abertas e execuções gerenciadas ativas recusam. Corpos no mesmo caminho são anexados em uma nova versão de destino sinalizada como obsoleta (stale) enquanto ambos os históricos permanecem acessíveis. |
-| `move-session <id> --to --confirm` | ✅ sim | não | sim (mover de volta) | Recarimba uma sessão (ou cada sessão que toca `--from-project`) em outro projeto: `sessions`, `observations`, seus `handoffs`, tarefas de consolidação, execuções/reivindicações de auto-aprimoramento, candidatos a prompt de perfil, chaves de ingestão e sua página `sessions/<id>.md`, uma transação por sessão; o arquivo da página move-se com ela (`--pages move`, padrão) ou é aposentado para regeneração. Sem `--confirm`, é uma simulação real (com rollback). Recusa com `409` uma sessão aberta ou uma tarefa de consolidação pendente, a menos que `--force` seja usado. |
+| `move-session <id> --to --confirm` | ✅ sim | não | sim (mover de volta) | Recarimba uma sessão (ou cada sessão que toca `--from-project`) em outro projeto: `sessions`, `observations`, seus `handoffs`, tarefas de consolidação e checkpoints de map-reduce, execuções/reivindicações de auto-aprimoramento, candidatos a prompt de perfil, chaves de ingestão, suas linhas de `retrieval_history` e sua página `sessions/<id>.md` (junto com feedback de página, sinais de consulta, links de entidades e links de páginas resolvidos sob `--pages move`), uma transação por sessão; o arquivo da página move-se com ela (`--pages move`, padrão) ou é aposentado para regeneração. Sem `--confirm`, é uma simulação real (com rollback). Recusa com `409` uma sessão aberta ou uma tarefa de consolidação pendente, a menos que `--force` seja usado. |
+| `backfill-session-summaries --ended-before-days N [--confirm]` | ✅ sim | grava páginas `sessions/<id>.md` determinísticas, os ponteiros de resumo das sessões e os watermarks de observações | não (uma consolidação ou término posterior substitui o ponteiro; a captura bruta só sai na varredura de esquecimento) | Prévia por padrão: seleção limitada e somente leitura. Só `--confirm` grava, com um CAS por sessão; sessões cuja captura, página ou elegibilidade mudou após a seleção são ignoradas. Exclusiva para root com múltiplos usuários. |
 | `repair-backfill-timestamps --project --confirm` | ✅ sim | não | sim, se o operador manteve a linha de auditoria ou o relatório de antes/depois da CLI (nada mais) | Corrige `sessions.started_at`/`ended_at` para sessões que um `backfill` mais antigo importou antes de carregar o horário do próprio evento da transcrição. A CLI lê as transcrições locais do operador em modo somente leitura e envia tuplas candidatas `(session_id, started_at, ended_at)` para `POST /admin/repair-session-times`, que valida cada uma contra `(workspace, project)` (um candidato fora desse escopo é `not_found` e não é tocado), só reescreve uma linha cujo `started_at` seja posterior ao próprio término do candidato (`not_flattened` caso contrário, portanto, uma sessão capturada corretamente por hook ou uma reexecução é uma não-operação), recusa horários negativos/invertidos/com datas futuras e nunca atribui um horário de término a uma sessão ainda aberta. Sem `--confirm`, o servidor valida e relata dentro de uma transação revertida (rollback), portanto é uma simulação real; uma execução confirmada grava uma linha em `audit_log` por solicitação com os horários de antes/depois. Toca apenas nas duas colunas de timestamp de linhas já no escopo; `observations` e páginas (incluindo o frontmatter da própria página da sessão) não são tocadas. |
 | `backup --to` | ✅ sim | não | n/a | Transmite um tarball compactado com gzip a partir do `sqlite3 .backup` online do servidor mais a árvore da wiki. Seguro junto ao escritor ativo. |
+| [passagem de observações brutas no `forget-sweep`](#backfill-session-summaries) | ✅ sim | observações antigas de sessões com um resumo ativo neste projeto | apenas a partir de um backup prévio | Desativada por padrão. `--dry-run` relata `observations_prunable`. |
 | passagem do livro-razão de eventos no `forget-sweep` (`[decay] ledger_retention_months`) | ✅ sim | *arquivos* antigos do livro-razão de eventos de hooks (`log-YYYY-MM.md`) do disco, nada no banco de dados | nenhum comando do ai-memory restaura um livro-razão (`restore-page` restaura apenas páginas); o conteúdo permanece no histórico do git da wiki quando um ponto de verificação o capturou, recuperável com git simples até que o repositório seja compactado | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `ledgers_prunable` e `ledger_bytes_prunable`. Online por meio da API de administração. Apenas um arquivo cujo nome seja `log-YYYY-MM.md` **e** cujo conteúdo comece com uma entrada de hook do livro-razão se qualifica; `log.md`, o mês atual e o mês anterior nunca são excluídos, qualquer que seja a configuração. Cada remoção consulta a cadeia de admissão bloqueante (operação `delete_event_ledger`); um webhook com política `reject` mantém o arquivo e o relatório o contabiliza em `ledgers_undeleted`. |
 | passagem de ferramentas de chamadas de token no `forget-sweep` (`[decay] token_call_tool_retention_days`) | ✅ sim | linhas de referência de ferramentas (`token_call_tools`) de chamadas antigas em sessões encerradas; `token_calls` e os totais em `session_usage` permanecem intactos | não | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `token_call_tools_prunable`. Poda apenas sessões encerradas no espaço de trabalho/projeto selecionado, em transações limitadas por `observation_prune_batch`. |
 | passagem de resultados do map no `forget-sweep` (`[consolidation] map_result_retention_days`) | ✅ sim | resultados do map-reduce (`consolidation_chunk_progress`) que nenhuma página publicada usou nesse número de dias; páginas e observações permanecem intactas | não, mas o próximo resumo da sessão os calcula de novo | **Desativado por padrão** (`0`). Executa dentro da varredura de esquecimento, portanto `--dry-run` o pré-visualiza: o relatório lista `map_results_prunable`. Pula sessões com job de consolidação pendente ou em execução e exclui em transações limitadas por `observation_prune_batch`. |
 | `reclaim-ledger-versions` | ✅ sim | apenas *versões* de página do livro-razão substituídas anteriores à #660 | não (a versão mais recente da página permanece) | Simulação (dry-run) por padrão; precisa de `--confirm` para excluir. Online por meio do ator escritor, seguro junto ao escritor ativo. Filtrado por conteúdo: apenas versões não recentes e que não sejam de declínio de `log.md`/`log-YYYY-MM.md` cujo corpo comece com uma entrada de hook do livro-razão são removidas; uma página real que apenas compartilha o nome não é tocada. `--compact` adicionalmente reconstrói o FTS e executa `VACUUM` para recuperar os bytes liberados. |
+| `compact --confirm` / `POST /admin/compact` | ✅ sim | não (recupera apenas páginas livres do SQLite) | n/a | Reconstrói índices FTS5, executa `VACUUM` sob bloqueio exclusivo do escritor e faz ponto de verificação do `-wal`. `POST /admin/compact` aceita `"background": true` (`202` com tarefa de slot único consultada via `GET /admin/compact`: `idle`, `running`, `succeeded`, `failed`). Exclusivo de root em modo multiusuário. |
+| `delete-page --path <P> [--dry-run]` | ✅ sim | uma página markdown atual e suas versões no SQLite | sim (via `restore-page` / `memory_restore_page`) | Exclui uma página via `POST /admin/delete-page`. `--dry-run` valida o caminho e resolve `(workspace, project)` localmente, imprimindo o que seria excluído sem contatar o servidor. |
 | `checkpoints` | ✅ sim | não | n/a | Lista os pontos de verificação recentes do git da wiki. Somente leitura. |
 | `restore-page --path (--from REV \| --page-id UUID)` | ✅ sim | substitui a versão de uma página markdown | sim (restaurar outra versão retida) | Restaura uma página do histórico git da wiki ou uma versão de página retida do SQLite, reindexa-a e grava um ponto de verificação pós-restauração. `--page-id` alcança o histórico de origem preservado por `merge-project`; ele não restaura outro estado do banco de dados. |
 | MCP `memory_restore_page` | ✅ sim | não (grava uma nova versão atual; a substituída permanece acessível) | sim (restaurar outro ponto de verificação) | Lista os pontos de verificação de uma página ou grava um de volta por meio do caminho `memory_write_page`. Apenas administrador, como `restore-page`. Veja [abaixo](#mcp-memory_restore_page). |
 | `backup-agents --to` / `restore-agents --from <tarball>` | ✅ sim (lado do cliente; nunca toca o servidor ou seu diretório de dados) | não | sim (`restore-agents --apply` mantém cópias com carimbo de data/hora dos arquivos substituídos) | Recursos de configuração do agente, não wiki/banco de dados: configurações do MCP (censuradas a menos que `--include-secrets`), configurações de hooks, instruções, skills, plugins. `restore-agents` é uma simulação (dry run) por padrão; `--apply` grava no disco e `--force` substitui destinos existentes ou diferentes. Recursos que não são do MCP são restaurados literalmente e podem conter segredos, portanto, use `--apply` apenas em um arquivo em cuja origem você confia. |
-| `restore --from <tarball>` | ❌ **pare o servidor primeiro** | substitui o diretório de dados | não (sem backup prévio) | Recusa se algum processo `ai-memory` irmão estiver ativo (proteção do sysinfo). Prepara e verifica o arquivo antes de trocá-lo, de modo que uma restauração com falha deixa `wiki/` e `db/` como estavam. Mantém um `config.toml` existente e salva o do backup como `config.toml.from-backup`, a menos que `--with-config` seja passado. Do `.git` do wiki ele restaura apenas os dados do git (objetos, refs, logs, HEAD, o índice) e grava uma configuração de git nova; hooks, a configuração arquivada e qualquer outra coisa que o git executaria ou seguiria ficam de fora e são listados. |
+| `restore --from <tarball> [--pre-migration-package]` | ❌ **pare o servidor primeiro** | substitui o diretório de dados | não (sem backup prévio) | Recusa se algum processo `ai-memory` irmão estiver ativo (proteção do sysinfo). Prepara e verifica o arquivo antes de trocá-lo, de modo que uma restauração com falha deixa `wiki/` e `db/` como estavam (`--pre-migration-package` aceita um snapshot pré-migração completo do diretório de dados criado no boot, extraindo `wiki/`, `db/memory.sqlite`, `db/memory.sqlite-wal` e `config.toml` e ignorando entradas que não sejam de dados). Mantém um `config.toml` existente e salva o do backup como `config.toml.from-backup`, a menos que `--with-config` seja passado. Do `.git` do wiki ele restaura apenas os dados do git (objetos, refs, logs, HEAD, o índice) e grava uma configuração de git nova; hooks, a configuração arquivada e qualquer outra coisa que o git executaria ou seguiria ficam de fora e são listados. O snapshot preparado é aberto com o binário **atual**, portanto suas migrações pendentes são executadas antes da troca: isso não é um rollback de versão, e a inicialização não garante um backup antes de migrar — antes de qualquer atualização, execute `ai-memory backup` com o binário que está ativo e, para reverter, use o `restore` do binário (ou da imagem) anterior. |
 | `reset --confirm` | ❌ **pare o servidor primeiro** | sim, todos os dados | não | Recusa se algum processo `ai-memory` irmão estiver ativo (proteção do sysinfo). |
 | `reindex` | ❌ **pare o servidor primeiro** | sem exclusão da wiki; requer um banco de dados limpo | apenas com backup prévio do banco de dados | Reconstrói páginas/links/FTS a partir de `wiki/` usando manifestos `_meta.md`. Recusa se o SQLite já tiver linhas, para que o estado obsoleto apenas no banco de dados não possa sobreviver silenciosamente. |
 
@@ -66,7 +70,9 @@ para a proteção de processo ativo.
 sessão desaparece da API, das contagens de `status` e da busca.
 Ela remove tanto versões de resumo anteriores quanto posteriores identificadas como pertencentes a
 essa sessão; versões escritas à mão no mesmo caminho permanecem, incluindo um arquivo de
-wiki ativo posterior.
+wiki ativo posterior. O texto das consultas da sessão também sai: seus sinais de consulta e o
+histórico de recuperação opcional ficam no projeto consultado, então o expurgo os apaga em
+todos os projetos. `purge-project` e `delete-workspace` fazem o mesmo com suas sessões.
 
 ```bash
 ai-memory purge-session \
@@ -97,7 +103,9 @@ O `VACUUM` reescreve cada página por meio do log de gravação antecipada (writ
 ao lado de `memory.sqlite` cresce até aproximadamente o tamanho do banco de dados enquanto ele é executado.
 `compact`, `reclaim-ledger-versions --compact` e os expurgos com `--compact`
 portanto executam `PRAGMA wal_checkpoint(TRUNCATE)` logo após o `VACUUM`, e o
-`-wal` retorna a zero bytes. Se um leitor mantiver um snapshot antigo, o ponto de verificação
+`-wal` retorna a zero bytes (`POST /admin/compact` também aceita `"background": true`
+para executar a compactação de forma assíncrona em tarefa em segundo plano de slot
+único e relatar o progresso em `GET /admin/compact`). Se um leitor mantiver um snapshot antigo, o ponto de verificação
 não consegue terminar: o comando ainda tem sucesso, o `ai-memory` registra um `warn` com as
 contagens de `busy`, `log` e `checkpointed`, e o `-wal` mantém seu tamanho até um
 ponto de verificação posterior após a saída desse leitor (o escritor espera até 5 segundos pelos
@@ -159,6 +167,14 @@ silencioso para a recusa simples sem linha de pré-visualização. Um `404`/`403
 outro status inesperado) imprime o próprio erro do servidor antes da recusa,
 já que o operador perguntou o que aconteceria e o servidor tem uma
 resposta real.
+
+A pré-visualização consulta o mesmo servidor que o expurgo confirmado usará. Em um
+checkout cujo `.ai-memory.toml` seleciona um perfil de servidor (`server = "<name>"`,
+veja [marker-file.md](marker-file.md)), ambos vão para a URL daquele perfil com seu
+token armazenado, nunca para o servidor da instalação com o bearer da configuração.
+Um perfil que não resolve falha o comando antes de qualquer envio, exatamente como o
+expurgo confirmado, e `AI_MEMORY_SERVER_URL` continua selecionando o servidor para
+um único comando.
 
 Um handoff que esta sessão apenas *aceitou* (não criou) mantém sua linha e
 seu texto em ambos os casos, confirmado ou pré-visualizado, e perde apenas seu
@@ -397,9 +413,14 @@ O que acontece:
 1. Pesquisa `(workspace_id, project_id)` pelo nome atual. 404 se não
    encontrar.
 2. Valida o novo nome: não vazio, sem `/`, sem espaços em branco no
-   início ou fim. 422 em entrada inválida.
+   início ou fim. Nem o nome atual nem o novo podem ser um escopo reservado
+   (`_global`, `_profile`, `_profile.<id do usuário>`). 422 em entrada inválida.
 3. `UPDATE projects SET name = ? WHERE id = ?`. Violação de UNIQUE
    no índice `(workspace_id, name)` → 422 com "name taken".
+   Na mesma transação, resolve novamente os links que nomeiam a coordenada
+   antiga ou a nova do projeto. Links escritos com o nome antigo perdem seu
+   destino, e quaisquer links já escritos com o novo nome passam a resolver se
+   a página de destino existir.
 4. Atualiza o `_meta.md` do projeto com chave UUID e cria ponto de verificação na wiki.
 5. Retorna `{workspace, from, to, pages, checkpoint}` mais
    `manifest_warning` quando a atualização pós-confirmação falhar.
@@ -416,10 +437,18 @@ Uma solicitação direta a `/admin/rename-project` não pode atualizar registros
 o próximo `run` gerenciado bem-sucedido a partir de um checkout atualiza
 seu link.
 
+Escopos reservados (`_global`, `_profile`, `_profile.<id do usuário>`) não
+podem ser renomeados para outro nome nem usados como destino (`422`): as
+buscas os encontram estritamente pelo nome, e `default/_global` é aberto para
+leitura por construção mesmo quando uma linha de projeto tem
+`access_mode = 'restricted'`. Renomear `_global` para outro nome isolaria as
+preferências globais, e renomear um projeto restrito para `_global` tornaria
+suas páginas legíveis por todos (#3017).
+
 Modos de falha:
 
 - **Nome `to` já existe neste espaço de trabalho** → 422.
-- **`to` inválido (vazio, barra, espaços em branco)** → 422.
+- **`to` inválido (vazio, barra, espaços em branco), ou `from` ou `to` um escopo reservado `_global` / `_profile*`** → 422.
 - **Origem `from` não encontrada** → 404.
 - **Atualização de manifesto/ponto de verificação falhou após a confirmação** → 200 com
   `manifest_warning`; a renomeação no SQL permanece confirmada e o backfill
@@ -439,6 +468,24 @@ atualiza manifestos de escopo `_meta.md` com `Wiki::backfill_scope_manifests()` 
 retorna `manifests_refreshed` mais um ponto de verificação pós-renomeação quando a árvore da wiki
 for alterada.
 
+O espaço de trabalho `default` não pode ser renomeado: a requisição responde
+`422`. A captura de hook de um checkout sem espaço de trabalho no marcador, o
+escopo de preferências globais e os perfis encontram esse espaço de trabalho
+pelo nome, então um `default` renomeado os deixaria no espaço de trabalho
+renomeado enquanto a próxima captura recriaria um `default` vazio (#2811).
+Renomear outro espaço de trabalho para `default` continua funcionando quando
+nenhum espaço de trabalho tem esse nome.
+
+A mesma transação resolve novamente cada link que nomeia o espaço de trabalho
+pelo nome antigo ou pelo novo, para que o grafo de links ativo coincida com uma
+reindexação limpa da wiki inalterada (#2731). Um link
+`[[<old>/<project>:path]]` fica sem resolução, já que nenhum espaço de trabalho
+tem mais esse nome, e um link `[[<new>/<project>:path]]` escrito antes da
+renomeação alcança sua página. Um link `[[_global:path]]` nomeia o espaço de
+trabalho `default`, então segue a mesma regra quando um espaço de trabalho é
+renomeado para `default`. Links simples e os demais links só com projeto
+resolvem pelo espaço de trabalho da própria página que os contém e não mudam.
+
 Se a atualização do manifesto falhar após a renomeação no SQLite ter sido confirmada, a renomeação
 ainda retorna `200 OK` com `manifests_refreshed: 0` e uma string `manifest_warning`
 em vez de relatar um 500 enganoso. A renomeação no banco de dados é autoritativa nesse
@@ -448,6 +495,7 @@ de verificação emitido se precisarem reparar desvios no `_meta.md`.
 Modos de falha:
 
 - **Origem `from` não encontrada** → 404.
+- **Origem `from` é `default`** → 422.
 - **Nome `to` já existe ou é inválido** → 422.
 - **Atualização de manifesto falhou após a confirmação** → 200 com `manifest_warning` e
   renomeação confirmada no banco de dados.
@@ -536,9 +584,32 @@ em `/admin/*`. Os nomes podem ser substituídos independentemente por `--from-pr
 `--into-project-id`; cada id é resolvido dentro de `--workspace`, portanto um id de
 outro espaço de trabalho retorna 404 e não realiza nenhuma mutação.
 
+Após `--confirm`, o comando também atualiza os registros locais deste cliente, assim
+como `repair-split`: o vínculo de checkout arquivado sob o nome da origem passa para
+o destino (um vínculo já existente no destino prevalece), e toda associação salva de
+projeto que referenciava a origem passa a referenciar o destino. Sem isso, um checkout
+associado à origem continuaria enviando o `project_id` removido, e `ai-memory run` e
+`ai-memory workstreams` receberiam 404. A atualização é local à máquina que executou a
+mesclagem, e uma falha nela é relatada como aviso após a aplicação da mesclagem.
+
+`--workspace` usa por padrão o espaço de trabalho do marcador `.ai-memory.toml` mais
+próximo, de modo que o comando vai para onde esse marcador roteia. Em um checkout cujo
+marcador seleciona um perfil de servidor (`server = "<name>"`, veja
+[marker-file.md](marker-file.md)), tanto a simulação quanto `--confirm` vão para a URL
+daquele perfil com seu token armazenado, nunca para o servidor da instalação. Um
+perfil que não resolve falha o comando antes de qualquer envio, e
+`AI_MEMORY_SERVER_URL` continua selecionando o servidor para um único comando.
+
 O escritor verifica ambos os conjuntos de páginas mais recentes sob a transação. Ele recusa se
-a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Uma
-colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
+a origem tiver uma sessão aberta ou um lease de execução gerenciada ativa não expirado. Escopos reservados (`_global`, `_profile`, `_profile.<user id>`) são recusados
+como origem ou destino com `422` (simulação e `--confirm`, por nome ou por id
+do projeto), para que uma mesclagem não exponha um projeto `restricted` nem
+promova concessões de projeto para um escopo compartilhado aberto à leitura,
+não mova um perfil privado para um projeto comum alcançável por concessões de
+espaço de trabalho e não deixe preferências ou entradas de perfil
+compartilhadas órfãs.
+
+Uma colisão de mesmo caminho produz uma nova versão cujo corpo é o corpo de destino, um
 marcador `<!-- ai-memory:merged-from workspace/source -->` e o corpo de origem.
 O frontmatter de destino prevalece; `expires_at`/`stale_after` sobrevivem apenas quando ambos
 os lados estavam expirando. Sua classe de confiança (#2164) é a menos confiável dos dois lados,
@@ -550,11 +621,28 @@ origem permanece sob o caminho de destino e fica disponível para histórico e
 ferramentas de restauração.
 
 O SQLite confirma os históricos de página, sessões, observações, handoffs,
-embeddings, workstreams e índices auxiliares de projeto em uma única transação
+embeddings, workstreams, checkpoints de map-reduce e índices auxiliares de
+projeto em uma única transação
 do escritor. A trava de mutação da wiki tira um snapshot da árvore de destino antes de instalar
 os arquivos mesclados e a restaura se a transação for recusada; após uma confirmação, ela
 remove a árvore de origem agora vazia, atualiza manifestos de escopo e cria ponto de verificação
 para o resultado.
+
+A mesma transação do escritor resolve novamente cada link cujo alvo literal a
+mesclagem altera, para que o grafo de links ativo coincida com uma reindexação
+limpa da wiki mesclada (#2727). Um `[[path]]` simples escrito em qualquer um dos
+projetos resolve contra as duas metades, um link que nomeia o destino
+(`[[<target>:path]]`, ou `[[<workspace>/<target>:path]]` de qualquer lugar)
+também alcança as páginas trazidas pela origem, e um que nomeia a origem fica sem
+resolução, já que nenhum projeto tem mais esse nome.
+
+Uma identidade de repositório na origem (o remoto git pelo qual um checkout roteia, com
+suas chaves derivadas de nome) passa para o destino quando o destino não possui nenhuma,
+de modo que capturas posteriores e `ai-memory run` naquele checkout resolvam para o
+projeto mesclado em vez de abrir um novo. Um destino que já pertence a outro repositório
+mantém sua própria identidade e a da origem é descartada; um checkout do repositório de
+origem precisará então de `project = "<target>"` em seu `.ai-memory.toml` para continuar
+caindo no projeto mesclado.
 
 ### `move-project`
 
@@ -565,6 +653,18 @@ ai-memory move-project --from-workspace default --project my-project \
 
 Move um projeto para um espaço de trabalho **diferente**. Diferente de `rename-project`
 (uma atualização de coluna no mesmo espaço de trabalho), este cruza o limite do espaço de trabalho.
+
+O escopo de preferências `_global` e perfis privados (`_profile.<user id>`)
+não podem ser movidos entre espaços de trabalho: `POST /admin/move-project`
+recusa ambos (por nome ou `project_id`) com `422`, e
+`ai_memory_store::ops::move_project_workspace` recusa ambos com
+`StoreError::InvalidProjectName`. `POST /admin/merge-workspace` verifica todos
+os projetos de origem antes e recusa com `422`, sem mover nada, quando o espaço
+de trabalho de origem contém algum deles; também recusa `from` quando é
+`default` (#3074), enquanto mesclar outro espaço de trabalho em `default`
+continua permitido. Um `_profile` de espaço de trabalho
+continua podendo ser movido com seu espaço de trabalho.
+
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:
 
@@ -587,12 +687,13 @@ uma recarimbagem de baixo nível:
 6. Recarimba `workspace_id` em todas as tabelas de domínio para o projeto em
    **uma transação**, mantendo o mesmo `project_id`
    (`projects`, `pages`, `sessions`, `observations`, `handoffs`, `audit_log`,
-   estado de auto-aprimoramento, tarefas de consolidação de SessionEnd, `workstreams`
+   estado de auto-aprimoramento, tarefas de consolidação de SessionEnd, checkpoints
+   de map-reduce (`consolidation_chunk_progress`), `workstreams`
    gerenciados, mensagens entre projetos pendentes em ambas as extremidades, entidades, feedback
-   de página, registros de descarte de expurgo e as evidências de perfil). Sessões, execuções e
+   de página, observações de origem registradas nas páginas (`page_sources`), histórico
+   de recuperação (`retrieval_history`), registros de descarte de expurgo e as evidências de perfil). Sessões, execuções e
    eventos nativos de workstream permanecem vinculados
-   por meio de `workstream_id`; `page_embeddings` e `links` permanecem vinculados
-   por meio de `page_id`, de modo que nenhuma dessas linhas precise de uma nova carimbagem direta.
+   por meio de `workstream_id`, e `page_embeddings` por meio de `page_id`, de modo que nenhuma dessas linhas precise de uma nova carimbagem direta. As linhas de `links` também permanecem vinculadas por `page_id`, mas uma aresta entre projetos apenas por nome de projeto (`[[project:path]]`, sem workspace) resolve contra o workspace da própria página de origem; a mesma transação resolve novamente essas arestas nos workspaces de origem e de destino contra o projeto movido — religando ao projeto de destino ou marcando como não resolvida onde ausente — para que o grafo ativo coincida com uma reindexação limpa do Markdown inalterado (#2264). Uma aresta qualificada com workspace que nomeia o projeto movido, pelo nome antigo ou pelo novo nome do workspace, é resolvida novamente da mesma forma, onde quer que esteja a sua página de origem (#2692). Arestas simples no mesmo projeto e arestas qualificadas com workspace que nomeiam outro projeto não são afetadas.
 
 Após uma movimentação real bem-sucedida na CLI, ou uma movimentação com cópia e expurgo concluída, o cliente
 reindexa a chave de seu link local de checkout em `show`. Links de destino existentes prevalecem durante uma
@@ -676,7 +777,7 @@ exclui: suas `sessions`, `observations` e `handoffs` (o log de captura episódic
 seus workstreams gerenciados com suas sessões nativas, execuções, eventos e segmentos
 `raw/workstreams/`, as mensagens entre projetos que enviou ou recebeu, o estado de auto-aprimoramento
 e de colheita de perfil, tarefas de consolidação de sessão, chaves de deduplicação de ingestão, entidades,
-feedback de página, registros de descarte de expurgo por sessão e concessões de projeto. As páginas movidas
+feedback de página, as observações das quais cada página foi compilada (`page_sources`), registros de descarte de expurgo por sessão e concessões de projeto. As páginas movidas
 iniciam uma nova cadeia de substituição (o verdadeiro histórico de páginas reside no espelho git da wiki).
 A trilha de auditoria append-only permanece, com referências aos ids de origem removidos.
 O caminho `true-move` não possui tal perda.
@@ -749,20 +850,33 @@ escopo), os `handoffs` que ela produziu (`from_session_id`), suas
 `session_consolidation_jobs`, `auto_improve_runs` e
 `auto_improve_scheduler_claims`, suas `profile_candidates` de prompt de perfil
 (`source_kind = 'prompt' AND source_ref = 'session:<id>'`), suas
-`ingest_keys` e sua página `sessions/<id>.md`:
+`ingest_keys`, seu `retrieval_history`, seus checkpoints de map-reduce
+(`consolidation_chunk_progress`) e sua página `sessions/<id>.md`:
 
 - `--pages move` (padrão): cada versão da página é recarimbada no
   destino e o arquivo é renomeado para o diretório do projeto de destino,
   de modo que a página com curadoria e seu histórico de substituição acompanhem a
-  sessão. Recusado com `409` quando o destino já possui uma página mais recente
+  sessão (junto com `page_feedback`, `query_page_signals` e `entity_page_links`
+  associados às versões movidas, e `links` de saída ou de entrada cujo destino
+  resolvido muda com a movimentação). Recusado com `409` quando o destino já possui uma página mais recente
   (ou um arquivo de página) nesse caminho; tente novamente com `--pages regenerate` ou resolva
   a página de destino primeiro.
 - `--pages regenerate`: as versões de origem são aposentadas (`is_latest = 0`),
   o `summary_page_id` da sessão é limpo quando apontava para elas, e o
   arquivo é removido, de modo que a próxima consolidação da sessão grave uma nova
-  página no destino. O arquivo precisa sair: um arquivo de página deixado em
+  página no destino (o feedback de auditoria e os sinais de consulta das versões
+  aposentadas permanecem com essas linhas `is_latest = 0` no projeto de origem). O arquivo precisa sair: um arquivo de página deixado em
   disco sem nenhuma linha recente é reindexado como uma nova página mais recente pela próxima
   passagem de reconciliação.
+
+A etapa de arquivo acompanha as linhas de página varridas pelo banco de dados. Em uma
+reacomodação, cada outro projeto que detenha uma linha mais recente de `sessions/<id>.md`
+tem seu arquivo realocado (`move`) ou removido (`regenerate`), independentemente do
+projeto nomeado como origem na requisição; um arquivo em um projeto sem linha mais
+recente permanece intocado lá, exceto no projeto de origem nomeado na requisição, cujo
+arquivo é sempre tratado para que o observador não o reindexe. Mais de um arquivo de
+origem para um único destino `move` é recusado como um arquivo de destino já existente,
+antes que qualquer coisa se mova.
 
 A linha de auditoria (`op = move_session`) traz o operador quando a solicitação
 foi atribuída. O que NÃO se move: `sessions.cwd` (verdade histórica; a
@@ -770,10 +884,15 @@ resposta carrega `cwd_warning` quando seu nome base não é o projeto de destino
 já que novas sessões iniciadas lá ainda resolvem por nome base, a menos que um
 marcador `.ai-memory.toml` fixe o projeto), outras páginas gravadas durante a
 sessão (decisões, gotchas: páginas não são rastreadas por sessão), handoffs que a
-sessão *aceitou*, e `auto_improve_proposals` (elas não possuem `session_id`;
-elas têm como alvo páginas no escopo em que foram preparadas). `entities` e
-`page_feedback` também não são recarimbados, ao contrário de `move-project`, que
-move todo o projeto e recarimba ambos.
+sessão *aceitou*, `auto_improve_proposals` (elas não possuem `session_id`;
+elas têm como alvo páginas no escopo em que foram preparadas) e feedback/sinais
+em versões de origem aposentadas por `--pages regenerate`. Com `--pages move`,
+`page_feedback`, `query_page_signals` e `entity_page_links` vinculados às versões
+movidas de `sessions/<id>.md` acompanham-nas, assim como suas linhas de `page_sources`,
+e os links de ou para `sessions/<id>.md` são resolvidos novamente no escopo de destino.
+Outra página deixada para trás mantém os ids das observações das quais foi compilada,
+mas essas observações agora pertencem ao destino, de modo que o projeto de origem as
+lista apenas por id.
 
 **Ordem das operações (por sessão):** valida o destino (404 a menos que
 `create`), rejeita um lote cuja origem seja o destino (422; a forma
@@ -888,7 +1007,7 @@ anulado em vez de excluído em cascata, de modo que a página sobrevivente perma
 É uma simulação (dry-run) por padrão e requer `--confirm` para gravar. Assim como `purge-*`, a
 exclusão lógica por si só não reduz o arquivo: passe `--compact` para reconstruir o
 índice FTS e executar `VACUUM`. `--drop-latest` (também filtrado por conteúdo) recupera
-adicionalmente a versão mais recente do livro-razão quando você não precisa mais do livro-razão na wiki.
+adicionalmente a versão mais recente do livro-razão quando você não precisa mais do livro-razão na wiki. A pré-visualização e o relatório confirmado contabilizam caminhos distintos selecionados e separam versões substituídas de cabeças ativas.
 
 ### Varredura do livro-razão de eventos (`forget-sweep`, opcional)
 
@@ -955,6 +1074,69 @@ limitados usando `observation_prune_batch`. As chamadas (`token_calls`) e os
 totais de uso da sessão (`session_usage`) permanecem intactos. Uma execução de
 simulação (`--dry-run` / `dry_run=true`) relata as referências correspondentes em
 `token_call_tools_prunable` sem excluir nada.
+
+### Mensagens expiradas na caixa de entrada (`forget-sweep`)
+
+Uma mensagem enviada com `expires_at` (#2857) deixa de ser entregue nesse
+instante. A varredura de esquecimento do projeto destinatário então a apaga
+enquanto ainda está pendente e informa quantas em `expired_messages`; um dry run
+as conta sem apagar. Mensagens reivindicadas, canceladas ou em edição não são
+tocadas: as reivindicadas e canceladas ficam até `ai-memory message purge`
+removê-las. Esta etapa está sempre ligada e não muda nada para mensagens
+enviadas sem expiração.
+
+Uma transmissão (#2855) continua pendente depois que sessões a reivindicam,
+então a varredura a apaga quando expira, não importa quantas sessões a
+retiraram, e os recibos por sessão (`agent_message_receipts`) vão junto. Um
+recibo também sai com sua sessão (`purge-session`) e com sua mensagem no
+`message purge` e no `purge-project`; o `merge-project` leva os recibos junto
+com as mensagens.
+
+### `backfill-session-summaries`
+
+Sessões encerradas antes de as páginas `sessions/<id>.md` passarem a ser gravadas automaticamente podem manter captura bruta que `[decay] observation_retention_days` nunca poda: não têm `summary_page_id` nem watermark. Este comando grava a mesma página determinística do término automático por inatividade e depois carimba os dois campos num compare-and-set por sessão. Não faz chamada de LLM, job de consolidação nem handoff.
+
+```bash
+# Prévia somente leitura, limitada a 200 sessões
+ai-memory backfill-session-summaries --ended-before-days 30
+# Aplica um lote e continua com o next_cursor retornado
+ai-memory backfill-session-summaries --ended-before-days 30 --confirm
+ai-memory backfill-session-summaries --ended-before-days 30 --after '<next_cursor>' --confirm
+```
+
+`--ended-before-days` é obrigatório e positivo; `--limit` aceita de 1 a 2000 (padrão 200); `--workspace` e `--project` devem vir juntos ou ambos ausentes para selecionar todos os escopos. Sem `--confirm`, o servidor apenas seleciona e relata contagens, uma amostra de ids de sessão e `next_cursor`: nenhuma página, ponteiro ou watermark é gravado. Um lote completo retorna um cursor; reenvie-o para ignorar as linhas já examinadas, inclusive as sessões apenas de ciclo de vida. O CAS de cada sessão confirmada revalida término, contagem de observações, versão da página, jobs pendentes e túmulos de expurgo vistos na seleção; captura chegada durante o lote faz aquela sessão ser ignorada, em vez de marcada como resumida.
+
+**Pré-visualizando a retenção de observações brutas**
+
+O `forget-sweep` pode podar observações brutas assim que sua sessão tiver uma
+página de resumo ativa no mesmo projeto. Ele mantém a captura que ainda precisa
+de consolidação, incluindo novas observações de uma sessão retomada. Após a
+poda, o resumo permanece, mas os eventos excluídos não podem mais ser
+pesquisados nem usados para reconstruí-lo. Faça um [backup online](#backup)
+primeiro se precisar reter esses eventos.
+
+Para pré-visualizar uma janela de 30 dias antes que uma varredura agendada
+possa aplicá-la, defina o seguinte no `config.toml` do **servidor** e
+reinicie-o:
+
+```toml
+[decay]
+observation_retention_days = 30  # default: 0 (keep raw observations)
+
+[maintenance]
+forget_sweep_interval_secs = 0   # pause scheduled sweeps while previewing
+```
+
+```bash
+ai-memory forget-sweep --workspace default --project my-project --dry-run
+```
+
+`observations_prunable` contabiliza as linhas elegíveis e `observations_pruned`
+permanece zero durante uma pré-visualização. Para aplicar a varredura a este
+projeto, omita `--dry-run` após revisar o relatório completo. Para retomar as
+varreduras agendadas entre os projetos, restaure o intervalo anterior e
+reinicie o servidor. O SQLite pode reutilizar o espaço liberado mesmo que o
+arquivo do banco de dados mantenha o mesmo tamanho.
 
 ### `repair-backfill-timestamps`
 
@@ -1053,6 +1235,12 @@ Lista commits recentes do git da wiki, do mais novo para o mais antigo. O OID cu
 ai-memory checkpoints --json
 ```
 
+Em um checkout cujo `.ai-memory.toml` seleciona um perfil de servidor, `checkpoints`
+lista o servidor desse perfil, o mesmo visado por `restore-page`, de modo que um OID
+impresso aqui restaura contra o servidor que o detém. Defina `AI_MEMORY_SERVER_URL`
+(ou execute de um diretório sem roteamento) para listar o histórico do servidor padrão
+da instalação.
+
 Para que serve:
 
 - Encontrar o ponto de verificação logo antes de uma gravação, exclusão, expurgo, movimentação ou
@@ -1082,7 +1270,10 @@ não possa restaurar acidentalmente uma página no projeto do checkout.
 O que acontece:
 
 1. O servidor resolve `(workspace, project)` sem criar nada automaticamente.
-2. O servidor valida o caminho da página.
+2. O servidor valida o caminho da página. Uma revisão `--from` é resolvida para um
+   commit imutável e verificada para aquela página antes de criar um ponto de
+   verificação, para que `HEAD` ou `HEAD~1` mantenha seu significado original quando
+   houver alterações não confirmadas.
 3. O servidor cria um ponto de verificação da árvore atual da wiki primeiro (`pre-restore-page ...`) quando
    houver alterações não confirmadas.
 4. O servidor lê o blob markdown exato para aquele projeto/página do git
@@ -1090,7 +1281,10 @@ O que acontece:
    verificar que ela agora pertence ao projeto e caminho solicitados. Ele compartilha
    o bloqueio do mesmo caminho com gravações e reindexação do observador, incluindo a leitura do
    frontmatter atual usado para preservar `generated.at`, depois grava o conteúdo
-   e faz upsert de uma nova linha de página mais recente para que busca, links e `/web` concordem com o disco.
+   e faz upsert de uma nova linha de página mais recente registrando o `trust_class`
+   limitado da versão restaurada (limitado no máximo a `model_generated` combinado com a
+   linhagem anterior do caminho e de exclusões quando o ponto de verificação git não possui
+   linha correspondente em `pages`) para que busca, links, proveniência e `/web` concordem com o disco.
 5. O servidor grava um ponto de verificação pós-restauração (`restore-page ...`) quando a árvore ativa
    for alterada.
 
@@ -1136,7 +1330,11 @@ e o frontmatter do ponto de verificação (`title`, `tier`, `tags`, `pinned`, `e
 `source_files`) passam pelo
 mesmo caminho que `memory_write_page`: o higienizador, a cadeia de admissão, a atribuição
 de gravação e a substituição se aplicam, e a versão que ele substitui permanece
-acessível. Metadados que `memory_write_page` recusaria são recusados aqui também,
+acessível. O `trust_class` de proveniência segue a mesma regra do `restore-page`: a nova linha
+mais recente registra o `trust_class` da própria versão restaurada quando há linha correspondente
+em `pages`, ou no máximo `model_generated` combinado com a linhagem sobrevivente e de auditoria de
+exclusão quando não há (nunca promovendo um ponto de verificação `tool_result` ou não indexado a
+`operator_authored`). Metadados que `memory_write_page` recusaria são recusados aqui também,
 antes que qualquer coisa seja gravada. Outras chaves de frontmatter não são transferidas.
 O escopo é resolvido uma única vez, sem criar nada, e a listagem, a leitura
 e a gravação usam todas esse único projeto.
@@ -1226,16 +1424,42 @@ ai-memory backup --to /tmp/ai-memory-backup.tar.gz
 
 O que acontece no servidor:
 
-1. A API de backup online do SQLite copia o banco de dados WAL ativo para um arquivo temporário,
-   um snapshot garantidamente consistente sem parar o escritor.
-2. O servidor compacta em tar-gzip o snapshot + a árvore da wiki + `<data_dir>/config.toml`
-   quando esse arquivo existir.
+1. A barreira de mutação da wiki aguarda a conclusão das mutações admitidas de páginas.
+   Um worker bloqueante retém a trava do adaptador git para pausar anexações ao
+   livro-razão e pontos de verificação, tira um snapshot de backup online do SQLite e o
+   prepara junto com a árvore da wiki (incluindo o histórico git) em um arquivo tar
+   privado descompactado. Mutações de páginas ficam pausadas até o término da preparação;
+   capturas exclusivas no banco de dados podem prosseguir pelo ator escritor.
+2. As travas são liberadas antes da compactação. O servidor compacta o tar preparado com
+   gzip fora do runtime assíncrono. `<data_dir>/config.toml` é incluído quando presente.
 3. O corpo da resposta É o tarball compactado com gzip
    (`Content-Type: application/gzip`).
 
-A CLI grava o corpo da resposta em `--to`. Para um usuário de homelab,
-esta é a jogada padrão de "tirar um snapshot antes de fazer algo perigoso":
-execute `ai-memory backup` primeiro e depois prossiga.
+Esse ponto de consistência cobre mutações feitas pela instância `Wiki` do servidor e seu
+adaptador git. Pause editores externos, manutenção direta em SQL e comandos git durante
+um backup: eles não participam dessas travas. Edições de configuração e anexações ao
+livro-razão de hooks não formam transações atômicas com a captura no banco, e o backup
+não as transforma em uma. A preparação requer espaço temporário em disco para o banco de
+dados e um arquivo tar descompactado, além da saída comprimida. Uma requisição cancelada
+mantém as travas até que seu worker de preparação realmente termine.
+
+A CLI substitui `--to` somente após receber a resposta completa e verificar sua
+assinatura gzip. Um download interrompido ou um corpo sem essa assinatura mantém o
+arquivo anterior intacto. Use `ai-memory backup` antes de fazer alterações que possam
+exigir a restauração do snapshot.
+
+Quando invocados pelos wrappers Docker no host (`bin/ai-memory` e
+`bin/ai-memory.ps1`), `backup`, `backup-agents`, `export-okf` (`--to` / `-o`),
+`restore` e `restore-agents` (`--from` / `-i`) montam diretórios-pai existentes
+fora de `$HOME`/`$PWD` (como `/tmp` ou `C:\Temp`) em `/host-archive` (`:ro` em
+`restore` e `restore-agents`), preservando `/data` e `/data/*` para o volume do
+contêiner. Em gravações fora de `/data`, o wrapper também verifica na saída do
+contêiner se o arquivo de destino não vazio existe no host, falhando de forma
+explícita caso um `DOCKER_HOST` remoto ou diretório de VM não compartilhado
+impeça a criação local do arquivo (quando `backup-agents` não encontra ativos,
+uma imagem compatível sinaliza a seleção vazia para que o wrapper termine com
+sucesso sem criar arquivo no host; execuções que gravam arquivos e imagens
+anteriores continuam aplicando a verificação do arquivo no host).
 
 Este tarball é um **snapshot de dados** online, não uma imagem completa do host. Ele
 intencionalmente exclui `auth-tokens/`, os arquivos `auth-token` e `auth-header`
@@ -1295,11 +1519,24 @@ API HTTP de administração).
 ### `restore`
 
 ```bash
-ai-memory restore --from <tarball> --data-dir <path> --force [--with-config]
+ai-memory restore --from <tarball> --data-dir <path> --force [--with-config] [--pre-migration-package]
 ```
 
 Operação direta em disco. Recusa se qualquer outro processo `ai-memory` estiver
 ativo (usa `sysinfo` para varrer a tabela de processos).
+
+Não é um rollback de versão. O snapshot preparado é aberto com o binário **atual**
+(etapa 3), portanto suas migrações pendentes são executadas antes da troca: restaurar
+um backup por meio de um binário mais recente migra esse backup adiante para o
+esquema do binário mais recente, e o armazenamento restaurado não pode mais ser aberto
+pelo anterior. Para voltar a uma versão mais antiga, execute o `restore` do binário
+anterior (ou da imagem anterior) contra o backup feito antes da atualização, mantendo
+o binário antigo à mão. Além disso, a inicialização não garante um backup antes de
+migrar: o único pacote automático pré-migração é o snapshot 1.x→2.0 (passe
+`--pre-migration-package` ao restaurar um desses snapshots completos do diretório de
+dados criados no boot; o aviso de inicialização informa as versões de esquema sempre
+que uma migração de esquema for executada sem um pacote). Antes de qualquer atualização,
+execute `ai-memory backup` com o binário que está ativo.
 
 Ordem das operações:
 
@@ -1319,13 +1556,15 @@ Ordem das operações:
    pepper configurado deve corresponder àquele com o qual as chaves foram hasheadas, ou a
    restauração para aqui também. Isso também se aplica quando o arquivo compactado não possui
    `config.toml`, mesmo com `--with-config`.
-4. Troca (swap): renomeia a `wiki/` e o `db/` ativos para o lado, renomeia as cópias preparadas
-   para suas posições e depois exclui os dados anteriores. Cada movimentação é uma renomeação no mesmo
-   sistema de arquivos; se uma falhar, as movimentações já feitas são revertidas. O `config.toml` do
-   arquivo de backup, quando houver um, substitui a configuração ativa apenas com
+   Se a configuração arquivada for instalada, sua sintaxe TOML também deve ser válida
+   antes da troca.
+4. Troca (swap): renomeia a `wiki/` e o `db/` ativos para o lado e move as cópias preparadas
+   para suas posições. O `config.toml` do arquivo compactado substitui a configuração ativa apenas com
    `--with-config` ou quando o diretório de dados não tiver nenhum. Caso contrário, a configuração ativa
    permanece e a arquivada é salva como `<data_dir>/config.toml.from-backup`
-   (`0600` no Unix), substituindo uma cópia anterior existente.
+   (`0600` no Unix), substituindo uma cópia anterior existente. Se qualquer renomeação falhar,
+   inclusive salvar essa cópia, as movimentações anteriores são revertidas. Os dados anteriores
+   são excluídos somente após a troca e o posicionamento da configuração terem sucesso.
 5. Imprime um resumo, incluindo para onde foi a configuração do backup.
 
 O `config.toml` de um backup pode executar comandos e redirecionar dados. Restaure-o, com
@@ -1350,6 +1589,9 @@ Modos de falha:
 - **Snapshot do banco de dados ausente, vazio ou não inicializado** → encerra antes da
   troca. Uma restauração requer o `db/memory.sqlite` do arquivo e seu histórico de migrações
   aplicadas; ela nunca inicializa um novo banco de dados para preencher dados ausentes.
+- **TOML inválido em uma configuração que seria instalada** → encerra antes da troca.
+  Quando uma configuração ativa existir, restaure sem `--with-config` para mantê-la e
+  salvar a configuração arquivada ao lado para revisão.
 - **Histórico de migrações tem uma lacuna** → uma migração anterior não foi registrada,
   embora uma posterior tenha sido aplicada. O banco de dados preparado é recusado, exatamente como na
   inicialização normal. Mantenha o backup e relate o histórico para revisão;
@@ -1395,9 +1637,12 @@ volume nomeado.
 ai-memory reindex --data-dir <path>
 ```
 
-Se a reindexação relatar um manifesto de escopo `_meta.md` ausente, o erro inclui seu caminho
-exato. Restaure o banco de dados original, inicie e pare o servidor atual uma vez para que seu
-backfill de inicialização grave os manifestos ausentes e tente novamente contra um banco de dados limpo.
+Se a reindexação relatar um manifesto de escopo `_meta.md` ausente, recupere-o
+antes de tentar novamente. Inicie o servidor atual no banco de dados SQLite
+original da wiki ou em um backup que contenha os escopos afetados. A
+inicialização grava os manifestos a partir das linhas de espaço de trabalho e de
+projeto desse banco de dados. Assim que o manifesto no caminho relatado existir,
+pare o servidor e tente a reindexação novamente contra um banco de dados limpo.
 
 Operação de ciclo de vida direta em disco. Recusa se qualquer processo irmão `ai-memory` estiver
 ativo, e também recusa se o SQLite já contiver linhas. `reindex` é um
@@ -1415,7 +1660,8 @@ linhagem de migrações do SQLite:
 O que é reconstruído:
 
 - Espaços de trabalho e projetos a partir de `_meta.md`, preservando os UUIDs codificados nos
-  nomes dos diretórios da wiki. Manifestos de projeto opcionalmente contêm a identidade completa do
+  nomes dos diretórios da wiki. Um workspace com manifesto é restaurado mesmo quando não possui
+  diretórios de projeto. Manifestos de projeto opcionalmente contêm a identidade completa do
   repositório com host e sua origem; o manifesto também registra
   `canonical_name` e `legacy_name` como asserções de consistência. O reindex valida o par e as
   asserções, derivando então as chaves de compatibilidade indexadas a partir da identidade.
@@ -1436,10 +1682,81 @@ campos tipados opcionais `identity`, `identity_source`, `canonical_name` e
 campos continuam válidos e reconstroem projetos sem identidade. O manifesto é gravado
 com a primeira página do escopo, de modo que um projeto que apareça pela primeira vez enquanto o servidor está
 em execução é reconstruível a partir desse momento, sem necessidade de reinicialização. O backfill
-de inicialização ainda é executado a cada boot e repara uma árvore gravada por uma versão anterior,
-ou uma cujos manifestos tenham sido removidos manualmente. Se o `reindex` relatar um manifesto ausente,
-inicie o servidor uma vez contra esse diretório de dados e deixe o backfill gravá-lo,
-depois pare o servidor e reindexe novamente.
+de inicialização ainda é executado a cada boot e repara manifestos para escopos
+já presentes no SQLite, incluindo escopos criados por versões anteriores.
+
+#### Reconstrução encenada: um reindex que falha é seguro para repetir (#2658)
+
+O `reindex` grava as linhas de espaço de trabalho e de projeto antes de ler as
+páginas, então uma única página que falhe ao ser interpretada deixava essas
+linhas gravadas no banco de dados ativo. A verificação de banco limpo então
+recusava a nova tentativa (`refusing to reindex into a non-empty SQLite store
+(workspaces=1, projects=1)`) mesmo depois de o operador corrigir o arquivo
+problemático, e a única recuperação era um segundo diretório de dados limpo.
+
+A reconstrução agora é **encenada**: ela é montada em um banco de dados
+descartável em um diretório `.reindex-staging-<pid>` ao lado de `db/` (mesmo
+sistema de arquivos), lendo o markdown do `wiki/` real, e o banco de dados
+concluído é publicado em `db/` com um único rename apenas depois que toda a
+reconstrução tiver sucesso. Esta é a opção de "publicar a saída SQLite somente
+em caso de sucesso" levantada na issue, e segue o invariante de escrita atômica
+que o resto do wiki já usa.
+
+Duas propriedades tornam isso correto e a escolha segura mais simples. Primeira,
+a verificação de banco limpo roda antes e exige **todas** as tabelas vazias, não
+apenas as páginas, então uma reconstrução só começa de um banco vazio e nada que
+ela grave é insubstituível. Segunda, como o `db/` ativo nunca é gravado até a
+reconstrução encenada terminar, uma execução que falha o deixa exatamente como a
+verificação o encontrou — vazio — então uma nova tentativa corrigida começa
+limpa, sem limpeza manual. Uma execução que falha também remove seu diretório de
+staging; um diretório de staging deixado por um encerramento abrupto é lixo
+inerte que a próxima execução remove, nunca um bloqueio para a nova tentativa. A
+alternativa levantada pela issue — manter um artefato de reconstrução falha
+identificado e um sinalizador explícito para descartá-lo — acrescentaria
+superfície para o operador e um novo estado em disco sem ganho sobre uma
+reconstrução que simplesmente nunca suja o banco ativo.
+
+### Reparo do índice de links na inicialização
+
+O índice de links guarda os links que o Markdown de cada página produz, e uma
+gravação cujo conteúdo é igual ao da versão mais recente não é reindexada.
+Então, quando o leitor de links muda o que registra, as páginas que ninguém
+edita manteriam as linhas que o leitor antigo gravou. Antes do #3041, o leitor
+tratava como links os wikilinks dentro de blocos de código indentados, de
+blocos cercados dentro de citações e de trechos de código inline que cruzam uma
+quebra de linha, e essas linhas apareciam como backlinks e arestas do grafo a
+mais. Antes do #3070, ele mantinha literais as referências de caractere no
+destino de um link Markdown, então `[R&D](notes/r&amp;d.md)` apontava para
+`notes/r&amp;d.md` enquanto a página web abria `notes/r&d.md`.
+
+O `serve` corrige isso uma vez por versão do leitor, em segundo plano, logo
+depois da inicialização. Ele percorre a versão mais recente de cada página em
+todos os workspaces e projetos, incluindo `_global` e os escopos de perfil,
+deriva de novo os links da página a partir do corpo e do frontmatter guardados
+no SQLite e substitui as linhas de link dessa página só quando elas diferem.
+Cada lote de páginas é uma transação do escritor, então as gravações em
+andamento se intercalam com ele. Linhas de página, versões, cadeias de
+substituição, arquivos e o histórico git da wiki não são tocados. O log
+registra o resultado: `link index repair completed`, com as páginas lidas e
+alteradas e as linhas removidas e adicionadas.
+
+A versão do leitor fica registrada na tabela `backfill_watermarks`
+(`link_index_scanner_version`) só depois que uma passada chega à última página
+sem nenhuma falha. Uma passada interrompida por um desligamento ou uma queda
+não registra nada, e o mesmo vale para uma que pulou uma página que não
+conseguiu ler (registrada como aviso com o nome da página). A próxima
+inicialização então lê tudo de novo desde o começo; as páginas já corrigidas
+custam uma leitura e nenhuma gravação. Um banco sem páginas registra a versão
+sem trabalho, e depois de registrada as próximas inicializações pulam a
+leitura. Medido em um banco sintético: 5.000 páginas levaram 0,3 s com todas
+alteradas e 0,06 s com nenhuma, 50.000 páginas levaram 3 s e 0,6 s, e uma
+gravação na fila atrás de um lote esperou no máximo 12 ms.
+
+Para corrigir uma página manualmente, reindexe-a: salve o arquivo (o observador
+o detecta) ou deixe a passada de reconciliação lê-lo. Uma reindexação cujo
+arquivo é igual à versão mais recente não grava versão nova, mas ainda atualiza
+as linhas de link daquela página. O `ai-memory reindex` reconstrói todas as
+linhas de link, já que só roda sobre um banco de dados limpo.
 
 ### Intervalo mínimo entre resumos de uma sessão longa (opcional)
 
@@ -1502,85 +1819,73 @@ alvo de empacotamento dos estágios, não um teto por chamada. O map divide corp
 em partes ordenadas de no máximo 12.000 caracteres, mantendo o id de cada
 observação, e empacota essas partes em blocos até esse alvo; uma parte maior
 abre seu próprio bloco. Toda chamada tem teto rígido em `max_input_tokens`.
-O grounding continua estrito para o que já foi gravado ou reutilizado: um id
-citado fora do input do estágio, ou uma extração vazia, acima do teto ou com
-confiança fora da faixa, derruba a tarefa de forma terminal — um checkpoint
-reaproveitado comporta-se assim. Uma resposta nova do map
-que quebra o grounding é recuperada do mesmo modo que um buraco de cobertura: a
-resposta é descartada por inteiro — nenhum id nem extração é aproveitado — e o
-bloco é refeito em duas metades, em ordem, recursivamente, com o mesmo estado de
-divisão e as mesmas fingerprints de sub-bloco; um bloco de uma parte só não tem
-nada menor para refazer, então a resposta é descartada e a parte sai daquela
-execução sem checkpoint (uma retomada pede de novo), e a sessão mantém sua
-página — a menos que essas quedas passem de metade das partes do map da sessão,
-o que indica falha sistemática do provedor, e então a tarefa falha de forma
-terminal em vez de publicar uma página com pouca ou nenhuma evidência. Uma
-resposta nova do reduce que quebra o grounding é recuperada do mesmo modo que
-uma chamada nova do reduce cortada no orçamento de saída: a resposta é
-descartada por inteiro — nenhum id nem extração é aproveitado — e o grupo é
-refeito em duas metades, em ordem, recursivamente, com o mesmo estado de divisão
-e as mesmas fingerprints de sub-grupo; um grupo com uma única extração não tem
-nada menor para refazer, então a extração passa adiante sem mudança (sem nova
-chamada, sem checkpoint), e a sessão mantém sua página. Buraco de cobertura
-não derruba: um bloco do map cuja resposta nova deixa ids do input sem contagem é
-refeito em duas metades, em ordem, recursivamente, e no limite — um bloco de uma
-parte só, ou qualquer grupo do reduce — os ids sem contagem entram em
-`no_durable_fact_ids` (um id citado e listado ao mesmo tempo sai da lista; um
-listado duas vezes ou fora do input do estágio é descartado), e a sessão
-mantém sua página. A mesma divisão
-se aplica quando uma chamada nova do map é cortada no orçamento de saída do
-provedor (resposta truncada): repetir a chamada no mesmo tamanho truncaria de
-novo, então o bloco é refeito em duas metades, em ordem, recursivamente, com o
-mesmo estado de divisão — um bloco de uma parte só não tem nada menor para
-refazer, então a truncagem se propaga e a sessão falha como antes. A mesma
-divisão se aplica a uma chamada nova do reduce cortada da mesma forma: um
-grupo com mais de uma extração é refeito em duas metades, em ordem,
-recursivamente, cada metade gravando checkpoint sob a própria fingerprint —
-um grupo de uma única extração não tem nada menor para refazer, então a
-extração passa adiante sem mudança (sem nova chamada, sem checkpoint). Nenhum
-dos casos grava checkpoint para o item que falhou, e cada metade
-concluída grava a sua. O ajuste — os casos de cobertura, grounding e truncagem do map e os de
-truncagem e grounding do reduce — é registrado em warn apenas com contagens,
-nunca texto de observação. O reduce funde as extrações até que o prompt final da
-página caiba em `max_input_tokens` (no máximo oito níveis). A página publicada
-leva um `consolidation_marker` no frontmatter: uma queda entre publicação e
-limpeza dos checkpoints reconcilia sem outra chamada ao LLM, enquanto uma
-página escrita pelo agente nunca é reconciliada nem sobrescrita.
+O grounding continua estrito para qualquer checkpoint reutilizado: um id citado
+fora do input do estágio, ou uma extração vazia, acima do teto ou com confiança
+fora da faixa, falha de forma terminal. Chamadas novas recuperam falhas por
+divisão recursiva limitada (até `MAX_SPLIT_DEPTH = 3`, no máximo oito folhas
+por bloco ou grupo, e `MAX_EXTRA_SPLIT_CALLS = 64` chamadas extras de divisão
+por sessão):
 
-Se o planejamento recusar a sessão — mais de 64 blocos de map após o empacotamento (ou
-após o laço de divisão por metade), ou uma parte só cuja requisição estimada não
-cabe no teto — a sessão é consolidada pela chamada
-única, a projeção que omite observações (o comportamento antes do map-reduce): a
-troca acontece antes de qualquer chamada ao LLM e um warn é registrado com a
-sessão, a causa (`too-many-blocks` ou `part-does-not-fit`) e apenas contagens — a
-contagem de blocos planejados e o teto para a primeira, a contagem de caracteres
-da parte e o teto para a segunda — nunca texto de observação. Checkpoints de
-map-reduce anterior são deixados intactos.
-Falhas de `ChunkDoesNotFit` no meio do processamento — uma rodada de reduce
-que não diminui nem a contagem nem o tamanho renderizado, um reduce que não
-converge dentro do limite de profundidade, e um grupo de reduce que não
-cabe sozinho — continuam terminais.
+- **Buracos de cobertura:** um bloco novo de map que deixa ids do input sem
+  contagem divide-se ao meio enquanto houver orçamento de divisão; no limite —
+  ou em qualquer grupo de reduce — os ids sem contagem são normalizados em
+  `no_durable_fact_ids` (removendo duplicatas, ids já citados e ids externos)
+  sem alterar as extrações fundamentadas.
+- **Truncagem no orçamento de saída:** um bloco novo de map ou grupo de reduce
+  cortado no orçamento de saída do provedor divide-se ao meio enquanto houver
+  orçamento de divisão. No limite de divisão, um bloco de map truncado falha de
+  forma fechada, enquanto um grupo de reduce mantém suas extrações de entrada
+  inalteradas sem gravar checkpoint.
+- **Quebras de grounding em respostas novas:** uma resposta nova de map ou
+  reduce sem grounding é descartada por inteiro — sem aproveitar ids nem
+  extrações — e divide-se ao meio enquanto houver orçamento de divisão. No
+  limite do reduce, as entradas fundamentadas passam adiante inalteradas sem
+  checkpoint (falhando de forma fechada pela regra de redução estrita se a
+  rodada não progredir). No limite do map, partes isoladas podem ser descartadas
+  sem checkpoint apenas dentro de um teto estrito (`<= 5%` das partes do map e
+  `<= 3` partes, verificado imediatamente no laço do map para abortar falhas
+  sistemáticas do provedor na hora). `[consolidation] max_dropped_parts_percent`
+  (variável `AI_MEMORY_CONSOLIDATION__MAX_DROPPED_PARTS_PERCENT`, de `0` a `50`)
+  troca os dois limites por essa porcentagem das partes do map, arredondada para
+  baixo; acima dela, a sessão falha sem página. Cada parte descartada gera um
+  aviso no log. Se a execução cair antes da publicação,
+  uma retomada tenta novamente a parte sem checkpoint; uma vez publicada a
+  página da sessão com `consolidation_marker`, os checkpoints são limpos e
+  qualquer parte descartada tolerada permanece omitida da página publicada.
+
+Toda divisão registra warn apenas com contagens, nunca texto ou ids de
+observação. O reduce funde as extrações até que o prompt final da página caiba
+em `max_input_tokens` (no máximo oito níveis). A página publicada leva um
+`consolidation_marker` no frontmatter: uma queda entre publicação e limpeza dos
+checkpoints reconcilia sem outra chamada ao LLM, enquanto uma página escrita
+pelo agente nunca é reconciliada nem sobrescrita.
+
+Se o planejamento recusar a sessão — mais de 64 blocos de map após o
+empacotamento ou divisão, ou uma única parte cuja requisição estimada excede o
+teto — a consolidação recua antes de qualquer chamada ao LLM para o prompt de
+chamada única, registrando warn apenas com a sessão, a causa
+(`too-many-blocks` ou `part-does-not-fit`) e contagens, mantendo intactos
+checkpoints anteriores de map-reduce. Falhas de `ChunkDoesNotFit` no meio do
+processamento (uma rodada de reduce que não encolhe ou um grupo de reduce acima
+do teto) continuam terminais.
 
 Estágios concluídos ficam em `consolidation_chunk_progress`, com chave
-`(workspace_id, project_id, session_id, chunk_fingerprint)`. As fingerprints vêm
-de conteúdo (versões dos prompts, modelo, texto e ids das observações, posição no
-estágio e, em uma metade re-mapeada, o marcador de divisão — em uma metade de um
-grupo de reduce, o marcador de divisão e a posição da metade na divisão), nunca
-de timestamp; as linhas são removidas após a publicação, a menos que os
-resultados do map sejam mantidos (próxima seção). Uma metade re-mapeada
-grava checkpoint com fingerprint próprio, que nunca aliasa o de um bloco
-normal, e o bloco que falhou cobertura — ou cuja resposta foi descartada por
-grounding — não grava nenhum, e uma retomada reusa os sub-blocos prontos sem
-nova chamada ao LLM. Um bloco cortado no orçamento
-de saída é refeito da mesma forma e também não grava checkpoint; numa retomada,
-as metades que ele re-mapeou são reutilizadas a partir dos seus checkpoints. O
-mesmo se aplica a um grupo de reduce cortado no orçamento de saída, e a um grupo
-cuja resposta nova foi descartada por grounding: uma metade dividida grava
-checkpoint sob a própria fingerprint, e o grupo que falhou não grava nenhum.
-Um checkpoint de outro escopo é invisível para uma retomada. A chave não pode
-ultrapassar `max_input_tokens`, e um valor positivo precisa deixar espaço para
-uma parte mínima do map mais os prompts fixos, com a margem de segurança
-configurada.
+`(workspace_id, project_id, session_id, chunk_fingerprint)`. As fingerprints
+vêm do conteúdo (versões dos prompts, modelo, texto e ids das observações,
+posição no estágio, mais o marcador de divisão para sub-blocos do map e
+marcador + caminho binário para sub-grupos do reduce), nunca de timestamp; as
+linhas são removidas após a publicação, a menos que os resultados do map sejam
+mantidos (próxima seção). Pais que falharam não gravam
+checkpoint, metades concluídas gravam o seu, e uma retomada consulta
+checkpoints de sub-blocos e sub-grupos já concluídos antes de chamar o pai, de
+modo que estágios já divididos não custam nova chamada ao LLM. Um checkpoint de
+outro escopo é invisível para uma retomada, por isso `move-session`,
+`move-project` e `merge-project` levam os checkpoints de uma sessão para o novo
+escopo na mesma transação. Se o destino já tem um estágio com a mesma
+fingerprint, a cópia do destino é mantida e a que chega é descartada. A chave
+não pode ultrapassar `max_input_tokens`, e um valor positivo precisa deixar
+espaço para uma parte mínima do map mais os prompts fixos, com a margem de
+segurança configurada.
 
 ### Manter resultados do map entre resumos (opcional)
 
@@ -1750,5 +2055,5 @@ tornam colisões de caminhos estruturalmente impossíveis, portanto tanto o pali
 classe subjacente de bug desapareceram e as operações de ciclo de vida são seguras por construção.
 
 É também por isso que `rename-project` é gratuito: o caminho em disco é indexado
-pelo `project_id` substituto, não pelo nome mutável. A renomeação toca em uma
-coluna; nada se move.
+pelo `project_id` substituto, enquanto o nome do projeto pode mudar. A renomeação
+atualiza o nome do projeto e os destinos dos links afetados sem mover arquivos.

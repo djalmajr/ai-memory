@@ -46,7 +46,7 @@ jobs:
       # Pull requests only restore. Each run that saved its own target/ put about
       # 5 GB under the PR's ref, two runs filled the 10 GB quota, and main's
       # entries, the only ones a PR can restore, were evicted (#1965).
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
@@ -59,7 +59,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --features ai-memory-cli/management-ui -- -D warnings
@@ -89,7 +89,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # On macOS, rustls-tls-native-roots otherwise enumerates Keychain every
@@ -108,7 +108,7 @@ jobs:
       # cores; `cargo test` ran the binaries one after another, which was most
       # of this job's wall clock. Profile `ci` (.config/nextest.toml) runs every
       # tier, including slow::/stress::, with no retries.
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-nextest
       - run: cargo nextest run --workspace --all-targets --profile ci
@@ -116,7 +116,7 @@ jobs:
       # block that fails to compile (e.g. an indented shell example rustdoc
       # reads as Rust) shipped unnoticed. Run them explicitly.
       - run: cargo test --workspace --doc
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Build the external lifecycle relay
@@ -152,14 +152,15 @@ jobs:
           fi
       # The two example eval scorers must keep giving the same verdict; the
       # suite runs the Python one and the sh + awk one on the same proposals.
+      # It runs on macOS too: that leg is where the BWK awk macOS ships
+      # parses the sh scorer, and it rejects syntax gawk accepts (#2956).
       - name: Auto-improve eval example scorer tests
-        if: matrix.os == 'ubuntu-latest'
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: uv run --no-project python -m unittest discover -s docs/examples/auto-improve-eval -p 'test_*.py' -v
       # Node executes the capture policy and spool drain emitted by the
       # generated integrations. Node is not a build requirement.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: matrix.os == 'ubuntu-latest'
         with:
           node-version: "24"
@@ -194,6 +195,15 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run test:integration
+      # The Hermes plugin (companions/ai-memory-hermes) against the server built
+      # above. It also compares the project the plugin resolves with the native
+      # hook's own dry run, so a routing change in either one fails here.
+      - name: Hermes plugin against the real server
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: companions/ai-memory-hermes
+        env:
+          AI_MEMORY_BIN: ${{ github.workspace }}/target/debug/ai-memory
+        run: uv run --locked --extra dev pytest -m integration
       - name: Vendored tailwind.css is current
         if: matrix.os == 'ubuntu-latest'
         run: git diff --exit-code -- crates/ai-memory-web/static/tailwind.css
@@ -209,7 +219,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: python3 scripts/check-dashboard-core-mutations.py
@@ -245,7 +255,7 @@ jobs:
       - run: |
           rustup toolchain install --no-self-update
           rustup target add x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: windows-cross
@@ -274,7 +284,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: companions/${{ matrix.companion }}
@@ -322,7 +332,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
       # Install scripts stay off: the lockfile holds dev tooling only.
@@ -362,7 +372,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --bin ai-memory
@@ -382,7 +392,7 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install with a fresh dependency resolution
@@ -473,10 +483,20 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: scripts/check-changelog-sections.sh
+      - name: documented tool count and names match the registered tools
+        run: |
+          python3 -m unittest tests/test_check_tool_count.py
+          scripts/check-tool-count.sh
+      - name: every shipped config key is documented
+        run: |
+          python3 -m unittest tests/test_check_config_docs.py
+          python3 scripts/check-config-docs.py
       - name: released sections stay frozen
         run: scripts/check-changelog-frozen.sh "origin/${{ github.base_ref || github.event.repository.default_branch }}"
       - name: released database migrations stay frozen
         run: scripts/check-migrations-immutable.sh "origin/${{ github.base_ref || github.event.repository.default_branch }}"
+      - name: gates fail closed without a base ref
+        run: bash tests/check_frozen_gates.sh
 
   # End-to-end docker smoke: packages the release-build binary and confirms
   # the image runs. Catches Dockerfile drift (missing COPY, bad ENTRYPOINT)
@@ -529,13 +549,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           log-level: warn
           command: check
           arguments: --all-features
       - name: Relay dependency policy
-        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           log-level: warn
           command: check
@@ -550,18 +570,16 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo install cargo-audit --locked
-      # zip is versioned 8.6.0 for Candle compatibility but pinned to
-      # upstream's official 8.x fix commit (507c5c76) for this GHSA.
       - run: >
           cargo audit
-          --ignore GHSA-m665-v7pm-7grj
           --ignore RUSTSEC-2025-0141
           --ignore RUSTSEC-2024-0320
           --ignore RUSTSEC-2026-0543
+          --ignore RUSTSEC-2026-0192
       - run: cargo audit --file companions/ai-memory-relay/Cargo.lock
       - run: cargo audit --file companions/ai-memory-importer/Cargo.lock
       - run: cargo audit --file companions/ai-memory-client/Cargo.lock

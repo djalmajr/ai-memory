@@ -500,6 +500,85 @@ mod slow {
         "prime-agent",
     ];
 
+    /// Routes mounted beside the ones [`route_statuses`] lists sit behind the
+    /// same gate: no token and an unknown token are refused before the
+    /// handler, and the root bearer is not. The `/management/v1` routes take a
+    /// person's session and no bearer at all.
+    #[tokio::test]
+    async fn routes_mounted_beside_the_old_ones_need_the_same_token() {
+        use reqwest::Method;
+        let install = Install::new();
+        install.run_ok(&["init"], None);
+        let token = install.root_token().expect("init minted a root bearer");
+        let client = reqwest::Client::new();
+        let (_server, base) = start_serve(&client, &install.root.join("serve.log"), |port| {
+            let mut cmd = install.cmd();
+            cmd.args(["serve", "--transport", "http", "--enable-web", "--bind"])
+                .arg(format!("127.0.0.1:{port}"))
+                .args([
+                    "--no-watcher",
+                    "--enable-session-management",
+                    "--enable-page-management",
+                    "--enable-self-service-keys",
+                ]);
+            cmd
+        })
+        .await;
+        let send = async |method: &Method, path: &str, token: Option<&str>| {
+            let body = (method != Method::GET).then(|| json!({}));
+            status_of(
+                &client,
+                method.clone(),
+                format!("{base}{path}"),
+                body,
+                token,
+            )
+            .await
+        };
+
+        let get = Method::GET;
+        let post = Method::POST;
+        for (method, path) in [
+            (&get, "/messages?workspace=w&project=p"),
+            (&post, "/messages/send"),
+            (&post, "/messages/pop"),
+            (&post, "/messages/cancel"),
+            (&get, "/admin/messages?workspace=w&project=p"),
+            (&post, "/admin/messages/send"),
+            (&get, "/admin/profile/status"),
+            (&get, "/admin/profile/list"),
+            (&get, "/admin/profile/review"),
+            (&get, "/admin/profile/apply"),
+            (&post, "/admin/profile/rebuild"),
+            (&post, "/admin/compact"),
+            (&post, "/admin/reclaim-ledger-versions"),
+            (&get, "/admin/project-coordinate"),
+            (&get, "/api/v1/assistant/status"),
+            (&post, "/api/v1/assistant/turn"),
+            (&post, "/api/v1/assistant/transcribe"),
+        ] {
+            for refused in [None, Some("not-the-root-token")] {
+                let status = send(method, path, refused).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} with {refused:?}");
+            }
+            // An empty body stops at the handler's own validation.
+            let status = send(method, path, Some(&token)).await;
+            assert_ne!(status, StatusCode::UNAUTHORIZED, "{path} with the token");
+        }
+        for (method, path) in [
+            (&get, "/management/v1/access"),
+            (&post, "/management/v1/pages/write"),
+            (&get, "/management/v1/projects"),
+            (&get, "/management/v1/sessions"),
+            (&get, "/management/v1/credentials"),
+        ] {
+            for refused in [None, Some("not-the-root-token"), Some(token.as_str())] {
+                let status = send(method, path, refused).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}: session only");
+            }
+        }
+    }
+
     /// A fresh `init`: every guarded route refuses an unauthenticated
     /// request, `/healthz` answers, and the hook, a CLI command and the MCP
     /// bridge all succeed without a token in their environment. Wiring the

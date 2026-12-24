@@ -19,6 +19,26 @@ use crate::sanitize::truncate_utf8_bytes;
 /// profile.
 pub const PROFILE_PATH_PREFIX: &str = "profile/";
 
+/// Reserved control page inside a profile scope listing topics and phrases that
+/// automatic harvesting must never converge into that profile.
+pub const PROFILE_DO_NOT_RECORD_PATH: &str = "profile/_do_not_record.md";
+
+/// Longest exclusion rule read from [`PROFILE_DO_NOT_RECORD_PATH`], in UTF-8 bytes.
+pub const DO_NOT_RECORD_MAX_ITEM_BYTES: usize = 200;
+
+/// Most exclusion rules read from [`PROFILE_DO_NOT_RECORD_PATH`].
+pub const DO_NOT_RECORD_MAX_ITEMS: usize = 256;
+
+/// Whether `path` names a reserved profile control page (currently
+/// [`PROFILE_DO_NOT_RECORD_PATH`]), which configures profile harvesting rather
+/// than stating a preference for the SessionStart digest.
+#[must_use]
+pub fn is_profile_control_page(path: &str) -> bool {
+    let trimmed = path.trim().trim_start_matches('/');
+    trimmed.eq_ignore_ascii_case(PROFILE_DO_NOT_RECORD_PATH)
+        || trimmed.eq_ignore_ascii_case("_do_not_record.md")
+}
+
 /// Reserved project holding a workspace-wide profile (`share = "workspace"`).
 pub const WORKSPACE_PROFILE_PROJECT: &str = "_profile";
 
@@ -233,6 +253,9 @@ impl ProfileGenerality {
 /// Default number of distinct projects a choice must appear in before it
 /// becomes a profile entry.
 pub const DEFAULT_MIN_PROJECTS: u32 = 2;
+/// Default number of distinct corroborating sessions/sources a project-scoped
+/// statement must appear in before automatic harvesting promotes it into `profile/`.
+pub const DEFAULT_MIN_SESSIONS: u32 = 2;
 /// Default byte budget of the SessionStart digest.
 pub const DEFAULT_DIGEST_MAX_BYTES: usize = 3_000;
 /// Smallest and largest digest budget an operator may set. The floor keeps
@@ -264,6 +287,27 @@ pub enum HarvestPrompts {
     Interactive,
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Either {
+        Single(String),
+        Many(Vec<String>),
+    }
+    Ok(match Either::deserialize(deserializer)? {
+        Either::Single(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Either::Many(items) => items,
+    })
+}
+
 /// `[profile]` server settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -274,6 +318,13 @@ pub struct ProfileSettings {
     pub share: ProfileShare,
     /// Distinct projects a choice must appear in to become an entry.
     pub min_projects: u32,
+    /// Distinct corroborating sessions/sources a project-scoped statement must
+    /// appear in before automatic harvesting promotes it into `profile/`.
+    pub min_sessions: u32,
+    /// Server-wide permanent topic/phrase exclusions that automatic profile
+    /// harvesting must never classify, store as candidates, or converge.
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub do_not_record: Vec<String>,
     /// Deliver the digest at SessionStart.
     pub inject_on_session_start: bool,
     /// Digest budget in UTF-8 bytes, clamped to [`DIGEST_MAX_BYTES_RANGE`].
@@ -302,6 +353,8 @@ impl Default for ProfileSettings {
             enabled: ProfileEnabled::Auto,
             share: ProfileShare::Auto,
             min_projects: DEFAULT_MIN_PROJECTS,
+            min_sessions: DEFAULT_MIN_SESSIONS,
+            do_not_record: Vec::new(),
             inject_on_session_start: true,
             digest_max_bytes: DEFAULT_DIGEST_MAX_BYTES,
             baseline_max_bytes: DEFAULT_BASELINE_MAX_BYTES,
@@ -495,7 +548,8 @@ impl ProfileEntry {
     /// otherwise the first line of prose in the body, collapsed to one line
     /// and capped at [`ENTRY_STATEMENT_MAX_BYTES`]. A longer statement ends in
     /// `…` inside that cap, so the reader can tell the rule goes on. Returns
-    /// `None` when the page has nothing to state.
+    /// `None` when `path` is a control page ([`is_profile_control_page`]) or
+    /// the page has nothing to state.
     #[must_use]
     pub fn from_page(
         path: &str,
@@ -503,6 +557,9 @@ impl ProfileEntry {
         body: &str,
         frontmatter: &serde_json::Value,
     ) -> Option<Self> {
+        if is_profile_control_page(path) {
+            return None;
+        }
         let statement = profile_statement(title, body, frontmatter)?;
         let statement = truncate_utf8_bytes(&statement, ENTRY_STATEMENT_MAX_BYTES);
         let applies_to = match frontmatter.get("applies_to") {
@@ -591,17 +648,39 @@ pub fn profile_statement(
 }
 
 fn first_prose_line(body: &str) -> Option<String> {
-    body.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#') && *line != "---")
-        .filter(|line| !is_metadata_field(line))
-        .map(|line| match labelled_field(line) {
+    let mut fence = None;
+    for raw_line in body.lines() {
+        let (next_fence, in_code) = MarkdownFence::step(fence, raw_line);
+        fence = next_fence;
+        if in_code || crate::excerpt::is_atx_heading(raw_line) {
+            continue;
+        }
+        let line = raw_line.trim();
+        if line.is_empty() || is_thematic_break(line) || is_metadata_field(line) {
+            continue;
+        }
+        let candidate = match labelled_field(line) {
             Some((_, value)) if is_sentence(value) => value.to_owned(),
             Some((label, value)) if !value.is_empty() => format!("{label}: {value}"),
             Some(_) => String::new(),
-            None => line.trim_start_matches(['-', '*', ' ']).trim().to_owned(),
-        })
-        .find(|line| !line.is_empty())
+            None => strip_list_marker(line).trim().to_owned(),
+        };
+        if !candidate.is_empty() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// A CommonMark thematic break (`---`, `***`, `* * *`, `___`): three or
+/// more of one of `-`, `*`, `_`, optionally spaced.
+fn is_thematic_break(line: &str) -> bool {
+    let mut marks = line.chars().filter(|c| !c.is_whitespace());
+    let Some(first) = marks.next().filter(|c| matches!(c, '-' | '*' | '_')) else {
+        return false;
+    };
+    let rest: Vec<char> = marks.collect();
+    rest.len() >= 2 && rest.iter().all(|c| *c == first)
 }
 
 /// The most words a field label has (`Status`, `Package manager`).
@@ -685,9 +764,9 @@ const TEAM_DIGEST_PRECEDENCE: &str = "> Team defaults: choices several operators
      repository's rules file (`AGENTS.md`, `CLAUDE.md`), then this project's memory all take \
      precedence.\n";
 const DIGEST_BOUNDARY: &str = "> **Security boundary:** ";
-const DIGEST_FOOTER: &str = "\n_Each line is a summary: before relying on one for anything \
-     non-trivial, open it with `memory_read_page` for its reasoning and evidence; \
-     `memory_query` finds the rest of the profile._\n";
+const DIGEST_FOOTER: &str = "\n_Each line is a summary. Before relying on one for anything \
+     non-trivial, call `memory_read_page` with the exact `path` shown and `scope: \"profile\"` \
+     to read its reasoning and evidence. `memory_query` finds the rest of the profile._\n";
 const DIGEST_BASELINE: &str = "\n_This project has no memory yet, so this is the baseline from your \
      other projects. You can offer the user `ai-memory profile apply` to write these choices into \
      this repository's rules file._\n";
@@ -930,6 +1009,164 @@ fn omitted_line(count: usize) -> String {
 /// digest fence nor end a managed rules-file block early.
 fn escape_fences(text: &str) -> String {
     text.replace("<!-- ai-memory:", "&lt;!-- ai-memory:")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MarkdownFence {
+    glyph: char,
+    len: usize,
+}
+
+impl MarkdownFence {
+    fn step(current: Option<Self>, line: &str) -> (Option<Self>, bool) {
+        let in_fence = current.is_some();
+        let leading_spaces = line.as_bytes().iter().take_while(|&&b| b == b' ').count();
+        if leading_spaces > 3 {
+            return (current, in_fence);
+        }
+        let trimmed = &line[leading_spaces..];
+        let glyph = match trimmed.chars().next() {
+            Some(c @ ('`' | '~')) => c,
+            _ => return (current, in_fence),
+        };
+        let len = trimmed.chars().take_while(|&c| c == glyph).count();
+        if len < 3 {
+            return (current, in_fence);
+        }
+        let info = &trimmed[len..];
+        match current {
+            None if glyph == '`' && info.contains('`') => (None, false),
+            None => (Some(Self { glyph, len }), true),
+            Some(open) if open.glyph == glyph && len >= open.len && info.trim().is_empty() => {
+                (None, true)
+            }
+            Some(open) => (Some(open), true),
+        }
+    }
+}
+
+fn strip_html_comments_line(line: &str, in_comment: &mut bool) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    loop {
+        if *in_comment {
+            match rest.find("-->") {
+                Some(close) => {
+                    *in_comment = false;
+                    rest = &rest[close + 3..];
+                }
+                None => return out,
+            }
+        } else {
+            match rest.find("<!--") {
+                Some(open) => {
+                    out.push_str(&rest[..open]);
+                    *in_comment = true;
+                    rest = &rest[open + 4..];
+                }
+                None => {
+                    out.push_str(rest);
+                    return out;
+                }
+            }
+        }
+    }
+}
+
+/// Strip one leading Markdown list marker (`- `, `* `, `+ `, `1. `, `1) `)
+/// from a trimmed line, or return `line` unchanged when it is not a list item.
+#[must_use]
+pub fn strip_list_marker(line: &str) -> &str {
+    for marker in ['-', '*', '+'] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            if rest.is_empty() {
+                return "";
+            }
+            if rest.starts_with(char::is_whitespace) {
+                return rest.trim_start();
+            }
+        }
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = &line[digits..];
+        if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            if after.is_empty() {
+                return "";
+            }
+            if after.starts_with(char::is_whitespace) {
+                return after.trim_start();
+            }
+        }
+    }
+    line
+}
+
+fn unwrap_whole_quotes(item: &str) -> &str {
+    for quote in ['"', '\'', '`'] {
+        if let Some(inner) = item.strip_prefix(quote).and_then(|s| s.strip_suffix(quote))
+            && !inner.contains(quote)
+        {
+            return inner.trim();
+        }
+    }
+    item
+}
+
+fn truncate_rule_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].trim_end()
+}
+
+/// Parse exclusion items from a [`PROFILE_DO_NOT_RECORD_PATH`] markdown body.
+///
+/// Skips fenced code blocks (`` ``` `` and `~~~`), HTML comments (`<!-- ... -->`),
+/// blank lines, ATX `#` headings (a hash-prefixed line such as `#codename`
+/// is an item), and `---` horizontal rules. Strips leading list
+/// markers (`- `, `* `, `+ `, `1. `, `1) `) and a single pair of surrounding
+/// quotes or backticks when the whole item is wrapped in them, collapses
+/// whitespace, caps each item at [`DO_NOT_RECORD_MAX_ITEM_BYTES`] UTF-8 bytes,
+/// deduplicates while preserving order, and caps the list at
+/// [`DO_NOT_RECORD_MAX_ITEMS`] items.
+#[must_use]
+pub fn parse_do_not_record_page(body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut fence = None;
+    let mut in_comment = false;
+    for raw_line in body.lines() {
+        if !in_comment {
+            let (next_fence, is_code) = MarkdownFence::step(fence, raw_line);
+            fence = next_fence;
+            if is_code {
+                continue;
+            }
+        }
+        let cleaned = strip_html_comments_line(raw_line, &mut in_comment);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || crate::excerpt::is_atx_heading(trimmed) || trimmed == "---" {
+            continue;
+        }
+        let stripped = unwrap_whole_quotes(strip_list_marker(trimmed).trim());
+        let collapsed = collapse_whitespace(stripped);
+        let capped = truncate_rule_utf8(&collapsed, DO_NOT_RECORD_MAX_ITEM_BYTES);
+        if capped.is_empty() {
+            continue;
+        }
+        if seen.insert(capped.to_owned()) {
+            items.push(capped.to_owned());
+            if items.len() >= DO_NOT_RECORD_MAX_ITEMS {
+                break;
+            }
+        }
+    }
+    items
 }
 
 #[cfg(test)]
@@ -1249,6 +1486,19 @@ mod tests {
     }
 
     #[test]
+    fn digest_shows_exact_paths_and_the_profile_read_scope() {
+        let entries = [
+            entry("profile/tools/pnpm.md", "Use pnpm", &[]),
+            entry("profile/older-entry", "Keep existing names", &[]),
+        ];
+        let digest = render_digest(&entries, &BTreeSet::new(), 3_000, false, false).unwrap();
+        assert!(digest.contains("(`profile/tools/pnpm.md`)"), "{digest}");
+        assert!(digest.contains("(`profile/older-entry`)"), "{digest}");
+        assert!(digest.contains("`memory_read_page`"), "{digest}");
+        assert!(digest.contains("`scope: \"profile\"`"), "{digest}");
+    }
+
+    #[test]
     fn digest_filters_by_stack_skips_enforced_and_marks_baseline() {
         let mut enforced = entry("profile/workflow/no-verify.md", "never --no-verify", &[]);
         enforced.enforced_by = true;
@@ -1437,6 +1687,195 @@ mod tests {
             remove_profile_block(&existing),
             None,
             "a start line alone is no block"
+        );
+    }
+
+    #[test]
+    fn control_page_is_never_parsed_into_a_profile_entry_or_digest() {
+        for control in [
+            PROFILE_DO_NOT_RECORD_PATH,
+            "/profile/_do_not_record.md",
+            "_do_not_record.md",
+            "profile/_DO_NOT_RECORD.md",
+        ] {
+            assert!(is_profile_control_page(control), "{control}");
+            assert_eq!(
+                ProfileEntry::from_page(
+                    control,
+                    "Do not record",
+                    "# Do not record\n\n- salary\n- internal codename\n",
+                    &serde_json::json!({ "summary": "salary, internal codename" }),
+                ),
+                None,
+                "{control}"
+            );
+        }
+
+        // Control: ordinary profile pages, even with a similar stem, still parse
+        // and render in the digest, while the control page never leaks.
+        assert!(!is_profile_control_page("profile/tools/pnpm.md"));
+        assert!(!is_profile_control_page("profile/habits/do-not-record.md"));
+        let pages = [
+            (
+                PROFILE_DO_NOT_RECORD_PATH,
+                "Do not record",
+                "# Do not record\n\n- ProjectZebraSecret\n",
+                serde_json::json!({ "summary": "ProjectZebraSecret" }),
+            ),
+            (
+                "profile/tools/pnpm.md",
+                "Use pnpm",
+                "# Use pnpm\n\nUse pnpm for installs.\n",
+                serde_json::Value::Null,
+            ),
+        ];
+        let entries: Vec<ProfileEntry> = pages
+            .iter()
+            .filter_map(|(path, title, body, fm)| ProfileEntry::from_page(path, title, body, fm))
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "profile/tools/pnpm.md");
+        let digest = render_digest(&entries, &BTreeSet::new(), 3_000, false, false).unwrap();
+        assert!(!digest.contains("ProjectZebraSecret"), "{digest}");
+        assert!(!digest.contains("_do_not_record"), "{digest}");
+        assert!(digest.contains("Use pnpm for installs."), "{digest}");
+    }
+
+    #[test]
+    fn parse_do_not_record_page_handles_fences_comments_bullets_quotes_and_caps() {
+        let body = "\
+# Topics to never record
+
+---
+
+<!-- single-line comment -->
+<!--
+- commented out topic
+-->
+
+-   salary   figures  <!-- inline comment -->
+* \"internal codename\"
++ 'staging password'
+1. `pnpm`
+2) `npm` or `yarn`
+
+```markdown
+- inside backtick fence
+```
+
+~~~text
+```
+- inside tilde fence with inner backticks
+~~~
+
+Plain line item
+#codename-zebra
+- salary figures
+";
+        assert_eq!(
+            parse_do_not_record_page(body),
+            vec![
+                "salary figures",
+                "internal codename",
+                "staging password",
+                "pnpm",
+                "`npm` or `yarn`",
+                "Plain line item",
+                "#codename-zebra",
+            ]
+        );
+
+        let multibyte = format!("- {}", "é".repeat(200));
+        let parsed = parse_do_not_record_page(&multibyte);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].len() <= DO_NOT_RECORD_MAX_ITEM_BYTES);
+        assert!(parsed[0].chars().all(|c| c == 'é'));
+
+        let many = (0..300)
+            .map(|i| format!("- topic-{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = parse_do_not_record_page(&many);
+        assert_eq!(capped.len(), DO_NOT_RECORD_MAX_ITEMS);
+        assert_eq!(capped.first().map(String::as_str), Some("topic-000"));
+        assert_eq!(capped.last().map(String::as_str), Some("topic-255"));
+    }
+
+    #[test]
+    fn profile_settings_defaults_and_do_not_record_deserialization() {
+        let defaults = ProfileSettings::default();
+        assert_eq!(defaults.min_sessions, DEFAULT_MIN_SESSIONS);
+        assert_eq!(defaults.min_sessions, 2);
+        assert!(defaults.do_not_record.is_empty());
+
+        let from_array: ProfileSettings =
+            serde_json::from_str(r#"{"min_sessions": 3, "do_not_record": ["salary", "pnpm"]}"#)
+                .unwrap();
+        assert_eq!(from_array.min_sessions, 3);
+        assert_eq!(from_array.do_not_record, vec!["salary", "pnpm"]);
+
+        let from_csv: ProfileSettings =
+            serde_json::from_str(r#"{"do_not_record": " salary , , pnpm "}"#).unwrap();
+        assert_eq!(from_csv.do_not_record, vec!["salary", "pnpm"]);
+    }
+
+    #[test]
+    fn first_prose_line_preserves_leading_emphasis_flags_and_hash_prose_and_skips_fences() {
+        let body = "\
+# Heading
+
+```sh
+echo not prose
+```
+
+~~~text
+still not prose
+~~~
+
+-
+*
+1.
+
+**Never** force-push main.
+";
+        assert_eq!(
+            first_prose_line(body).as_deref(),
+            Some("**Never** force-push main.")
+        );
+        for rule in ["***", "* * *", "___", "- - -"] {
+            assert_eq!(
+                first_prose_line(&format!("{rule}\n\nUse pnpm.")).as_deref(),
+                Some("Use pnpm."),
+                "{rule}"
+            );
+        }
+        assert_eq!(
+            first_prose_line("*Always* run tests first.").as_deref(),
+            Some("*Always* run tests first.")
+        );
+        assert_eq!(
+            first_prose_line("--no-verify must never be used.").as_deref(),
+            Some("--no-verify must never be used.")
+        );
+        assert_eq!(
+            first_prose_line("#123 tracking issue stays in prose.").as_deref(),
+            Some("#123 tracking issue stays in prose.")
+        );
+        assert_eq!(
+            first_prose_line("- **Never** commit secrets.").as_deref(),
+            Some("**Never** commit secrets.")
+        );
+        assert_eq!(
+            first_prose_line("+ Use pnpm instead of npm.").as_deref(),
+            Some("Use pnpm instead of npm.")
+        );
+        assert_eq!(
+            first_prose_line("2) Run clippy before push.").as_deref(),
+            Some("Run clippy before push.")
+        );
+        assert_eq!(
+            first_prose_line("    #not-a-heading indented prose").as_deref(),
+            Some("#not-a-heading indented prose")
         );
     }
 }

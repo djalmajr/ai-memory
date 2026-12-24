@@ -174,8 +174,8 @@ fn wiki_error(e: &WikiError) -> Response {
     )
 }
 
-fn checkpoint_or_warn(wiki: &Wiki, message: impl AsRef<str>) {
-    if let Err(e) = wiki.commit_all(message.as_ref()) {
+async fn checkpoint_or_warn(wiki: &Wiki, message: impl Into<String>) {
+    if let Err(e) = wiki.commit_all_async(message).await {
         tracing::warn!(error = %e, "wiki checkpoint failed after page management mutation");
     }
 }
@@ -545,7 +545,7 @@ async fn write(
         .await
     {
         Ok(ConditionalWrite::Written(page_id)) => {
-            checkpoint_or_warn(&state.wiki, format!("page_write: {}", path.as_str()));
+            checkpoint_or_warn(&state.wiki, format!("page_write: {}", path.as_str())).await;
             Json(json!({"page_id": page_id.to_string(), "path": path.as_str()})).into_response()
         }
         Ok(ConditionalWrite::Mismatch { .. }) => {
@@ -657,7 +657,7 @@ async fn patch(
         .await
     {
         Ok(ConditionalWrite::Written(page_id)) => {
-            checkpoint_or_warn(&state.wiki, format!("page_patch: {}", path.as_str()));
+            checkpoint_or_warn(&state.wiki, format!("page_patch: {}", path.as_str())).await;
             Json(json!({"page_id": page_id.to_string()})).into_response()
         }
         Ok(ConditionalWrite::Mismatch { .. }) => {
@@ -739,7 +739,8 @@ async fn delete(
     }
     if let Err(e) = state
         .wiki
-        .commit_all(format!("pre-page_delete: {}", path.as_str()).as_str())
+        .commit_all_async(format!("pre-page_delete: {}", path.as_str()))
+        .await
     {
         tracing::warn!(error = %e, "pre-delete checkpoint failed");
         return json_error(
@@ -771,7 +772,7 @@ async fn delete(
         .await
     {
         Ok(true) => {
-            checkpoint_or_warn(&state.wiki, format!("page_delete: {}", path.as_str()));
+            checkpoint_or_warn(&state.wiki, format!("page_delete: {}", path.as_str())).await;
             Json(json!({"deleted": true})).into_response()
         }
         Ok(false) => conflict("the page changed since it was read; nothing was deleted"),

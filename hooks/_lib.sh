@@ -151,13 +151,13 @@ ai_memory_profile_flag() {
 ai_memory_marker_declares_settings() {
     file="$1"
     [ -f "$file" ] || return 1
-    for key in workspace project project_strategy drop_subagent_captures identity identity_style; do
+    for key in workspace project project_strategy drop_subagent_captures identity identity_style select; do
         [ -n "$(ai_memory_parse_toml_key "$file" "$key")" ] && return 0
     done
     ai_memory_strip_utf8_bom <"$file" \
         | LC_ALL=C grep -Eq '^[[:space:]]*aliases[[:space:]]*=' && return 0
     ai_memory_marker_declares_server "$file" && return 0
-    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt; do
+    for key in default_global inject_on_session_start inject_on_subagent_start max_chars contribute consume deliver_on_session_start inbox_notice_on_prompt default_result_limit min_relevance extra_scopes include_extra_scopes attach_direct_launches lease_idle_secs; do
         [ -n "$(ai_memory_parse_toml_flag "$file" "$key")" ] && return 0
     done
     return 1
@@ -263,12 +263,6 @@ ai_memory_find_settings_marker() {
     done
 }
 
-# Extract the first cwd-like path from a JSON payload on stdin or in $1.
-# Returns the value or nothing. This is intentionally a tiny shell fallback,
-# not a JSON parser; taking the first match preserves the top-level cwd when
-# tool payloads contain nested `cwd` fields later in the object. Antigravity
-# CLI sends `workspacePaths: ["/repo", ...]` instead of `cwd`; Cursor sends
-# `workspace_roots: ["/repo", ...]`.
 # Undo the JSON string escapes that can appear in a path value: \\ -> \
 # and \/ -> /. Windows payloads carry cwd as "C:\\dev\\proj"; without this
 # the doubled backslashes leak into the query string (#188).
@@ -287,31 +281,90 @@ ai_memory_after_key() {
         END { exit !found }'
 }
 
+# Read only paths declared on the event itself, independent of key order.
 ai_memory_extract_cwd() {
     payload="${1:-$(cat)}"
-    if rest=$(printf '%s' "$payload" | ai_memory_after_key cwd); then
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
-            return 0
-        fi
+    # Antigravity documents `cwd` as the agent's default working directory
+    # for commands and `workspacePaths` as the mounted workspaces
+    # (https://antigravity.google/docs/hooks). A tool call on a file outside
+    # the repository moves `cwd` there, so `workspacePaths[0]` wins and `cwd`
+    # is the fallback when it is missing or empty (#2888). Only the payload's
+    # own key outranks `cwd`, as in the native hook: a tool argument or result
+    # with that name must not move the event to another project.
+    # Cursor stamps `cursor_version` on every hook payload (including when
+    # running `~/.claude/settings.json` hooks). Its tool events send a
+    # per-command `cwd` alongside `workspace_roots`, so prefer
+    # `workspace_roots[0]` over `cwd` for Cursor payloads and fall back to
+    # `cwd` only when `workspace_roots` is missing or empty (#2546).
+    # Skip string contents when counting nesting. Mask escape pairs with
+    # two bytes so quoted tool output cannot split a string and the offsets
+    # still index the original payload. Scan all four fields in one pass.
+    raw=$(printf '%s' "$payload" | LC_ALL=C awk '
+        { buf = buf $0 "\n" }
+        END {
+            masked = buf
+            gsub(/\\./, "  ", masked)
+            n = split(masked, part, /"/)
+            for (i = 1; i < n; i += 2) {
+                # Only the text between strings can open or close a container.
+                gap = part[i]
+                key = part[i + 1]
+                pos += length(gap) + length(key) + 2
+                depth += gsub(/\[|\{/, "", gap)
+                depth -= gsub(/\]|\}/, "", gap)
+                if (depth != 1 || key !~ /^(cwd|cursor_version|workspacePaths|workspace_roots)$/) continue
+                sep = part[i + 2]
+                if (sep !~ /^[[:space:]]*:/ || seen[key]++) continue
+                if (key == "workspacePaths" || key == "workspace_roots") {
+                    if (sep !~ /:[[:space:]]*\[[[:space:]]*$/) continue
+                } else if (sep !~ /:[[:space:]]*$/) continue
+                # Read the first string or array element with escapes intact.
+                value[key] = substr(buf, pos + length(sep) + 2, length(part[i + 3]))
+            }
+            cursor = value["cursor_version"]
+            gsub(/\\[nrt]/, "", cursor)
+            if (cursor ~ /[^[:space:]]/ && value["workspace_roots"] != "")
+                print value["workspace_roots"]
+            else if (value["workspacePaths"] != "") print value["workspacePaths"]
+            else if (value["cwd"] != "") print value["cwd"]
+            else print value["workspace_roots"]
+        }')
+    ai_memory_json_unescape_path "$raw"
+}
+
+# The cwd a Codex tool event routes by. Codex 0.166+ reports a tool call's
+# working directory (the command's `workdir`) as the hook input's `cwd` and
+# runs the hook in the session's directory (openai/codex #57198, #57203). A
+# reported cwd ("$1") in no repository and under no marker is not a project,
+# so the event routes by the hook's own directory instead; a workdir inside a
+# checkout keeps its cwd. Mirrors `codex_session_cwd_for_tool` in hook.rs.
+ai_memory_codex_tool_cwd() {
+    _amct_cwd="$1"
+    _amct_here="${PWD:-}"
+    if [ -z "$_amct_cwd" ] || [ -z "$_amct_here" ] || [ "$_amct_cwd" = "$_amct_here" ]; then
+        printf '%s' "$_amct_cwd"
+        return 0
     fi
-    # Antigravity CLI sends `workspacePaths`, Cursor `workspace_roots`.
-    # Cursor never sends a usable `cwd`: `sessionStart` / `sessionEnd` omit it
-    # and its tool events send `cwd: ""`, so an empty match above must fall
-    # through to here rather than returning the empty string.
-    for key in workspacePaths workspace_roots; do
-        rest=$(printf '%s' "$payload" | ai_memory_after_key "$key") || continue
-        raw=$(printf '%s' "$rest" \
-            | sed -n -E 's/^[[:space:]]*:[[:space:]]*\[[[:space:]]*"([^"]*)".*/\1/p' \
-            | head -n 1)
-        if [ -n "$raw" ]; then
-            ai_memory_json_unescape_path "$raw"
+    # The nearest existing directory: a removed workdir still says where it was.
+    _amct_dir="$_amct_cwd"
+    while [ ! -d "$_amct_dir" ] && [ "$_amct_dir" != "/" ] && [ -n "$_amct_dir" ]; do
+        _amct_dir=$(dirname "$_amct_dir")
+    done
+    _amct_probe="$_amct_dir"
+    while [ -n "$_amct_probe" ] && [ "$_amct_probe" != "/" ]; do
+        if [ -e "$_amct_probe/.git" ]; then
+            printf '%s' "$_amct_cwd"
             return 0
         fi
+        _amct_parent=$(dirname "$_amct_probe")
+        [ "$_amct_parent" = "$_amct_probe" ] && break
+        _amct_probe="$_amct_parent"
     done
+    if [ -n "$(ai_memory_find_marker "$_amct_dir")" ]; then
+        printf '%s' "$_amct_cwd"
+        return 0
+    fi
+    printf '%s' "$_amct_here"
 }
 
 # True when the payload carries a non-whitespace string at the top level
@@ -436,9 +489,22 @@ ai_memory_antigravity_is_initial_invocation() {
 # Invocation-scoped context: the managed run, and the per-execution
 # `AI_MEMORY_AUTO_HANDOFF=off` opt-out of the automatic handoff (#1951), which
 # is forwarded only for an explicit falsy value, as the native hook does.
+#
+# "$1" is the event's cwd. The run recorded its symlink-free directory while a
+# harness may report $PWD, so a differing resolved spelling travels beside the
+# run id. Only the run boundary reads it: routing and capture exclusions keep
+# the reported path (#671).
 ai_memory_managed_qs() {
     if [ -n "${AI_MEMORY_RUN_ID:-}" ]; then
         printf '&managed_run=%s' "$(ai_memory_url_encode "$AI_MEMORY_RUN_ID")"
+        # A Windows spelling (C:\repo under Git Bash) is what the run recorded.
+        case "${1:-}" in
+            /*) _ammq_cwd=$(CDPATH='' cd -- "$1" 2>/dev/null && pwd -P) || _ammq_cwd="" ;;
+            *) _ammq_cwd="" ;;
+        esac
+        if [ -n "$_ammq_cwd" ] && [ "$_ammq_cwd" != "$1" ]; then
+            printf '&managed_cwd=%s' "$(ai_memory_url_encode "$_ammq_cwd")"
+        fi
     fi
     # How a launcher started this session (#2180): forwarded only for the
     # recognised `automation` token, so the server can stamp the session and
@@ -449,6 +515,25 @@ ai_memory_managed_qs() {
     case "$(printf '%s' "${AI_MEMORY_AUTO_HANDOFF:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
         0|false|no|off) printf '&auto_handoff=0' ;;
     esac
+    ai_memory_lineage_qs
+}
+
+# `&lineage=<key>` from the launcher's AI_MEMORY_LINEAGE (#2702), which keeps
+# an automatic handoff inside the conversation that left it when one folder
+# hosts several. Same rule as the native hook: 1-128 characters of
+# A-Z a-z 0-9 . _ : - after trimming; unset or blank sends nothing; anything
+# else sends nothing and prints one line to stderr without echoing the value.
+ai_memory_lineage_qs() {
+    _ai_lin=$(printf '%s' "${AI_MEMORY_LINEAGE:-}" \
+        | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -n "$_ai_lin" ] || return 0
+    _ai_lin_rest=$(printf '%s' "$_ai_lin" | LC_ALL=C tr -d 'A-Za-z0-9._:-')
+    if [ -z "$_ai_lin_rest" ] && [ "${#_ai_lin}" -le 128 ]; then
+        printf '&lineage=%s' "$(ai_memory_url_encode "$_ai_lin")"
+    else
+        printf 'ai-memory hook: ignoring AI_MEMORY_LINEAGE (%s bytes): use 1-128 characters of A-Z a-z 0-9 . _ : -\n' \
+            "$(printf '%s' "$AI_MEMORY_LINEAGE" | LC_ALL=C wc -c | tr -d ' ')" >&2
+    fi
 }
 
 # Resolve cwd for agents whose native hook payload omits it. Payload wins,
@@ -832,6 +917,8 @@ ai_memory_marker_qs() {
     isty=""
     pcon=""
     pcons=""
+    xs=""
+    xs_set=""
     hoff=""
     roff=""
     aliases=""
@@ -881,6 +968,11 @@ ai_memory_marker_qs() {
         # what it stored.
         pcon=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" contribute)")
         pcons=$(ai_memory_profile_flag "$(ai_memory_parse_toml_flag "$marker" consume)")
+        # `[recall] extra_scopes` (#2696): sent explicitly once a marker
+        # resolved, empty when the key is absent so removing it clears the
+        # stored list. The server parses, caps and authorizes each entry.
+        xs=$(ai_memory_parse_toml_flag "$marker" extra_scopes)
+        xs_set=1
         # The delivery key is independent in [handoff] and [recovery].
         _hoff_raw=$(ai_memory_parse_toml_flag_outside_section "$marker" recovery deliver_on_session_start)
         [ -n "$_hoff_raw" ] && hoff=$(ai_memory_profile_flag "$_hoff_raw")
@@ -931,9 +1023,10 @@ ai_memory_marker_qs() {
     [ -n "$dg" ] && qs="${qs}&default_global=$(ai_memory_url_encode "$dg")"
     [ -n "$pcon" ] && qs="${qs}&profile_contribute=$(ai_memory_url_encode "$pcon")"
     [ -n "$pcons" ] && qs="${qs}&profile_consume=$(ai_memory_url_encode "$pcons")"
+    [ -n "$xs_set" ] && qs="${qs}&extra_scopes=$(ai_memory_url_encode "$xs")"
     [ -n "$hoff" ] && qs="${qs}&handoff=$hoff"
     [ -n "$roff" ] && qs="${qs}&recovery=$roff"
-    qs="${qs}$(ai_memory_managed_qs)"
+    qs="${qs}$(ai_memory_managed_qs "$cwd")"
     printf '%s' "$qs"
 }
 
@@ -963,6 +1056,8 @@ ai_memory_briefing_qs() {
     budget=$(ai_memory_parse_toml_flag "$marker" max_chars)
     qs="&briefing=$(ai_memory_url_encode "$briefing")"
     [ -n "$budget" ] && qs="${qs}&briefing_budget=$(ai_memory_url_encode "$budget")"
+    _amxs=$(ai_memory_parse_toml_flag "$marker" include_extra_scopes)
+    [ -n "$_amxs" ] && qs="${qs}&briefing_extra_scopes=$(ai_memory_url_encode "$_amxs")"
     printf '%s' "$qs"
 }
 
@@ -981,13 +1076,22 @@ ai_memory_briefed_file() {
     printf '%s/briefed/%s' "$(ai_memory_state_dir)" "$key"
 }
 
+# Create `$1` and every missing parent with `umask 077`, so a directory this
+# bundle creates is owner-only whatever the caller's umask (SECURITY.md's
+# 0700 contract for the data dir). An existing directory keeps its mode: it
+# is the operator's, exactly as the native writer's `create_private_dir`
+# leaves one. Prints nothing and reports failure like a plain `mkdir -p`.
+ai_memory_private_mkdir() {
+    (umask 077 && mkdir -p "$1") 2>/dev/null
+}
+
 # Write a once-per-session briefing marker and keep only the 512 newest
 # markers. All marker names are sanitized by ai_memory_briefed_file.
 ai_memory_mark_briefed() {
     path="$1"
     [ -n "$path" ] || return 0
     dir=$(dirname "$path")
-    mkdir -p "$dir" 2>/dev/null || return 0
+    ai_memory_private_mkdir "$dir" || return 0
     : > "$path" 2>/dev/null || return 0
     LC_ALL=C ls -1t "$dir" 2>/dev/null \
         | sed -n '513,$p' \
@@ -1030,6 +1134,13 @@ ai_memory_has_session_id_pin() {
     [ -n "$(printf '%s' "${AI_MEMORY_SESSION_ID:-}" | tr -d '[:space:]')" ]
 }
 
+ai_memory_read_session_id() {
+    [ -f "$1" ] || return 0
+    _amsid_line=""
+    IFS= read -r _amsid_line <"$1" 2>/dev/null || true
+    printf '%s\n' "$_amsid_line" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+}
+
 ai_memory_session_id_qs() {
     agent="$1"; event="$2"; payload="${3:-}"
     if [ -n "$payload" ] && ai_memory_payload_has_session_id "$payload"; then
@@ -1041,15 +1152,22 @@ ai_memory_session_id_qs() {
     fi
     file=$(ai_memory_session_id_file "$agent")
     sid=""
-    if [ "$event" != "session-start" ] && [ -f "$file" ]; then
-        sid=$(sed -n '1p' "$file" 2>/dev/null)
-        [ -n "$(printf '%s' "$sid" | tr -d '[:space:]')" ] || sid=""
+    if [ "$event" != "session-start" ]; then
+        sid=$(ai_memory_read_session_id "$file")
+        if [ -n "$sid" ] && [ "$(ai_memory_read_session_id "$file.retired")" = "$sid" ]; then
+            sid=""
+        fi
     fi
     if [ -z "$sid" ]; then
         sid=$(ai_memory_new_session_id "$agent")
         dir=$(dirname "$file")
-        mkdir -p "$dir" 2>/dev/null || true
-        printf '%s\n' "$sid" > "$file" 2>/dev/null || true
+        ai_memory_private_mkdir "$dir" || true
+        _am_tmp="$file.tmp.$$.$(ai_memory_ingest_key)"
+        if printf '%s\n' "$sid" > "$_am_tmp" 2>/dev/null; then
+            mv -f "$_am_tmp" "$file" 2>/dev/null || rm -f "$_am_tmp" 2>/dev/null || true
+        else
+            rm -f "$_am_tmp" 2>/dev/null || true
+        fi
     fi
     printf '&session_id=%s' "$(ai_memory_url_encode "$sid")"
 }
@@ -1078,6 +1196,38 @@ ai_memory_clear_session_id() {
 ai_memory_auth_header_file() {
     _amhf="$(ai_memory_state_dir)/auth-header"
     [ -r "$_amhf" ] && printf '%s' "$_amhf"
+}
+
+# Stage `AI_MEMORY_AUTH_TOKEN` as a 0600 `Authorization:` header file inside
+# the 0700 data dir and print its path. Same contract as the installed
+# `auth-header` above, derived from the environment instead, so the bearer
+# never reaches curl's argv where `ps` can read it (#552). The per-process
+# name keeps concurrent hooks from clobbering each other; the caller removes
+# the file once the POST is done. A data dir that is missing or cannot take the
+# file stages it through `mktemp` (created 0600) instead: the bearer still stays
+# out of argv and the event still authenticates (#2933).
+ai_memory_env_token_header_file() {
+    _ametd=$(ai_memory_state_dir) || _ametd=''
+    # `-w` asks about permission bits only: a sandbox, a full disk or a stale
+    # entry can still refuse the write, so TMPDIR is tried on any failure.
+    if [ -n "$_ametd" ] && [ -d "$_ametd" ] && [ -w "$_ametd" ] &&
+        ai_memory_write_env_token_header "$_ametd/auth-header.$$"; then
+        printf '%s' "$_ametd/auth-header.$$"
+        return 0
+    fi
+    _ametf=$( (umask 077 && mktemp "${TMPDIR:-/tmp}/ai-memory-auth.XXXXXX") 2>/dev/null) || return 0
+    if ai_memory_write_env_token_header "$_ametf"; then
+        printf '%s' "$_ametf"
+    fi
+    return 0
+}
+
+# Write the env-token header to the owner-only file "$1", or fail and leave
+# nothing behind.
+ai_memory_write_env_token_header() {
+    (umask 077 && printf 'Authorization: Bearer %s\n' "$AI_MEMORY_AUTH_TOKEN" > "$1") 2>/dev/null && return 0
+    rm -f "$1" 2>/dev/null
+    return 1
 }
 
 # Mint the key before the first POST so an ambiguous delivery and its spool
@@ -1112,7 +1262,7 @@ ai_memory_post_hook() {
     # drain hang off the result below, so this one check suppresses all three.
     # Delivery is untouched: an explicit ai_memory_drain_spool still ships the
     # backlog. Stdin is drained so the caller's pipe does not take an EPIPE.
-    if ai_memory_capture_owned_externally; then
+    if [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] || ai_memory_capture_owned_externally; then
         cat >/dev/null 2>&1 || true
         return 0
     fi
@@ -1122,13 +1272,18 @@ ai_memory_post_hook() {
     _amurl=$(ai_memory_url_with_ingest_key "$1")
     _ambody=$(cat)
     _amhdr=$(ai_memory_auth_header_file || printf '')
+    _amenvhdr=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
-        _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
-            -w '%{http_code}' -X POST "$_amurl" \
-            -H "Content-Type: application/json" \
-            -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN" \
-            --data-binary @- 2>/dev/null) || _amcode=000
-    elif [ -n "$_amhdr" ]; then
+        # Stage the bearer in a 0600 header file so it never reaches curl's
+        # argv (#552), then let the file branch below carry it. A read-only
+        # data dir stages it under TMPDIR instead; there is no inline `-H`
+        # fallback, which would put the bearer back in `ps` (#2933).
+        _amenvhdr=$(ai_memory_env_token_header_file || printf '')
+        if [ -n "$_amenvhdr" ]; then
+            _amhdr="$_amenvhdr"
+        fi
+    fi
+    if [ -n "$_amhdr" ]; then
         # `-H @file`: curl reads the header from disk, so the bearer never
         # appears in curl's argv the way an inline `-H` would (#552).
         _amcode=$(printf '%s' "$_ambody" | curl -s --noproxy '*' --max-time 0.2 -H "X-AI-Memory-Client: hook-sh" -o /dev/null \
@@ -1142,6 +1297,7 @@ ai_memory_post_hook() {
             -H "Content-Type: application/json" \
             --data-binary @- 2>/dev/null) || _amcode=000
     fi
+    [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
     case "$_amcode" in
         2*) ai_memory_kick_drain ;;
         408|425|429) ai_memory_spool_event "$_amurl" "$_ambody" ;;
@@ -1168,6 +1324,8 @@ ai_memory_post_hook() {
 # consume another repository's handoff. Fetch nothing then; the handoff stays
 # open for memory_handoff_accept (parity with the native hook).
 ai_memory_get_handoff() {
+    # Even an offer-only lookup can register the provider's temporary project.
+    [ "${AI_MEMORY_INTERNAL_PROVIDER:-}" = cursor ] && return 0
     case "$1" in
         *"$AI_MEMORY_SERVER_ROUTED_QS"*|*'ai_memory_invalid_home_routes=1'*) return 0 ;;
         *'&cwd='*) ;;
@@ -1184,11 +1342,20 @@ ai_memory_get_handoff() {
         esac
     fi
     _amhdr=$(ai_memory_auth_header_file)
+    _amenvhdr=''
     if [ -n "${AI_MEMORY_AUTH_TOKEN:-}" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" \
-            -H "Authorization: Bearer $AI_MEMORY_AUTH_TOKEN") || return $?
-    elif [ -n "$_amhdr" ]; then
-        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || return $?
+        # Same staging as `ai_memory_post_hook`: keep the bearer out of argv
+        # (#552), with no inline fallback (#2933).
+        _amenvhdr=$(ai_memory_env_token_header_file || printf '')
+        if [ -n "$_amenvhdr" ]; then
+            _amhdr="$_amenvhdr"
+        fi
+    fi
+    if [ -n "$_amhdr" ]; then
+        _amhandoff_rc=0
+        _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl" -H @"$_amhdr") || _amhandoff_rc=$?
+        [ -z "$_amenvhdr" ] || rm -f "$_amenvhdr"
+        [ "$_amhandoff_rc" -eq 0 ] || return "$_amhandoff_rc"
     else
         _amhandoff=$(curl -s --noproxy '*' --max-time 1.0 -H "X-AI-Memory-Client: hook-sh" -w '\n%{http_code}' "$_amurl") || return $?
     fi
@@ -1336,14 +1503,34 @@ ai_memory_spool_token() {
         | head -n 1 | tr -d '\r\n'
 }
 
+# The spool's documented file cap: at most 10,000 entries. `hook_spool.rs`
+# refuses a new event at the same cap for the native writer
+# (`MAX_SPOOL_FILES`), so the script writers have to enforce it too: a host
+# whose server stays unreachable otherwise grows this directory without bound.
+# Expiry is the drain's job, exactly as it is on the native path
+# (`hook_spool.rs` `MAX_AGE_MS`), so nothing here reaps an entry that is still
+# waiting to be delivered. Silent on purpose: a hook's stderr reaches the agent
+# as noise, and `ai-memory status` reports the backlog.
+# `AI_MEMORY_SPOOL_MAX_FILES` exists for the test suite; the native writer
+# keeps its fixed cap.
+ai_memory_spool_make_room() {
+    _amsdir_room="$1"
+    _amscap=${AI_MEMORY_SPOOL_MAX_FILES:-10000}
+    # Count finished entries only, like the PowerShell writer: an in-flight
+    # `*.json.tmp` or the drain's recovery directory is not a queued event.
+    _amscount=$(LC_ALL=C ls -1 "$_amsdir_room" 2>/dev/null | grep -c '\.json$' || true)
+    [ "$_amscount" -lt "$_amscap" ]
+}
+
 # Persist one undelivered event. Best-effort on top of best-effort capture:
 # every failure path returns 0 so a hook never fails because of the spool.
 ai_memory_spool_event() {
     _amsurl=$(ai_memory_url_with_ingest_key "$1")
     _amsbody="$2"
     _amsdir=$(ai_memory_spool_dir)
-    mkdir -p "$_amsdir" 2>/dev/null || return 0
+    ai_memory_private_mkdir "$_amsdir" || return 0
     chmod 700 "$_amsdir" 2>/dev/null || true
+    ai_memory_spool_make_room "$_amsdir" || return 0
     _amstok=$(ai_memory_spool_token)
     _amsnow=$(ai_memory_now_ms)
     AI_MEMORY_SPOOL_SEQ=$((${AI_MEMORY_SPOOL_SEQ:-0} + 1))

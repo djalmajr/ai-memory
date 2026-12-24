@@ -33,11 +33,13 @@ pub async fn run(config: &Config, args: ListProjectsArgs) -> Result<()> {
     let rows = fetch_sorted(&endpoint, args.workspace.as_deref()).await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&rows)?);
+        let json = serde_json::to_string_pretty(&rows)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
         return Ok(());
     }
 
-    print!("{}", render_human(&config.i18n, &rows));
+    let text = render_human(&config.i18n, &rows);
+    crate::terminal::write_stdout(format_args!("{text}"))?;
     Ok(())
 }
 
@@ -45,6 +47,13 @@ async fn fetch_sorted(
     endpoint: &ServerEndpoint,
     workspace: Option<&str>,
 ) -> Result<Vec<ProjectRow>> {
+    // An unset shell variable must not turn a filtered report into a list
+    // of every workspace. Only omitting the flag requests that listing.
+    if workspace.is_some_and(|name| name.trim().is_empty()) {
+        anyhow::bail!(
+            "--workspace was passed empty. Provide a workspace name or omit --workspace to list all workspaces."
+        );
+    }
     let mut rows = fetch_project_rows(endpoint, workspace).await?;
     sort_rows(&mut rows);
     Ok(rows)
@@ -425,6 +434,22 @@ mod tests {
             ServerEndpoint::from_pair(Some(format!("http://{address}")), None),
             server,
         )
+    }
+
+    #[tokio::test]
+    async fn an_explicit_blank_workspace_never_lists_every_workspace() {
+        let app = axum::Router::new().route(
+            WEB_PROJECTS_PATH,
+            axum::routing::get(|| async { axum::Json(serde_json::json!([])) }),
+        );
+        let (endpoint, server) = serve(app).await;
+        for blank in ["", " ", " \t ", "\u{2003}"] {
+            let error = fetch_sorted(&endpoint, Some(blank))
+                .await
+                .expect_err("blank filter must not become an unfiltered listing");
+            assert!(error.to_string().contains("--workspace"), "{error}");
+        }
+        server.abort();
     }
 
     #[tokio::test]

@@ -88,10 +88,16 @@ pinned: true
 ```
 
 Only the fields `memory_write_page` accepts and this tool round-trips appear:
-`title`, `tags` (when there are any), `pinned` (when true), and `tier` (when
-it is not the default `semantic`). The values are JSON strings and lists,
-which are also valid YAML. A sync sends these fields back with every import,
-because the tool clears whatever a write omits. Server-generated keys
+`title` (when the page sets one in its frontmatter), `tags` (when there are
+any), `pinned` (when true), and `tier` (when it is not the default
+`semantic`). A title the server derives from the body's first `# ` heading
+or the path is left out, so after an import it still follows the heading.
+A `title:` line an earlier version exported for such a title is dropped on
+the next import or, in a clone without sync state, rewritten away; one you
+add in Git is sent as the page's title. The values are JSON strings and
+lists, which are also valid YAML. A title keeps its line breaks inside the quoted
+string as escapes such as `\n`. A sync sends these fields back with every
+import, because the tool clears whatever a write omits. Server-generated keys
 (`type`, `generated`, `last_modified_by`) never reach the repository.
 
 All local bookkeeping lives in one state file,
@@ -142,8 +148,9 @@ This section describes `plan` and `export`; `sync` adds the rules under
   destination file, last exported state, server body. A file that
   diverged from both is reported with a diff summary and refused. The summary
   identifies the first differing line, including appended or removed lines;
-  a missing line is shown as `<end of file>`. The
-  whole batch is then refused and nothing is written. `--force` overwrites the
+  a missing line is shown as `<end of file>`. A final-newline-only difference
+  identifies which file has the newline. The whole batch is then refused and
+  nothing is written. `--force` overwrites the
   divergent files with server content.
 - **Edits during export are preserved.** Before each replacement, `export
   --apply` rechecks the file against the bytes the plan read. A file edited,
@@ -187,7 +194,14 @@ Safety rules:
   frontmatter key other than `title`, `tier`, `pinned`, `tags`, `type`,
   `generated` and `last_modified_by` (a consolidated page's `summary` or
   `sources`, an MCP write's `kind` or `abstract`) is never overwritten by an
-  import; the refusal names the keys. Such pages still export.
+  import. The refusal names the keys. The same protection applies to a
+  non-null `tags` value that is not an array of strings, and to a non-null
+  `type` or `title` that is not a string. For example, a write would drop
+  the number in `tags: [db, 2026]`, or replace `type: [Decision, ADR]` and
+  `title: 2026`, even if you only edited the body. Sync also refuses an
+  import that would replace an explicit OKF `type` with the path family's
+  default, such as changing a `Terminology` page under `notes/` to `Note`.
+  These pages still export.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a
@@ -196,10 +210,14 @@ Safety rules:
   changes on the server
   after it was classified is refused by the server, reported as "changed
   during this run", and left with its old state for the next run; the other
-  pages still sync, and the run exits non-zero. A server without these
-  preconditions (before ai-memory 3.0) is detected before anything is
-  written and refused. The repository side is guarded the same way: an
-  export, a file delete, or an import's rewrite (below) touches a file only
+  pages still sync, and the run exits non-zero. Before applying, sync checks
+  that the server advertises the tool and precondition for each planned
+  mutation. For example, the compact `core` profile permits imports but
+  blocks a batch that would also delete a server page. Immediately before
+  sending each import, sync rereads the repository file. If it changed or
+  disappeared, sync skips the import, keeps its previous state, and reports
+  the change so you can run sync again. An export, a file
+  delete, or an import's rewrite (below) touches a repository file only
   while it still holds the bytes the plan read, so a file edited during the
   run is kept, reported as "changed in the repository during this run", and
   picked up by the next run.
@@ -245,6 +263,27 @@ A clone without a state file (every CI checkout: the state is never
 committed) compares the repository with the server directly, so a page that
 differs is drift (3), not a conflict. `--check` cannot be combined with
 `--apply`. See [the cookbook](../../docs/cookbook.md) for a GitHub Actions job.
+
+### Preserve page line endings in Git
+
+Wikisync compares the exported Markdown files byte for byte. With
+`core.autocrlf=true`, Git can check out an LF page with CRLF line endings.
+In a fresh clone, `git status` is clean but `sync --check` reports drift
+(exit 3). To keep the original bytes on every platform, add this rule to the
+repository's root `.gitattributes` before committing the first export.
+Adjust `docs/wiki` to match your export directory.
+
+```gitattributes
+docs/wiki/**/*.md -text
+```
+
+The rule disables Git's line-ending conversion for those pages during both
+staging and checkout. It also preserves CRLF already present in a server
+page's body. For an existing wiki, commit the rule and run `sync --check`
+in a fresh clone. If the original commit already converted a page's line
+endings, compare the tracked page with a fresh export before updating it.
+
+### Install the post-merge hook
 
 `install-hook` writes a git `post-merge` hook so a pull or merge reports
 (or, opt-in, applies) a sync:

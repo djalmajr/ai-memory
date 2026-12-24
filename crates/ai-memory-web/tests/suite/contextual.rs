@@ -197,13 +197,9 @@ async fn contextual_review_feature_reports_prefix_only_approval_policy() {
     let (status, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
     assert_eq!(status, StatusCode::OK);
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(
-        review_feature_state(&json),
-        "Automatic approval configured",
-        "the default keeps automatic approval"
-    );
+    assert_eq!(review_feature_state(&json), "Automatic approval configured");
 
-    // Prefix-only retention: no global switch, at least one active prefix.
+    // Prefix-only retention names the configured prefixes.
     let app = mounted(
         &store,
         wiki.clone(),
@@ -212,47 +208,38 @@ async fn contextual_review_feature_reports_prefix_only_approval_policy() {
             ..RuntimeFeatures::default()
         }),
     );
-    let (status, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
-    assert_eq!(status, StatusCode::OK);
+    let (_, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let review_state = review_feature_state(&json);
     assert_eq!(
-        review_state, "Manual approval for: _rules/, procedures/",
-        "prefix-only retention lists the configured prefixes"
-    );
-    assert!(
-        !review_state.contains("Automatic"),
-        "the review state must not claim automatic approval: {review_state}"
+        review_feature_state(&json),
+        "Manual approval for: _rules/, procedures/"
     );
 
-    // A blank-only prefix list changes nothing: the policy stays automatic.
-    let app = mounted(
-        &store,
-        wiki.clone(),
-        Some(RuntimeFeatures {
-            review_approval_prefixes: vec!["".to_string(), "  ".to_string()],
-            ..RuntimeFeatures::default()
-        }),
-    );
-    let (status, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(review_feature_state(&json), "Automatic approval configured");
-
-    // Global switch wins over the prefixes.
-    let app = mounted(
-        &store,
-        wiki,
-        Some(RuntimeFeatures {
-            review_requires_approval: true,
-            review_approval_prefixes: vec!["_rules/".to_string()],
-            ..RuntimeFeatures::default()
-        }),
-    );
-    let (status, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
-    assert_eq!(status, StatusCode::OK);
-    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(review_feature_state(&json), "Manual approval required");
+    // A blank-only list changes nothing; the global switch still wins.
+    for (prefixes, manual) in [
+        (vec!["".to_string(), "  ".to_string()], false),
+        (vec!["_rules/".to_string()], true),
+    ] {
+        let app = mounted(
+            &store,
+            wiki.clone(),
+            Some(RuntimeFeatures {
+                review_requires_approval: manual,
+                review_approval_prefixes: prefixes,
+                ..RuntimeFeatures::default()
+            }),
+        );
+        let (_, body) = get(&app, "/api/v1/docs/features/status", AuthLevel::Root, None).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            review_feature_state(&json),
+            if manual {
+                "Manual approval required"
+            } else {
+                "Automatic approval configured"
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -315,6 +302,7 @@ async fn contextual_page_sources_preserve_shared_pages_and_refuse_foreign_or_pri
                     .map(|name| ai_memory_core::IdentityKey::User(name.into()).storage_key()),
                 occurred_at: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();

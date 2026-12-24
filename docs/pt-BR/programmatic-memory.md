@@ -74,7 +74,10 @@ JSON
 
 Verifique `error` e `result.isError` do JSON-RPC mesmo no HTTP 200. Os payloads das ferramentas são
 codificados em JSON dentro de `result.content[].text`. Uma escrita de página retorna `page_id` e
-`path`; uma consulta retorna `hits`.
+`path` (além de um array opcional `similar_existing_pages` com até três correspondências
+`{page_id, path, title, rank}` no mesmo projeto ao criar uma nova página durável que se sobrepõe
+a páginas existentes, para que os chamadores possam mesclar ou usar `memory_patch_page` em vez de
+proliferar quase-duplicatas); uma consulta retorna `hits`.
 
 As ferramentas do próprio ai-memory relatam falhas como um `error` JSON-RPC com código e
 mensagem, por exemplo `-32602` para parâmetros inválidos ou `-32603` quando um
@@ -121,6 +124,25 @@ Chamadas exatas a `memory_read_page` e `memory_write_page` podem selecionar um d
 por ID estável com `workspace` + `project_id`. Isso é mutuamente
 exclusivo com `project` e `scope`; nunca cria um projeto apenas por nome.
 
+Em um servidor 3.8, as duas ferramentas de escrita de página também aceitam um
+`cwd` no nível superior, a mesma busca por checkout que `memory_handoff_begin`
+usa. Ele só vale quando a chamada não indica destino: um diretório dentro de um
+checkout registrado no servidor manda a escrita para esse projeto em vez do
+projeto ativo. O projeto encontrado é autorizado como um projeto nomeado, então
+um chamador sem acesso de escrita a ele é recusado e nada cai em outro projeto.
+Se o diretório corresponder a escopos de projeto diferentes, a chamada falha
+antes de gravar. Se não corresponder a nenhum (por exemplo, um checkout remoto
+sem `repo_path` gravado), `memory_write_page` usa a resolução usual do projeto
+ativo, enquanto `memory_write_pages_batch` recusa e não grava nada: uma
+importação em lote nunca cai no projeto ativo, que pode estar desatualizado. Um
+lote sem destino e sem `cwd` é recusado como antes. Um destino explícito sempre
+tem precedência sobre `cwd`.
+
+`cwd` é uma rede de segurança, não um jeito de nomear o projeto. Clientes MCP
+estáticos continuam passando `workspace` e `project` em toda chamada com escopo
+de projeto, como as regras de roteamento exigem; um servidor mais antigo ignora
+um `cwd` desconhecido e grava no projeto ativo.
+
 Importadores em lote podem usar `memory_write_pages_batch` para 1-100 versões de página em
 um único destino existente. Cada entrada deve definir exatamente um entre `create_only`
 ou `expected_page_id`. O servidor recusa caminhos duplicados, corpos com mais de 1 MiB,
@@ -162,6 +184,26 @@ Ele não tem feed de exclusões ou snapshot entre chamadas. Reconcilie remoçõe
 e considere atualizações concorrentes em um cache local. Detalhes de endpoints e
 erros estão em [frontend-api.md](frontend-api.md).
 
+### Leia vínculos de arquivos de origem
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Retorna um array JSON de `{path, title, tier, kind, source_files: [{path, commit}]}`
+para cada página mais recente e não expirada em `workspace/project` cujo
+frontmatter declara `source_files`. Ambos `workspace` e `project` são
+obrigatórios (sem criação automática, falha fechada em escopo ausente ou parcial,
+filtrado pela permissão de leitura do chamador). Ferramentas clientes como
+`ai-memory lint` e `ai-memory check-diff` comparam os caminhos e commits
+retornados contra um checkout git local sem conceder ao servidor acesso aos
+arquivos do repositório.
+
+Use `ai-memory check-diff --base main...HEAD` para encontrar páginas de memória
+vinculadas às alterações desde que o branch divergiu de `main`. Um intervalo de
+dois pontos como `main..HEAD` compara diretamente as árvores das duas
+extremidades.
+
 ## Ciclo de vida a partir do código
 
 Excluir, restaurar e expurgar memória ocorre por meio de duas superfícies. A exclusão de uma
@@ -176,8 +218,17 @@ qualquer chamador que a autenticação do servidor permita.
 | Restaurar uma página excluída ou sobrescrita | `POST /admin/restore-page` com `{workspace, project, path, rev}` ou `{workspace, project, path, page_id}` | `rev` é qualquer revisão git que ainda contenha a página: o `pre_checkpoint` da exclusão, ou `<checkpoint>~1` quando `pre_checkpoint` for `null` porque a árvore já estava limpa. `page_id` seleciona uma versão retida no SQLite que já pertença àquele projeto/caminho exato, incluindo histórico de origem preservado por `merge-project`. Exatamente uma origem é exigida. Grava essa versão de volta como a página mais recente e a reindexa. |
 | Encontrar uma revisão | `GET /admin/checkpoints?limit=N` | Pontos de verificação recentes (até 100) com `oid` e `summary`. O resumo de uma exclusão é `memory_delete_page: <path>`. |
 | Expurgar uma sessão | `POST /admin/purge-session` com `{workspace, project, session_id, confirm}` | Irreversível. `dry_run` e `compact` opcionais. |
+| Preencher resumos ausentes de sessões | `POST /admin/sessions/backfill-summaries` com `{ended_before_days, limit?, after?, workspace?, project?, confirm?}` | Lote limitado, do mais antigo para o mais recente; prévia por padrão, `confirm: true` grava. `next_cursor` continua após um lote completo; `workspace` e `project` devem vir juntos. |
 | Expurgar um projeto inteiro | `POST /admin/purge-project` com `{workspace, project, confirm}` | Irreversível. `dry_run`, `compact` e `force` opcionais (expurga apesar de um lease ativo de workstream gerenciado). |
 | Ler versões substituídas | MCP `memory_query` com `include_superseded=true` | Versões mais antigas são rotuladas como `superseded: true`. Uma exclusão as remove juntamente com a versão atual. |
+
+`POST /admin/compact` com `{"confirm": true}` reconstrói os índices FTS e executa o
+`VACUUM`, respondendo 200 com as contagens de bytes. Com `"background": true` responde
+202 com um job `running` em vez de esperar o `VACUUM`; `GET /admin/compact` informa o
+job atual ou o último (`idle`, `running`, `succeeded`, `failed`) a partir da memória do
+processo. As duas formas de POST compartilham um slot e respondem 409 com o job em
+curso enquanto uma compactação está em andamento. Veja
+[deploy.md](deploy.md#recuperando-espaço-em-disco) para o caso de timeout do proxy.
 
 Ambas as rotas de expurgo recusam com 400 a menos que `confirm` seja `true`, e `dry_run`
 prevalece sobre `confirm`: um corpo com ambos definidos apenas pré-visualiza as contagens. `confirm`
@@ -197,3 +248,55 @@ uma página. Para recuperar uma página, obtenha a revisão a partir da resposta
 `/admin/checkpoints`, depois chame `/admin/restore-page` como root.
 [lifecycle-ops.md](lifecycle-ops.md) aborda o que cada expurgo exclui, os
 comandos de CLI correspondentes e os efeitos colaterais entre projetos.
+
+## Harnesses desktop sem hooks (`external-conversation`)
+
+Harnesses desktop de chat sem hooks de ciclo de vida (como o OpenBot) ainda
+podem capturar sessões e preparar handoffs entre harnesses sem adicionar
+leitores SQLite específicos de produto ao core (`docs/companion-crates.md`).
+Combine a recuperação MCP dentro do harness com um timer periódico simples
+(`systemd --user` ou `launchd`) que extraia o envelope JSON da sessão ativa e o
+envie por pipe para o
+[`ai-memory-importer`](../../companions/ai-memory-importer/README.md#generic-external-conversations):
+
+```bash
+openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
+  ai-memory-importer external-conversation --file - \
+  --workspace default --apply \
+  --manifest-out ~/.local/state/openbot-sync/manifest.json
+```
+
+- `--file -` lê até 2 MiB (e até 1.000 mensagens, entregues em blocos ordenados
+  de `/hook/batch` de até 256 eventos com `session-end` por último) a partir da
+  entrada padrão, mantendo `--manifest-out <path>` obrigatório com `--apply`.
+- Os campos opcionais RFC 3339 `started_at`, `ended_at` e `occurred_at` por
+  mensagem são validados antes de qualquer escrita de rede e encaminhados como
+  `occurred_at` nos payloads de hook.
+- Um `author` opcional por mensagem (uma linha, no máximo 128 bytes) identifica
+  o participante que escreveu a mensagem. Ele passa pela mesma higienização que
+  o conteúdo e é armazenado como um prefixo `<author>: ` no texto da mensagem; é
+  apenas texto de exibição, nunca um usuário do ai-memory nem o `author_id` de
+  uma página. Mensagens sem esse campo são importadas exatamente como antes.
+- Os `ingest_key`s de eventos calculam o hash sobre
+  `(session_id, index, role, sanitized_content)` sem `occurred_at` nem
+  `ended_at`. O prefixo `<author>: ` de uma mensagem faz parte desse conteúdo
+  com hash, portanto adicionar, alterar ou remover o autor em uma mensagem
+  existente gera uma nova chave e uma reimportação por timer a armazena
+  novamente. O importador envia `ingest_retain=1`, de modo que o servidor retém
+  a chave de cada evento durante toda a vida útil da sessão importada, em vez de
+  removê-la no TTL comum de 30 dias. Um timer pode reenviar o envelope completo
+  indefinidamente: turnos inalterados permanecem deduplicados e apenas turnos
+  genuinamente novos são gravados. Chaves gravadas por um importador compilado
+  antes dessa mudança são promovidas para retidas no local na primeira vez que o
+  importador atual reimportar, de modo que uma atualização não reduplica a
+  transcrição.
+- Enquanto as chaves do prefixo estiverem retidas, novas mensagens disparam
+  `ReEnd`, que atualiza o resumo da sessão e substitui o auto-handoff anterior
+  ainda não reivindicado. Passe `--no-handoff` (`auto_handoff=0`) ao importar
+  arquivos históricos que não devam deixar um bastão aberto.
+- Cada `ReEnd` em uma sessão com consolidação por LLM habilitada reenfileira a
+  consolidação de toda a sessão, de modo que um timer que reimporta uma conversa
+  em crescimento paga pela consolidação a cada execução. Passe
+  `--no-consolidate` (`consolidate=0`) no timer para capturar o conteúdo sem
+  consolidar e, depois, execute uma vez sem a flag para consolidar a transcrição
+  final.

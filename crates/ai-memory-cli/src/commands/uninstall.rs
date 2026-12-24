@@ -21,7 +21,8 @@ use crate::localization::diagnostic;
 use ai_memory_core::routing_skills::{
     AGENTS_SKILL_DIR, CLAUDE_SKILL_DIR, COPILOT_SKILL_DIR, DEVIN_SKILL_DIR, GITHUB_SKILL_DIR,
     GROK_HANDOFF_RULE_FILENAME, GROK_HANDOFF_RULE_MARKER, GROK_RULES_DIR, GROK_SKILL_DIR,
-    HERMES_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR, WORKBUDDY_SKILL_DIR,
+    HERMES_SKILL_DIR, JUNIE_SKILL_DIR, MANAGED_MARKER, MANAGED_SKILLS, SKILLS_DIR,
+    WORKBUDDY_SKILL_DIR,
 };
 use ai_memory_core::{MARKER_END, find_managed_block};
 use anyhow::{Context, Result};
@@ -84,6 +85,8 @@ enum DeleteKind {
     OpenClawManifest,
     OpenClawEntrypoint,
     KiroCliV3Hooks,
+    McodePluginHooks,
+    McodePluginManifest,
     ClineHook,
     ManagedSkill,
     GrokHandoffRule,
@@ -101,6 +104,8 @@ impl DeleteKind {
             Self::OpenClawManifest => "OpenClaw plugin manifest",
             Self::OpenClawEntrypoint => "OpenClaw plugin entrypoint",
             Self::KiroCliV3Hooks => "Kiro CLI v3 hook file",
+            Self::McodePluginHooks => "MiniMax Code plugin hook file",
+            Self::McodePluginManifest => "MiniMax Code plugin manifest",
             Self::ClineHook => "Cline CLI hook file",
             Self::ManagedSkill => "managed Agent Skill",
             Self::GrokHandoffRule => "managed Grok first-turn handoff rule",
@@ -317,7 +322,36 @@ fn build_plan(
                 install_hooks::qoder_settings_path()?,
                 HookConfigShape::NestedHooksKey,
             ),
+            (
+                install_hooks::junie_config_path_in(env.var_os("JUNIE_HOME"))?,
+                HookConfigShape::NestedHooksKey,
+            ),
         ]);
+        // MiniMax Code's local plugin (`<data dir>/plugins/ai-memory/`) consists
+        // of `hooks/hooks.json` and `.claude-plugin/plugin.json`. Delete both
+        // files and prune their empty directories when both files are owned by
+        // ai-memory; fall back to stripping ai-memory entries in place when the
+        // user added third-party hooks or custom manifest keys.
+        let mcode_hooks = install_hooks::mcode_hooks_path(env)?;
+        let mcode_manifest = mcode_hooks
+            .parent()
+            .and_then(Path::parent)
+            .map(|root| root.join(".claude-plugin").join("plugin.json"));
+        if mcode_hooks.exists()
+            && let Some(manifest) = mcode_manifest.as_deref()
+            && manifest.exists()
+            && generated_file_is_ours(&mcode_hooks, DeleteKind::McodePluginHooks)
+            && generated_file_is_ours(manifest, DeleteKind::McodePluginManifest)
+        {
+            push_generated_delete(&mut plan, mcode_hooks, DeleteKind::McodePluginHooks);
+            push_generated_delete(
+                &mut plan,
+                manifest.to_path_buf(),
+                DeleteKind::McodePluginManifest,
+            );
+        } else {
+            hook_files.push((mcode_hooks, HookConfigShape::NestedHooksKey));
+        }
         if let Some(home) = home.as_deref() {
             // Sweep legacy `~/.devin/{hooks.v1.json,config.json}` written by
             // versions before #2379 moved user-level Devin config to
@@ -552,6 +586,8 @@ fn build_plan(
             QwenCode,
             Qoder,
             WorkBuddy,
+            Mcode,
+            Junie,
             CopilotCli,
             Droid,
             Swival,
@@ -609,7 +645,7 @@ fn build_plan(
                 let content = std::fs::read_to_string(&path)
                     .with_context(|| format!("reading {}", path.display()))?;
                 let (_new, removed) = if matches!(client, Codex | Grok) {
-                    strip_mcp_toml(&content, name, url)?
+                    strip_mcp_toml_client(&content, client, name, url)?
                 } else {
                     strip_mcp_json_client(&content, client, name, url)?
                 };
@@ -653,6 +689,7 @@ fn build_plan(
         let appdata = env.var_os("APPDATA").map(PathBuf::from);
         let grok_home = install_mcp::grok_home_in(env.var_os("GROK_HOME")).ok();
         let copilot_home = install_mcp::copilot_home_in(env.var_os("COPILOT_HOME")).ok();
+        let junie_home = install_mcp::junie_home_in(env.var_os("JUNIE_HOME")).ok();
         let hermes_home = hermes_home(env, home.as_deref());
         for root in skill_roots(
             &cwd,
@@ -662,6 +699,7 @@ fn build_plan(
             copilot_home.as_deref(),
             claude_config_dir.as_deref(),
             hermes_home.as_deref(),
+            junie_home.as_deref(),
         ) {
             for skill in MANAGED_SKILLS {
                 push_generated_delete(
@@ -709,6 +747,7 @@ fn build_plan(
     Ok(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn skill_roots(
     cwd: &Path,
     home: Option<&Path>,
@@ -717,8 +756,9 @@ pub(super) fn skill_roots(
     copilot_home: Option<&Path>,
     claude_config_dir: Option<&Path>,
     hermes_home: Option<&Path>,
+    junie_home: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(18);
+    let mut roots = Vec::with_capacity(20);
     push_unique_skill_root(&mut roots, cwd.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(DEVIN_SKILL_DIR).join(SKILLS_DIR));
@@ -726,6 +766,7 @@ pub(super) fn skill_roots(
     push_unique_skill_root(&mut roots, cwd.join(GITHUB_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
     push_unique_skill_root(&mut roots, cwd.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+    push_unique_skill_root(&mut roots, cwd.join(JUNIE_SKILL_DIR).join(SKILLS_DIR));
     if let Some(home) = home {
         push_unique_skill_root(&mut roots, home.join(CLAUDE_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(AGENTS_SKILL_DIR).join(SKILLS_DIR));
@@ -745,6 +786,10 @@ pub(super) fn skill_roots(
         push_unique_skill_root(&mut roots, copilot_root.join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(HERMES_SKILL_DIR).join(SKILLS_DIR));
         push_unique_skill_root(&mut roots, home.join(WORKBUDDY_SKILL_DIR).join(SKILLS_DIR));
+        let junie_root = junie_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| home.join(JUNIE_SKILL_DIR));
+        push_unique_skill_root(&mut roots, junie_root.join(SKILLS_DIR));
         for root in super::install_skills::antigravity_global_skill_roots(home) {
             push_unique_skill_root(&mut roots, root);
         }
@@ -856,6 +901,16 @@ fn apply_change(
             {
                 remove_dir_if_empty(i18n, parent)?;
             }
+            if matches!(
+                *kind,
+                DeleteKind::McodePluginHooks | DeleteKind::McodePluginManifest
+            ) && let Some(parent) = path.parent()
+            {
+                remove_dir_if_empty(i18n, parent)?;
+                if let Some(plugin_root) = parent.parent() {
+                    remove_dir_if_empty(i18n, plugin_root)?;
+                }
+            }
         }
         PlannedChange::Rewrite { path, ops, .. } => {
             let outcome = apply_atomic_with_backup(path, private_backup, |existing| {
@@ -886,7 +941,9 @@ fn apply_change(
                         RewriteOp::McpJson(client) => {
                             strip_mcp_json_client(&out, client, name, url)?.0
                         }
-                        RewriteOp::McpToml => strip_mcp_toml(&out, name, url)?.0,
+                        RewriteOp::McpToml => {
+                            strip_mcp_toml_client(&out, McpClient::Codex, name, url)?.0
+                        }
                     };
                 }
                 Ok(out)
@@ -1022,10 +1079,7 @@ pub fn run(config: &Config, args: UninstallArgs) -> anyhow::Result<()> {
         std::io::stderr().flush().ok();
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).ok();
-        if !matches!(
-            line.trim().to_lowercase().as_str(),
-            "y" | "yes" | "s" | "sim"
-        ) {
+        if !crate::localization::is_affirmative(&line) {
             println!("{}", i18n.text("cli-uninstall-aborted"));
             return Ok(());
         }
@@ -1451,7 +1505,7 @@ pub(crate) fn hook_command_is_ours(command: &str) -> bool {
         return true;
     }
     let lower = command.to_ascii_lowercase();
-    (lower.contains("ai-memory") || lower.contains("ai_memory"))
+    install_hooks::command_names_ai_memory_binary(command)
         && lower.contains(" hook --event ")
         && lower.contains(" --agent ")
         && lower.contains(" --server-url ")
@@ -1464,8 +1518,7 @@ fn hook_entry_is_ours(entry: &serde_json::Value) -> bool {
     if hook_command_is_ours(command) {
         return true;
     }
-    let lower = command.to_ascii_lowercase();
-    if !(lower.contains("ai-memory") || lower.contains("ai_memory")) {
+    if !install_hooks::command_names_ai_memory_binary(command) {
         return false;
     }
     let Some(args) = entry.get("args").and_then(|a| a.as_array()) else {
@@ -1487,6 +1540,8 @@ struct HookRemoval {
 /// Remove ai-memory commands from one hook entry. Returns `(removed_any,
 /// remove_entry)`. Flat entries are removed whole; nested entries only lose the
 /// matching inner commands and survive when third-party inner hooks remain.
+/// A group that was already empty holds nothing of ours and stays, as
+/// `install-hooks` leaves it when it replaces its own entries.
 fn strip_hook_entry(entry: &mut serde_json::Value) -> (bool, bool) {
     if hook_entry_is_ours(entry) {
         return (true, true);
@@ -1495,7 +1550,7 @@ fn strip_hook_entry(entry: &mut serde_json::Value) -> (bool, bool) {
         let before = inner.len();
         inner.retain(|h| !hook_entry_is_ours(h));
         let removed = inner.len() != before;
-        return (removed, inner.is_empty());
+        return (removed, removed && inner.is_empty());
     }
     (false, false)
 }
@@ -1517,18 +1572,19 @@ fn strip_hook_events(
         });
         if removed_from_event {
             removed_events.push(event.clone());
-        }
-        if arr.is_empty() {
-            hooks.remove(&event);
+            if arr.is_empty() {
+                hooks.remove(&event);
+            }
         }
     }
 }
 
 /// Remove ai-memory hook entries from a settings/hooks JSON document.
 /// Preserves third-party entries (including siblings under the same
-/// event). Prunes an event key when emptied and the `hooks` object
-/// when emptied. Detection is by signature, so stale event keys
-/// outside the current vocabulary are caught too.
+/// event), pre-existing empty event arrays, and untouched empty `hooks`
+/// objects. Prunes an event key or the `hooks` object only when removing
+/// ai-memory entries is what emptied it. Detection is by signature, so
+/// stale event keys outside the current vocabulary are caught too.
 fn strip_ai_memory_hooks(content: &str) -> Result<HookRemoval> {
     let mut removed_events = Vec::new();
     let new_content = mutate_json(content, |root| {
@@ -1536,7 +1592,7 @@ fn strip_ai_memory_hooks(content: &str) -> Result<HookRemoval> {
             return Ok(());
         };
         strip_hook_events(hooks, &mut removed_events);
-        if hooks.is_empty() {
+        if !removed_events.is_empty() && hooks.is_empty() {
             root.remove("hooks");
         }
         Ok(())
@@ -1594,8 +1650,9 @@ fn strip_zero_hooks(content: &str) -> Result<HookRemoval> {
 /// events ai-memory never wrote. A matcher group our own withdrawal empties is
 /// dropped (an empty group runs nothing and is pure downside under ZCode's
 /// strict validation); a group that was already empty, or still holds someone
-/// else's hooks, is left alone. An event key left with no matcher groups is
-/// removed, but the `hooks` block and its settings are not.
+/// else's hooks, is left alone. An event key our withdrawal leaves with no
+/// matcher groups is removed, while a pre-existing empty event array and the
+/// `hooks` block and its settings stay.
 fn strip_zcode_hooks(content: &str) -> Result<HookRemoval> {
     let mut removed_events = Vec::new();
     let new_content = mutate_json(content, |root| {
@@ -1634,9 +1691,9 @@ fn strip_zcode_hooks(content: &str) -> Result<HookRemoval> {
             });
             if removed_from_event {
                 removed_events.push(name.clone());
-            }
-            if groups.is_empty() {
-                events.remove(&name);
+                if groups.is_empty() {
+                    events.remove(&name);
+                }
             }
         }
         Ok(())
@@ -1668,14 +1725,15 @@ fn strip_kiro_cli_v2_hooks(content: &str) -> Result<HookRemoval> {
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(install_hooks::is_ai_memory_kiro_hook_command)
             });
-            if entries.len() != original_len {
+            let removed_from_event = entries.len() != original_len;
+            if removed_from_event {
                 removed_events.push(event.clone());
-            }
-            if entries.is_empty() {
-                hooks.remove(&event);
+                if entries.is_empty() {
+                    hooks.remove(&event);
+                }
             }
         }
-        if hooks.is_empty() {
+        if !removed_events.is_empty() && hooks.is_empty() {
             root.remove("hooks");
         }
         Ok(())
@@ -1751,12 +1809,12 @@ fn strip_antigravity_hooks(content: &str) -> Result<HookRemoval> {
             });
             if removed_from_event {
                 removed_events.push(format!("ai-memory.{event}"));
-            }
-            if arr.is_empty() {
-                group.remove(&event);
+                if arr.is_empty() {
+                    group.remove(&event);
+                }
             }
         }
-        if group.is_empty() {
+        if !removed_events.is_empty() && group.is_empty() {
             root.remove("ai-memory");
         }
         Ok(())
@@ -1812,6 +1870,8 @@ fn strip_antigravity_statusline(content: &str) -> Result<HookRemoval> {
         removed_events,
     })
 }
+
+/// Remove ai-memory's `[[hooks]]` rules from Kimi Code's config.toml. The
 /// same file holds the user's providers/model settings and any third-party
 /// rules, so ownership is proven by the hook command signature alone and
 /// everything else round-trips untouched.
@@ -1930,6 +1990,31 @@ fn generated_file_is_ours(path: &Path, kind: DeleteKind) -> bool {
                                     .all(install_hooks::is_ai_memory_kiro_v3_hook_entry)
                         })
             }),
+        DeleteKind::McodePluginHooks => {
+            mcode_hooks_content_is_ours(&content)
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|root| root.join(".claude-plugin").join("plugin.json"))
+                    .is_some_and(|manifest| {
+                        std::fs::read_to_string(manifest)
+                            .ok()
+                            .is_some_and(|text| mcode_manifest_content_is_ours(&text))
+                    })
+        }
+        DeleteKind::McodePluginManifest => {
+            mcode_manifest_content_is_ours(&content)
+                && path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|root| root.join("hooks").join("hooks.json"))
+                    .is_some_and(|hooks| {
+                        !hooks.exists()
+                            || std::fs::read_to_string(hooks)
+                                .ok()
+                                .is_some_and(|text| mcode_hooks_content_is_ours(&text))
+                    })
+        }
         DeleteKind::ClineHook => {
             content.contains("Generated by ai-memory install-hooks --agent cline")
                 && content.contains("'ai-memory'")
@@ -1939,6 +2024,36 @@ fn generated_file_is_ours(path: &Path, kind: DeleteKind) -> bool {
         DeleteKind::ManagedSkill => content.contains(MANAGED_MARKER),
         DeleteKind::GrokHandoffRule => content.contains(GROK_HANDOFF_RULE_MARKER),
     }
+}
+
+fn mcode_hooks_content_is_ours(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    if root.len() != 1 {
+        return false;
+    }
+    let Some(events) = root.get("hooks").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    events.values().all(|value| {
+        value
+            .as_array()
+            .is_some_and(|entries| entries.iter().all(install_hooks::is_ai_memory_hook_entry))
+    })
+}
+
+fn mcode_manifest_content_is_ours(content: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(content)
+    else {
+        return false;
+    };
+    root.get("name").and_then(serde_json::Value::as_str) == Some("ai-memory")
+        && root
+            .keys()
+            .all(|key| matches!(key.as_str(), "name" | "version" | "description"))
+        && root.values().all(serde_json::Value::is_string)
 }
 
 /// Where the servers object lives in each JSON client's config.
@@ -1952,6 +2067,8 @@ fn mcp_servers_path(client: McpClient) -> Option<&'static [&'static str]> {
         | McpClient::QwenCode
         | McpClient::Qoder
         | McpClient::WorkBuddy
+        | McpClient::Mcode
+        | McpClient::Junie
         | McpClient::Omp
         | McpClient::AntigravityCli
         | McpClient::KimiCode
@@ -2028,22 +2145,52 @@ fn toml_mcp_entry_targets(table: &dyn toml_edit::TableLike, url: &str) -> bool {
 }
 
 /// URL forms uninstall matches for `client`: the endpoint as given, plus
-/// for clients whose installer appends a schema flavor, the form
-/// `install-mcp` actually writes (`--mcp-url` keeps the unflavored default).
-/// Every other client keeps exact-match semantics.
+/// every `?flavor=` and `?profile=` marker combination `install-mcp` can write
+/// (in either query-parameter order), so an entry installed with `--flavor`
+/// and/or `--tool-profile core` is never stranded.
 fn mcp_url_candidates(_client: McpClient, url: &str) -> Vec<String> {
-    let mut candidates = vec![url.to_string()];
-    // Every marker, for every client: `install-mcp --flavor` can write any of
-    // them into any client's config, so keying this off the client's built-in
-    // default would strand the entries an operator pinned by hand. Candidates
-    // that do not appear in the file simply match nothing.
+    let mut candidates = Vec::new();
+    let mut push_unique = |candidate: String| {
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    };
+    push_unique(url.to_string());
+    // Every marker, for every client: `install-mcp --flavor` and
+    // `--tool-profile` can write any of them into any client's config, so
+    // keying this off a client's built-in default would strand entries an
+    // operator pinned by hand. Candidates that do not appear in the file
+    // simply match nothing.
     for marker in install_mcp::FLAVOR_MARKERS {
-        let flavored = install_mcp::flavored_mcp_url_for_marker(url, marker);
-        if !candidates.contains(&flavored) {
-            candidates.push(flavored);
+        push_unique(install_mcp::flavored_mcp_url_for_marker(url, marker));
+    }
+    for profile in install_mcp::PROFILE_MARKERS {
+        let profiled = install_mcp::profiled_mcp_url(url, profile);
+        push_unique(profiled.clone());
+        for marker in install_mcp::FLAVOR_MARKERS {
+            let flavored = install_mcp::flavored_mcp_url_for_marker(url, marker);
+            push_unique(install_mcp::profiled_mcp_url(&flavored, profile));
+            push_unique(install_mcp::flavored_mcp_url_for_marker(&profiled, marker));
         }
     }
     candidates
+}
+
+/// [`strip_mcp_toml`] over each URL candidate form of the client.
+fn strip_mcp_toml_client(
+    content: &str,
+    client: McpClient,
+    name: Option<&str>,
+    url: &str,
+) -> Result<(String, Vec<String>)> {
+    let mut new_content = content.to_string();
+    let mut removed = Vec::new();
+    for candidate in mcp_url_candidates(client, url) {
+        let (next, mut hits) = strip_mcp_toml(&new_content, name, &candidate)?;
+        new_content = next;
+        removed.append(&mut hits);
+    }
+    Ok((new_content, removed))
 }
 
 /// [`strip_mcp_json`] over each URL candidate form of the client.
@@ -2221,6 +2368,29 @@ fn strip_mcp_toml(content: &str, name: Option<&str>, url: &str) -> Result<(Strin
         Ok(())
     })?;
     Ok((new_content, removed))
+}
+
+/// Pure transforms shared with the scoped disconnect, without global discovery.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn disconnect_profile_content(
+    path: &str,
+    content: &str,
+    mcp_url: &str,
+) -> Result<Option<String>> {
+    let (next, changed) = match path {
+        "settings.json" => super::disconnect_profile::strip_hooks(content)?,
+        ".claude.json" => {
+            let (next, hits) =
+                strip_mcp_json_client(content, McpClient::ClaudeCode, None, mcp_url)?;
+            (next, !hits.is_empty())
+        }
+        "CLAUDE.md" => {
+            super::disconnect_profile::validate_instruction_ownership(content)?;
+            strip_instructions_block(content)
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(if changed { next } else { content.to_string() }))
 }
 
 #[cfg(test)]
@@ -2614,22 +2784,22 @@ mod tests {
         let home = Path::new("/home/alice");
         let appdata = Path::new("C:/Users/Alice/AppData/Roaming");
 
-        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None);
+        let roots = skill_roots(cwd, Some(home), Some(appdata), None, None, None, None, None);
         assert!(
             roots.contains(&appdata.join("devin").join(SKILLS_DIR)),
             "{roots:?}"
         );
 
-        let without = skill_roots(cwd, Some(home), None, None, None, None, None);
+        let without = skill_roots(cwd, Some(home), None, None, None, None, None, None);
         assert!(
             without.contains(&home.join(".config").join("devin").join(SKILLS_DIR)),
             "{without:?}"
         );
         assert_eq!(
             without.len(),
-            17,
+            19,
             "no phantom root when APPDATA is unset \
-             (claude/agents/devin/grok/copilot/hermes/workbuddy × \
+             (claude/agents/devin/grok/copilot/hermes/workbuddy/junie × \
              project+global, legacy ~/.devin/skills, plus Antigravity's two global roots)"
         );
         assert!(
@@ -2655,6 +2825,7 @@ mod tests {
             None,
             Some(Path::new("/stores/claude")),
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/stores/claude/skills")),
@@ -2673,6 +2844,7 @@ mod tests {
             Some(Path::new("/home/alice")),
             None,
             Some(Path::new("/custom/grok")),
+            None,
             None,
             None,
             None,
@@ -2759,6 +2931,7 @@ mod tests {
             Some(Path::new("/custom/copilot")),
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.github/skills")),
@@ -2778,6 +2951,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             default_home.contains(&PathBuf::from("/home/alice/.copilot/skills")),
@@ -2790,6 +2964,7 @@ mod tests {
         let roots = skill_roots(
             Path::new("/repo"),
             Some(Path::new("/home/alice")),
+            None,
             None,
             None,
             None,
@@ -2817,6 +2992,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/custom/hermes")),
+            None,
         );
         for root in [
             "/repo/.hermes/skills",
@@ -2834,6 +3010,7 @@ mod tests {
             None,
             None,
             Some(Path::new("/home/alice/.hermes")),
+            None,
         );
         let home_hermes_count = default_home
             .iter()
@@ -2854,6 +3031,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
         assert!(
             roots.contains(&PathBuf::from("/repo/.workbuddy/skills")),
@@ -2862,6 +3040,44 @@ mod tests {
         assert!(
             roots.contains(&PathBuf::from("/home/alice/.workbuddy/skills")),
             "{roots:?}"
+        );
+    }
+
+    #[test]
+    fn skill_roots_sweep_junie_project_and_relocated_home() {
+        let roots = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Path::new("/custom/junie")),
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/repo/.junie/skills")),
+            "{roots:?}"
+        );
+        assert!(
+            roots.contains(&PathBuf::from("/custom/junie/skills")),
+            "{roots:?}"
+        );
+        assert!(!roots.contains(&PathBuf::from("/home/alice/.junie/skills")));
+
+        let default_home = skill_roots(
+            Path::new("/repo"),
+            Some(Path::new("/home/alice")),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            default_home.contains(&PathBuf::from("/home/alice/.junie/skills")),
+            "{default_home:?}"
         );
     }
 
@@ -2999,6 +3215,31 @@ mod tests {
         ));
     }
 
+    /// Antigravity runs its hook commands through `cmd /c` unquoted, so a
+    /// spaced Windows path is written by its 8.3 short name (#2353), which
+    /// shortens `ai-memory` to `AI-MEM~1`. Uninstall must still find those
+    /// hooks instead of leaving dead entries behind (#2870).
+    #[test]
+    fn strip_antigravity_hooks_removes_short_path_native_entries() {
+        let content = r#"{
+          "ai-memory": {
+            "Stop": [
+              {"type":"command","command":"C:\\PROGRA~1\\AI-MEM~1\\AI-MEM~1.EXE --data-dir C:\\Users\\JANEDO~1\\AppData\\Local\\AI-MEM~1 hook --event stop --agent antigravity-cli --server-url http://127.0.0.1:49374"},
+              {"type":"command","command":"C:\\Tools\\AI-HELP~1.EXE --event stop"}
+            ]
+          }
+        }"#;
+        let out = strip_antigravity_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["ai-memory.Stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        let kept = v["ai-memory"]["Stop"].as_array().unwrap();
+        assert_eq!(kept.len(), 1, "the unrelated user hook stays: {kept:?}");
+        // The argv signature still gates a short name.
+        assert!(!hook_command_is_ours(
+            r"C:\PROGRA~1\AI-MEM~1\TOOL.EXE --run"
+        ));
+    }
+
     #[test]
     fn hook_signature_rejects_third_party_with_generic_name() {
         // A user's own hook that happens to be named stop.sh — no prefix.
@@ -3124,6 +3365,85 @@ mod tests {
     }
 
     #[test]
+    fn strip_hooks_keeps_an_empty_group_it_did_not_empty() {
+        let content = r#"{
+      "hooks": {
+        "PreToolUse": [
+          {"matcher":"Bash","hooks":[]}
+        ],
+        "SessionStart": [
+          {"matcher":"","hooks":[
+            {"type":"command","command":"AI_MEMORY_HOOK_URL=x /a/start.sh"}
+          ]}
+        ]
+      }
+    }"#;
+
+        let out = strip_ai_memory_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["SessionStart".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(
+            v["hooks"].get("SessionStart").is_none(),
+            "the group our withdrawal emptied goes with its event"
+        );
+        assert_eq!(
+            v["hooks"]["PreToolUse"],
+            serde_json::json!([{"matcher": "Bash", "hooks": []}]),
+            "a group that was already empty is the user's and stays"
+        );
+    }
+
+    #[test]
+    fn strip_hooks_keeps_untouched_empty_event_array_and_empty_hooks_map() {
+        let with_sibling = r#"{
+      "hooks": {
+        "PreToolUse": [],
+        "SessionStart": [
+          {"matcher":"","hooks":[
+            {"type":"command","command":"AI_MEMORY_HOOK_URL=x /a/start.sh"}
+          ]}
+        ]
+      }
+    }"#;
+
+        let out = strip_ai_memory_hooks(with_sibling).unwrap();
+        assert_eq!(out.removed_events, vec!["SessionStart".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(
+            v["hooks"].get("SessionStart").is_none(),
+            "the event our withdrawal emptied is removed"
+        );
+        assert_eq!(
+            v["hooks"]["PreToolUse"],
+            serde_json::json!([]),
+            "an untouched empty event array stays"
+        );
+
+        let untouched_empty_map = r#"{"hooks":{},"other":true}"#;
+        let out = strip_ai_memory_hooks(untouched_empty_map).unwrap();
+        assert!(out.removed_events.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert_eq!(
+            v["hooks"],
+            serde_json::json!({}),
+            "an untouched empty hooks map stays"
+        );
+        assert_eq!(v["other"], serde_json::json!(true));
+
+        let flat_with_empty = r#"{
+      "PreToolUse": [],
+      "SessionStart": [
+        {"type":"command","command":"AI_MEMORY_HOOK_URL=x /a/start.sh"}
+      ]
+    }"#;
+        let out = strip_ai_memory_hooks_flat(flat_with_empty).unwrap();
+        assert_eq!(out.removed_events, vec!["SessionStart".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(v.get("SessionStart").is_none());
+        assert_eq!(v["PreToolUse"], serde_json::json!([]));
+    }
+
+    #[test]
     fn strip_hooks_removes_exec_form_ours_preserves_exec_third_party_and_sibling() {
         let content = r#"{
       "hooks": {
@@ -3234,7 +3554,8 @@ mod tests {
                     ],
                     "Notify": [
                         {"hooks": []}
-                    ]
+                    ],
+                    "PermissionRequest": []
                 }
             }
         }"#;
@@ -3259,6 +3580,52 @@ mod tests {
         assert!(events.get("PreToolUse").is_none(), "emptied event removed");
         // A pre-existing empty group we did not touch stays.
         assert_eq!(events["Notify"].as_array().unwrap().len(), 1);
+        // A pre-existing empty event array ai-memory never wrote stays.
+        assert_eq!(events["PermissionRequest"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn strip_kiro_cli_v2_hooks_keeps_untouched_empty_event_and_hooks_map() {
+        let content = r#"{
+            "hooks": {
+                "agentSpawn": [],
+                "stop": [
+                    {"command": "/home/u/.ai-memory/hooks/kiro-cli/stop.sh"}
+                ]
+            }
+        }"#;
+        let out = strip_kiro_cli_v2_hooks(content).unwrap();
+        assert_eq!(out.removed_events, vec!["stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(v["hooks"].get("stop").is_none(), "emptied event removed");
+        assert_eq!(
+            v["hooks"]["agentSpawn"],
+            serde_json::json!([]),
+            "untouched empty event array stays"
+        );
+
+        let only_ours = r#"{
+            "hooks": {
+                "stop": [
+                    {"command": "/home/u/.ai-memory/hooks/kiro-cli/stop.sh"}
+                ]
+            }
+        }"#;
+        let out = strip_kiro_cli_v2_hooks(only_ours).unwrap();
+        assert_eq!(out.removed_events, vec!["stop".to_string()]);
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(v.get("hooks").is_none(), "emptied hooks map removed");
+
+        let untouched_empty = r#"{"hooks":{},"name":"kiro"}"#;
+        let out = strip_kiro_cli_v2_hooks(untouched_empty).unwrap();
+        assert!(out.removed_events.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert_eq!(
+            v["hooks"],
+            serde_json::json!({}),
+            "untouched empty hooks map stays"
+        );
+        assert_eq!(v["name"], "kiro");
     }
 
     // Devin's hooks.v1.json: the root object IS the event map (no "hooks"
@@ -3407,6 +3774,45 @@ mod tests {
             uv["statusLine"]["command"].as_str(),
             Some("/usr/local/bin/my-bar")
         );
+    }
+
+    #[test]
+    fn strip_antigravity_hooks_keeps_untouched_empty_event_and_group() {
+        let content = r#"{
+          "ai-memory": {
+            "Stop": [],
+            "PreInvocation": [
+              {"type":"command","command":"AI_MEMORY_HOOK_URL=http://h /x/session-start.sh"}
+            ]
+          }
+        }"#;
+
+        let out = strip_antigravity_hooks(content).unwrap();
+        assert_eq!(
+            out.removed_events,
+            vec!["ai-memory.PreInvocation".to_string()]
+        );
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert!(
+            v["ai-memory"].get("PreInvocation").is_none(),
+            "emptied event removed"
+        );
+        assert_eq!(
+            v["ai-memory"]["Stop"],
+            serde_json::json!([]),
+            "untouched empty event array stays"
+        );
+
+        let untouched_group = r#"{"ai-memory":{},"my-group":{"Stop":[]}}"#;
+        let out = strip_antigravity_hooks(untouched_group).unwrap();
+        assert!(out.removed_events.is_empty());
+        let v: serde_json::Value = serde_json::from_str(&out.new_content).unwrap();
+        assert_eq!(
+            v["ai-memory"],
+            serde_json::json!({}),
+            "untouched empty ai-memory group stays"
+        );
+        assert_eq!(v["my-group"]["Stop"], serde_json::json!([]));
     }
 
     #[test]
@@ -3954,9 +4360,10 @@ command = "'/usr/local/bin/ai-memory' hook --event stop --agent kimi-code --serv
     #[test]
     fn mcp_url_candidates_covers_every_installable_flavor() {
         // Was keyed off the client's built-in default. `install-mcp --flavor`
-        // can now write any marker into any client's config, so candidates are
-        // keyed off what the installer can write instead — otherwise an entry
-        // an operator pinned by hand survives `uninstall`.
+        // and `--tool-profile` can write any marker combination into any
+        // client's config, so candidates are keyed off what the installer can
+        // write instead — otherwise an entry an operator pinned by hand
+        // survives `uninstall`.
         assert_eq!(
             mcp_url_candidates(McpClient::KimiCode, "http://127.0.0.1:49374/mcp"),
             vec![
@@ -3964,6 +4371,13 @@ command = "'/usr/local/bin/ai-memory' hook --event stop --agent kimi-code --serv
                 "http://127.0.0.1:49374/mcp?flavor=moonshot".to_string(),
                 "http://127.0.0.1:49374/mcp?flavor=bedrock".to_string(),
                 "http://127.0.0.1:49374/mcp?flavor=gemini".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?flavor=moonshot&profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core&flavor=moonshot".to_string(),
+                "http://127.0.0.1:49374/mcp?flavor=bedrock&profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core&flavor=bedrock".to_string(),
+                "http://127.0.0.1:49374/mcp?flavor=gemini&profile=core".to_string(),
+                "http://127.0.0.1:49374/mcp?profile=core&flavor=gemini".to_string(),
             ]
         );
         // An already-flavored URL is not duplicated into the list.
@@ -4029,6 +4443,141 @@ command = "'/usr/local/bin/ai-memory' hook --event stop --agent kimi-code --serv
         let value: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(value["mcpServers"].get("ai-memory").is_none());
         assert!(value["mcpServers"].get("other").is_some());
+    }
+
+    #[test]
+    fn install_mcp_apply_tool_profile_core_then_uninstall_leaves_zero_stranded_entries() {
+        use crate::cli::{InstallMcpArgs, SchemaFlavor, ToolProfileArg};
+        let cfg = Config::default();
+        let tmp = tempfile::tempdir().unwrap();
+
+        let base_install = |client: McpClient, file: &Path| InstallMcpArgs {
+            client,
+            server_url: Some("http://127.0.0.1:49374/mcp".into()),
+            name: "ai-memory".into(),
+            auth_token: None,
+            apply: true,
+            config_file: Some(file.to_path_buf()),
+            session_aware: false,
+            flavor: None,
+            tool_profile: Some(ToolProfileArg::Core),
+            token_env_var: false,
+            stdio_bridge: false,
+            bridge_data_dir: None,
+        };
+
+        // 1. Cursor (HTTP JSON ?profile=core)
+        let cursor_file = tmp.path().join("cursor-mcp.json");
+        std::fs::write(
+            &cursor_file,
+            r#"{"mcpServers":{"keep":{"url":"https://other.example/mcp"}}}"#,
+        )
+        .unwrap();
+        install_mcp::run(&cfg, base_install(McpClient::Cursor, &cursor_file)).unwrap();
+        let installed_cursor = std::fs::read_to_string(&cursor_file).unwrap();
+        assert!(
+            installed_cursor.contains("http://127.0.0.1:49374/mcp?profile=core"),
+            "{installed_cursor}"
+        );
+        let (stripped_cursor, removed_cursor) = strip_mcp_json_client(
+            &installed_cursor,
+            McpClient::Cursor,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_cursor, vec!["ai-memory".to_string()]);
+        let cursor_json: serde_json::Value = serde_json::from_str(&stripped_cursor).unwrap();
+        assert!(cursor_json["mcpServers"].get("ai-memory").is_none());
+        assert_eq!(
+            cursor_json["mcpServers"]["keep"]["url"],
+            "https://other.example/mcp"
+        );
+
+        // 2. Codex (HTTP TOML ?profile=core)
+        let codex_file = tmp.path().join("codex.toml");
+        std::fs::write(
+            &codex_file,
+            "[mcp_servers.keep]\nurl = \"https://other.example/mcp\"\n",
+        )
+        .unwrap();
+        install_mcp::run(&cfg, base_install(McpClient::Codex, &codex_file)).unwrap();
+        let installed_codex = std::fs::read_to_string(&codex_file).unwrap();
+        assert!(
+            installed_codex.contains("http://127.0.0.1:49374/mcp?profile=core"),
+            "{installed_codex}"
+        );
+        let (stripped_codex, removed_codex) = strip_mcp_toml_client(
+            &installed_codex,
+            McpClient::Codex,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_codex, vec!["ai-memory".to_string()]);
+        let codex_doc: toml_edit::DocumentMut = stripped_codex.parse().unwrap();
+        assert!(codex_doc["mcp_servers"].get("ai-memory").is_none());
+        assert!(codex_doc["mcp_servers"].get("keep").is_some());
+
+        // 3. Claude Code --session-aware (stdio mcp-bridge --server-url <url> --profile core)
+        let claude_file = tmp.path().join("claude.json");
+        std::fs::write(
+            &claude_file,
+            r#"{"mcpServers":{"keep":{"type":"stdio","command":"other","args":[]}}}"#,
+        )
+        .unwrap();
+        let mut claude_args = base_install(McpClient::ClaudeCode, &claude_file);
+        claude_args.session_aware = true;
+        install_mcp::run(&cfg, claude_args).unwrap();
+        let installed_claude = std::fs::read_to_string(&claude_file).unwrap();
+        assert!(
+            installed_claude.contains("\"--profile\""),
+            "{installed_claude}"
+        );
+        assert!(installed_claude.contains("\"core\""), "{installed_claude}");
+        let (stripped_claude, removed_claude) = strip_mcp_json_client(
+            &installed_claude,
+            McpClient::ClaudeCode,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_claude, vec!["ai-memory".to_string()]);
+        let claude_json: serde_json::Value = serde_json::from_str(&stripped_claude).unwrap();
+        assert!(claude_json["mcpServers"].get("ai-memory").is_none());
+        assert!(claude_json["mcpServers"].get("keep").is_some());
+
+        // 4. Kimi Code with --flavor gemini + --tool-profile core (AND reversed query-param order)
+        let kimi_file = tmp.path().join("kimi-mcp.json");
+        let mut kimi_args = base_install(McpClient::KimiCode, &kimi_file);
+        kimi_args.flavor = Some(SchemaFlavor::Gemini);
+        install_mcp::run(&cfg, kimi_args).unwrap();
+        let installed_kimi = std::fs::read_to_string(&kimi_file).unwrap();
+        assert!(
+            installed_kimi.contains("http://127.0.0.1:49374/mcp?flavor=gemini&profile=core"),
+            "{installed_kimi}"
+        );
+        let (stripped_kimi, removed_kimi) = strip_mcp_json_client(
+            &installed_kimi,
+            McpClient::KimiCode,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_kimi, vec!["ai-memory".to_string()]);
+        assert_eq!(stripped_kimi.trim(), "{}");
+
+        // Reversed query-param order (?profile=core&flavor=gemini) also matches.
+        let reversed = r#"{"mcpServers":{"ai-memory":{"url":"http://127.0.0.1:49374/mcp?profile=core&flavor=gemini"}}}"#;
+        let (stripped_rev, removed_rev) = strip_mcp_json_client(
+            reversed,
+            McpClient::KimiCode,
+            Some("ai-memory"),
+            "http://127.0.0.1:49374/mcp",
+        )
+        .unwrap();
+        assert_eq!(removed_rev, vec!["ai-memory".to_string()]);
+        assert_eq!(stripped_rev.trim(), "{}");
     }
 
     #[test]

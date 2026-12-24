@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use ai_memory_llm::auth::{CodexAuth, CopilotAuth, CursorAuth, VertexAuth};
 use ai_memory_llm::{
-    AdmittedLlmProvider, AnthropicProvider, Candidate, ChatImage, ChatMessage, ChatRequest,
-    ChatResponse, CodexProvider, CopilotProvider, CursorAgentProvider, DeltaStream,
+    AdmittedLlmProvider, AnthropicProvider, BedrockProvider, Candidate, ChatImage, ChatMessage,
+    ChatRequest, ChatResponse, CodexProvider, CopilotProvider, CursorAgentProvider, DeltaStream,
     FallbackLlmProvider, GeminiProvider, ImageMediaType, LlmError, LlmOperationId, LlmProvider,
     LlmResult, OpenAiCompatProvider, OpenAiOAuthProvider, OpenAiOAuthToken, OpenAiProvider,
     OpenCodeProvider, ProviderHealth, interactive_lane,
@@ -351,6 +351,7 @@ async fn providers_without_image_support_refuse_before_any_network_call() {
                 .unwrap()
                 .with_base_url(server.uri()),
         ),
+        Box::new(BedrockProvider::new(key(), "global.openai.gpt-6-luna", server.uri()).unwrap()),
         Box::new(CopilotProvider::new(copilot, "gpt-5").unwrap()),
         Box::new(CodexProvider::new(codex, "gpt-5.6-luna").unwrap()),
         Box::new(OpenAiOAuthProvider::new(file("oauth.json"), "gpt-5.6-luna").unwrap()),

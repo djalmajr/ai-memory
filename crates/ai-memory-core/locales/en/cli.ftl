@@ -38,6 +38,13 @@ cli-backup-wrote-backup-to = ✓ wrote backup to { $value0 } ({ $value1 })
 cli-bootstrap-note-no-git-found-at-bootstrapping-from-readme-docs-rules-only-git-commit-hi = note: no .git found at { $value0 }; bootstrapping from README/docs/rules only (git-commit history skipped). Pass --repo-path or `git init` to include commits.
 cli-bootstrap-machine-readable-report = { "\u000A" }--- machine-readable ---{ "\u000A" }{ $value0 }
 cli-checkpoints-no-wiki-checkpoints-found = no wiki checkpoints found
+cli-check-diff-not-a-git-repository = `{ $value0 }` is not inside a git repository
+cli-check-diff-invalid-git-revision = invalid git revision `{ $value0 }`: { $value1 }
+cli-check-diff-source-files-route-missing = `/api/v1/source-files` returned 404; start the server with `--enable-api` or `--enable-web` (or upgrade an older server)
+cli-check-diff-no-changed-files = No changed files in repository diff.
+cli-check-diff-no-matches = No memory pages reference the { $value0 } changed file(s).
+cli-check-diff-matches-header = { $value0 } memory page(s) match { $value1 } changed file(s):
+cli-check-diff-matched-files = files: { $value0 }
 cli-commit-committed = committed: { $value0 }
 cli-commit-nothing-to-commit = nothing to commit{ $value0 }
 cli-compact-compact-rewrites-the-whole-database-under-an-exclusive-lock-every-write-bloc = compact rewrites the whole database under an exclusive lock: every write blocks until it finishes, and it needs free disk space of roughly the database's own size.{ "\u000A" }{ "\u000A" }Check `ai-memory status` for the reclaimable figure first, then:{ "\u000A" }{ "\u000A" }  ai-memory compact --confirm
@@ -48,10 +55,11 @@ cli-continue-session-skipping-client-registry-has-an-invalid-linked-at-timestamp
 cli-continue-session-skipping-label = skipping { $value0 }: { $value1 }
 cli-continue-session-continuing-in = continuing { $value0 } in { $value1 }
 cli-continue-session-no-linked-checkout-is-still-usable-skipped-pick-one-explicitly-with-ai-memor = no linked checkout is still usable ({ $value0 } skipped); pick one explicitly with `ai-memory show`
-cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $value0 }/{ $value1 }
+cli-continue-session-checkout-now-resolves-to = checkout now resolves to { $value0 }/{ $value1 }. Run `ai-memory run` in this checkout to relink it.
 cli-curator-choose-either-dry-run-or-stage-not-both = choose either --dry-run or --stage, not both
 cli-delete-page-path-was-passed-empty-specify-the-wiki-page-path-to-delete = --path was passed empty; specify the wiki page path to delete
 cli-delete-page-under = { $value0 } { $value1 } under { $value2 }/{ $value3 }
+cli-delete-page-dry-run-would-delete = delete-page --dry-run: would delete { $value0 } under { $value1 }/{ $value2 }
 cli-doctor-resolving-the-current-working-directory = resolving the current working directory
 cli-doctor-invalid-home-route-map-doctor-did-not-query-a-fallback-server-scope = invalid home route map; doctor did not query a fallback server scope
 cli-embed-dry-run-would-embed-would-page-s-skipped-already-up-to-date = dry-run: would embed { $value0 } page(s), { $value1 } already up-to-date
@@ -76,12 +84,45 @@ cli-message-sent-message-from-from-workspace-from-project-to = Sent message { $v
 cli-message-no-pending-mailbox-messages-for-workspace-project = No pending { $value0 } messages for { $value1 }/{ $value2 }.
 cli-message-pending-mailbox-messages-for-workspace-project-oldest-first = Pending { $value0 } messages for { $value1 }/{ $value2 } (oldest first):
 cli-message-id = { "    " }id: { $value0 }
+cli-message-for-session = { "    " }only session { $value0 } can pop it
+cli-message-for-environment = { "    " }only environment { $value0 } can pop it
+cli-message-expires-at = { "    " }expires { $value0 }
+cli-message-broadcast = { "    " }broadcast: every session can pop it once
+cli-message-broadcast-claimed = { "    " }broadcast: you already popped it
+cli-message-server-does-not-filter-claimable-mail = this server does not support --claimable-only; upgrade it, or list without the flag
+cli-message-server-does-not-broadcast = this server does not support --broadcast and queued message { $value0 } as ordinary mail that one session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
+cli-message-server-does-not-address-session = this server does not support --to-session and queued message { $value0 } as mail any session can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
+cli-message-server-does-not-route-environment = this server does not support --to-environment and queued message { $value0 } as mail any environment can pop; retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
+cli-message-invalid-expiry = --expires-at must be a future RFC 3339 timestamp or YYYY-MM-DD date
+cli-message-unconfirmed-expiry = the server queued message { $value0 } but did not confirm --expires-at. It may remain available indefinitely. Retract it with `ai-memory message cancel --id { $value0 }` and upgrade the server
 cli-message-no-pending-messages-in-workspace-project-s-inbox = No pending messages in { $value0 }/{ $value1 }'s inbox.
 cli-message-message-cancel-requires-exactly-one-of-id-message-id-or-all = message cancel requires exactly one of --id <MESSAGE_ID> or --all
 cli-message-cancelled-message-in-workspace-project = Cancelled { $value0 } { $value1 ->
         [one] message
        *[other] messages
     } in { $value2 }/{ $value3 }.
+cli-message-purge-none = No finished messages were claimed or cancelled at least { $value0 } { $value0 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-would-remove = Would remove { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago (dry run).
+cli-message-purge-removed = Removed { $value0 } finished { $value0 ->
+        [one] message
+       *[other] messages
+    } claimed or cancelled at least { $value1 } { $value1 ->
+        [one] day
+       *[other] days
+    } ago.
+cli-message-purge-project = { "  " }{ $value0 }/{ $value1 }: { $value2 } removed, { $value3 } kept
+cli-message-purge-last-message = { " " }(last message)
+cli-message-purge-last-message-note = A project marked "last message" holds no mail after this purge, so mail no longer keeps it out of the scheduled empty-project cleanup.
+cli-message-purge-confirm-hint = Nothing was deleted. Run again with --confirm to delete these messages.
 cli-mod-ai-memory-scope-workspace-project-from = ai-memory: scope { $value0 }/{ $value1 } ({ $value2 } from { $value3 })
 cli-mod-project-candidate-does-not-exist = project candidate does not exist: { $value0 }
 cli-mod-could-not-derive-project-name-from = could not derive project name from { $value0 }
@@ -97,7 +138,7 @@ cli-move-project-moved-pages-pages-copied-merged-into-existing-project-tail = Mo
 cli-move-project-warning-skipped-count-page-s-could-not-be-read-from-the-source-and-were-skip = Warning: { $value0 } page(s) could not be read from the source and were skipped; the source was NOT purged. Fix and re-run.
 cli-move-project-path-conflict-s-source-page-kept-under-a-de-duplicated-path-both-versions-pr = { $value0 } path conflict(s) — source page kept under a de-duplicated path (both versions preserved):
 cli-move-session-dry-run-nothing-was-written-re-run-with-confirm-to-apply = { "\u000A" }(dry run; nothing was written){ "\u000A" }Re-run with --confirm to apply:{ "\u000A" }{ "\u000A" }  { $value0 }
-cli-pending-writes-no-pending-writes-in-workspace-project = (no pending writes in { $value0 }/{ $value1 })
+cli-pending-writes-no-pending-writes = (no pending writes in { $value0 }/{ $value1 })
 cli-pending-writes-body = { "\u000A" }{ $value0 }{ "\u000A" }{ "\u000A" }--- body ---{ "\u000A" }{ $value1 }
 cli-pending-writes-approved = ✓ approved { $value0 }
 cli-pending-writes-rejected = ✓ rejected { $value0 }
@@ -163,6 +204,8 @@ cli-reset-dry-run-pass-confirm-to-wipe = (dry-run; pass --confirm to wipe)
 cli-restore-source-tarball-not-found = source tarball { $value0 } not found
 cli-restore-restored = restored { $value0 } -> { $value1 }
 cli-restore-restored-the-backup-s-config-toml = restored the backup's config.toml
+cli-restore-kept-explicit-config = Kept the explicit config at { $value0 }. The backup's copy is at { $value1 }. Review it before adopting it because a config can run commands and redirect data.
+cli-restore-explicit-config-pepper-mismatch = Restore stopped before the data swap because the backup's API keys require a different pepper. Set the original [auth].token_pepper in the explicit config at { $value0 } or through AI_MEMORY_AUTH__TOKEN_PEPPER before retrying.
 cli-restore-reading-backup-config = reading the backup's config.toml
 cli-restore-backup-config-invalid-toml = the backup's config.toml is not valid TOML; the live data was not changed
 cli-restore-kept-the-live-config-toml-the-backup-s-copy-is-at-a-config-can-run-commands = kept the live config.toml; the backup's copy is at { $value0 }. A config can run commands and redirect data: review it before adopting it, or rerun with --with-config to restore it in place.
@@ -199,6 +242,7 @@ cli-setup-agent-opencode-dialect-is-valid-only-with-agent-opencode-not = --openc
 cli-setup-agent-cline-discovers-generated-hook-files-in-the-host-user-s-hook-directory-run-a = Cline discovers generated hook files in the host user's hook directory; run `ai-memory install-hooks --agent cline --apply` on that host
 cli-setup-agent-internal-generated-integration-should-have-returned-before-staging-hooks = internal: generated integration should have returned before staging hooks
 cli-setup-agent-ai-memory-setup-agent-emits-shell-powershell-hook-bundles-for-agent-sub-thes = [ai-memory] setup-agent emits shell/PowerShell hook bundles for { $value0 }; these remote/compatibility bundles do not enforce capture-policy capability v1. Install local native hooks instead when policy enforcement is required.
+cli-setup-agent-empty-hook-bundle = No hook scripts found in { $value0 }. Check the bundle or pass --source <dir>.
 cli-setup-agent-extracted-copied-hook-script-s-from-to = ✓ Extracted { $value0 } hook script(s) from { $value1 } to { $value2 }
 cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h = internal: generated integration should have returned before emitting staged hooks
 cli-setup-agent-label-uses-a-typescript-extension-plugin-not-extracted-shell-scripts = # { $value0 } uses a TypeScript extension/plugin, not extracted shell scripts.
@@ -249,14 +293,17 @@ cli-workstream-search-provenance = Provenance: { $value0 }
 cli-workstreams-warning-the-ai-memory-server-ignored-workstream-pagination-showing-its-first = warning: the ai-memory server ignored workstream pagination; showing its first { $value0 } workstreams. Upgrade the server to list them all.
 cli-write-page-path-was-passed-empty-specify-the-wiki-page-path-to-write = --path was passed empty; specify the wiki page path to write
 cli-write-page-wrote-page-id-under = ✓ wrote { $value0 } (page_id={ $value1 }) under { $value2 }/{ $value3 }
+cli-write-page-allow-text-kept = kept from redaction by --allow-text: { $value0 } ×{ $value1 }
+cli-write-page-allow-text-not-applied = warning: the server did not apply --allow-text (it predates the option), so this page was redacted as usual
 cli-install-hooks-scope-project-is-only-supported-for-agent-claude-code-ai-memory-writes-no-pr = `--scope project` is only supported for `--agent claude-code`; ai-memory writes no project-local hook file for { $value0 }
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-the-token-co = [ai-memory] warning: could not persist the hook auth token under { $value0 } ({ $value1 }). The token comes from [auth].bearer_token_file and is never embedded in an agent config, so these hooks will not authenticate until the data dir is writable and `install-hooks --apply` is re-run.
 cli-install-hooks-ai-memory-warning-could-not-persist-the-hook-auth-token-under-e-embedding-it = [ai-memory] warning: could not persist the hook auth token under { $value0 } ({ $value1 }); embedding it in the rendered hook config instead so capture still works. The token is then readable in that file / process argv. To keep it out (recommended), install with a writable host data dir — e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for the docker wrapper — or a native `ai-memory` binary.
 cli-install-hooks-ai-memory-hooks-installing-for-user-user = [ai-memory] hooks installing for user: { $value0 }
 cli-install-hooks-ai-memory-capture-policy-capability-v1-enforced-by-this-selected-integration = [ai-memory] capture-policy capability v1 enforced by this selected integration; re-run --apply to refresh existing installs.
 cli-install-hooks-ai-memory-selected-shell-powershell-compatibility-path-does-not-enforce-capt = [ai-memory] selected shell/PowerShell compatibility path does not enforce capture-policy v1; use a native platform selection or generated integration.
-cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant requires --agent claude-code, codex, or opencode2 on a native hook platform (PosixNative/WindowsNative). The current selection uses the script fallback or a different agent, where the opt-in cannot take effect. Remove --capture-assistant or switch to a supported native install.
+cli-install-hooks-capture-assistant-requires-agent-claude-code-codex-or-opencode2-on-a-native = --capture-assistant requires --agent claude-code, codex, opencode2, antigravity-cli, junie, omp, or pi on a native hook platform (PosixNative/WindowsNative). The current selection uses the script fallback or a different agent, where the opt-in cannot take effect. Remove --capture-assistant or switch to a supported native install.
 cli-install-hooks-no-capture-prompts-and-capture-prompts-require-agent-claude-code-other-agent = --no-capture-prompts and --capture-prompts require --agent claude-code. Other agents may use their prompt hook to deliver handoff context, so removing it could break cross-agent continuity.
+cli-install-hooks-claude-interrupt-skipped = [ai-memory] note: Claude Code { $value0 } does not know the Interrupt hook event (added in 2.1.335), so it was left out. Run this command again after updating Claude Code to add it.
 cli-install-hooks-capture-mode-capture-mode = capture mode: { $value0 }
 cli-install-hooks-repositories-without-a-ai-memory-toml-marker-emit-no-lifecycle-events = { "  " }repositories without a .ai-memory.toml marker emit no lifecycle events
 cli-install-hooks-warning-this-install-uses-script-hooks-which-post-directly-and-cannot-enforc = { "  " }WARNING: this install uses script hooks, which POST directly and cannot enforce the mode. Allowlist is stored but NOT in force here.
@@ -349,6 +396,7 @@ cli-doctor-has-no-schema-version-so-every-muse-command-fails-at-startup-add-sche
 cli-doctor-plugin-plugin-id-for-agent = { "  " }plugin: { $value0 } { $value1 } for { $value2 } ({ $value3 }){ "\u000A" }
 cli-doctor-the-agent-plugin-is-version-but-this-binary-is-run-ai-memory-upgrade-it-upda = ⚠ The { $value0 } plugin is { $value1 } but this binary is { $value2 }. Run `ai-memory upgrade` (it updates the Claude Code plugin too) or update the plugin in { $value3 }.{ "\u000A" }
 cli-doctor-agent-also-has-ai-memory-settings-file-hooks-in-consequence-keep-one-remove = ⚠ { $value0 } also has ai-memory settings-file hooks in { $value1 }. { $value2 }. Keep one: remove the ai-memory entries from that file, or run `{ $value3 }`.{ "\u000A" }
+cli-doctor-hook-events-have-no-bounded-timeout-in-value1-run-value2-to-add-one = ⚠ Claude Code hook events without a bounded timeout: { $value0 } in { $value1 }. A starved host can hold a tool call for the harness default. Run `{ $value2 }` to add one.{ "\u000A" }
 cli-doctor-the-ai-memory-routing-skills-are-installed-in-as-well-as-in-the-plugin-so-ag = ⚠ The ai-memory routing skills are installed in { $value0 } as well as in the plugin, so { $value1 } loads both copies. Keep one: `ai-memory uninstall --only skills --apply` removes the installed ones.{ "\u000A" }
 cli-doctor-an-ai-memory-mcp-server-is-registered-in-as-well-as-by-the-plugin-so-agent-l = ⚠ An ai-memory MCP server is registered in { $value0 } as well as by the plugin, so { $value1 } lists the memory tools twice. Keep one.{ "\u000A" }
 cli-doctor-setting-is-set-in-your-claude-code-settings-the-plugin-s-hooks-do-not-run-an = ⚠ { $value0 } is set in your Claude Code settings: the plugin's hooks do not run and sessions are not captured.{ "\u000A" }
@@ -387,6 +435,7 @@ cli-install-mcp-ai-memory-warning-already-holds-a-different-key-for-this-install
 cli-install-mcp-ai-memory-warning-could-not-store-the-key-under-e-keeping-it-in-the-mcp-entr = [ai-memory] warning: could not store the key under { $value0 } ({ $value1 }); keeping it in the MCP entry, as before
 cli-install-mcp-prime-agent-reads-the-token-from-prime-agent-token-env-export-it-where-you-l = { "  " }Prime Agent reads the token from ${ $value0 }; export it where you launch prime-agent.
 cli-install-mcp-codex-reads-the-token-from-prime-agent-token-env-export-it-where-you-launch = { "  " }Codex reads the token from ${ $value0 }; export it where you launch codex.
+cli-install-mcp-entry-kept-disabled = { "  " }ai-memory warning: { $path } keeps the MCP server '{ $name }' switched off, so { $client } will not load ai-memory until you turn it back on there.
 cli-install-mcp-refusing-to-replace-user-owned-opencode-mcp-entry-in-the-selected-major-vers = refusing to replace user-owned OpenCode MCP entry '{ $value0 }' in the selected major-version location
 cli-install-mcp-refusing-to-replace-a-user-owned-opencode-mcp-entry-in-the-selected-major-ve = refusing to replace a user-owned OpenCode MCP entry '{ $value0 }' in the selected major-version location while migrating the generated alternate entry
 cli-install-mcp-ai-memory-warning-preserving-ambiguous-opencode-mcp-entry-in-the-alternate-m = [ai-memory] warning: preserving ambiguous OpenCode MCP entry '{ $value0 }' in the alternate major-version location
@@ -414,6 +463,7 @@ cli-message-from-agent = { "  " }from: { $value0 }/{ $value1 } (agent: { $value2
 cli-message-sent-by = { "  " }sent by: { $value0 }
 cli-message-subject = { "  " }subject: { $value0 }
 cli-message-nature = { "  " }nature: { $value0 }
+cli-message-intent = { "  " }intent: { $value0 }
 cli-message-created = { "  " }created: { $value0 }
 cli-message-evidence = evidence: { $value0 }
 cli-mod-getting-cwd-for-project-auto-detect = getting CWD for project auto-detect
@@ -447,6 +497,7 @@ cli-profile-scope-one-private-profile-per-user-pass-user-name-to-inspect-one = {
 cli-profile-scope-no-profile-entries-yet = { "  " }scope: no profile entries yet
 cli-profile-digest-at-session-start-baseline-for-new-projects-bytes = { "  " }digest at session start: { $value0 } (baseline for new projects: { $value1 } bytes)
 cli-profile-min-projects-apply-max-lines-llm = { "  " }min_projects = { $value0 }, apply_max_lines = { $value1 }, llm = { $value2 }
+cli-profile-min-sessions-do-not-record = { "  " }min_sessions = { $value0 }, do_not_record = { $value1 }
 cli-profile-every-project-contributes = { "  " }every project contributes
 cli-profile-projects-that-opted-out-profile-contribute-false = { "  " }projects that opted out ([profile] contribute = false):
 cli-profile-listing-the-profile = listing the profile
@@ -467,6 +518,7 @@ cli-profile-project-more-needed-people = { "  " }{ $value0 } ({ $value1 } { $val
     }, { $value3 } more needed{ $value4 })
 cli-profile-edited-by-hand-left-alone = Edited by hand, left alone: { $value0 }
 cli-profile-forgotten-stays-out-until-you-say-it-again = Forgotten, stays out until you say it again: { $value0 }
+cli-profile-blocked-by-do-not-record = Permanently blocked by do_not_record: { $value0 }
 cli-profile-fix-a-wrong-entry-ai-memory-profile-forget-path-reword-it-by-editing-the-pag = Fix a wrong entry: `ai-memory profile forget <path>`; reword it by editing the page (it then stays yours).
 cli-profile-rebuilding-the-profile = rebuilding the profile
 cli-profile-rebuilt-the-profile-read-project-new-candidate-entr-written-unchanged = Rebuilt the { $value0 } profile: read { $value1 } { $value2 ->
@@ -497,6 +549,7 @@ cli-project-registry-canonicalizing-project-binding-checkout = canonicalizing pr
 cli-project-registry-locking-client-project-registry = locking client project registry
 cli-project-registry-serializing-client-project-registry = serializing client project registry
 cli-read-page-path = path: { $value0 }{ "\u000A" }
+cli-read-page-source = source: { $value0 }{ "\u000A" }
 cli-recent-page-s = { $value0 } page(s):{ "\u000A" }
 cli-recovery-acquiring-the-recovery-spool-lock = acquiring the recovery spool lock
 cli-recovery-restoring-previously-quarantined-hook-events = restoring previously quarantined hook events
@@ -571,6 +624,8 @@ cli-setup-create-the-data-dir-and-write-with-a-new-root-bearer-token-in-auth-tok
 cli-setup-keep-the-existing-install-at = { "  " }- keep the existing install at { $value0 } ({ $value1 })
 cli-setup-install-and-start-a-at = { "  " }- install and start a { $value0 } at { $value1 }{ $value2 }
 cli-setup-service-reason-2 = { "  " }- service: { $value0 }
+cli-setup-model-download = When the server next starts, it downloads the local embedding model { $value0 } (about { $value1 } MB) from { $value2 } to { $value3 }. The request sends none of your data; Hugging Face sees your IP address and the time. To turn it off, set `embedding_provider = "none"` in { $value4 } before the server starts.
+cli-setup-model-download-no-config = That file does not exist yet: run `ai-memory init` to create it, edit it, then run `ai-memory setup`.
 cli-setup-wire-no-agent-none-name-one-with-agent-name = { "  " }- wire no agent: none { $value0 }; name one with --agent <name>
 cli-setup-wire-these-agents = { "  " }- wire these agents:
 cli-setup-number-name-leave-it-to-its-enabled-ai-memory-plugin-which-carries-the-hooks = { "      " }{ $value0 }. { $value1 }: leave it to its enabled ai-memory plugin ({ $value2 }), which carries the hooks, MCP entry and skills
@@ -684,6 +739,7 @@ cli-presentation-agent-coverage = Agent coverage
 cli-presentation-agent-row = { "  " }{ $value0 } { $value1 } { $value2 } local ({ $value3 } recent) → { $value4 } captured
 cli-presentation-no-captured-session-check-the-external-producer-and-repository-policy = { "      " }No captured session: check the external producer and repository policy.
 cli-presentation-ran-here-but-nothing-was-captured-install-its-hook-ai-memory-install-hooks-a = { "      " }└ ran here but nothing was captured — install its hook:{ "\u000A" }        ai-memory install-hooks --agent { $value0 } --apply
+cli-presentation-claude-code-uncaptured-may-be-an-sdk-or-acp-host-without-user-setting-sources = { "      " }  if launched by an SDK/ACP host (--setting-sources without `user`, or CLAUDE_AGENT_SDK_*), user-level hooks and plugins do not load; install into the launch folder:{ "\u000A" }        ai-memory install-hooks --agent claude-code --apply --config-file <launch-dir>/.claude/settings.local.json
 cli-presentation-count-session-s-contain-events-from-multiple-capture-sources-backfill-can-al = { "      " }{ $value0 } session(s) contain events from multiple capture sources.{ "\u000A" }      Backfill can also mix source metadata; this does not prove duplicate capture.
 cli-presentation-native-memory-file = { "      " }native memory: { $value0 } ({ $value1 } { $value2 ->
         [one] file
@@ -830,3 +886,9 @@ cli-repair-split-done = Joined: { $workspace }/{ $project } now owns { $identity
 cli-reclaim-ledger-versions-breakdown = { $value0 } superseded version(s); { $value1 } live head(s).
 cli-reclaim-ledger-versions-would-delete-total = Would delete { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
 cli-reclaim-ledger-versions-deleted-total = Deleted { $value0 } ledger row(s) across { $value1 } ledger path(s), carrying { $value2 } of page body.
+
+cli-http-launch-endpoint-hint = The configured endpoint { $value0 } did not return ai-memory's expected health response. Another service may be using this address, or the server URL or proxy routing may be incorrect. Check which process owns the port and verify the configured server URL (including its base path). Use a free port for ai-memory and update its clients consistently, or move the conflicting service; then run `ai-memory setup` for a local installation. The HTTP error below is the original launch failure.
+cli-http-launch-route-hint = The endpoint { $value0 } returned the expected health JSON, but rejected the managed-workstream request. Check that the server supports managed workstreams and that the proxy forwards this route and HTTP method. The HTTP error below is the original launch failure.
+cli-http-server-response-empty = { $method } { $path }: server returned { $status }
+cli-http-unexpected-json = expected a JSON response matching this command; the server returned an incompatible response
+cli-http-launch-response-hint = The endpoint { $value0 } returned the expected health JSON, but the CLI could not read the managed-workstream response. The operation may have completed. Inspect the server or proxy response before retrying. Original response details follow.

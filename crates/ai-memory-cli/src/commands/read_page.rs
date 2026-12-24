@@ -29,6 +29,9 @@ struct PageContent {
     title: Option<String>,
     body: String,
     frontmatter: serde_json::Value,
+    /// The server marks reads from the index when the Markdown file is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    served_from: Option<String>,
     /// Set by the server when the page's `expires_at` TTL has passed: the
     /// exact-path read still answers, while `search` no longer lists the page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -38,9 +41,9 @@ struct PageContent {
 /// Run the `read-page` subcommand.
 ///
 /// # Errors
-/// Returns an error if an explicit scope flag, `--path`, or the query is empty;
-/// the server is unreachable; returns non-2xx; or neither `--path` nor a query
-/// is supplied.
+/// Returns an error if an explicit scope flag or `--path` is empty, the query
+/// is empty without `--path`, neither `--path` nor a query is supplied, or the
+/// server is unreachable or returns non-2xx.
 pub async fn run(config: &Config, args: ReadPageArgs) -> Result<()> {
     let i18n = &config.i18n;
     super::refuse_empty_explicit(args.workspace.as_deref(), "--workspace")?;
@@ -56,7 +59,7 @@ pub async fn run(config: &Config, args: ReadPageArgs) -> Result<()> {
         None => None,
     };
     let query = match args.query.as_deref() {
-        Some(q) if q.trim().is_empty() => {
+        Some(q) if path.is_none() && q.trim().is_empty() => {
             bail!(
                 "{}",
                 i18n.text(
@@ -105,9 +108,11 @@ pub async fn run(config: &Config, args: ReadPageArgs) -> Result<()> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&page)?);
+        let json = serde_json::to_string_pretty(&page)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
-        print!("{}", render_text(&config.i18n, &page));
+        let text = render_text(&config.i18n, &page);
+        crate::terminal::write_stdout(format_args!("{text}"))?;
     }
     Ok(())
 }
@@ -121,6 +126,9 @@ fn render_text(i18n: &ai_memory_core::i18n::Localizer, page: &PageContent) -> St
         "cli-read-page-path",
         &[("value0", terminal_text(&page.path))],
     ));
+    if let Some(source) = &page.served_from {
+        out.push_str(&i18n.format("cli-read-page-source", &[("value0", terminal_text(source))]));
+    }
     if page.expired {
         out.push_str(&i18n.text("cli-read-page-expired-true"));
     }
@@ -144,6 +152,7 @@ mod tests {
             title: Some("Example".into()),
             body: "body".into(),
             frontmatter: serde_json::json!({}),
+            served_from: None,
             expired,
         }
     }
@@ -161,6 +170,23 @@ mod tests {
     }
 
     #[test]
+    fn database_fallback_survives_json_and_text_output() {
+        use ai_memory_core::i18n::{Language, Localizer};
+
+        let mut response = serde_json::to_value(page(true)).unwrap();
+        response["served_from"] = serde_json::json!("db-fallback");
+        let parsed: PageContent = serde_json::from_value(response.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), response);
+        let en = render_text(&Localizer::default(), &parsed);
+        assert!(
+            en.contains("source: db-fallback\nexpired: true\n\nbody\n"),
+            "{en}"
+        );
+        let pt = render_text(&Localizer::new(Language::PortugueseBrazil), &parsed);
+        assert!(pt.contains("origem: db-fallback\n"), "{pt}");
+    }
+
+    #[test]
     fn older_server_response_defaults_to_live() {
         let parsed: PageContent = serde_json::from_value(serde_json::json!({
             "path": "notes/example.md",
@@ -170,6 +196,12 @@ mod tests {
         }))
         .unwrap();
         assert!(!parsed.expired);
+        assert!(
+            serde_json::to_value(parsed)
+                .unwrap()
+                .get("served_from")
+                .is_none()
+        );
     }
 
     fn args(

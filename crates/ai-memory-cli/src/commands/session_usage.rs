@@ -16,9 +16,11 @@
 //! transcripts (a Claude Code JSONL and Codex rollout files up to 103 MB),
 //! not just documentation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+
+use ai_memory_core::lower_hex;
 
 #[path = "session_usage_context.rs"]
 mod response_context;
@@ -142,7 +144,7 @@ fn fingerprint(file: &mut std::fs::File, start: u64, len: u64) -> std::io::Resul
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.take(len).read_to_end(&mut bytes)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+    Ok(lower_hex(Sha256::digest(bytes)))
 }
 
 /// Read forward in bounded batches, including after a capture gap. The routing
@@ -170,7 +172,7 @@ fn read_live_calls(
     let cursor_path = data_dir
         .join("hook-state")
         .join("token-usage")
-        .join(format!("{:x}.json", Sha256::digest(key)));
+        .join(format!("{}.json", lower_hex(Sha256::digest(key))));
     let mut cursor = std::fs::File::open(&cursor_path)
         .ok()
         .and_then(|file| {
@@ -415,12 +417,9 @@ const MAX_SUBAGENT_TRANSCRIPTS: usize = 256;
 /// session produces (observed up to 103 MB locally).
 const CODEX_TAIL_SCAN_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Sum `message.usage` across every non-meta assistant record in a Claude
-/// Code JSONL transcript, deduplicating by `message.id`. Verified against a
-/// real 2096-line/531-assistant-record local transcript: Claude Code's own
-/// writer emits the same finalized message twice in a row (streaming, then
-/// finalized) with byte-identical usage on every duplicate observed —
-/// summing without the dedup roughly doubled the true total there.
+/// Sum the highest usage counters reported for each Claude Code response.
+/// Streamed records can repeat a `message.id` with identical usage or
+/// update individual counters as the response finishes.
 ///
 /// The session's subagent transcripts are summed with it, since the session
 /// transcript holds none of their responses. They share its
@@ -446,21 +445,30 @@ pub fn extract_claude_code_usage(transcript_path: &Path) -> Option<SessionUsage>
         budget = rest;
         totals.add(std::io::BufReader::new(file));
     }
-    totals.usage.model = model;
-    totals.any.then_some(totals.usage)
+    if totals.by_id.is_empty() {
+        return None;
+    }
+    let mut usage = SessionUsage {
+        model,
+        ..SessionUsage::default()
+    };
+    for [input, output, cache_write, cache_read] in totals.by_id.into_values() {
+        usage.input_tokens += input;
+        usage.output_tokens += output;
+        usage.cache_write_tokens += cache_write;
+        usage.cache_read_tokens += cache_read;
+    }
+    Some(usage)
 }
 
 /// Responses summed across the transcripts of one Claude Code session.
 #[derive(Default)]
 struct ClaudeCodeTotals {
-    usage: SessionUsage,
-    seen_ids: HashSet<String>,
-    any: bool,
+    by_id: HashMap<String, [u64; 4]>,
 }
 
 impl ClaudeCodeTotals {
-    /// Add one transcript's responses, skipping ids already counted. Returns
-    /// the last model it names.
+    /// Add one transcript's usage updates and return the last new response's model.
     fn add(&mut self, reader: impl std::io::BufRead) -> Option<String> {
         let mut model = None;
         for line in reader.lines() {
@@ -483,20 +491,26 @@ impl ClaudeCodeTotals {
             let Some(id) = message.get("id").and_then(serde_json::Value::as_str) else {
                 continue;
             };
-            if !self.seen_ids.insert(id.to_owned()) {
-                continue;
-            }
-            let Some(usage) = message.get("usage") else {
+            let Some(usage) = message.get("usage").filter(|value| value.is_object()) else {
                 continue;
             };
-            self.usage.input_tokens += u64_field(usage, "input_tokens");
-            self.usage.output_tokens += u64_field(usage, "output_tokens");
-            self.usage.cache_write_tokens += u64_field(usage, "cache_creation_input_tokens");
-            self.usage.cache_read_tokens += u64_field(usage, "cache_read_input_tokens");
-            if let Some(name) = message.get("model").and_then(serde_json::Value::as_str) {
-                model = Some(name.to_owned());
+            let highest = match self.by_id.entry(id.to_owned()) {
+                Entry::Vacant(entry) => {
+                    if let Some(name) = message.get("model").and_then(serde_json::Value::as_str) {
+                        model = Some(name.to_owned());
+                    }
+                    entry.insert([0; 4])
+                }
+                Entry::Occupied(entry) => entry.into_mut(),
+            };
+            for (counter, field) in highest.iter_mut().zip([
+                "input_tokens",
+                "output_tokens",
+                "cache_creation_input_tokens",
+                "cache_read_input_tokens",
+            ]) {
+                *counter = (*counter).max(u64_field(usage, field));
             }
-            self.any = true;
         }
         model
     }
@@ -636,7 +650,7 @@ pub fn locate_codex_rollout(codex_home: &Path, session_id: &str) -> Option<PathB
         }
         if let Ok(time) = jiff::Timestamp::from_millisecond(ms) {
             let day = root.join(
-                time.to_zoned(jiff::tz::TimeZone::UTC)
+                time.to_zoned_datetime(jiff::tz::TimeZone::UTC)
                     .strftime("%Y/%m/%d")
                     .to_string(),
             );
@@ -709,6 +723,87 @@ pub fn locate_claude_code_transcript(
     path.is_file().then_some(path)
 }
 
+/// Locate a Junie CLI session journal (`<junie_home>/sessions/<id>/events.jsonl`)
+/// by native session id. Rejects path-traversal or non-identifier ids.
+#[must_use]
+pub fn locate_junie_events(junie_home: &Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || !session_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || session_id.contains("..")
+    {
+        return None;
+    }
+    let path = junie_home
+        .join("sessions")
+        .join(session_id)
+        .join("events.jsonl");
+    path.is_file().then_some(path)
+}
+
+/// Read the latest cumulative `SessionCostTrajectorySnapshotEvent` from a
+/// Junie CLI `events.jsonl` journal using a bounded tail scan (same safety
+/// contract as [`extract_codex_usage`]).
+#[must_use]
+pub fn extract_junie_usage(events_path: &Path) -> Option<SessionUsage> {
+    let mut file = std::fs::File::open(events_path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(CODEX_TAIL_SCAN_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if value.get("kind").and_then(serde_json::Value::as_str)
+            != Some("SessionCostTrajectorySnapshotEvent")
+        {
+            continue;
+        }
+        let Some(snapshot) = value.get("snapshot") else {
+            continue;
+        };
+        let Some(totals) = snapshot.get("totals") else {
+            continue;
+        };
+        let input_tokens = u64_field(totals, "inputTokens");
+        let output_tokens = u64_field(totals, "outputTokens");
+        let cache_write_tokens = u64_field(totals, "cacheCreateInputTokens");
+        let cache_read_tokens = u64_field(totals, "cacheReadTokens");
+        if input_tokens == 0
+            && output_tokens == 0
+            && cache_write_tokens == 0
+            && cache_read_tokens == 0
+        {
+            continue;
+        }
+        let model = snapshot
+            .get("attributedGroups")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|groups| {
+                groups.iter().find_map(|group| {
+                    group
+                        .get("modelName")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && s.len() <= 512)
+                        .map(str::to_owned)
+                })
+            });
+        return Some(SessionUsage {
+            input_tokens,
+            output_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+            model,
+        });
+    }
+    None
+}
+
 /// Maximum bytes read from a cached Antigravity CLI usage snapshot.
 const MAX_ANTIGRAVITY_USAGE_SNAPSHOT_BYTES: u64 = 16 * 1024;
 /// Maximum cached per-session Antigravity CLI usage snapshot files retained
@@ -736,9 +831,10 @@ struct AntigravityUsageSnapshot {
 #[must_use]
 pub fn antigravity_usage_snapshot_path(data_dir: &Path, session_id: &str) -> PathBuf {
     use sha2::{Digest as _, Sha256};
-    data_dir
-        .join("antigravity-usage")
-        .join(format!("{:x}.json", Sha256::digest(session_id.as_bytes())))
+    data_dir.join("antigravity-usage").join(format!(
+        "{}.json",
+        lower_hex(Sha256::digest(session_id.as_bytes()))
+    ))
 }
 
 /// Parse measured cumulative session token usage from an Antigravity CLI
@@ -1205,6 +1301,35 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_session_totals_include_final_usage_from_streamed_responses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("session.jsonl");
+        let placeholder = r#"{"type":"assistant","message":{"id":"msg_2"}}"#;
+        let final_row = serde_json::json!({
+            "type": "assistant",
+            "message": {
+                "id": "msg_1",
+                "usage": {"input_tokens": 10, "output_tokens": 60, "cache_read_input_tokens": 0}
+            }
+        })
+        .to_string();
+        let rows = [
+            claude_line("msg_1", 10, 2, 5, 3),
+            placeholder.to_owned(),
+            claude_line("msg_2", 4, 8, 1, 9),
+            final_row.clone(),
+            final_row,
+        ];
+        std::fs::write(&path, rows.join("\n")).unwrap();
+
+        let usage = extract_claude_code_usage(&path).unwrap();
+        assert_eq!(usage.input_tokens, 14);
+        assert_eq!(usage.output_tokens, 68);
+        assert_eq!(usage.cache_write_tokens, 6);
+        assert_eq!(usage.cache_read_tokens, 12);
+    }
+
+    #[test]
     fn claude_code_sums_usage_and_dedups_by_message_id() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("session.jsonl");
@@ -1564,5 +1689,62 @@ mod tests {
         assert_eq!(usage.cache_read_tokens, 90);
         assert_eq!(usage.cache_write_tokens, 0);
         assert_eq!(usage.model.as_deref(), Some("Gemini 3.8 Flash (High)"));
+    }
+
+    #[test]
+    fn locate_and_extract_junie_usage_reads_latest_cost_trajectory_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "61df15cc-e235-42c2-96d0-f622a39e38fa";
+        let events_path = tmp
+            .path()
+            .join("sessions")
+            .join(session_id)
+            .join("events.jsonl");
+        std::fs::create_dir_all(events_path.parent().unwrap()).unwrap();
+        let lines = [
+            serde_json::json!({
+                "kind": "SessionCostTrajectorySnapshotEvent",
+                "snapshot": {
+                    "totals": {
+                        "inputTokens": 100,
+                        "outputTokens": 20,
+                        "cacheReadTokens": 50,
+                        "cacheCreateInputTokens": 10
+                    },
+                    "attributedGroups": [{"modelName": "claude-sonnet-4-6"}]
+                }
+            }),
+            serde_json::json!({
+                "kind": "SessionCostTrajectorySnapshotEvent",
+                "snapshot": {
+                    "totals": {
+                        "inputTokens": 420,
+                        "outputTokens": 95,
+                        "cacheReadTokens": 180,
+                        "cacheCreateInputTokens": 45
+                    },
+                    "attributedGroups": [{"modelName": "gpt-5.4"}]
+                }
+            }),
+        ];
+        std::fs::write(
+            &events_path,
+            lines.iter().map(|v| format!("{v}\n")).collect::<String>(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            locate_junie_events(tmp.path(), session_id),
+            Some(events_path.clone())
+        );
+        assert!(locate_junie_events(tmp.path(), "../escape").is_none());
+        assert!(locate_junie_events(tmp.path(), "").is_none());
+
+        let usage = extract_junie_usage(&events_path).unwrap();
+        assert_eq!(usage.input_tokens, 420);
+        assert_eq!(usage.output_tokens, 95);
+        assert_eq!(usage.cache_read_tokens, 180);
+        assert_eq!(usage.cache_write_tokens, 45);
+        assert_eq!(usage.model.as_deref(), Some("gpt-5.4"));
     }
 }

@@ -5,6 +5,14 @@ running ai-memory server. This crate is deliberately isolated from the root
 workspace: its `Cargo.toml` has its own `[workspace]`, uses only crates.io
 dependencies, and is not included in root `cargo test --workspace`.
 
+Prebuilt `ai-memory-importer-<platform>.tar.gz` archives (with `.sha256`
+checksums) ship next to the server archives in each GitHub release for Linux
+(`x86_64`, `aarch64`) and macOS (`aarch64`, `x86_64`), so a cron/timer host no
+longer needs a Rust toolchain to follow upgrades. The importer must match the
+server version — use the archive from the same release tag. Build from source
+with `cargo build --release --manifest-path companions/ai-memory-importer/Cargo.toml`
+only on platforms without a prebuilt asset.
+
 ## Supported sources
 
 ### OMC wiki directory
@@ -12,35 +20,68 @@ dependencies, and is not included in root `cargo test --workspace`.
 The original importer supports oh-my-claudecode / OMC flat Markdown wiki
 directories. It reads only top-level `*.md` files, skips `index.md` and
 `session-log-*` by default, and writes deterministic destination paths under
-`omc/<slug>.md`.
+`omc/<slug>.md`. File names that share a slug because it drops their non-ASCII
+letters get a digest suffix, `omc/<slug>-<hash>.md`.
 
 ### Generic external conversations
 
-`external-conversation` accepts one deliberately small interchange format:
+`external-conversation` accepts one deliberately small interchange format from a
+regular file (`--file <path>`) or bounded standard input (`--file -`):
 
 ```json
 {
   "project": "my-project",
-  "source": "chatgpt",
+  "source": "openbot",
   "session_id": "exported-conversation-id",
+  "started_at": "2026-12-02T10:00:00Z",
+  "ended_at": "2026-12-02T10:05:00Z",
   "messages": [
-    { "role": "user", "content": "What evidence supports this claim?" },
-    { "role": "assistant", "content": "The source supports only part of it." }
+    {
+      "role": "user",
+      "content": "What evidence supports this claim?",
+      "occurred_at": "2026-12-02T10:00:05Z"
+    },
+    {
+      "role": "assistant",
+      "content": "The source supports only part of it.",
+      "occurred_at": "2026-12-02T10:00:12Z"
+    }
   ]
 }
 ```
 
-Roles are `system`, `user`, or `assistant`. Product-specific ChatGPT, Claude
-Desktop, Markdown, or other export adapters intentionally stay outside this
-repository; they only need to emit the generic envelope.
+Roles are `system`, `user`, or `assistant`. `started_at`, `ended_at`, and
+per-message `occurred_at` are optional RFC 3339 timestamps forwarded as
+`occurred_at` on the corresponding `session-start`, message, and `session-end`
+hook payloads. Product-specific OpenBot, ChatGPT, Claude Desktop, Markdown, or
+other SQLite/export adapters intentionally stay outside this repository; they
+only need to emit the generic envelope (for example, piping `sqlite3` / `jq`
+output into `--file -` on a periodic timer for hookless desktop harnesses).
+
+A message may also carry an optional `author`, the participant who wrote it
+(for example `"author": "Ana Souza"` on a `user` message in a group chat). It
+is a single line of at most 128 bytes with no control characters or Unicode
+line/paragraph separators, and it goes through the same local scrub as the
+content. The importer writes it as an `<author>: ` prefix on the message text,
+so the stored observation and its title read
+`Ana Souza: What evidence supports this claim?`. The author is display text
+only: it is not an ai-memory user, not an auth principal, and not a page's
+`author_id`. The prefix counts toward the message's size cap. A message
+without `author` is sent exactly as before, so its ingest key is unchanged;
+adding, changing or removing an author on an existing message gives that
+message a new key, and a re-import stores it again.
 
 The importer replays the conversation through ai-memory's public hook pipeline:
 one `session-start`, the ordered messages, and one `session-end`. User messages
 use the canonical `user-prompt` event. Assistant/system messages use the
 validated `ai-memory-importer` extension vocabulary so their role and body stay
-available to later consolidation. The whole sequence uses `/hook/batch`, whose
-inline processing preserves order and does not return until the session page
-and other SessionEnd effects have landed.
+available to later consolidation. Events are delivered sequentially through
+`/hook/batch` in chunks of up to 256 items with `session-end` last, preserving
+order and waiting for the session page and SessionEnd effects to land. Pass
+`--no-handoff` (`auto_handoff=0`) when importing historical archives that should
+not create an automatic SessionEnd handoff; omit it for live/timer sync so each
+new turn refreshes the session summary and supersedes any unclaimed auto-handoff
+via `ReEnd`.
 
 Imported sessions use the dedicated `agent=external-import` wire identity,
 never a live `codex` or `claude-code` identity. Core's tolerant unknown-agent
@@ -64,9 +105,11 @@ reserved family.
 `agentmemory-vault --dir <vault>` reads the Obsidian vault agentmemory's
 Obsidian export writes: `memories/`, `lessons/`, `crystals/` and `sessions/`,
 each page with YAML frontmatter and `[[id]]` wikilinks. The generated `MOC.md`
-index is skipped. A wikilink to another imported page is rewritten to its new
-path; a link to anything else becomes plain text. `--workspace` and
-`--project` name the one destination.
+index is skipped. In prose, a wikilink to another imported page is rewritten to
+its new path and a link to anything else becomes plain text. Code blocks and
+inline code spans stay literal, including examples inside lists and block quotes
+and spans that cross line breaks. `--workspace` and `--project` name the one
+destination.
 
 `agentmemory-export --file <export.json> --mapping <mapping.json>` reads the
 `ExportData` JSON file agentmemory's export command writes. It takes a file
@@ -126,11 +169,17 @@ stubs for them.
 
 ### claude-mem SQLite
 
-`claude-mem --mapping <mapping.json>` reads claude-mem's local SQLite database
-(`~/.claude-mem/claude-mem.db`, or `--database <path>`). It imports only the
-model-produced observations and session summaries. Raw tool calls and event
-payloads are never read. Observation types `sensitive` and `security_alert`
-are skipped and counted without copying their bodies into the manifest;
+`claude-mem --mapping <mapping.json>` reads the SQLite file named by
+`--database <path>`. Without that flag, it looks for `claude-mem.db` where
+claude-mem keeps it: in `CLAUDE_MEM_DATA_DIR`, else in the
+`CLAUDE_MEM_DATA_DIR` that `~/.claude-mem/settings.json` names, else in
+`~/.claude-mem`. A leading `~/` expands to the home directory
+(`%USERPROFILE%` on Windows). Only that one value is read from the settings
+file, which also holds claude-mem's API keys.
+It imports only the model-produced observations and
+session summaries. Raw tool calls and event payloads are never read.
+Observation types `sensitive` and `security_alert` are skipped and counted
+without copying their bodies into the manifest;
 `security_note` is retained as an ai-memory `gotcha`.
 
 The mapping format follows `agentmemory-export`: `projects` maps claude-mem's
@@ -189,6 +238,15 @@ stored page, read through `memory_read_page`, which returns at most 64,000
 characters of a body; a page longer than that cannot be compared, so its
 rerun fails with that reason instead of being reported as present.
 
+A rerun also stops when the page is an import of the same file whose text
+differs from what the run would write. This happens when the server redacted
+something in the text, when an older importer release redacted differently, when
+`--title` changed, or when someone edited the page. Nothing is replaced and
+nothing is lost: the document is already imported, and you can leave the page
+as it is. To write it again, delete the page with the `ai-memory delete-page`
+command the error prints and rerun the import. A document the server redacts
+stops every later rerun this way.
+
 This is text extraction, not a media pipeline. Image-only PDFs need OCR before
 import. Images, raw audio/video, and proprietary media transcription are not
 supported; provide a completed VTT or SRT transcript instead. The original
@@ -198,25 +256,44 @@ are excluded. Review `--show-body` before every live import of a document whose
 visibility rules matter.
 
 DOCX and PPTX extraction preserves explicit run-level line breaks, including
-DOCX carriage returns and formatted PPTX breaks, and DOCX tabs. Paired XML
-start/end tags and self-closing tags produce the same separators.
+DOCX carriage returns and formatted PPTX breaks. Both ordinary and
+positional DOCX tabs become tab characters. Paired XML start/end tags and
+self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
+PPTX speaker notes omit automatically generated slide numbers.
+When a DOCX or PPTX file stores several versions of a text box in
+`mc:AlternateContent`, the importer keeps the first version with text.
+This avoids duplicate paragraphs and preserves the fallback text when
+the first version is a picture.
+
+For DOCX text with ruby annotations, the importer keeps the base text and
+omits the pronunciation guides so words remain searchable.
 
 XLSX extraction reads the base cell text and omits pronunciation annotations.
 A blank cell that the workbook omitted stays in its column when the gap is
 at most 32 columns, so a later value remains under its header. A wider jump
 keeps a single separator and is not expanded into the empty rectangle.
-It accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml` part
-alongside numbered worksheet parts.
+Cells without an explicit address occupy the next column, starting at A in
+each row.
+An explicit empty row separates filled rows whether its XML tag is paired or
+self-closing.
+A shared-string cell with no value stays blank in its column. A nonempty
+index must still point to an entry in the shared-string table.
+The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
+part alongside numbered worksheet parts.
 
 XLSX worksheet and PPTX slide relationship IDs accept any prefix bound to the
 Office relationship namespace, including the Transitional and Strict variants.
 PPTX imports follow the presentation's slide order when the deck contains
-PowerPoint sections.
+PowerPoint sections. They accept the Open XML SDK's unnumbered
+`ppt/slides/slide.xml` and `ppt/notesSlides/notesSlide.xml` alongside numbered
+slide and notes parts.
 
 VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
-between cues. WebVTT comments are omitted; identifiers such as `NOTE123` keep
-their cue text. WebVTT character references such as `&amp;` and `&#233;` are
+between cues. WebVTT skips comments, styles, and regions. When the next line
+contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
+and the importer keeps the spoken text.
+WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
 
@@ -229,6 +306,10 @@ character references retain their original spelling.
   opens ai-memory SQLite or wiki files directly or deletes pages.
 - The destination workspace/project must already exist unless
   `--create-destination` is passed.
+- The OMC route checks for existing projects and pages through `/api/v1`, so
+  the server must run with `--enable-api` (or `--enable-web`). Without it,
+  every `/api/v1` path answers a bare `404`, and the import stops before
+  writing rather than treating every page as absent.
 - Existing OMC destination pages abort the import unless `--overwrite` is
   passed. The importer also re-checks each page immediately before writing.
   This is best-effort protection: a concurrent writer could still race between
@@ -237,20 +318,31 @@ character references retain their original spelling.
 - The OMC route stops on the first live-write error and updates the manifest
   with completed writes and the failed checkpoint.
 - Path handling fails closed: absolute paths, `..`, unsafe destination paths,
-  and reserved/internal destination prefixes are rejected. Duplicate generated
-  destination paths abort planning.
+  and reserved/internal destination prefixes are rejected, as is a path
+  component the server refuses as a Windows device name (`aux.md`, `CON.md`,
+  `com1.md`, …). Duplicate generated destination paths abort planning.
+- Each OMC page is read with a 2 MiB cap; a larger page aborts planning with an
+  error naming the file.
 - Dry-run output does not print full page bodies unless `--show-body` is passed.
 - The OMC route maps only endpoint-supported metadata: `title`, `kind`, `tier`,
   `tags`, `pinned`, and `body`. Unknown frontmatter is ignored.
+- OMC and agentmemory vault imports read LF and CRLF frontmatter delimiters
+  even when the two delimiters use different line endings.
 - Manifests use randomized private temporary files in the destination directory,
-  sync their contents, and atomically replace the previous manifest. For
-  file-based imports, choose a manifest path separate from the source and
-  any mapping file.
-- Auth comes only from `AI_MEMORY_AUTH_TOKEN`; there is intentionally no CLI
-  token argument.
+  sync their contents, and atomically replace the previous manifest. Choose a
+  manifest path separate from every imported source page, source file, and
+  mapping file.
+- The bearer token resolves, first non-empty winning: `AI_MEMORY_AUTH_TOKEN`,
+  then `--auth-token-file <PATH>`, then `<--data-dir>/auth-tokens/default` (the
+  CLI's stored root credential). A timer host that already ran `ai-memory init`
+  / `auth enable` can point `--data-dir` at its install instead of exporting the
+  token by hand. The token value itself is never a CLI argument. An explicit
+  `--auth-token-file` that is missing or empty is an error; an absent default
+  data-dir token simply falls through to an anonymous request.
 - External conversations are fully parsed, schema-checked, bounded, and
-  sanitized before any manifest or HTTP request is created. Unknown fields and
-  roles fail closed. Limits are 2 MiB per file, 128 messages, and 1 MiB total
+  sanitized before any manifest or HTTP request is created. Unknown fields,
+  roles, and malformed or control-character timestamps fail closed. Limits are
+  2 MiB per file (or `--file -` stdin stream), 1,000 messages, and 1 MiB total
   message content. Oversized individual messages are UTF-8-safely truncated to
   the same durable hook caps: 16 KiB for user prompts and 2,000 bytes for
   extension messages. The dry-run and manifest report the truncation count.
@@ -258,18 +350,33 @@ character references retain their original spelling.
   and then cross ai-memory's normal server sanitizer as a second boundary.
   The [shared private privacy helpers](../ai-memory-client) scrub nested values
   before event hashes, previews, manifests and delivery. Sensitive native source
-  identities are refused before deriving an imported session ID or writing a
-  manifest. Valid native session strings are preserved exactly. UTF-8 byte caps
-  keep complete redaction markers, and numeric token metrics use an exact
-  11-name allowlist. Body provenance remains untrusted and cannot supply actor
-  or destination authority.
+  identities and timestamps are refused before deriving an imported session ID
+  or writing a manifest. Valid native session strings are preserved exactly.
+  UTF-8 byte caps keep complete redaction markers, and numeric token metrics use
+  an exact 11-name allowlist. Body provenance remains untrusted and cannot
+  supply actor or destination authority.
 - Stable session IDs derive from `(workspace, project, source, session_id)`.
-  Each replay event has a stable `ingest_key`; a changed transcript gets a new
-  terminal generation key, so rerunning an interrupted import is safe and
-  appending to an export re-runs SessionEnd after the new messages.
-- A live conversation import is one ordered hook batch. If the server accepts
-  only a prefix, the manifest is marked failed with its accepted count; rerun
-  the same source to resume via the stable keys.
+  Each replay event has a deterministic `ingest_key` over
+  `(session_id, index, role, sanitized_content)` (excluding `occurred_at` and
+  `ended_at`). The importer sends `ingest_retain=1`, so the server keeps each
+  event's key for the imported session's lifetime instead of sweeping it on the
+  ordinary 30-day key TTL. A timer may rerun the same source indefinitely:
+  unchanged events stay deduplicated and only new messages are written. Keys
+  written by an older importer are upgraded to retained in place on the first
+  re-import, so upgrading does not re-duplicate the transcript. The key also changes
+  when an importer release redacts a message differently. Importing a
+  conversation again that 3.7.5 or older imported stores a second copy of each
+  message holding a credential shape that release missed, such as
+  `DB_PASSWORD=…`; its other messages are recognized. The second copy is
+  redacted like the first, and later reruns are recognized. New messages rotate
+  the terminal `session-end` key so the server runs `ReEnd` to refresh the
+  session summary and supersede any prior unclaimed auto-handoff.
+- A live conversation import delivers ordered `/hook/batch` chunks of up to 256
+  events with `session-end` last (`--no-handoff` appends `auto_handoff=0` when
+  automatic handoffs are unwanted). If the server accepts only a prefix, the
+  manifest is marked failed with its accepted count. Rerun the same source
+  while its accepted event keys are still retained to resume via the stable
+  keys.
 - There is no inbox or watch-folder mode. Import is an explicit one-shot
   operation.
 
@@ -285,6 +392,8 @@ The agentmemory routes keep the same dry-run default, `--apply` plus
   `session-logs`, `procedures`, `decisions`, `gotchas`, `profile`) or starts
   with `_` or `.` are refused. Every planned path is checked to stay under the
   prefix, and two records that map to one path abort the plan.
+  Each session can have at most one summary. If two summaries share a
+  `sessionId`, resolve the duplicate in the export before importing.
 - Vault folders and entries that are symlinks are refused; hidden entries and
   non-Markdown files are skipped and counted. Pages are capped at 1 MiB each
   and 100,000 per vault; an export file at 256 MiB.
@@ -321,9 +430,10 @@ layout over it, and the old version stays in the page's history.
 The document route adds these boundaries:
 
 - It accepts one explicit regular file on Unix, refuses a final-component
-  symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source is
-  capped at 32 MiB. Document import currently fails closed on native Windows;
-  use WSL2 until equivalent handle identity checks are implemented.
+  symlink, opens with `O_NOFOLLOW`, and verifies the opened inode. The source
+  is capped at 32 MiB.
+  Document import currently fails closed on native Windows; use WSL2 until
+  equivalent handle identity checks are implemented.
 - Office ZIP containers are preflighted before extraction: at most 4,096
   entries, 16 MiB per entry, and 64 MiB claimed expanded size. XLSX extraction
   streams at most 64 sheets and 100,000 actual cells without materializing the
@@ -336,7 +446,8 @@ The document route adds these boundaries:
   support conditional writes, and a conflicting page counts as the same import
   only when its complete body equals the current sanitized plan. A provenance
   marker alone is never trusted. No document content grants authority or
-  changes the destination scope.
+  changes the destination scope. If reading the existing page fails, the
+  manifest marks verification failed and a rerun can check the page again.
 
 ## Usage
 
@@ -369,6 +480,11 @@ Options:
 - `--server-url URL`: ai-memory server URL; defaults to
   `http://127.0.0.1:49374`, or `AI_MEMORY_SERVER_URL` when set. A URL path is
   treated as the base path.
+- `--auth-token-file PATH`: read the bearer from this file instead of
+  `AI_MEMORY_AUTH_TOKEN`.
+- `--data-dir PATH`: ai-memory data directory; its `auth-tokens/default` file
+  is used when no token is given another way. These two flags are shared by
+  every import subcommand.
 - `--create-destination`: allow `/admin/write-page` to auto-create the
   workspace/project after the read preflight fails.
 - `--overwrite`: replace existing destination pages.
@@ -419,7 +535,7 @@ cargo run --manifest-path companions/ai-memory-importer/Cargo.toml -- \
   --workspace default --show-body
 ```
 
-Live replay:
+Live replay (from file or `--file -` stdin, optional `--no-handoff`):
 
 ```bash
 AI_MEMORY_AUTH_TOKEN=... \
@@ -429,10 +545,14 @@ cargo run --manifest-path companions/ai-memory-importer/Cargo.toml -- \
   --manifest-out /tmp/conversation-import-manifest.json
 ```
 
-The envelope's `project` and the CLI's `--workspace` are both explicit. The
-destination must already exist unless `--create-destination` is passed. Source
-files are read once; adapters should write their completed generic JSON export
-before invoking the importer.
+The envelope's `project` and the CLI's `--workspace` are both explicit, and
+`--manifest-out <path>` remains required with `--apply` even when reading JSON
+from `--file -`. The destination must already exist unless `--create-destination`
+is passed. Pass `--no-handoff` to suppress automatic SessionEnd handoff creation
+for historical backfills. Pass `--no-consolidate` (`consolidate=0`) on a timer
+that re-imports a growing conversation so the server does not requeue LLM
+consolidation of the whole session on every run; run once without it to
+consolidate the final transcript.
 
 ## agentmemory usage
 

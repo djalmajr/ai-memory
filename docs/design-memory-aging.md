@@ -225,7 +225,10 @@ Everything in A works with no provider and does not require ranking changes.
   A2's extractive rules; the *LLM* rewrite of a cluster is B2, opt-in. Every
   replacement is conditional on its selected source version. If any source
   changed before the write, the whole dedup batch stays unapplied in the report;
-  those selected pages are not evicted or compacted by the same sweep.
+  those selected pages are not evicted or compacted by the same sweep. A page
+  with an `expires_at` never joins a cluster, here or in B2: the survivor keeps
+  only its own frontmatter, so a merge would make temporary facts permanent or
+  put permanent ones on another page's TTL.
 - *Schema delta:* none beyond A2's marker; merge provenance goes in `page_evidence`
   (`source_kind`) and supersession.
 - *Invariants:* #2 (cluster on the already-materialized cold set, one batch write);
@@ -470,20 +473,22 @@ phase, and encodes the lessons from that incident.
 New migrations start at **V65** and are additive. A2's `compacted_at` is an
 `ADD COLUMN` (nullable): instant, no table rewrite, no lock on a large store.
 No shipped migration's SQL is ever edited in place: doing so trips refinery's
-divergence check. The rule carries two narrow, closed-set exceptions, and
+divergence check. The rule carries three narrow, closed-set exceptions, and
 future changes must never broaden them. V62 is the historical one: its SQL was
 never edited — released builds recorded checksums the current file no longer
 produces, and only those exact historical values are rewritten to the embedded
 checksum before the runner starts (#1443). The fork's V116 is the second, and
-the only exception that edits a file: the fork adopted upstream's V116
+the only one that edits a file: the fork adopted upstream's V116
 byte-for-byte, in place, and
 `scripts/check-migrations-immutable.sh` allows exactly that file with exactly
-that upstream blob in CI — any other changed or deleted migration file stays
-fatal. After these repairs `set_abort_divergent(true)` keeps every unknown
+that upstream blob in CI. The fork's V117 is the third, and the only one that
+withdraws a file: upstream took the number, and the script allows the removal of
+exactly `V117__agent_message_cursor_indexes.sql` with exactly the content the
+fork shipped. Any other changed or deleted migration file stays fatal. After these repairs `set_abort_divergent(true)` keeps every unknown
 edit fatal. `set_abort_missing(true)` also keeps a store *ahead* of the binary
 fail-closed.
 
-This fork carries three boot repairs of that kind, all run by
+This fork carries four boot repairs of that kind, all run by
 `migrations::run` before the strict runner. The fork recorded its
 `consolidation_chunk_progress` table as history rows 72, 81 and 84, numbers
 upstream later gave to its own migrations. `repair_fork_chunk_progress_rows`
@@ -500,9 +505,15 @@ indexes by replaying the embedded V116's own statements — so a repaired
 store's stored DDL matches a fresh store's byte-for-byte, where renaming a
 table into place would rewrite it — copies only the rows whose workspace,
 project and session all still exist, drops the backup and rewrites the V116
-history row's checksum in place; the row is never deleted, so a future
-upstream V117 finds it. The whole rebuild is one transaction: a failure at
-any step, including its last UPDATE, leaves the store exactly as it was. Any
+history row's checksum in place; the row is never deleted. The whole rebuild is one transaction: a failure at
+any step, including its last UPDATE, leaves the store exactly as it was.
+`forget_fork_v117_history_row` deletes the row of the fork's V117, matched by
+version, name and checksum, so upstream's V117 and later migrations run; if the
+runner fails before it records upstream's V117, `restore_fork_v117_history_row`
+puts the row back. A process that dies between the two leaves a V116 store with
+the two indexes, which the next boot migrates like any other. Those mailbox
+cursor indexes have no version any more: `create_cursor_indexes` runs after the
+runner at every boot and does nothing once they exist. Any
 other divergence, or a V84 row with another name, stays fatal. The table has a
 version again — the embedded V116, byte-identical to upstream's, so syncing
 with upstream stays a no-op there; a store that never applied the fork's V116
@@ -565,7 +576,7 @@ data directory before applying migrations **on the 1.x→2.0 OKF path only**
 `pre-migration-backup.json`, `:21`), and the wiki error path points a stuck user
 at restoring it (`ai-memory-wiki/src/error.rs:51`); any other schema migration
 at boot runs without a package, and the boot warning names the schema
-versions whenever that is about to happen (AIM-5). Beyond that, every
+versions whenever that is about to happen. Beyond that, every
 state-touching step keeps its source **diffable in git and reachable via
 supersession** until the existing 180-day tombstone grace + hard-delete
 (`DecayParams::hard_delete_after_days`, `decay.rs:43`).

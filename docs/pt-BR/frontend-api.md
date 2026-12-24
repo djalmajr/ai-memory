@@ -11,7 +11,7 @@
 
 | | O que você pode fazer | O que você não pode fazer |
 |---|---|---|
-| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query`, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` é **somente leitura por construção**: os manipuladores contêm zero chamadas ao gravador, e o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
+| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` é **somente leitura por construção**: os manipuladores contêm zero chamadas ao gravador, e o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
 | `--web-ui-dir` | Hospedar qualquer SPA em `/web` (ou `--web-slug`), com a mesma origem da API, sob a mesma autenticação. O navegador `/web` embutido padrão continua como fallback quando a flag estiver ausente. | Hospedar a SPA em uma origem *diferente* sem um proxy reverso. Use hospedagem na mesma origem ou configure CORS deliberadamente (consulte §9). |
 
 ## 2. Modelo de autenticação
@@ -66,8 +66,9 @@ A wiki embutida também serve `GET {web_slug}/w/{workspace}/{project}/h/{*path}`
 `GET {web_slug}/w/{workspace}/{project}/s/{session_id}` (as observações de uma
 sessão em ordem de captura, uma página por vez, através dos mesmos leitores,
 regra de visibilidade e limites de §4.11 e §4.12; `offset`, `limit` limitados
-a `1..=200`, padrão `50`, e `at` para pular para a página contendo a posição
-com base 1). Ambos seguem a mesma regra de leitura por projeto da visualização de página.
+a `1..=200`, padrão `50`, `at` para pular para a página contendo a posição
+com base 1, e `body_max_chars` limitado a `200..=16384`, padrão `4000`, como em
+§4.12; uma página que cortou um corpo oferece um link para ela mesma com `16384`). Ambos seguem a mesma regra de leitura por projeto da visualização de página.
 A wiki embutida também serve `GET {web_slug}/graph` (o par em HTML de
 §4.9: um SVG circular de projetos mais uma tabela de arestas no nível de página) e
 `GET {web_slug}/w/{workspace}/{project}/graph` (o par em HTML de §4.9.1).
@@ -79,14 +80,16 @@ somente GET vê os comandos `ai-memory pending-writes` de cada proposta no
 lugar dos botões, visto que suas requisições POST seriam recusadas. A página `GET {web_slug}/health`,
 exclusiva de root, segue a mesma barreira: contadores de hook (aceitos,
 descartados, 429), fila do gravador, carretel e diário de recuperação sob o diretório
-de dados do servidor, fila de consolidação, estado do embedder e provedor e as
+de dados do servidor, fila de consolidação, estado do embedder e provedor (incluindo
+contadores ativos de slots de `llm_scheduler` e um anel limitado de 50 entradas sem conteúdo
+`recent_runs` quando tráfego de LLM está configurado ou registrado) e as
 checagens com falha do servidor com seus comandos de correção. É apenas HTML, responde
 `Cache-Control: private, no-store` e exibe contagens, carimbos de data/hora e rótulos
-configurados, nunca o texto de erro do provedor ou conteúdo de página.
+configurados, nunca o texto de erro do provedor, nomes de escopo ou conteúdo de página.
 `GET {web_slug}/search?q=…&workspace=…&project=…&explain=1` é a busca
 no projeto: o mesmo classificador híbrido e regra de leitura por projeto de um `/api/v1/search`
 com escopo (§4.5), e com `explain=1` um rastreamento de recall (classificações de fluxo por ocorrência,
-pontuações brutas, contribuições de RRF, pontuação fundida, autoridade, reforço de intenção,
+pontuações brutas, contribuições de RRF, pontuação fundida, autoridade, `trust_weight`, reforço de intenção,
 pontuação de rerank, mais tempos por fluxo). `limit` varia de `1..=100`, padrão
 `20`; sem um escopo, trata-se da busca FTS5 entre projetos (padrão `50`), cujo
 rastreamento é apenas o tempo de FTS. Comece
@@ -143,7 +146,7 @@ com um destes status:
 
 | Status | Quando |
 |---|---|
-| `400 Bad Request` | parâmetros de consulta inválidos, entrada malformada, escopo parcial (espaço de trabalho sem projeto ou vice-versa), escopos em excesso em `POST /search` (>25), `q` vazio, id de sessão malformado, `kinds` ou `order` de observações desconhecidos. |
+| `400 Bad Request` | parâmetros de consulta inválidos, entrada malformada, escopo parcial (espaço de trabalho sem projeto ou vice-versa), escopos em excesso em `POST /search` (>25), id de sessão malformado, `kinds` ou `order` de observações desconhecidos. |
 | `401 Unauthorized` | sessão humana ou Bearer de máquina ausente, expirado, revogado ou inválido. |
 | `403 Forbidden` | cabeçalho Host fora da lista permitida; mutação via cookie sem CSRF válido; mudança de senha pendente; ou a autoridade autenticada não possui a capacidade solicitada. |
 | `404 Not Found` | espaço de trabalho, projeto ou página não existe; arquivo da página ausente no disco; ou um id de sessão que não é visível naquele projeto para o chamador. |
@@ -275,6 +278,7 @@ corpo JSON para múltiplos escopos.
 ```http
 GET /api/v1/search?q=karpathy&limit=20                                # global
 GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory     # one project
+GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory&kind=decision&path_prefix=decisions/
 ```
 
 ```http
@@ -287,6 +291,10 @@ Content-Type: application/json
     { "workspace": "default", "project": "ai-memory" },
     { "workspace": "default", "project": "shared-notes" }
   ],
+  "kind": "decision",
+  "tier": "semantic",
+  "path_prefix": "decisions/",
+  "tag": "adr",
   "limit": 20
 }
 ```
@@ -309,7 +317,7 @@ Content-Type: application/json
 
 Regras:
 
-- `q` é obrigatório e não vazio (400 caso contrário).
+- Um `q` em branco ou omitido valida e autoriza o escopo solicitado primeiro e então retorna `200 []`.
 - `limit` é limitado a `1..=100`. Padrão `10`.
 - Escopo parcial é **rejeitado** com `400` (passar apenas `workspace` ou
   apenas `project` para manter o escopo inequívoco).
@@ -329,11 +337,54 @@ Regras:
 - Uma busca **com escopo** (`workspace`+`project`, ou `scopes`) executa o ranqueador
   híbrido que `memory_query` usa para um projeto: FTS5, entidade, vetor (quando o
   servidor tem um embedder), streams de grafo e observação fundidos por RRF, o
-  ajuste de autoridade delimitado e o reclassificador opcional. A mesma consulta
+  ajuste de autoridade delimitado (incluindo o rebaixamento padrão `trust_weight` em
+  páginas `tool_result` via `[retrieval] tool_result_weight = 0.85`) e o
+  reclassificador opcional (`local` `hs-rerank-1`, `llm`, `decisions-choice`, `gemini-decisions` ou `rerank-api`). A mesma consulta
   retorna a mesma ordem que `memory_query`; `rank` é a pontuação fundida negada
   e ajustada por autoridade. Vários `scopes` são mesclados pela melhor classificação por
   página.
 - `rank`: **menor é melhor** em ambos os modos.
+
+#### Busca com o rastro de recuperação
+
+```http
+GET  /api/v1/search/explain?q=karpathy&workspace=default&project=ai-memory
+POST /api/v1/search/explain
+```
+
+A mesma requisição, regras de escopo, filtros e ranqueamento de `/api/v1/search`,
+com o rastro que a página `/web/search?explain=1` mostra. A resposta é um objeto,
+não um array puro:
+
+```json
+{
+  "hits": [
+    {
+      "workspace": "default",
+      "project": "ai-memory",
+      "path": "concepts/karpathy-wiki.md",
+      "title": "Karpathy LLM Wiki pattern",
+      "kind": "concept",
+      "snippet": "Andrej <mark>Karpathy</mark>'s LLM wiki design …",
+      "rank": -0.032,
+      "explain": {
+        "fts_rank": 1, "fts_score": -8.4, "entity_rank": 2,
+        "rrf": { "fts": 0.0164, "vector": 0.0, "graph": 0.0, "entity": 0.0161 },
+        "fused": 0.0325
+      }
+    }
+  ],
+  "streams_active": ["fts", "entity", "graph", "observation"],
+  "timings": { "fts_ms": 0.4, "entity_ms": 0.2, "graph_ms": 0.1, "observation_ms": 0.3 }
+}
+```
+
+`explain` traz as posições e pontuações por stream do `explain=true` de
+`memory_query` (`SearchExplain`) e só aparece numa busca com escopo. A busca
+global é só FTS5, então informa `streams_active: ["fts"]`, um tempo `fts_ms` e
+nenhum `explain` por resultado. Um `q` vazio retorna
+`{"hits": [], "streams_active": [], "timings": null}` depois das verificações
+de escopo. A resposta de `/api/v1/search` sem o rastro não muda.
 
 ### 4.5.1 Nomes
 
@@ -519,6 +570,7 @@ chamador autenticado mas inominável hoje. O braço de redação é um piso
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -528,11 +580,19 @@ chamador autenticado mas inominável hoje. O braço de redação é um piso
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Cada linha também traz os ids de sessão (#2733): `from_session_id` é a sessão
+que escreveu o handoff e `accepted_by_session` a sessão que o reivindicou, cada
+um o UUID canônico e `null` quando nenhum foi registrado (nunca preenchido a
+partir do agente, operador, cwd ou horário). `accepted_by_agent` é o harness que
+o reivindicou; `accepted_by` continua sendo o operador.
 
 Reúne o que um frontend geralmente precisa em sua visualização inicial em uma única viagem de ida e volta.
 
@@ -632,6 +692,40 @@ projeto que a lista de páginas se aplica.
   ]
 }
 ```
+
+### 4.9.2 Páginas vinculadas a arquivos do código-fonte
+
+```http
+GET /api/v1/source-files?workspace={workspace}&project={project}
+```
+
+Páginas mais recentes não expiradas em `{workspace}/{project}` cujo frontmatter declara ao
+menos uma entrada válida em `source_files` (`{ path, commit }`), ordenadas por `path`
+ascendente. Usado por `ai-memory check-diff` para cruzar arquivos alterados no git contra
+páginas vinculadas em `_rules/`, `decisions/`, `gotchas/` e demais páginas duráveis.
+
+Tanto `workspace` quanto `project` são obrigatórios (com espaços nas extremidades removidos;
+omitir qualquer um retorna `400`). Impõe a consulta protegida sem criação
+`ProjectAccess::Read` e `readable_repository_filter` (`404` / `403` para projeto inexistente
+ou restrito sem concessão) e define `Cache-Control: private, no-store`.
+
+**Resposta:** um array JSON simples, `[PageWithSourceFiles, …]`
+
+```json
+[
+  {
+    "path": "decisions/0014-storage.md",
+    "title": "Storage",
+    "tier": "semantic",
+    "kind": "decision",
+    "source_files": [
+      { "path": "crates/ai-memory-store/src/writer.rs", "commit": "d0b3749" }
+    ]
+  }
+]
+```
+
+`kind` traz o `kind` explícito do frontmatter da página, ou `null` quando omitido.
 
 ### 4.10 Ícone da aba do navegador
 
@@ -834,7 +928,168 @@ Os corpos são textos de página não confiáveis; renderize-os escapados.
 `author` é omitido para uma gravação não atribuída. `status` é `same`, `changed`
 ou `too_large`; `from` é `null` quando `to` não substituiu nada neste caminho.
 
-### 4.14 Transcrição do assistente
+### 4.14 Uso de tokens
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/usage?calls_sort=recent&calls_offset=50
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/usage
+```
+
+A aba Tokens da página do projeto e o painel de uso da página da sessão, em
+JSON: totais de cobertura e uma página de até 50 respostas medidas. Os filtros
+são os do painel: `calls_q` (substring literal do id da resposta, do modelo ou
+do harness, até 256 caracteres), `calls_sort` (`tokens`, o padrão, ou
+`recent`), `calls_signal` (`all` ou `signals`), `calls_offset`, `calls_model`,
+`calls_agent` (um nome de `AgentKind`), `calls_session` (um id de sessão),
+`calls_from` / `calls_until` (RFC 3339 ou `YYYY-MM-DD[THH:MM[:SS]]`, UTC, com
+`from` antes de `until`), `calls_turn` e `calls_tool`. Um valor inválido
+retorna `400`.
+
+As sessões passam pelo filtro de dono como na §4.11: um usuário vê as respostas
+das próprias sessões e das compartilhadas, o root vê as de todos os operadores.
+A rota da sessão aplica antes o mesmo predicado de visibilidade da §4.12, então
+uma sessão que não deixou nada no projeto, ou que pertence a outro operador,
+retorna `404`. Nunca vai para cache (`no-store`).
+
+```json
+{
+  "workspace": "default",
+  "project": "app",
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "call_count": 12,
+  "input": 48210, "output": 9120, "cache_read": 310000, "cache_write": 21000,
+  "matching_calls": 12,
+  "matching_tokens": 388330,
+  "offset": 0,
+  "page_size": 50,
+  "calls": [
+    {
+      "call_id": "resp_01",
+      "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+      "agent": "codex",
+      "model": "gpt-5",
+      "input": 1200, "output": 900, "cache_read": 104000, "cache_write": 0,
+      "total": 106100,
+      "observed_at": "2026-12-18T10:02:11.000Z",
+      "response_at": null,
+      "turn_id": "turn-7",
+      "response_id": null,
+      "signal": "large_context",
+      "tools": [{ "id": "call_9", "name": "shell", "relation": "requested", "is_error": null }]
+    }
+  ]
+}
+```
+
+O `session_id` no nível de cima só aparece na rota da sessão. `signal` é a
+coluna Sinal do painel: `above_3x_average` (mais que o triplo da resposta
+média, quando há cinco ou mais medidas), `large_context` (100.000 tokens de
+contexto ou mais), `long_output` (20.000 tokens de saída ou mais) ou `null`. As
+ferramentas trazem só nomes e ids, nunca a entrada ou a saída delas.
+
+### 4.15 Recuperações da sessão
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/retrievals?offset=0&limit=25
+```
+
+O histórico opcional de recuperações da sessão (`[retrieval] record_history`), do mais
+novo para o mais antigo, como `/web/w/{workspace}/{project}/s/{id}/retrievals`
+mostra. A visibilidade da sessão segue a §4.12 (`404` para uma sessão de outro
+operador ou que nunca passou por este projeto). `limit` limitado a `1..=200`,
+padrão `25`; um offset além do fim devolve `records` vazio com o `total` real.
+O texto da consulta foi saneado na captura e continua não confiável. Nunca vai
+para cache (`no-store`).
+
+```json
+{
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "total": 1,
+  "offset": 0,
+  "limit": 25,
+  "records": [
+    {
+      "id": "0198f0b1-…",
+      "created_at": "2026-12-18T10:05:00Z",
+      "query": "token rotation",
+      "scope_kind": "project",
+      "source": "fts,entity",
+      "result_limit": 10,
+      "min_relevance": null,
+      "filters": null,
+      "duration_us": 4200,
+      "result_count": 1,
+      "notice": null,
+      "hits": [
+        { "position": 0, "page_path": "notes/rotation.md", "page_version": null, "relevance": 0.73, "explanation": null }
+      ]
+    }
+  ]
+}
+```
+
+### 4.16 Workstreams gerenciados (só root)
+
+```http
+GET /api/v1/workstreams?page=1
+```
+
+A visão de `/web/workstreams`: workstreams gerenciados de todos os escopos, 100
+por página, trabalho ativo e interrompido primeiro. Como cruza escopos, só o
+root tem acesso quando o servidor distingue operadores (`401` para anônimo,
+`403` para qualquer outro chamador); uma instalação de operador único é
+admitida. As linhas trazem só o estado do ciclo de vida, nunca caminhos de
+checkout, fingerprints, donos de lease, ids de sessão nativa ou texto de
+transcrição. Nunca vai para cache (`no-store`).
+
+```json
+{
+  "page": 1,
+  "has_next": false,
+  "workstreams": [
+    {
+      "workstream_id": "0198…",
+      "workspace": "default",
+      "project": "app",
+      "name": "billing refactor",
+      "status": "active",
+      "latest_run_id": "0198…",
+      "latest_agent": "codex",
+      "event_count": 42,
+      "linked_harnesses": ["codex", "claude-code"],
+      "last_active_at": "2026-12-18T10:00:00Z",
+      "latest_started_at": "2026-12-18T09:00:00Z",
+      "latest_ended_at": null
+    }
+  ]
+}
+```
+
+`status` é `active`, `interrupted`, `completed` ou `empty`.
+
+### 4.17 Contagem de mensagens pendentes
+
+```http
+GET /api/v1/inbox/pending-counts
+```
+
+Mensagens de agente pendentes por projeto que o chamador pode ler, com mais
+pendências primeiro. O selo da navegação (`/web/inbox/notifications`) lista os
+cinco primeiros; esta rota lista todos. Só contagens e nomes, nunca assunto ou
+corpo. Nunca vai para cache (`no-store`).
+
+```json
+{
+  "pending": 3,
+  "project_count": 2,
+  "projects": [
+    { "workspace": "default", "project": "app", "pending": 2 },
+    { "workspace": "default", "project": "docs", "pending": 1 }
+  ]
+}
+```
+
+### 4.18 Transcrição do assistente
 
 ```
 POST /api/v1/assistant/transcribe
@@ -879,7 +1134,7 @@ Os erros trazem um `code` estável ao lado de `error`:
 `code`. A mensagem do próprio serviço de fala nunca é devolvida nem registrada em
 log. Fechar a conexão cancela a chamada.
 
-### 4.15 Menções no assistente
+### 4.19 Menções no assistente
 
 ```
 POST /api/v1/assistant/turn
@@ -930,7 +1185,7 @@ Uma menção passa pela mesma verificação de leitura de qualquer chamada de
 ferramenta. A que não existe e a que a pessoa não pode ler recebem a mesma
 resposta, e o turno segue sem ela.
 
-### 4.16 Imagens no assistente
+### 4.20 Imagens no assistente
 
 ```
 POST /api/v1/assistant/turn
@@ -1015,15 +1270,17 @@ e sem `code`.
 - `POST /api/v1/search`: no máximo **25 escopos** por requisição.
 - Limite máximo do corpo HTTP: **10 MB** (compartilhado com o limite de corpo do MCP; você não
   atingirá isso no tráfego normal da API).
-- **Cache-Control + ETag.** Endpoints de leitura independentes de identidade usam
-  `Cache-Control: private, max-age=N` com um TTL específico do endpoint; leituras de página
-  também carregam um `ETag` SHA-256, e um `If-None-Match` correspondente recebe `304 Not
-  Modified`. Respostas de briefing, overview, lista de handoffs, lista de sessões e
-  observações de sessão e histórico de página dependem do agente autenticado e, portanto, usam
-  `Cache-Control: private, no-store`, de modo que
-  um navegador não possa reutilizar a resposta derivada de prompt de Alice após as credenciais na
-  mesma URL mudarem para Bob. Respostas de busca não são armazenáveis em cache porque o
-  corpo da requisição afeta o resultado.
+- **Cache-Control + ETag.** Toda leitura em `/api/v1` é filtrada por concessão (#708):
+  o retorno depende de quem está autenticado, portanto nenhuma resposta pode ser servida
+  do cache do próprio navegador para um visualizador posterior na mesma URL. As leituras de
+  listagem, grafo, source-files e recentes (workspaces, projetos, páginas, grafo,
+  source-files, recentes) e as leituras com escopo de ator (briefing, overview, lista de
+  handoffs, lista de sessões, observações de sessão e histórico de página) usam
+  `Cache-Control: private, no-store`. A leitura de página única traz um `ETag` SHA-256 e
+  usa `Cache-Control: private, no-cache`: o navegador mantém o corpo, mas deve revalidar com
+  `If-None-Match` a cada requisição (aceitando tags fracas, listas de tags e `*`), e o
+  servidor verifica o acesso antes de avaliar a condição (`403` sem concessão). Respostas
+  de busca não são armazenáveis em cache porque o corpo da requisição afeta o resultado.
 
 ## 6. Hospedagem de UI customizada e caminhos base
 
@@ -1189,6 +1446,7 @@ Leia estes:
 | | Local |
 |---|---|
 | Registro de rotas + corpos dos handlers | `crates/ai-memory-web/src/routes/api.rs` |
+| JSON do painel (uso, recuperações, workstreams, contagem de mensagens) | `crates/ai-memory-web/src/routes/api_dashboard.rs` |
 | Structs de resposta (`PageHit`, `WorkspaceSummary`, `BriefingSnapshot`, `HealthPage`, `SessionSummary`, `ObservationRecord`, …) | `crates/ai-memory-store/src/reader.rs` |
 | Listagem de sessões + leitores de observações por sessão (`sessions_for_scope`, `session_summary_scoped`, `session_observations_scoped`) | `crates/ai-memory-store/src/reader.rs` |
 | Leitores do histórico de páginas (`page_versions`, `page_version_body`) e o diff limitado | `crates/ai-memory-store/src/reader.rs`, `crates/ai-memory-web/src/diff.rs` |

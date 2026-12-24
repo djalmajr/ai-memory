@@ -166,6 +166,7 @@ async fn begin(store: &Store, state: &HookState) -> SessionId {
         .writer
         .begin_session(NewSession {
             origin: None,
+            lineage: None,
             id: sid,
             workspace_id: state.workspace_id,
             project_id: state.project_id,

@@ -136,6 +136,7 @@ fn options(use_llm: bool, keep_llm_findings: bool) -> LintOptions {
         contradiction_band_min: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_LOW,
         contradiction_band_max: ai_memory_consolidate::DEFAULT_CONTRADICTION_SIM_HIGH,
         keep_llm_findings,
+        ..LintOptions::default()
     }
 }
 
@@ -396,4 +397,64 @@ async fn a_report_without_counts_or_with_a_long_list_stays_bounded() {
     let summary = reader.lint_summary(fx.ws, fx.proj).await.unwrap().unwrap();
     assert_eq!(summary.warnings, 40);
     assert_eq!(summary.warning_pages, pages[..5]);
+}
+
+#[tokio::test]
+async fn links_quoted_in_findings_do_not_make_the_report_a_broken_link() {
+    let fx = fixture().await;
+    write_page(
+        &fx,
+        "concepts/a.md",
+        serde_json::json!({"title": "A"}),
+        "Deploys run on Fridays.",
+    )
+    .await;
+    write_page(
+        &fx,
+        "concepts/b.md",
+        serde_json::json!({"title": "B"}),
+        "Depends on [[other-proj:decisions/release.md]].",
+    )
+    .await;
+    fx.store
+        .writer
+        .record_page_feedback(
+            fx.ws,
+            fx.proj,
+            PagePath::new("concepts/a.md").unwrap(),
+            ai_memory_core::FeedbackKind::Stale,
+            Some(
+                "superseded by [[other-proj:decisions/deploys.md]], see [notes](concepts/gone.md)"
+                    .into(),
+            ),
+            None,
+            ai_memory_store::DecayParams::default(),
+        )
+        .await
+        .unwrap();
+
+    let first = lint(&fx, None, options(false, false)).await;
+    let second = lint(&fx, None, options(false, false)).await;
+    assert_eq!(
+        first,
+        second,
+        "the report flagged itself; body:\n{}",
+        report_body(&fx)
+    );
+    let broken: Vec<_> = second
+        .iter()
+        .filter(|m| m.contains("does not exist"))
+        .collect();
+    assert_eq!(broken.len(), 1, "{second:?}");
+    assert!(
+        broken[0].starts_with("Page concepts/b.md links to"),
+        "{broken:?}"
+    );
+    assert!(
+        report_body(&fx).contains(
+            r"superseded by \[\[other-proj:decisions/deploys.md\]\], see \[notes\](concepts/gone.md)"
+        ),
+        "{}",
+        report_body(&fx)
+    );
 }

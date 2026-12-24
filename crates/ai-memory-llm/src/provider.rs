@@ -128,6 +128,19 @@ pub trait LlmProvider: Send + Sync {
         None
     }
 
+    /// How many calls the server's single background admission runs at once,
+    /// when this provider goes through it. `None`, the default, means it does
+    /// not: there is no admission, or this is the interactive lane, which has
+    /// permits of its own.
+    ///
+    /// [`LlmSlotScheduler`](crate::LlmSlotScheduler) hands out no more slots
+    /// than this to such calls, so one that would only queue below it never
+    /// holds a slot an interactive call needs. A decorator above admission
+    /// must forward this.
+    fn shared_in_flight_limit(&self) -> Option<usize> {
+        None
+    }
+
     /// Streaming text completion: yields the answer text as deltas as the
     /// provider produces them.
     ///

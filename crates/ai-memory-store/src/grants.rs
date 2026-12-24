@@ -1320,7 +1320,8 @@ mod tests {
             params![probe.as_bytes()],
         )
         .unwrap();
-        let swept = crate::ops::sweep_hollow_projects(&mut conn, 1).unwrap();
+        let swept =
+            crate::ops::sweep_hollow_projects(&mut conn, 1, crate::relink::NO_RELINK).unwrap();
         assert!(swept.contains(&"probe".to_owned()), "{swept:?}");
         assert!(all_rows(&f.store, f.alice, probe).is_empty());
     }
@@ -1400,6 +1401,15 @@ mod tests {
         w.grant_workspace(carol, team, GrantLevel::Read, None)
             .await
             .unwrap();
+        let alice_profile = crate::create_profile_scope(
+            &f.store.reader,
+            w,
+            ai_memory_core::profile::EffectiveProfileShare::User,
+            f.ws,
+            Some(f.alice),
+        )
+        .await
+        .unwrap();
 
         let conn = Connection::open(f.store.db_path()).unwrap();
         let ids = |sql: String, binds: Vec<rusqlite::types::Value>| -> Vec<ProjectId> {
@@ -1418,22 +1428,36 @@ mod tests {
             v.sort_by_key(|id| *id.as_bytes());
             v
         };
-        for (viewer, expected) in [
-            (f.alice, sorted(vec![f.client, global.project_id])),
+        for (caller, expected) in [
+            (
+                crate::ScopeCaller::User(f.alice),
+                sorted(vec![f.client, global.project_id, alice_profile.project_id]),
+            ),
             // bob's only grant was revoked: the shared scope is all that is left.
-            (f.bob, vec![global.project_id]),
-            (carol, sorted(vec![api, global.project_id])),
+            (crate::ScopeCaller::User(f.bob), vec![global.project_id]),
+            (
+                crate::ScopeCaller::User(carol),
+                sorted(vec![api, global.project_id]),
+            ),
+            // ProxyUser sees every project except private `_profile.*` scopes.
+            (
+                crate::ScopeCaller::ProxyUser,
+                sorted(vec![f.client, f.personal, api, global.project_id]),
+            ),
         ] {
             let (bound, binds) =
-                crate::reader::readable_repository_filter("projects.id", Some(viewer), 1);
-            let spliced = crate::reader::readable_repository_predicate("projects.id", Some(viewer));
+                crate::reader::readable_repository_filter("projects.id", caller, 1);
+            let spliced = crate::reader::readable_repository_predicate("projects.id", caller);
             let via_binds = ids(format!("SELECT id FROM projects WHERE 1 = 1{bound}"), binds);
             let via_splice = ids(
                 format!("SELECT id FROM projects WHERE 1 = 1{spliced}"),
                 Vec::new(),
             );
-            assert_eq!(via_binds, expected, "bound filter");
-            assert_eq!(via_splice, via_binds, "the two forms disagree");
+            assert_eq!(via_binds, expected, "bound filter for {caller:?}");
+            assert_eq!(
+                via_splice, via_binds,
+                "the two forms disagree for {caller:?}"
+            );
         }
         assert!(
             crate::reader::readable_repository_predicate("projects.id", None).is_empty(),

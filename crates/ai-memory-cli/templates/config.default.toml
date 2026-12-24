@@ -6,7 +6,7 @@
 # `data_dir` is intentionally absent here: it's set by `--data-dir`
 # or `AI_MEMORY_DATA_DIR`, and the config file lives inside it.
 
-# Human-facing terminal language: "en" or "pt-BR". --language overrides this.
+# Human-facing terminal language: "en", "pt-BR" or "es-AR". --language overrides this.
 # JSON, MCP, stored content and technical diagnostics keep their original format.
 language = "en"
 
@@ -69,14 +69,15 @@ log_level = "info"
 # hook_rate_burst = 0.0
 
 # Server-side half of the assistant/Stop capture opt-in (#196). When true, the
-# server persists a Claude Code Stop event's final assistant turn (sanitized and
-# capped by `assistant_excerpt_max_bytes`, 2 KB by default) as the Stop body.
-# OFF by default: assistant text is privacy-sensitive — it can quote code,
-# secrets, or content from paths ai-memory never sees, and it flows into
-# consolidation/reviewer prompts (and out to a cloud LLM
-# provider if one is configured). This is a DOUBLE opt-in: the client must also
-# be installed with `ai-memory install-hooks --agent claude-code
-# --capture-assistant`. Env equivalent: `AI_MEMORY_CAPTURE_ASSISTANT=true`.
+# server persists a Claude Code, Codex, OpenCode 2, Antigravity CLI, Junie, OMP, or Pi Stop
+# event's final assistant turn (sanitized and capped by
+# `assistant_excerpt_max_bytes`, 2 KB by default) as the Stop body. OFF by
+# default: assistant text is privacy-sensitive — it can quote code, secrets, or
+# content from paths ai-memory never sees, and it flows into
+# consolidation/reviewer prompts (and out to a cloud LLM provider if one is
+# configured). This is a DOUBLE opt-in: the client must also be installed with
+# `ai-memory install-hooks --agent <agent> --capture-assistant`. Env equivalent:
+# `AI_MEMORY_CAPTURE_ASSISTANT=true`.
 # capture_assistant = false
 
 # Byte cap on that stored assistant excerpt (#2118). Raise it when long answers
@@ -105,21 +106,65 @@ log_level = "info"
 # gemini_safe_schemas = false
 
 # Optional final relevance pass for project/scopes memory_query calls.
-# The "llm" value requires a generative provider. Both backends add at most one
-# provider call per eligible query and send the bounded query, page titles,
-# and snippets as JSON-encoded untrusted data. Failed or invalid responses
-# keep the normal ranking. Concurrent calls are capped at four; saturated
-# queries keep local order. Env equivalent: `AI_MEMORY_RERANKER`.
+# Off by default. Failed, timed-out, or invalid responses keep the fused local
+# order; concurrent rerank calls are capped at four, and saturated queries keep
+# local order without waiting. Env equivalent: `AI_MEMORY_RERANKER`.
+#   - "local" (alias "hs-rerank-1"): runs the SHA-256-pinned MIT
+#     hindsight-ai/hs-rerank-1 114M multilingual ModernBERT cross-encoder in
+#     process on CPU (~250 MB fetched once into <data_dir>/models/hs-rerank-1/),
+#     with no API key or data egress and calibrated [0, 1] relevance scores.
+#   - "llm": scores bounded JSON-encoded candidates with the configured
+#     generative provider (one call per eligible query).
+#   - "decisions-choice": calls OpenAI Decisions directly (needs OPENAI_API_KEY
+#     and an explicit llm_model, without a generative provider; choice
+#     probabilities are relative to the pool, so leave min_relevance unset).
+#     With a [rerank_endpoint] table it calls that gateway instead, with only
+#     the credential the table names.
+#   - "gemini-decisions": calls Google's Gemini Decisions API
+#     (`POST /v1beta/decisions`, `gemini-decision-1`) with GEMINI_API_KEY or
+#     GOOGLE_API_KEY in `x-goog-api-key` (or a [rerank_endpoint] gateway) and
+#     no generative provider; evaluates one 4-level `score` question per
+#     candidate in one pass (0 output tokens) and normalizes scores to [0, 1],
+#     compatible with min_relevance.
+#   - "rerank-api": posts the Cohere-style rerank request (model, query,
+#     documents, top_n) to the [rerank_endpoint] url and reads
+#     results[].index / relevance_score. Works with Cohere /v2/rerank, Jina,
+#     vLLM and OpenRouter /api/v1/rerank. Scores must be normalized to [0, 1];
+#     anything else keeps the local order.
 # reranker = "llm"
-# The other value, "decisions-choice", uses OpenAI Decisions directly and needs
-# OPENAI_API_KEY plus an explicit llm_model, but no generative provider.
-# Choice probabilities are relative to the pool; leave min_relevance unset.
+#   reranker = "local"
 #   reranker = "decisions-choice"
+#   reranker = "gemini-decisions"
+#   reranker = "rerank-api"
+
+# Reply shape for reranker = "llm". "indexed" (the default) asks for one
+# {candidate, relevance} object per candidate; "array" asks for one number per
+# candidate in prompt order, which generates fewer tokens. A reply with the
+# wrong count or an out-of-range value keeps the pre-rerank order. Ignored by
+# the other rerankers. Env equivalent: `AI_MEMORY_RERANK_LLM_FORMAT`.
+# rerank_llm_format = "indexed"
 
 # Seconds one reranker call may take before memory_query keeps its pre-rerank
 # order. Raise it when an LLM fallback chain answers slowly. Must be at least 1.
 # Env equivalent: `AI_MEMORY_RERANK_TIMEOUT_SECS`.
 # rerank_timeout_secs = 20
+
+# How many candidates the reranker scores per requested hit, from 1 to 3 (at
+# most 30 in all). A lower value makes reranking faster but narrows the pool a
+# relevant page can be promoted from. Env equivalent: `AI_MEMORY_RERANK_OVERFETCH`.
+# rerank_overfetch = 3
+
+# Characters of each candidate's page body (`1` to `8000`) that the `llm` or
+# `rerank-api` reranker judges instead of the 600-byte FTS snippet. The budget
+# covers the whole candidate text; larger values make each rerank call bigger
+# and slower. Client-visible snippets stay unchanged and other rerankers ignore
+# it. Env equivalent: `AI_MEMORY_RERANK_CANDIDATE_CHARS`.
+# rerank_candidate_chars = 2000
+
+# When `true` alongside `rerank_candidate_chars`, start the candidate text with
+# the FTS snippet, then a blank line, then the page body. Env equivalent:
+# `AI_MEMORY_RERANK_CANDIDATE_WINDOW`.
+# rerank_candidate_window = false
 
 # --- Speech to text for the web assistant ---------------------------------
 # Off while `transcription_base_url` is unset. Set it together with
@@ -159,7 +204,8 @@ log_level = "info"
 # independently. Top-level keys have `AI_MEMORY_` environment equivalents.
 #   llm_provider = "anthropic"   # or openai | gemini | openai-compat |
 #                                # openai-oauth | anthropic-oauth | codex |
-#                                # copilot | opencode | cursor | vertex
+#                                # copilot | opencode | cursor | vertex |
+#                                # bedrock
 #   llm_model    = "..."         # provider-specific model override
 #   llm_base_url = "..."         # endpoint override; required for openai-compat
 
@@ -215,11 +261,34 @@ log_level = "info"
 # Env equivalent: `AI_MEMORY_BOOTSTRAP_MAX_CONCURRENT`.
 # bootstrap_max_concurrent = 1
 
+# Server-wide cap on concurrent LLM calls across all workloads, and per-project
+# cap on background LLM calls (`consolidation`, `auto_improve`, `bootstrap`,
+# `lint`, `profile`, `dream`, `experience`). When `llm_max_concurrent >= 2`, one
+# slot is reserved for interactive foreground calls (`query_answer`, `rerank`)
+# and queued foreground calls wake ahead of background ones. Set
+# `llm_max_concurrent = 0` to disable gating. `llm_max_background_per_project`
+# must be at least 1 when gating is enabled. Neither key raises the one
+# background call at a time described under `llm_interactive_max_in_flight`,
+# and 0 does not lift it: the other slots serve answers and HTTP rerankers. An
+# answer waits for no summary with `llm_interactive_max_in_flight >= 1` and
+# `llm_max_concurrent >= 2`. Env equivalents:
+# `AI_MEMORY_LLM_MAX_CONCURRENT` and `AI_MEMORY_LLM_MAX_BACKGROUND_PER_PROJECT`.
+# llm_max_concurrent = 4
+# llm_max_background_per_project = 2
+
 # Reasoning effort sent to the provider. Unset leaves the model default. Values:
 # none, minimal, low, medium, high, xhigh, max, ultra, persistent. Each provider
 # maps the value to its own request field. Env equivalent:
 # `AI_MEMORY_LLM_REASONING_EFFORT`.
 #   llm_reasoning_effort = "medium"
+
+# Temperature pinned on every LLM chat request, replacing the value each
+# workload picks (consolidation and bootstrap use 0.2, auto-improvement 0.1).
+# Providers that accept only their default sampling temperature need this set,
+# usually to 1.0. Must be between 0.0 and 2.0.
+# Unset keeps each workload's own value. Env equivalent:
+# `AI_MEMORY_LLM_TEMPERATURE`.
+#   llm_temperature = 1.0
 
 # openai-compat only: read the API key from this file instead of `LLM_API_KEY`,
 # for a gateway whose bearer token rotates while the server runs (a login CLI or
@@ -249,12 +318,17 @@ log_level = "info"
 # source (OpenAI OAuth, Copilot) must set it, and it is never inherited from the
 # primary provider. A missing provider or model, or an unknown provider, fails
 # config load. A named variable that is unset fails when the server builds the
-# LLM chain. There is no environment shorthand. See docs/llm-provider-fallback.md.
+# LLM chain. `headers` adds HTTP headers for that entry only, in the
+# `llm_headers` format; a header named in both takes the entry's value. Use it
+# when each key needs its own header value, such as Anthropic's
+# `anthropic-workspace-id`. There is no environment shorthand. See
+# docs/llm-provider-fallback.md.
 #   [[llm_fallbacks]]
 #   provider    = "openai-compat"
 #   model       = "poolside/laguna-s-2.1-free"
 #   base_url    = "http://127.0.0.1:49375/v1"
 #   api_key_env = "AI_MEMORY_LOCAL_ROUTER_TOKEN"
+#   headers     = ["x-gateway-tenant: team-b"]
 
 # How long a fallback chain (the default one or a task's) skips a candidate
 # that reported exhausted credit, quota or billing before the next call tries
@@ -384,7 +458,9 @@ log_level = "info"
 # enables on the next start), and existing pages are backfilled
 # automatically at startup. For non-English wikis, set embedding_model to
 # "intfloat/multilingual-e5-small" (or alias "multilingual-e5-small", ~470 MB,
-# 384-dim, automatic "query: " / "passage: " prefixes). With no provider set,
+# 384-dim, automatic "query: " / "passage: " prefixes). For better English
+# retrieval at ~20 ms more per query, set "BAAI/bge-small-en-v1.5" (or alias
+# "bge-small-en-v1.5", ~128 MB, 384-dim). With no provider set,
 # any other embedding_model is ignored with a startup warning and the default
 # model runs. See docs/local-embeddings.md.
 #   embedding_provider = "none"           # opt out (FTS + entity + graph only)
@@ -412,6 +488,21 @@ log_level = "info"
 #   embedding_query_prefix    = "query: "
 #   embedding_document_prefix = "passage: "
 
+# Per-request timeout, in seconds, for the HTTP embedders (`openai`,
+# `openai-compat`, `voyage`, `google`, `copilot`). Unset keeps each one's own
+# default: 120 s, or 300 s for `copilot`. A search waits this long for its query
+# vector before it falls back to FTS5, so it is separate from llm_timeout_secs.
+# Env equivalent: `AI_MEMORY_EMBEDDING_TIMEOUT_SECS`.
+#   embedding_timeout_secs = 30
+
+# Reserve API keys for the embedding provider above, by environment-variable
+# name. When a key reports exhausted credit, quota or a rate limit, the next one
+# embeds with the same provider, model and dimension, so stored vectors stay
+# valid. A listed variable that is unset stops `serve`. Not for `local`,
+# `copilot` or an unset embedding_provider (the keyless local default). See
+# docs/llm-provider-fallback.md#embedding-api-key-fallback.
+#   embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+
 # --- Session lifecycle (server-side) --------------------------------------
 # [sessions] idle_end_after_hours = N (default 0 = off): the maintenance
 # tick ends open sessions whose last activity is older than N hours
@@ -422,6 +513,19 @@ log_level = "info"
 # CAS on ended_at IS NULL). Validated at load: 0 or 1..=8760.
 #   [sessions]
 #   idle_end_after_hours = 24
+
+# Optional hard pre-send ceiling for every chat job, including consolidation,
+# review, bootstrap, lint, dream and LLM reranking. Requires the exact
+# tokenizer.json for the configured model and currently rejects LLM fallback
+# chains because they may use a different tokenizer. The provider counts tokens in
+# each message and the JSON schema, plus a conservative chat-framing reserve;
+# an oversized call fails locally before HTTP. The server also runs one
+# background summary at a time (llm_interactive_max_in_flight adds a second
+# lane); only with llm_max_concurrent = 0 is each lane's waiting queue
+# bounded to 32 requests, and a full queue refuses the call.
+# Env: AI_MEMORY_LLM_MAX_INPUT_TOKENS and AI_MEMORY_LLM_TOKENIZER_PATH.
+# llm_max_input_tokens = 16000
+# llm_tokenizer_path = "/path/to/model/tokenizer.json"
 
 [decay]
 lambda = 0.02
@@ -472,8 +576,9 @@ ledger_retention_months = 0        # 0 = never delete hook event ledgers
 # the global endpoint. api_key_env names an environment variable, never a key
 # value; when omitted, the provider uses its normal credential source. OpenAI
 # OAuth, Codex and Cursor reject api_key_env and keep their native login.
-# A named variable that is missing fails serve startup. Timeout, compatibility
-# options, headers and reasoning effort remain global.
+# A named variable that is missing fails serve startup. `headers` adds headers
+# for the task's primary over `llm_headers`, like a fallback entry's `headers`.
+# Timeout, compatibility options and reasoning effort remain global.
 #
 # Nested scalar environment overrides use double underscores, for example
 # AI_MEMORY_LLM__BOOTSTRAP__PROVIDER. Fallback lists are config-only.
@@ -488,6 +593,22 @@ ledger_retention_months = 0        # 0 = never delete hook event ledgers
 #   model = "gemini-3.5-flash"
 #   api_key_env = "GEMINI_API_KEY"
 #
+# Explicit destination for reranker = "rerank-api", and the opt-in gateway
+# for reranker = "decisions-choice" and reranker = "gemini-decisions". Nothing
+# here is inferred: url and model are required, and api_key_env names the
+# environment variable holding the credential (sent as `Authorization: Bearer`
+# for rerank-api and decisions-choice, or `x-goog-api-key` for
+# gemini-decisions — never the credential itself, and never borrowed from
+# another provider). url is used as written, path included; it must be https,
+# or http to a loopback IP literal, with no userinfo, query or fragment.
+# api_key_env is required unless the url is a loopback IP. Ignored by the other
+# rerankers.
+# Env form: AI_MEMORY_RERANK_ENDPOINT__URL, __MODEL, __API_KEY_ENV.
+#   [rerank_endpoint]
+#   url = "https://api.cohere.com/v2/rerank"
+#   model = "rerank-v3.5"
+#   api_key_env = "COHERE_API_KEY"
+
 # NOTE: commented example tables stay below the first real table, where the
 # top-level keys have ended. A `[table]` header owns every key after it, so an
 # example table uncommented above a top-level key would silently capture it.
@@ -671,17 +792,11 @@ max_output_tokens = 32000
 # a single call (see chunk_input_tokens) gain nothing.
 # map_result_retention_days = 0
 
-# Optional hard pre-send ceiling for every chat job, including consolidation,
-# review, bootstrap, lint, dream and LLM reranking. Requires the exact
-# tokenizer.json for the configured model and currently rejects LLM fallback
-# chains because they may use a different tokenizer. The provider counts tokens in
-# each message and the JSON schema, plus a conservative chat-framing reserve;
-# an oversized call fails locally before HTTP. The server also admits only
-# one chat call at a time and bounds its waiting queue to 32 requests
-# (llm_interactive_max_in_flight adds a second lane with the same rules).
-# Env: AI_MEMORY_LLM_MAX_INPUT_TOKENS and AI_MEMORY_LLM_TOKENIZER_PATH.
-# llm_max_input_tokens = 16000
-# llm_tokenizer_path = "/path/to/model/tokenizer.json"
+# Map-reduce only: how many of a session's parts, in percent (0 to 50), may be
+# left out of its page because the model's reply cited nothing from them. Above
+# it the session fails without a page. Unset: 5%, and at most 3 parts. A value
+# replaces both limits. Each dropped part is logged as a warning.
+#   max_dropped_parts_percent = 50
 
 # Auto-improvement reviewer.
 #
@@ -710,6 +825,9 @@ min_confidence = 0.75
 # Session reviews count the system prompt, response schema and an envelope
 # reserve within this approximate bytes/4 input budget.
 max_input_tokens = 24000
+# Server-side output limit for each manual or scheduled session review.
+# Raise it if the model spends the budget on reasoning before the JSON.
+# max_output_tokens = 16000
 max_proposals_per_run = 5
 include_raw_fallback = false
 proposal_actor = "auto_improve"
@@ -905,6 +1023,22 @@ brief_on_project_change = false
 # deliver_on_session_start = true
 # create_on_session_end = true
 
+# Cross-project inbox limits (docs/agent-messaging.md). inbox_capacity is how
+# many pending or held messages one project inbox may hold before new sends are
+# refused, from 1 to 4096 (default 256). It applies to every project on this
+# server. Lowering it keeps existing mail; an inbox over the new capacity
+# refuses sends until it drains. `memory_briefing` reports `inbox_capacity`
+# with a warning from 80% full. This is the server config, not the
+# `[messaging]` table of a project's `.ai-memory.toml`.
+# environment is client side: the label this machine declares when
+# `ai-memory message pop` and `message list --claimable-only` run without
+# `--environment`, so it receives mail sent `to_environment` that label
+# (`[a-z0-9][a-z0-9._-]{0,63}`). It is routing, not identity, and the server
+# never reads it.
+# [messaging]
+# inbox_capacity = 256
+#   environment = "laptop"
+
 # Session-start unfinished-session recovery. deliver_on_session_start true
 # (the default) renders the bounded recovery snapshot and its backfill marker.
 # False skips only that snapshot; the source session stays open and the brief,
@@ -1004,6 +1138,20 @@ brief_on_project_change = false
 # unrelated query gains nothing. 0.0 (the default) also stops the capture: no
 # queries are stored while the boost is off.
 #
+# tool_result_weight scales the authority multiplier of pages whose stored
+# trust_class is `tool_result` (0.0..=1.0, default 0.85; 1.0 disables demotion)
+# so operator-authored and model-generated pages outrank equally-matching
+# tool-output pages while keeping a tool-origin page reachable when it is the
+# genuine match (#2164).
+#
+# vector_min_cosine is the minimum cosine similarity a vector-stream hit
+# needs to contribute to RRF fusion (0.0..=1.0, out of range is rejected at
+# startup). 0.0 (the default) keeps the previous behaviour: the vector
+# streams have no floor, so once any page has an embedding they answer every
+# query. A positive value drops dissimilar vector hits, which matters for
+# precision on queries with no lexical match; the right value is corpus- and
+# model-specific, so it ships inert until measured on your eval set.
+#
 # default_result_limit is how many hits memory_query returns when a call gives
 # no explicit `limit` (1..=100; out of range is rejected at startup). Unset
 # keeps the built-in 10. A project can override it for itself with
@@ -1033,6 +1181,8 @@ brief_on_project_change = false
 # observation_stream = true
 # feedback_demotion = 0.0
 # query_signal_weight = 0.0
+# tool_result_weight = 0.85
+# vector_min_cosine = 0.0
 # default_result_limit = 10
 # min_relevance = 0.2
 # record_history = false
@@ -1072,7 +1222,13 @@ brief_on_project_change = false
 # "auto", means global on a single-operator server and user on a multi-user one.
 #
 # min_projects is the number of distinct projects a choice must appear in to
-# become an entry. inject_on_session_start delivers the digest at SessionStart.
+# become an entry, and min_sessions is the number of distinct corroborating
+# sessions or curated sources a project-scoped statement needs (useful with a
+# single-repo min_projects floor of 1 so one-off comments wait for a second
+# session). do_not_record lists server-wide topics or phrases that automatic
+# harvesting never classifies, stores, or converges (per-profile exclusions can
+# also live in `profile/_do_not_record.md`). inject_on_session_start delivers
+# the digest at SessionStart.
 # digest_max_bytes caps that digest (clamped to 1500 through 12000) and
 # baseline_max_bytes caps it for a project with no pages yet (clamped to 2000
 # through 20000). apply_max_lines is the most lines `ai-memory profile apply`
@@ -1088,6 +1244,8 @@ brief_on_project_change = false
 # enabled = "auto"
 # share = "auto"
 # min_projects = 2
+# min_sessions = 2
+# do_not_record = []
 # inject_on_session_start = true
 # digest_max_bytes = 3000
 # baseline_max_bytes = 6000

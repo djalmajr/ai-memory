@@ -42,7 +42,7 @@ use crate::cli::{
 use crate::commands::render_shared::{
     ANTIGRAVITY_LIFECYCLE_EVENTS, ANTIGRAVITY_TOOL_EVENTS, CODEX_PROFILE, COMMAND_CODE_PROFILE,
     COPILOT_CLI_PROFILE, CURSOR_PROFILE, GEMINI_PROFILE, KIMI_CODE_EVENTS, KIRO_CLI_V2_EVENTS,
-    KIRO_CLI_V3_EVENTS, build_claude_code_payload, build_devin_payload, build_dsh_hooks_payload,
+    KIRO_CLI_V3_EVENTS, build_claude_code_payload, build_devin_payload, build_dsh_setup_payload,
     build_grok_payload, build_pool_settings_yaml, hook_script_for_current_platform, mask_secret,
 };
 use crate::commands::{install_hooks, install_mcp};
@@ -51,8 +51,8 @@ use crate::config::{Config, DEFAULT_SERVER_URL};
 /// Run the `setup-agent` subcommand.
 ///
 /// # Errors
-/// Returns an error if the source bundle can't be located, the
-/// destination directory can't be created, any script copy fails,
+/// Returns an error if the source bundle can't be located or contains no hook
+/// scripts, the destination directory can't be created, any script copy fails,
 /// or the JSON config can't be serialised.
 pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
     let i18n = &config.i18n;
@@ -143,6 +143,12 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         emit_workbuddy(&args)?;
         return Ok(());
     }
+    // Junie CLI: $JUNIE_HOME/config.json (default ~/.junie/config.json) runs
+    // the native `hook` command directly.
+    if matches!(args.agent, AgentChoice::Junie) {
+        emit_junie(&args)?;
+        return Ok(());
+    }
     // IBM Bob's settings run the native hook command directly too.
     if matches!(args.agent, AgentChoice::IbmBob) {
         emit_ibm_bob(&args)?;
@@ -157,6 +163,12 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         emit_qwen_code(&args)?;
         return Ok(());
     }
+    // MiniMax Code too: its local plugin's hooks.json runs the native `hook`
+    // command.
+    if matches!(args.agent, AgentChoice::Mcode) {
+        emit_mcode(&args)?;
+        return Ok(());
+    }
     let Some(agent_sub) = args.agent.script_hook_subdir() else {
         bail!("{}", i18n.text("cli-setup-agent-internal-generated-integration-should-have-returned-before-staging-hooks"))
     };
@@ -164,20 +176,32 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         "{}", i18n.format("cli-setup-agent-ai-memory-setup-agent-emits-shell-powershell-hook-bundles-for-agent-sub-thes", &[("value0", agent_sub.to_string())]));
 
     let source = resolve_source(args.source.as_deref(), agent_sub)?;
+    let mut scripts = Vec::new();
+    for entry in fs::read_dir(&source)
+        .with_context(|| format!("reading source bundle {}", source.display()))?
+    {
+        let from = entry?.path();
+        if from.is_file() && is_hook_script_file(&from) {
+            scripts.push(from);
+        }
+    }
+    let script_count = scripts.len();
+    if script_count == 0 {
+        bail!(
+            "{}",
+            i18n.format(
+                "cli-setup-agent-empty-hook-bundle",
+                &[("value0", source.display().to_string())],
+            )
+        );
+    }
+
     let dest_dir = args.to.join(agent_sub);
 
     fs::create_dir_all(&dest_dir)
         .with_context(|| format!("creating destination {}", dest_dir.display()))?;
 
-    let mut copied = 0_usize;
-    for entry in fs::read_dir(&source)
-        .with_context(|| format!("reading source bundle {}", source.display()))?
-    {
-        let entry = entry?;
-        let from = entry.path();
-        if !from.is_file() || !is_hook_script_file(&from) {
-            continue;
-        }
+    for from in scripts {
         let file_name = from
             .file_name()
             .with_context(|| format!("invalid hook script path {}", from.display()))?;
@@ -192,7 +216,6 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
             perms.set_mode(0o755);
             fs::set_permissions(&to, perms)?;
         }
-        copied += 1;
     }
 
     copy_support_hook_scripts(&source, &dest_dir)?;
@@ -202,7 +225,7 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         i18n.format(
             "cli-setup-agent-extracted-copied-hook-script-s-from-to",
             &[
-                ("value0", format!("{}", copied)),
+                ("value0", script_count.to_string()),
                 ("value1", format!("{}", source.display())),
                 ("value2", format!("{}", dest_dir.display()))
             ]
@@ -313,7 +336,9 @@ pub fn run(config: &Config, mut args: SetupAgentArgs) -> Result<()> {
         | AgentChoice::IbmBob
         | AgentChoice::Cline
         | AgentChoice::QwenCode
-        | AgentChoice::Qoder => {
+        | AgentChoice::Qoder
+        | AgentChoice::Mcode
+        | AgentChoice::Junie => {
             bail!(
                 "{}", i18n.text("cli-setup-agent-internal-generated-integration-should-have-returned-before-emitting-staged-h"))
         }
@@ -544,6 +569,34 @@ fn emit_qwen_code(args: &SetupAgentArgs) -> Result<()> {
     Ok(())
 }
 
+/// Print the `hooks/hooks.json` of the MiniMax Code plugin. No scripts are
+/// staged: each entry runs the ai-memory binary's native `hook` command with
+/// mcode's event JSON on stdin.
+fn emit_mcode(args: &SetupAgentArgs) -> Result<()> {
+    let payload = crate::commands::render_shared::build_mcode_hooks_payload(
+        &args.server_url,
+        args.auth_token.as_deref(),
+        None,
+        None,
+        false,
+    );
+    let serialized =
+        serde_json::to_string_pretty(&serde_json::json!({ "hooks": payload["hooks"] }))
+            .context("serializing mcode hook config")?;
+    println!("# MiniMax Code — the plugin's hooks/hooks.json, under");
+    println!("# ~/.minimax/plugins/ai-memory/ next to a .claude-plugin/plugin.json");
+    println!("# naming the plugin. The `command` must be an ai-memory binary");
+    println!("# reachable on the host that runs mcode; prefer");
+    println!("# `ai-memory install-hooks --agent mcode --apply` from that host, which");
+    println!("# writes both files.");
+    if args.auth_token.is_some() {
+        println!("#       Treat hooks.json as sensitive (chmod 600).");
+    }
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
 /// Print the `hooks` block for `~/.workbuddy/settings.json`. No scripts are
 /// staged: each entry runs the ai-memory binary's native `hook` command with
 /// WorkBuddy's event JSON on stdin. WorkBuddy fires no `SessionEnd`.
@@ -564,6 +617,32 @@ fn emit_workbuddy(args: &SetupAgentArgs) -> Result<()> {
     println!("# `ai-memory finalize-session --agent workbuddy`.");
     if args.auth_token.is_some() {
         println!("#       Treat settings.json as sensitive (chmod 600).");
+    }
+    println!();
+    println!("{serialized}");
+    Ok(())
+}
+
+/// Print the `hooks` block for `$JUNIE_HOME/config.json` (default
+/// `~/.junie/config.json`). No scripts are staged: each entry runs the
+/// ai-memory binary's native `hook` command with Junie's event JSON on stdin.
+fn emit_junie(args: &SetupAgentArgs) -> Result<()> {
+    let payload = crate::commands::render_shared::build_junie_hooks_payload(
+        &args.server_url,
+        args.auth_token.as_deref(),
+        None,
+        None,
+        false,
+    );
+    let serialized =
+        serde_json::to_string_pretty(&payload["hooks"]).context("serializing Junie hook config")?;
+    println!("# JetBrains Junie CLI — merge under the `hooks` key of");
+    println!("# ~/.junie/config.json (or $JUNIE_HOME/config.json). Project-local");
+    println!("# .junie/config.json hooks are ignored by default for safety.");
+    println!("# Prefer `ai-memory install-hooks --agent junie --apply` from the host");
+    println!("# that runs Junie.");
+    if args.auth_token.is_some() {
+        println!("#       Treat config.json as sensitive (chmod 600).");
     }
     println!();
     println!("{serialized}");
@@ -668,6 +747,7 @@ fn emit_extension_setup_hint(config: &Config, args: &SetupAgentArgs) -> Result<(
                 config_file: None,
                 session_aware: false,
                 flavor: None,
+                tool_profile: None,
                 token_env_var: false,
                 stdio_bridge: false,
                 bridge_data_dir: None,
@@ -797,14 +877,7 @@ fn emit_pool(emit_root: &Path, args: &SetupAgentArgs) {
 /// hooks.json via `configPath` after the operator merges the patch into
 /// `$DSH_HOME/profiles/<profile>/cordis.patch.yml`.
 fn emit_dsh(emit_root: &Path, args: &SetupAgentArgs) {
-    let payload = build_dsh_hooks_payload(
-        emit_root,
-        &args.server_url,
-        args.auth_token.as_deref(),
-        None,
-        None,
-        false,
-    );
+    let payload = build_dsh_setup_payload(emit_root, &args.server_url, args.auth_token.as_deref());
     println!("# DeepSeek Harness (DSH) — DSH has no fixed agent config file.");
     println!("# Hook scripts (must be reachable from the host that runs DSH):");
     println!("#   {}", emit_root.display());

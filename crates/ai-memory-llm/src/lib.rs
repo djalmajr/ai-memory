@@ -26,6 +26,9 @@
 //!   Draft-2020-12 keywords stripped before send).
 //! * **Vertex**: the same Gemini request through Vertex AI, with an OAuth
 //!   token from Google Application Default Credentials instead of an API key.
+//! * **Bedrock**: the Converse API with a single `result` tool, forced through
+//!   `toolChoice` on the models that accept it (Claude, Nova) and left on
+//!   `auto` elsewhere, where the JSON may come back as text.
 //! * **Cursor**: the logged-in `agent` CLI in `--mode ask`. No HTTP client
 //!   and no copied token; `--yolo` is never passed and the child gets an
 //!   allowlisted environment because the prompt is captured session text.
@@ -78,6 +81,7 @@ pub const OPENROUTER_X_TITLE: &str = "ai-memory";
 pub mod admission;
 pub mod anthropic;
 pub mod auth;
+pub mod bedrock;
 pub mod citations;
 pub mod codex;
 pub mod copilot;
@@ -85,24 +89,32 @@ pub mod cursor_agent;
 pub mod decisions;
 pub mod embedding;
 pub mod embedding_capacity;
+pub mod embedding_key_fallback;
 pub mod error;
 pub mod factory;
 pub mod fallback;
 pub mod gemini;
+pub mod gemini_decisions;
 pub mod google;
 pub mod google_auth;
 pub mod health;
 pub mod images;
 #[cfg(feature = "local-embeddings")]
 pub mod local;
+#[cfg(feature = "local-embeddings")]
+pub mod local_rerank;
 pub mod oidc;
 pub mod openai;
 pub mod openai_compat;
 pub mod openai_oauth;
 pub mod opencode;
+pub mod owner_only;
 pub mod provider;
+pub mod rerank_api;
 pub mod reranker;
 pub mod routes;
+pub mod scheduler;
+pub mod temperature;
 pub mod transcription;
 pub mod types;
 
@@ -122,6 +134,9 @@ pub use auth::{
     AuthRequirement, CodexAuth, CopilotAuth, Credential, CredentialSource, CursorAuth,
     ProviderAuth, VertexAuth,
 };
+pub use bedrock::{
+    BedrockProvider, DEFAULT_MODEL as BEDROCK_DEFAULT_MODEL, bedrock_runtime_base_url,
+};
 pub use citations::{AnswerSources, AnswerSynthesis, QueryAnswer, validate_answer_citations};
 pub use codex::CodexProvider;
 pub use copilot::{
@@ -139,25 +154,39 @@ pub use embedding::{
     cosine, embed_search_query,
 };
 pub use embedding_capacity::{EmbeddingCapacity, local_capacity};
+pub use embedding_key_fallback::EmbeddingKeyFallback;
 pub use error::{FailoverClass, LlmError, LlmResult};
 pub use factory::{
-    EmbedderChoice, EmbedderConfig, ProviderChoice, ProviderConfig, build_embedder, build_provider,
-    default_embedding_dim, try_default_embedding_dim,
+    EmbedderChoice, EmbedderConfig, ProviderChoice, ProviderConfig, build_embedder,
+    build_embedder_with_key_fallbacks, build_provider, default_embedding_dim,
+    try_default_embedding_dim,
 };
 pub use fallback::{CIRCUIT_COOLDOWN, Candidate, DEFAULT_QUOTA_COOLDOWN, FallbackLlmProvider};
 pub use gemini::{GeminiProvider, vertex_base_url};
+pub use gemini_decisions::{
+    DEFAULT_MODEL as GEMINI_DECISIONS_DEFAULT_MODEL, GeminiDecisionsReranker,
+};
 pub use google::{DEFAULT_MODEL as GOOGLE_DEFAULT_EMBED_MODEL, GoogleEmbedder};
 pub use health::{
-    CandidateHealth, LlmTaskChainHealthSnapshot, LlmWorkloadHealthSnapshot, ProviderHealth,
-    ProviderHealthSnapshot, ProviderHealthStatus, ProviderRoleHealthSnapshot,
-    error_status_and_message,
+    CandidateHealth, LlmRunOutcome, LlmRunRecord, LlmTaskChainHealthSnapshot,
+    LlmWorkloadHealthSnapshot, MAX_RECENT_LLM_RUNS, ProviderHealth, ProviderHealthSnapshot,
+    ProviderHealthStatus, ProviderRoleHealthSnapshot, error_status_and_message,
 };
 pub use images::{ChatImage, IMAGE_INPUT_TOKENS, ImageMediaType};
 #[cfg(feature = "local-embeddings")]
 pub use local::{
-    DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS, LocalEmbedder, LocalModelSpec,
-    MULTILINGUAL_E5_SMALL_MODEL, fetch_model, fetch_model_for, model_dir, model_dir_for,
-    model_present, model_present_for, resolve_local_model,
+    BGE_SMALL_EN_V15_MODEL, DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS,
+    LocalEmbedder, LocalModelSpec, MULTILINGUAL_E5_SMALL_MODEL, Pooling, fetch_model,
+    fetch_model_for, model_dir, model_dir_for, model_present, model_present_for,
+    resolve_local_model,
+};
+#[cfg(feature = "local-embeddings")]
+pub use local_rerank::{
+    DEFAULT_LOCAL_RERANK_MODEL, HS_RERANK_1_FILES, LOCAL_RERANK_APPROX_DOWNLOAD_MB,
+    LOCAL_RERANK_BASE_URL, LOCAL_RERANK_DIR, LOCAL_RERANK_MODEL, LOCAL_RERANK_REVISION,
+    LocalRerankSpec, LocalReranker, fetch_local_rerank_model, fetch_local_rerank_model_for,
+    local_rerank_model_dir, local_rerank_model_dir_for, local_rerank_model_present,
+    local_rerank_model_present_for,
 };
 pub use oidc::{
     DeviceAuthorizationResponse, OIDC_DEFAULT_SCOPE, OidcDiscovery, OidcExtras, OidcToken,
@@ -179,9 +208,16 @@ pub use provider::{
     DeltaStream, LlmProvider, complete_structured, complete_structured_with_operation_id,
     interactive_lane,
 };
-pub use reranker::{LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker};
+pub use rerank_api::RerankApiReranker;
+pub use reranker::{
+    LlmRerankFormat, LlmReranker, RerankCandidate, RerankScore, RerankStage, Reranker,
+};
 pub use response::{provider_error, provider_error_body};
 pub use routes::LlmProviders;
+pub use scheduler::{
+    DEFAULT_LLM_MAX_BACKGROUND_PER_PROJECT, DEFAULT_LLM_MAX_CONCURRENT, LlmSchedulerConfig,
+    LlmSchedulerSnapshot, LlmSlotPermit, LlmSlotScheduler, ScheduledLlmProvider,
+};
 pub use stored_token::StoredOAuthToken;
 pub use transcription::{
     AudioFormat, Transcriber, TranscriptionConfig, TranscriptionConfigError, TranscriptionError,

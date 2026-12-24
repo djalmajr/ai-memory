@@ -139,6 +139,8 @@ pub(crate) fn agent_label(kind: ai_memory_core::AgentKind) -> &'static str {
         AgentKind::Cline => "Cline",
         AgentKind::QwenCode => "Qwen Code",
         AgentKind::Qoder => "Qoder",
+        AgentKind::MinimaxCode => "MiniMax Code",
+        AgentKind::Junie => "Junie",
         AgentKind::Other => "Other",
     }
 }
@@ -336,6 +338,8 @@ pub(crate) struct MailboxRow {
     pub subject: String,
     /// Epistemic classification supplied by the sender.
     pub nature: &'static str,
+    /// What the sender expects of the recipient (#2986), when it said.
+    pub intent: Option<&'static str>,
     /// `workspace/project` of the sender, or a neutral label when the viewer
     /// may not read it.
     pub sender: String,
@@ -568,6 +572,8 @@ pub(crate) struct PageView {
     pub path: String,
     /// Page title.
     pub title: String,
+    /// Anchor inherited from a matching leading Markdown heading.
+    pub title_id: Option<String>,
     /// Semantic kind.
     pub kind: String,
     /// Memory tier.
@@ -592,6 +598,8 @@ pub(crate) struct PageView {
     pub supersedes_href: String,
     /// Rendered markdown body (HTML, trusted).
     pub body_html: String,
+    /// Markdown source of the body, for the copy and download actions.
+    pub markdown: String,
     /// Link to this page's version history.
     pub history_href: String,
     /// h2/h3 headings of the body, empty with fewer than two.
@@ -691,12 +699,18 @@ pub(crate) struct HistoryView {
     pub shown_end: usize,
     /// Versions per listing page.
     pub limit: usize,
+    /// Offset kept when the user submits a comparison.
+    pub offset: usize,
     /// Link to newer versions, or empty.
     pub newer_href: String,
     /// Link to older versions, or empty.
     pub older_href: String,
     /// The listed versions, newest first.
     pub versions: Vec<HistoryVersionRow>,
+    /// Selected older version when it has no radio on this page.
+    pub off_page_from: Option<ai_memory_core::PageId>,
+    /// Selected newer version when it has no radio on this page.
+    pub off_page_to: Option<ai_memory_core::PageId>,
     /// Short id of the older side, or empty when the diff starts from nothing.
     pub from_short: String,
     /// Write instant of the older side, or empty.
@@ -732,7 +746,7 @@ pub(crate) struct SessionObservationRow {
     pub kind: String,
     /// Observation title.
     pub title: String,
-    /// Body, capped like the API's default `body_max_chars`.
+    /// Body, capped at the request's `body_max_chars` (default 4000).
     pub body: String,
     /// ISO-8601 capture instant.
     pub created_at: String,
@@ -782,8 +796,14 @@ pub(crate) struct SessionView {
     pub next_href: String,
     /// Link to the last page, or empty on it.
     pub last_href: String,
+    /// Response controls as raw form fields and as an encoded URL suffix.
+    pub response_fields: Vec<(&'static str, String)>,
+    pub response_suffix: String,
     /// Prefilled value of the jump field.
     pub jump_value: usize,
+    /// This page again at the largest body cap, or empty when no body on it
+    /// was cut short (#3056).
+    pub full_bodies_href: String,
     /// This page's observations.
     pub observations: Vec<SessionObservationRow>,
 }
@@ -803,6 +823,8 @@ pub(crate) struct RetrievalHistoryHitRow {
     pub page_href: String,
     /// The recorded page version id, or empty.
     pub page_version: String,
+    /// Link to the recorded version in the page's history, when the id is valid.
+    pub version_href: Option<String>,
     /// Calibrated relevance, pre-formatted, or `—`.
     pub relevance: String,
     /// Ranking explanation JSON, or empty.

@@ -172,6 +172,50 @@ async fn human(store: &Store, name: &str) -> UserId {
 }
 
 #[tokio::test]
+async fn search_hits_open_when_the_query_is_too_long_for_page_context() {
+    let f = fixture(false).await;
+    let app = web(&f, Recall::default());
+    let path = "w/default/alpha/p/notes/rotation.md";
+    let long = format!("{}rotation", "rotation+".repeat(250));
+
+    for scope in ["", "&workspace=default&project=alpha"] {
+        for (query, keeps_context) in [("rotation", true), (long.as_str(), false)] {
+            let (status, results) = get(
+                &app,
+                &format!("/web/search?q={query}&kind=fact&tier=semantic{scope}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let href = results
+                .split("href=\"")
+                .find_map(|suffix| {
+                    let (href, _) = suffix.split_once('"')?;
+                    href.starts_with(path).then_some(href)
+                })
+                .expect("the matching page is linked from the search results")
+                .replace("&amp;", "&");
+            let (status, page) = get(&app, &format!("/web/{href}"), None).await;
+            assert_eq!(status, StatusCode::OK, "search result did not open");
+            assert!(page.contains("Token rotation"));
+            if keeps_context {
+                assert!(href.contains("recall_q=rotation"));
+                assert!(href.contains("recall_kind=fact"));
+                assert!(href.contains("recall_tier=semantic"));
+            } else {
+                assert_eq!(href, path);
+            }
+        }
+    }
+    assert_eq!(
+        get(&app, &format!("/web/{path}?recall_q={long}"), None)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn explain_renders_stream_ranks_rrf_authority_and_timings() {
     let f = fixture(false).await;
     let app = web(
@@ -347,6 +391,110 @@ async fn project_search_refuses_a_restricted_project_without_a_grant() {
 }
 
 #[tokio::test]
+async fn blank_api_search_refuses_a_restricted_project_and_marks_empty_hits_no_store() {
+    let f = fixture(true).await;
+    let alice = human(&f.store, "alice").await;
+    let bob = human(&f.store, "bob").await;
+    f.store
+        .writer
+        .grant_memory(alice, f.alpha, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let app = web(&f, Recall::default());
+
+    for raw_q in ["", "%20%20%20"] {
+        let uri = format!("/api/v1/search?q={raw_q}&workspace=default&project=alpha");
+        let (status, body) = get(&app, &uri, Some(bob)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(body.contains("not authorized for alpha"), "{uri}: {body}");
+
+        for viewer in [Some(alice), None] {
+            let mut builder = Request::builder().uri(&uri);
+            if let Some(uid) = viewer {
+                builder = builder.extension(AuthorizedViewer(uid));
+            }
+            let resp = app
+                .clone()
+                .oneshot(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} ({viewer:?})");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("private, no-store"),
+                "{uri} ({viewer:?}) missing no-store"
+            );
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[..], b"[]", "{uri} ({viewer:?})");
+        }
+    }
+
+    for q in ["", "   "] {
+        for payload in [
+            serde_json::json!({
+                "q": q,
+                "workspace": "default",
+                "project": "alpha"
+            }),
+            serde_json::json!({
+                "q": q,
+                "scopes": [{"workspace": "default", "project": "alpha"}]
+            }),
+        ] {
+            let ungranted = Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/search")
+                .header("content-type", "application/json")
+                .extension(AuthorizedViewer(bob))
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(ungranted).await.unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert_eq!(status, StatusCode::FORBIDDEN, "{payload}: {body}");
+            assert!(
+                body.contains("not authorized for alpha"),
+                "{payload}: {body}"
+            );
+
+            for viewer in [Some(alice), None] {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/search")
+                    .header("content-type", "application/json");
+                if let Some(uid) = viewer {
+                    builder = builder.extension(AuthorizedViewer(uid));
+                }
+                let resp = app
+                    .clone()
+                    .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{payload} ({viewer:?})");
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("private, no-store"),
+                    "{payload} ({viewer:?}) missing no-store"
+                );
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(&bytes[..], b"[]", "{payload} ({viewer:?})");
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn project_search_fails_closed_on_unknown_and_partial_scope() {
     let f = fixture(false).await;
     let app = web(&f, Recall::default());
@@ -482,6 +630,7 @@ async fn project_search_shows_observation_excerpts_only_to_the_sessions_owner() 
             cwd: None,
             actor_user: Some(ai_memory_core::IdentityKey::User("alice".into()).storage_key()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -967,6 +1116,7 @@ async fn kind_and_tier_filters_hold_in_every_stream() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();

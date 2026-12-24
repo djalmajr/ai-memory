@@ -35,7 +35,7 @@ pub(crate) async fn handler(
     if agent.as_str() != raw {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let caller = super::caller_from_auth(auth, viewer);
     let scope = match super::resolve_read_scope(&state, caller, &workspace, &project).await {
         Ok(scope) => scope,
         Err(e) => {

@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 use ai_memory_workstream::{ManagedHarness, OpenCodeDialect, native_store_root};
 use anyhow::{Context as _, Result, bail};
 
+use super::model_download::{self, ModelDownload};
 use super::user_service::{self, CommandRunner, ServiceChange, ServiceManager, ServiceUnit};
 use super::{
     agent_plugins, doctor, init, install_hooks, install_mcp, install_skills, run_autowire,
@@ -49,7 +50,7 @@ use crate::cli::{
 };
 use crate::config::Config;
 use crate::http_client::{ServerEndpoint, ServerProbe, probe_server};
-use crate::install_layout::scoop_current_links;
+use crate::install_layout::{homebrew_links, is_homebrew_cellar_path, scoop_current_links};
 
 /// How long `setup` waits for a service it just started to answer.
 const SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -82,6 +83,8 @@ struct SetupPlan {
     /// data dir has no database either).
     fresh: bool,
     service: ServicePlan,
+    /// The model the server this plan leads to will download, if any.
+    model_download: Option<ModelDownload>,
     agents: Vec<AgentPlan>,
     /// Agents came from detection, not `--agent`.
     detected: bool,
@@ -192,6 +195,7 @@ fn skills_for(agent: AgentChoice) -> InstallSkillsAgent {
         AgentChoice::Hermes => InstallSkillsAgent::Hermes,
         AgentChoice::AntigravityCli => InstallSkillsAgent::Antigravity,
         AgentChoice::WorkBuddy => InstallSkillsAgent::WorkBuddy,
+        AgentChoice::Junie => InstallSkillsAgent::Junie,
         _ => InstallSkillsAgent::Agents,
     }
 }
@@ -254,11 +258,14 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
         if let Some(dir) = ibm_bob_detected(&home) {
             found.push((AgentChoice::IbmBob, Found::ConfigDir(dir)));
         }
-        if let Some(dir) = qwen_code_detected(&home) {
+        if let Some(dir) = qwen_code_detected(&home, &env) {
             found.push((AgentChoice::QwenCode, Found::ConfigDir(dir)));
         }
         if let Some(dir) = qoder_detected(&home) {
             found.push((AgentChoice::Qoder, Found::ConfigDir(dir)));
+        }
+        if let Some(dir) = mcode_detected(&home, &env) {
+            found.push((AgentChoice::Mcode, Found::ConfigDir(dir)));
         }
         found
             .into_iter()
@@ -270,8 +277,9 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             .map(|agent| (agent, None))
             .collect()
     };
-    let service = if args.no_service {
-        ServicePlan::Skip("skipped (--no-service)".to_owned())
+    let endpoint = ServerEndpoint::from_config_resolving_auth(config).await;
+    let (service, probe) = if args.no_service {
+        (ServicePlan::Skip("skipped (--no-service)".to_owned()), None)
     } else {
         let spec = user_service::ServiceSpec {
             exe,
@@ -280,21 +288,45 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             home: home.clone(),
             xdg_config_home: env("XDG_CONFIG_HOME").map(PathBuf::from),
         };
-        let probe =
-            probe_setup_server(&ServerEndpoint::from_config_resolving_auth(config).await).await;
-        plan_service(
+        let probe = probe_setup_server(&endpoint).await;
+        let service = plan_service(
             ServiceManager::current(),
             &spec,
             &config.server_url,
             &probe,
             &user_service::SystemRunner,
-        )
+        );
+        (service, Some(probe))
     };
+    let mut model_download = model_download::pending(
+        i18n,
+        &server_config(config, &service, &home),
+        &written_config,
+    );
+    if model_download.is_some() {
+        let probe = match probe {
+            Some(probe) => probe,
+            None if crate::http_client::is_loopback_url(&config.server_url) => {
+                probe_setup_server(&endpoint).await
+            }
+            // Unused: a server elsewhere is never started here.
+            None => SetupProbe::Healthy,
+        };
+        if !server_start_follows(
+            &service,
+            &config.server_url,
+            &probe,
+            &user_service::SystemRunner,
+        ) {
+            model_download = None;
+        }
+    }
     let mut plan = SetupPlan {
         data_dir: config.data_dir.clone(),
         fresh: !written_config.exists(),
         config_path: written_config,
         service,
+        model_download,
         agents: agents
             .into_iter()
             .map(|(agent, found)| AgentPlan::detect(agent, found, &home, &env))
@@ -312,11 +344,13 @@ pub async fn run(config: &Config, args: SetupArgs, config_path: Option<&Path>) -
             .iter()
             .map(|agent| agent_name(*agent))
             .collect();
-        let flags = if args.no_service {
-            vec!["--no-service".into()]
-        } else {
-            Vec::new()
-        };
+        let mut flags = Vec::new();
+        if args.no_service {
+            flags.push("--no-service".into());
+        }
+        if args.absolute_paths {
+            flags.push("--absolute-paths".into());
+        }
         return super::setup_web::serve(
             i18n,
             serde_json::to_value(plan_document(&plan))?,
@@ -452,16 +486,28 @@ fn ibm_bob_detected(home: &Path) -> Option<PathBuf> {
     Some(home.join(".bob")).filter(|dir| dir.is_dir())
 }
 
-/// Qwen Code's directory, `~/.qwen`, when it exists. Qwen has no
-/// native-session adapter, so setup finds it by that directory rather than
-/// by [`detect_agents`].
-fn qwen_code_detected(home: &Path) -> Option<PathBuf> {
-    Some(home.join(".qwen")).filter(|dir| dir.is_dir())
+/// Qwen Code's directory, `$QWEN_HOME` or `~/.qwen`, when it exists: the
+/// directory `install-hooks` and `install-mcp` write to. Setup finds Qwen by
+/// it rather than by [`detect_agents`].
+fn qwen_code_detected(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(install_mcp::qwen_home_at(home, env("QWEN_HOME"))).filter(|dir| dir.is_dir())
 }
 
 /// Qoder's shared CLI/IDE configuration directory, `~/.qoder`, when present.
 fn qoder_detected(home: &Path) -> Option<PathBuf> {
     Some(home.join(".qoder")).filter(|dir| dir.is_dir())
+}
+
+/// MiniMax Code's data directory (`$MINIMAX_DATA_DIR`, otherwise
+/// `~/.minimax`), when it exists. mcode has no native-session adapter, so
+/// setup finds it by the directory `install-hooks` and `install-mcp` write
+/// into rather than by [`detect_agents`].
+fn mcode_detected(home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    Some(install_mcp::minimax_data_dir_at(
+        home,
+        env(install_mcp::MINIMAX_DATA_DIR_ENV),
+    ))
+    .filter(|dir| dir.is_dir())
 }
 
 /// The binary path the service unit runs. A package manager's versioned
@@ -505,32 +551,8 @@ fn service_exe(invoked: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> PathBu
 fn is_versioned_package_path(path: &Path) -> bool {
     let parts: Vec<_> = path.components().map(|part| part.as_os_str()).collect();
     parts.windows(2).any(|pair| pair == ["nix", "store"])
-        || cellar_index(&parts).is_some()
+        || is_homebrew_cellar_path(path)
         || !scoop_current_links(path).is_empty()
-}
-
-/// The index of a `Cellar` component followed by `<formula>/<version>/...`.
-fn cellar_index(parts: &[&std::ffi::OsStr]) -> Option<usize> {
-    parts
-        .iter()
-        .position(|part| *part == "Cellar")
-        .filter(|index| parts.len() > index + 3)
-}
-
-/// Homebrew's version-independent links to a `<prefix>/Cellar/<formula>/
-/// <version>/<rest>` file: `<prefix>/opt/<formula>/<rest>` (what Homebrew's
-/// own services use) and `<prefix>/<rest>`.
-fn homebrew_links(resolved: &Path) -> Vec<PathBuf> {
-    let parts: Vec<_> = resolved.components().map(|part| part.as_os_str()).collect();
-    let Some(index) = cellar_index(&parts) else {
-        return Vec::new();
-    };
-    let prefix: PathBuf = parts[..index].iter().collect();
-    let rest: PathBuf = parts[index + 3..].iter().collect();
-    vec![
-        prefix.join("opt").join(parts[index + 1]).join(&rest),
-        prefix.join(rest),
-    ]
 }
 
 /// Decide the service step. An ai-memory server answering with no unit of ours
@@ -579,6 +601,50 @@ fn plan_service(
     }
 }
 
+/// The configuration the server `setup` starts will read. A systemd or launchd
+/// user service gets the config file and, on systemd, the user unit's
+/// `EnvironmentFile`; it does not inherit the shell `setup` runs in. Any other
+/// start, including the Windows host `setup` launches itself, inherits it.
+fn server_config(config: &Config, service: &ServicePlan, home: &Path) -> Config {
+    let mut server = config.clone();
+    let ServicePlan::Install(unit) = service else {
+        return server;
+    };
+    let from_unit = |key: &str| match unit.manager {
+        ServiceManager::SystemdUser => user_service::systemd_env_value(home, key),
+        _ => None,
+    };
+    if unit.manager != ServiceManager::WindowsRun {
+        let file = &config.embedding_in_file;
+        server.embedding_provider =
+            from_unit("AI_MEMORY_EMBEDDING_PROVIDER").or_else(|| file.provider.clone());
+        server.embedding_model =
+            from_unit("AI_MEMORY_EMBEDDING_MODEL").or_else(|| file.model.clone());
+    }
+    server
+}
+
+/// Whether a server start on this machine follows this plan: by the service
+/// step, or by hand when that step is skipped. A server that already answers
+/// is left running unless the service step rewrites its unit, and a server
+/// on another machine is not started from here.
+fn server_start_follows(
+    service: &ServicePlan,
+    server_url: &str,
+    probe: &SetupProbe,
+    runner: &dyn CommandRunner,
+) -> bool {
+    match service {
+        ServicePlan::Install(unit) => {
+            !matches!(probe, SetupProbe::Healthy) || !unit.is_installed(runner)
+        }
+        ServicePlan::Skip(_) => {
+            crate::http_client::is_loopback_url(server_url)
+                && matches!(probe, SetupProbe::Unreachable(_))
+        }
+    }
+}
+
 fn print_plan(i18n: &ai_memory_core::i18n::Localizer, plan: &SetupPlan) {
     println!("{}", i18n.diagnostic("ai-memory setup will:"));
     if plan.fresh {
@@ -605,6 +671,9 @@ fn print_plan(i18n: &ai_memory_core::i18n::Localizer, plan: &SetupPlan) {
                 ""
             }).to_string())])),
         ServicePlan::Skip(reason) => println!("{}", crate::localization::format(i18n, "cli-setup-service-reason-2", &[("value0", reason.to_string())])),
+    }
+    if let Some(download) = &plan.model_download {
+        println!("  - {}", download.notice);
     }
     if plan.agents.is_empty() {
         println!(
@@ -709,10 +778,7 @@ fn confirm(i18n: &ai_memory_core::i18n::Localizer, agents: usize) -> Result<Answ
 /// a number outside the plan, so a typo never wires an agent nobody chose.
 fn parse_answer(answer: &str, agents: usize) -> Result<Answer> {
     let answer = answer.trim();
-    if matches!(
-        answer,
-        "y" | "Y" | "yes" | "YES" | "Yes" | "s" | "S" | "sim" | "SIM" | "Sim"
-    ) {
+    if crate::localization::is_affirmative(answer) {
         return Ok(Answer::All);
     }
     let numbers: Vec<&str> = answer
@@ -754,6 +820,8 @@ struct PlanDocument {
     config_path: PathBuf,
     fresh: bool,
     service: ServiceDocument,
+    /// `null` when the server will not download a model.
+    model_download: Option<ModelDownload>,
     agents: Vec<AgentDocument>,
     /// `--agent` names accepted but not in the plan.
     other_agents: Vec<String>,
@@ -796,6 +864,7 @@ fn plan_document(plan: &SetupPlan) -> PlanDocument {
                 reason: reason.clone(),
             },
         },
+        model_download: plan.model_download.clone(),
         agents: plan
             .agents
             .iter()
@@ -1171,6 +1240,7 @@ fn wire_mcp_and_hooks(
                 config_file: None,
                 session_aware: false,
                 flavor: None,
+                tool_profile: None,
                 token_env_var: false,
                 stdio_bridge: false,
                 bridge_data_dir: None,
@@ -1246,45 +1316,10 @@ async fn probe_setup_server(endpoint: &ServerEndpoint) -> SetupProbe {
         Ok(response) => response,
         Err(error) => return SetupProbe::Unreachable(error.to_string()),
     };
-    match validate_healthz(response).await {
-        Ok(()) => SetupProbe::Healthy,
-        Err(reason) => SetupProbe::Unexpected(reason),
-    }
-}
-
-async fn validate_healthz(mut response: reqwest::Response) -> Result<(), String> {
-    if response.status().is_redirection() {
-        return Err(format!(
-            "HTTP {} redirect, which ai-memory does not follow",
-            response.status()
-        ));
-    }
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    if !response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-    {
-        return Err("expected Content-Type application/json".to_owned());
-    }
-    // A foreign listener can return a whole page (or a stream). Bound its
-    // body and never echo it into the terminal.
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
-        if body.len().saturating_add(chunk.len()) > 1024 {
-            return Err("health response exceeds 1024 bytes".to_owned());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    if serde_json::from_slice::<serde_json::Value>(&body).is_ok_and(|value| value["status"] == "ok")
-    {
-        Ok(())
-    } else {
-        Err("expected JSON with status \"ok\"".to_owned())
+    match crate::http_client::validate_healthz(response).await {
+        crate::http_client::HealthzValidation::Healthy => SetupProbe::Healthy,
+        crate::http_client::HealthzValidation::Unexpected(reason) => SetupProbe::Unexpected(reason),
+        crate::http_client::HealthzValidation::Transport(error) => SetupProbe::Unreachable(error),
     }
 }
 
@@ -1293,7 +1328,6 @@ async fn validate_healthz(mut response: reqwest::Response) -> Result<(), String>
 /// than in the agent's first session.
 async fn memory_status(config: &Config) -> Result<()> {
     let i18n = &config.i18n;
-    use rmcp::ServiceExt as _;
     use rmcp::model::CallToolRequestParams;
 
     let url = install_mcp::mcp_server_url_from_base(&config.server_url);
@@ -1303,10 +1337,12 @@ async fn memory_status(config: &Config) -> Result<()> {
         config.auth.bearer_token.as_deref(),
         None,
     )?;
-    let client = ()
-        .serve(transport)
-        .await
-        .with_context(|| format!("connecting to {}", crate::http_client::display_url(&url)))?;
+    let client = super::mcp_bridge::connect_upstream_mcp(
+        transport,
+        || format!("connecting to {}", crate::http_client::display_url(&url)),
+        None,
+    )
+    .await?;
     let result = client
         .peer()
         .call_tool(CallToolRequestParams::new("memory_status"))
@@ -1401,12 +1437,39 @@ mod tests {
     }
 
     #[test]
+    fn mcode_is_detected_in_its_data_dir_and_wires_hooks_mcp_and_shared_skills() {
+        let home = tempfile::tempdir().unwrap();
+        let unset = |_: &str| None;
+        assert_eq!(mcode_detected(home.path(), &unset), None);
+        std::fs::create_dir_all(home.path().join(".minimax")).unwrap();
+        assert_eq!(
+            mcode_detected(home.path(), &unset),
+            Some(home.path().join(".minimax"))
+        );
+        // A relocated data dir is where install-hooks and install-mcp write,
+        // so setup looks there and ignores a stale ~/.minimax beside it.
+        let relocated = home.path().join("elsewhere");
+        let relocated_env = relocated.clone().into_os_string();
+        let env = move |name: &str| (name == "MINIMAX_DATA_DIR").then(|| relocated_env.clone());
+        assert_eq!(mcode_detected(home.path(), &env), None);
+        std::fs::create_dir_all(&relocated).unwrap();
+        assert_eq!(mcode_detected(home.path(), &env), Some(relocated));
+        // mcode reads ~/.agents/skills by default.
+        assert_eq!(skills_for(AgentChoice::Mcode), InstallSkillsAgent::Agents);
+        assert_eq!(
+            AgentPlan::new(AgentChoice::Mcode, None).mcp,
+            Some(McpClient::Mcode)
+        );
+    }
+
+    #[test]
     fn qwen_code_is_detected_and_wires_hooks_mcp_and_shared_skills() {
         let home = tempfile::tempdir().unwrap();
-        assert_eq!(qwen_code_detected(home.path()), None);
+        let unset = |_: &str| None;
+        assert_eq!(qwen_code_detected(home.path(), &unset), None);
         std::fs::create_dir_all(home.path().join(".qwen")).unwrap();
         assert_eq!(
-            qwen_code_detected(home.path()),
+            qwen_code_detected(home.path(), &unset),
             Some(home.path().join(".qwen"))
         );
         assert_eq!(
@@ -1416,6 +1479,23 @@ mod tests {
         assert_eq!(
             AgentPlan::new(AgentChoice::QwenCode, None).mcp,
             Some(McpClient::QwenCode)
+        );
+    }
+
+    /// Setup looks where `install-hooks` and `install-mcp` write: a relocated
+    /// `QWEN_HOME` is detected, and a stale `~/.qwen` beside it is not used.
+    #[test]
+    fn qwen_code_detection_follows_qwen_home() {
+        let home = tempfile::tempdir().unwrap();
+        let relocated = home.path().join("custom qwen");
+        let env = |name: &str| (name == "QWEN_HOME").then(|| relocated.clone().into_os_string());
+        assert_eq!(qwen_code_detected(home.path(), &env), None);
+        std::fs::create_dir_all(home.path().join(".qwen")).unwrap();
+        assert_eq!(qwen_code_detected(home.path(), &env), None);
+        std::fs::create_dir_all(&relocated).unwrap();
+        assert_eq!(
+            qwen_code_detected(home.path(), &env),
+            Some(relocated.clone())
         );
     }
 
@@ -1727,6 +1807,7 @@ mod tests {
             config_path: PathBuf::from("/data/config.toml"),
             fresh: true,
             service: ServicePlan::Skip("skipped (--no-service)".to_owned()),
+            model_download: None,
             agents,
             detected: true,
         }
@@ -1740,6 +1821,13 @@ mod tests {
     fn the_prompt_answer_picks_all_some_or_none_of_the_agents() {
         assert_eq!(parse_answer("y\n", 3).unwrap(), Answer::All);
         assert_eq!(parse_answer("Yes", 1).unwrap(), Answer::All);
+        for spanish in ["s", "si", "Sí", "SÍ\n"] {
+            assert_eq!(
+                parse_answer(spanish, 2).unwrap(),
+                Answer::All,
+                "{spanish:?}"
+            );
+        }
         assert_eq!(
             parse_answer("3, 1 3\n", 3).unwrap(),
             Answer::Only(vec![1, 3])
@@ -1792,6 +1880,7 @@ mod tests {
         let json = serde_json::to_value(plan_document(&plan)).unwrap();
         assert_eq!(json["format"], PLAN_FORMAT);
         assert_eq!(json["service"]["action"], "skip");
+        assert!(json["model_download"].is_null(), "{json}");
         assert_eq!(json["agents"][0]["agent"], "claude-code");
         assert_eq!(json["agents"][0]["found"]["kind"], "session_store");
         assert_eq!(
@@ -1854,7 +1943,8 @@ mod tests {
 
     fn spec(home: &Path) -> user_service::ServiceSpec {
         user_service::ServiceSpec {
-            exe: PathBuf::from("/opt/ai-memory/ai-memory"),
+            // Under `home` because `/opt/…` is not an absolute path on Windows.
+            exe: home.join("bin").join("ai-memory"),
             data_dir: home.join("data"),
             config_path: home.join("data").join("config.toml"),
             home: home.to_path_buf(),
@@ -2063,6 +2153,97 @@ mod tests {
             ),
             ServicePlan::Install(_)
         ));
+    }
+
+    /// The model download is announced for a server that is about to start on
+    /// this machine, and for no other.
+    #[test]
+    fn a_start_follows_only_where_no_server_is_left_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = &user_service::SystemRunner;
+        let url = "http://127.0.0.1:49374";
+        let down = SetupProbe::Unreachable(String::new());
+        let foreign = SetupProbe::Unexpected("html".to_owned());
+        let unit = user_service::render(ServiceManager::SystemdUser, &spec(tmp.path())).unwrap();
+        let path = unit.path.clone();
+        let contents = unit.contents.clone();
+        let install = ServicePlan::Install(unit);
+        let skip = ServicePlan::Skip("skipped (--no-service)".to_owned());
+
+        assert!(server_start_follows(&install, url, &down, runner));
+        assert!(server_start_follows(&skip, url, &down, runner));
+        for probe in [&SetupProbe::Healthy, &foreign] {
+            assert!(!server_start_follows(&skip, url, probe, runner));
+        }
+        assert!(!server_start_follows(
+            &skip,
+            "https://memory.example.com",
+            &down,
+            runner
+        ));
+
+        // Our unit is current and its server answers: nothing restarts. An
+        // older unit is rewritten and its server restarted.
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &contents).unwrap();
+        assert!(!server_start_follows(
+            &install,
+            url,
+            &SetupProbe::Healthy,
+            runner
+        ));
+        std::fs::write(&path, "[Service]\n").unwrap();
+        assert!(server_start_follows(
+            &install,
+            url,
+            &SetupProbe::Healthy,
+            runner
+        ));
+    }
+
+    /// A systemd or launchd service does not inherit the shell's environment,
+    /// so the shell's `none` neither stops its download nor hides the notice;
+    /// the config file and, on systemd, the unit's environment file do.
+    #[test]
+    fn the_service_configuration_is_read_from_the_file_and_the_units_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let mut config = Config {
+            embedding_provider: Some("none".to_owned()),
+            ..Config::default()
+        };
+        let install =
+            |manager| ServicePlan::Install(user_service::render(manager, &spec(home)).unwrap());
+        let provider = |config: &Config, plan: &ServicePlan| {
+            server_config(config, plan, home).embedding_provider
+        };
+        let systemd = install(ServiceManager::SystemdUser);
+        let launchd = install(ServiceManager::Launchd);
+        let windows = install(ServiceManager::WindowsRun);
+        let skip = ServicePlan::Skip(String::new());
+
+        for inherits in [&windows, &skip] {
+            assert_eq!(provider(&config, inherits).as_deref(), Some("none"));
+        }
+        for own in [&systemd, &launchd] {
+            assert_eq!(provider(&config, own), None);
+        }
+        config.embedding_in_file.provider = Some("voyage".to_owned());
+        for own in [&systemd, &launchd] {
+            assert_eq!(provider(&config, own).as_deref(), Some("voyage"));
+        }
+
+        let env_dir = home.join(".config/ai-memory");
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::write(
+            env_dir.join("env"),
+            "# AI_MEMORY_EMBEDDING_PROVIDER=openai\n\
+             AI_MEMORY_EMBEDDING_PROVIDER=google\n\
+             AI_MEMORY_EMBEDDING_PROVIDER=\"off\"\n",
+        )
+        .unwrap();
+        assert_eq!(provider(&config, &systemd).as_deref(), Some("off"));
+        assert_eq!(provider(&config, &launchd).as_deref(), Some("voyage"));
     }
 
     #[test]
@@ -2279,5 +2460,25 @@ mod tests {
             );
             assert_eq!(unit.path.exists(), existing);
         }
+    }
+
+    #[test]
+    fn detect_agents_discovers_junie_via_sessions_and_maps_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sessions = tmp.path().join(".junie/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+
+        let found = detect_agents(tmp.path(), &|_| None, &|_| None);
+        assert!(
+            found.iter().any(|(agent, evidence)| {
+                *agent == AgentChoice::Junie
+                    && matches!(evidence, Found::SessionStore(p) if p == &sessions)
+            }),
+            "expected Junie session store detection, got {found:?}"
+        );
+        assert_eq!(skills_for(AgentChoice::Junie), InstallSkillsAgent::Junie);
+        let plan = AgentPlan::new(AgentChoice::Junie, None);
+        assert_eq!(plan.mcp, Some(McpClient::Junie));
+        assert_eq!(plan.skills, InstallSkillsAgent::Junie);
     }
 }

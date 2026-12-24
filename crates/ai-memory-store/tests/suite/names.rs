@@ -422,6 +422,7 @@ async fn projects_match_by_their_own_name_and_the_workspace() {
             actor_user: None,
             cwd: None,
             origin: Default::default(),
+            lineage: None,
         })
         .await
         .unwrap();

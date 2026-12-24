@@ -40,9 +40,11 @@ When a task has no profile, it shares the same default provider instance and
 fallback chain. A task profile replaces that chain with its own primary and
 ordered fallbacks; global fallbacks are not appended. Task profiles work when
 the global provider is unset, without enabling other tasks. Existing timeout,
-compatibility, header and reasoning settings apply globally, and so does
+compatibility and reasoning settings apply globally, and so does
 `llm_quota_cooldown_secs` (see
-[Credit and quota exhaustion](#credit-and-quota-exhaustion)).
+[Credit and quota exhaustion](#credit-and-quota-exhaustion)). `llm_headers`
+also applies to every candidate, and a task primary or fallback can layer its
+own `headers` on top (see [Per-candidate headers](#per-candidate-headers)).
 
 Scalar fields have nested environment forms, such as
 `AI_MEMORY_LLM__BOOTSTRAP__PROVIDER` and `AI_MEMORY_LLM__BOOTSTRAP__MODEL`.
@@ -76,7 +78,8 @@ The following describes the original global fallback chain.
 - Retrying deterministic failures such as authentication, invalid requests,
   unsupported schema, or malformed responses.
 - Changing embeddings, hook latency, wiki/storage behavior, or MCP schemas in
-  the first implementation.
+  the first implementation. Embeddings later got reserve API keys for the same
+  provider; see [Embedding API key fallback](#embedding-api-key-fallback).
 
 ## Configuration shape
 
@@ -113,6 +116,45 @@ block), not exported in every shell.
 The primary runs first, then the fallbacks in declaration order. Fallback
 profiles have no environment-variable shorthand.
 
+### Per-candidate headers
+
+`llm_headers` goes to every candidate. A fallback entry, a task primary
+(`[llm.<task>]`) and a task fallback can each set `headers`, a list in the same
+`Name: Value` or `Name=Value` format, sent by that candidate only. The entry's
+list is layered over `llm_headers`: a header named in both takes the entry's
+value, and names compare case-insensitively, so exactly one value goes on the
+wire. Entries without `headers` keep `llm_headers` unchanged. A list can add
+or replace a header but cannot remove one: in a chain that also has an
+`openai` fallback, an `anthropic-workspace-id` in `llm_headers` reaches that
+fallback too. Keep provider-specific headers in `llm_headers` only when every
+candidate accepts them.
+
+This covers keys that need a different header value per key. An Anthropic key
+that belongs to a workspace-scoped service account is refused without an
+`anthropic-workspace-id` header, and a workspace id from another organization
+is refused as not found, so one global value cannot serve two such keys:
+
+```toml
+llm_provider = "anthropic"
+llm_model = "claude-haiku-4-5"
+llm_headers = ["anthropic-workspace-id: wrkspc_PRIMARY"]
+
+[[llm_fallbacks]]
+provider = "anthropic"
+model = "claude-haiku-4-5"
+api_key_env = "SECOND_ANTHROPIC_KEY"
+headers = ["anthropic-workspace-id: wrkspc_SECOND"]
+```
+
+Each list is validated at load like `llm_headers`, including the headers
+ai-memory sets itself (`authorization`, `x-api-key`, `anthropic-version`, ...),
+and an error names the list (`llm_fallbacks[0].headers entry 1`) without
+echoing the entry. Values never appear in logs, status or health. Unlike
+`llm_headers`, which can come from `AI_MEMORY_LLM_HEADERS`, these lists live
+only in `config.toml`, so keep that file private if a value is a credential.
+The NixOS module refuses them in `settings` for the same reason it refuses
+`llm_headers`: that file lands in the world-readable Nix store.
+
 ## Implementation boundary
 
 Add `FallbackLlmProvider` in `crates/ai-memory-llm/src/fallback.rs`:
@@ -145,10 +187,11 @@ the wrapper, while callers still receive `Option<Arc<dyn LlmProvider>>`.
 
 ## Admission lanes
 
-The server admits one chat call at a time: the default chain and every
-`[llm.<task>]` chain share one permit and one waiting queue of 32, and a call's
-fallback attempts stay under its permit. With `llm_interactive_max_in_flight`
-set to 1 to 8, the calls a person waits on use that many permits and a queue of
+The server runs one background chat call at a time, so at most one session
+summary is in progress, whatever the value of `llm_max_concurrent` or
+`llm_max_background_per_project`. The default chain and every `[llm.<task>]`
+chain share that one permit, and a call's fallback attempts stay under it. With `llm_interactive_max_in_flight`
+set to 1 to 8, the calls a person waits on use that many permits of
 their own: the web assistant's turn and the synthesized answer of
 `memory_query`. Everything else, `memory_explore` and LLM reranking included,
 is background work and keeps the single permit. A quarantine or a
@@ -156,6 +199,19 @@ is background work and keeps the single permit. A quarantine or a
 apply the same input limit, retry and error rules, and they share the circuit
 state below, so a provider that reports exhausted quota to one is skipped by
 both.
+
+Calls beyond these limits wait for their turn instead of being refused. While
+`llm_max_concurrent` is above `0` (default `4`), they wait in the slot
+scheduler, which has no queue limit: answers to a person go first, then
+background work in turns between projects. A slot never goes to a call that the
+lanes would hold back, so the slots a summary cannot use serve answers and HTTP
+rerankers. For an answer not to wait even for the summary in progress, set
+`llm_interactive_max_in_flight` to at least `1` and keep `llm_max_concurrent` at
+`2` or more.
+
+`llm_max_concurrent = 0` turns off only the scheduler. Background calls still go
+one at a time, now in each lane's own queue of 32, and a call that finds the
+queue full is refused.
 
 ## Failure policy and circuit state
 
@@ -346,6 +402,49 @@ api_key_env = "OPENAI_API_KEY"
 
 `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` must both be in the server's
 environment.
+
+## Embedding API key fallback
+
+Issue: #2746
+
+The embedder has no provider chain: a vector is only comparable with vectors
+from the same provider, model and dimension, so switching models during an
+outage would split the index. It can change keys instead:
+`embedding_fallback_api_key_envs` lists environment variables that hold reserve
+API keys for the configured embedding provider:
+
+```toml
+embedding_provider = "gemini"
+embedding_fallback_api_key_envs = ["GEMINI_API_KEY_B", "GEMINI_API_KEY_C"]
+```
+
+`build_embedder_with_key_fallbacks` builds one embedder per key from the same
+settings, changing only the key, and wraps them in `EmbeddingKeyFallback`. The
+provider's own key (here `GEMINI_API_KEY`) goes first, then the list in order.
+Every key keeps the stored `(provider, model, dim)` identity, so no page is
+re-embedded.
+
+A key is set aside only when the failure is about that key:
+
+| Failure | Next key? |
+| --- | --- |
+| exhausted credit or quota, any status (`LlmError::is_quota_exhausted`, same markers as above) | Yes, for `llm_quota_cooldown_secs`, or the provider's reset hint when that is longer, capped at one hour unless the cooldown itself is longer |
+| `429` rate limit | Yes, for the retry hint or 30 seconds, at most one hour |
+| `400`, plain `401` or `403`, `5xx`, transport errors | No, the error returns at once |
+
+A plain `401` keeps the rule above: the key needs fixing, so the call does not
+move to the next one. Overlapping failures for the same key keep the later
+cooldown deadline. When the cooldown ends, the next real call probes the key
+again, so a topped-up primary takes over without a restart. When every key is
+cooling down, the call probes the primary and returns its error. A restart
+clears the cooldowns.
+
+Each name is read once from the environment snapshot `Config::load` takes. A
+missing or empty variable stops `ai-memory serve` when it builds the embedder,
+naming the variable. A non-empty list is refused for `local` and `copilot`,
+which use no API key, and also when `embedding_provider` is unset, because the
+keyless local default would otherwise run and ignore the keys. The list lives
+in `config.toml`, like the other fallback lists. The server log names a key only by its position, never by its value.
 
 ## Health reporting
 
