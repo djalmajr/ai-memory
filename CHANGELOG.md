@@ -21,9 +21,11 @@ version in [`docs/changelog/`](docs/changelog/):
 - Added `GET /api/v1/names?q=<text>&limit=<n>`, which finds projects and pages by
   name while the person types. Every word typed must start a word of the title,
   the path, the project or the workspace, without regard to case or accents, so
-  "seme" finds "Página semeada do E2E". It covers only what the caller may read
-  and never searches the text of a page. One search by name runs at a time, so it
-  never holds up the other reads. `/api/v1/search` is unchanged. (#80)
+  "seme" finds "Página semeada do E2E". Words can be typed with no space between
+  them: "ligaproje" finds "Ligação entre projetos". It covers only what the caller
+  may read and never searches the text of a page. One search by name runs at a
+  time, so it never holds up the other reads. `/api/v1/search` is unchanged.
+  (#80, #81)
 - A question to the web assistant can carry images, off by default. With
   `assistant_images = true` (`AI_MEMORY_ASSISTANT_IMAGES`) and a provider that
   accepts images, `GET /api/v1/assistant/status` reports the limits in `images`, and

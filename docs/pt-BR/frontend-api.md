@@ -417,12 +417,15 @@ como a do "@" do assistente. O texto da página nunca entra na busca.
   projeto ou do workspace da página, e cada uma pode casar com um deles:
   `estoque cont` encontra a página `Contagem mensal` do projeto `estoque`. Um
   projeto casa pelo próprio nome e pelo do workspace.
+- As palavras também podem vir coladas: `ligaproje` encontra `Ligação entre
+  projetos`. Cada pedaço é o começo de uma palavra do mesmo nome, na ordem, e tem
+  pelo menos três letras, a não ser que seja a palavra inteira ou o último pedaço.
 - As páginas vêm nesta ordem: o título começa com o texto; o título tem todas as
-  palavras; o título e o caminho têm todas; as demais, que dependem do nome do
-  projeto ou do workspace. Em cada grupo, as páginas de sessão vêm por último e
+  palavras; o título e o caminho têm todas; as que dependem do nome do projeto ou
+  do workspace; as encontradas só por palavras coladas. Em cada grupo, as páginas de sessão vêm por último e
   as atualizadas mais recentemente, primeiro.
-- Os projetos cujo nome começa com o texto vêm primeiro e depois os outros; em
-  cada grupo, primeiro os de atividade mais recente.
+- Os projetos cujo nome começa com o texto vêm primeiro, depois os outros e, por
+  fim, os encontrados só por palavras coladas; em cada grupo, primeiro os de atividade mais recente.
 - `limit` vale para cada lista e é limitado a `1..=50`. Padrão `8`. Um valor que
   não é um número inteiro recebe `400`.
 - Quem chama vê os projetos e as páginas que uma busca global cobre (§4.5), e

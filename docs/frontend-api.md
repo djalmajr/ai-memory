@@ -438,12 +438,15 @@ such as the assistant's "@". The text of a page is never searched.
   workspace, and each word can match a different one: `estoque cont` finds the
   page `Contagem mensal` of the project `estoque`. A project matches by its own
   name and its workspace's.
+- Words can also be typed with no space between them: `ligaproje` finds `Ligação
+  entre projetos`. Each piece is the start of a word of the same name, in order,
+  and has at least three letters unless it is a whole word or the last piece.
 - Pages come in this order: the title starts with the text; the title has every
-  word; the title and the path have them; the rest, which need the project or
-  workspace name. In each group, session pages come last and the most recently
+  word; the title and the path have them; the ones that need the project or
+  workspace name; the ones found only by words typed together. In each group, session pages come last and the most recently
   updated first.
-- Projects whose name starts with the text come first, then the others, each
-  group with the most recent activity first.
+- Projects whose name starts with the text come first, then the others, then the
+  ones found only by words typed together, each group with the most recent activity first.
 - `limit` applies to each list and is clamped to `1..=50`. Default `8`. A value
   that is not a whole number is `400`.
 - The caller sees the projects and pages a global search covers (§4.5), and a
