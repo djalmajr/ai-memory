@@ -67,6 +67,10 @@ const MAX_TURN_MESSAGES: usize = 40;
 const MAX_TURN_TEXT_CHARS: usize = 8_000;
 const MAX_TURN_STEPS: usize = 8;
 const TURN_TIMEOUT: Duration = Duration::from_secs(240);
+/// Budget of each planning step once the model was asked which pages answer:
+/// the turn already has its answer to give, so it does not wait long for the
+/// sources.
+const SOURCES_STEP_TIMEOUT: Duration = Duration::from_secs(20);
 /// Tool-result ceiling per model step, counted on the raw text before the
 /// escaping pass.
 const TOOL_RESULT_MAX_CHARS: usize = 20_000;
@@ -125,6 +129,9 @@ const SAME_NAME_LIMIT: usize = 20;
 /// no model call, so they have a budget apart from [`MAX_TURN_STEPS`]: a turn
 /// that spent its steps still reads what it found.
 const MAX_READS_BEFORE_ANSWER: usize = 5;
+/// Reads above [`MAX_READS_BEFORE_ANSWER`], for the whole turn, kept for pages
+/// the model names after it saw what the engine read.
+const EXTRA_NAMED_READS: usize = 2;
 /// Letters a word needs before it can tie a page's title to the question.
 const TITLE_WORD_MIN_CHARS: usize = 5;
 /// Pages named in each list of the final phase's coverage block.
@@ -1154,7 +1161,7 @@ pub(super) async fn turn_handler(
         named_projects,
     };
     let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
-    spawn_turn(state, llm, ctx, conversation, tx, TURN_TIMEOUT);
+    spawn_turn(state, llm, ctx, conversation, tx, TurnLimits::DEFAULT);
     let stream = unfold(rx, |mut rx| async move {
         rx.recv()
             .await
@@ -1260,6 +1267,21 @@ impl Drop for ModelClock<'_> {
     }
 }
 
+/// The time budgets of one turn, injected so tests need not wait for them.
+#[derive(Clone, Copy)]
+struct TurnLimits {
+    turn: Duration,
+    /// See [`SOURCES_STEP_TIMEOUT`].
+    sources_step: Duration,
+}
+
+impl TurnLimits {
+    const DEFAULT: Self = Self {
+        turn: TURN_TIMEOUT,
+        sources_step: SOURCES_STEP_TIMEOUT,
+    };
+}
+
 /// Run the turn on its own task and close the stream with `done` (or an
 /// `error` when the time budget ran out). Split out so the timeout path is
 /// testable with a short budget.
@@ -1269,12 +1291,13 @@ fn spawn_turn(
     ctx: TurnContext,
     conversation: Vec<ChatMessage>,
     tx: tokio::sync::mpsc::Sender<TurnEvent>,
-    timeout: Duration,
+    limits: TurnLimits,
 ) {
     tokio::spawn(async move {
         let meter = TurnMeter::start();
-        let turn = run_turn(&state, &llm, &ctx, conversation, &tx, &meter);
-        let running = tokio::time::timeout(timeout, meter.admission.measure(turn)).await;
+        let sources_step = limits.sources_step;
+        let turn = run_turn(&state, &llm, &ctx, conversation, &tx, &meter, sources_step);
+        let running = tokio::time::timeout(limits.turn, meter.admission.measure(turn)).await;
         // Before the last events: a client that stopped reading must not
         // stretch the turn or hold its log line.
         let outcome = running.unwrap_or(TurnOutcome::TimedOut);
@@ -1338,12 +1361,21 @@ struct Planning<'a> {
     /// The model was already asked which of the pages the engine read for it
     /// answer the question. Apart from `sent_back`: neither spends the other.
     asked_for_sources: bool,
+    /// The budget of each step after that question.
+    sources_step: Duration,
     /// Pages the engine read on its own so far.
     engine_reads: usize,
     /// The engine already searched on the model's behalf in this turn.
     engine_searched: bool,
     /// Calls in a row that had already run.
     repeats: usize,
+}
+
+/// Why a planning step gave nothing.
+enum StepFailure {
+    /// The client closed the stream.
+    Disconnected,
+    Provider(LlmError),
 }
 
 async fn run_turn(
@@ -1353,6 +1385,7 @@ async fn run_turn(
     conversation: Vec<ChatMessage>,
     tx: &tokio::sync::mpsc::Sender<TurnEvent>,
     meter: &TurnMeter,
+    sources_step: Duration,
 ) -> TurnOutcome {
     let planning = Planning {
         state,
@@ -1375,6 +1408,7 @@ async fn run_turn(
         proposal_refused: false,
         sent_back: false,
         asked_for_sources: false,
+        sources_step,
         engine_reads: 0,
         engine_searched: false,
         repeats: 0,
@@ -1400,7 +1434,10 @@ impl Planning<'_> {
             if self.repeats >= MAX_REPEATS_IN_A_ROW {
                 break;
             }
-            match self.next_step(llm).await? {
+            let Some(step) = self.decide(llm).await? else {
+                return Ok(self.into_evidence(Vec::new(), false));
+            };
+            match step {
                 TurnStep::Tool {
                     missing,
                     tool,
@@ -1513,16 +1550,27 @@ impl Planning<'_> {
 
     /// Read what the answer depends on and the turn only knows by title or
     /// excerpt: the pages the model named, as missing or as citations, then
-    /// those whose title shares a word with the question.
+    /// those whose title shares a word with the question. Only the named ones
+    /// may use the extra reads, and only after the model saw what was read.
     async fn read_before_answer(&mut self, named: &[String]) -> Result<(), TurnOutcome> {
-        let mut pages = self.sources.unread(named);
-        for page in self.sources.unread_about(&self.question) {
-            if !pages.contains(&page) {
-                pages.push(page);
+        let named = self.sources.unread(named);
+        let mut about = self.sources.unread_about(&self.question);
+        about.retain(|page| !named.contains(page));
+        let extra = if self.asked_for_sources {
+            EXTRA_NAMED_READS
+        } else {
+            0
+        };
+        let named = named
+            .into_iter()
+            .map(|page| (page, MAX_READS_BEFORE_ANSWER + extra));
+        let about = about
+            .into_iter()
+            .map(|page| (page, MAX_READS_BEFORE_ANSWER));
+        for (page, ceiling) in named.chain(about) {
+            if self.engine_reads >= ceiling {
+                break;
             }
-        }
-        let left = MAX_READS_BEFORE_ANSWER.saturating_sub(self.engine_reads);
-        for page in pages.into_iter().take(left) {
             self.engine_reads += 1;
             let args = serde_json::json!({
                 "path": page.path,
@@ -1598,9 +1646,38 @@ impl Planning<'_> {
         None
     }
 
+    /// The model's next step. Before it was asked which pages answer, a failure
+    /// ends the turn with an error. After that it had already chosen to answer,
+    /// so a step that fails or takes too long only costs the sources: `None`
+    /// sends the turn to the final phase with what was read.
+    async fn decide(&self, llm: &Arc<dyn LlmProvider>) -> Result<Option<TurnStep>, TurnOutcome> {
+        let step = self.next_step(llm);
+        let step = if self.asked_for_sources {
+            tokio::time::timeout(self.sources_step, step).await.ok()
+        } else {
+            Some(step.await)
+        };
+        let failed = match step {
+            Some(Ok(step)) => return Ok(Some(step)),
+            Some(Err(StepFailure::Disconnected)) => return Err(TurnOutcome::Disconnected),
+            Some(Err(StepFailure::Provider(error))) if !self.asked_for_sources => {
+                return Err(provider_failure(self.tx, &error, "planning step").await);
+            }
+            Some(Err(StepFailure::Provider(error))) => Some(error),
+            None => None,
+        };
+        // Redacted like `provider_failure`: never the `Display` of the error.
+        tracing::warn!(
+            error_class = %failed.as_ref().map_or("step_timeout", LlmError::class),
+            error_status = ?failed.as_ref().and_then(LlmError::http_status),
+            "assistant step after the engine's reads failed; answering without its sources"
+        );
+        Ok(None)
+    }
+
     /// One structured step. A step cut at its token budget is asked for once
     /// more, with room for a proposed page.
-    async fn next_step(&self, llm: &Arc<dyn LlmProvider>) -> Result<TurnStep, TurnOutcome> {
+    async fn next_step(&self, llm: &Arc<dyn LlmProvider>) -> Result<TurnStep, StepFailure> {
         let mut messages = self.messages.clone();
         let mut max_tokens = TURN_STEP_MAX_TOKENS;
         loop {
@@ -1615,7 +1692,7 @@ impl Planning<'_> {
                 tokio::select! {
                     biased;
                     // Nobody reads the answer any more: dropping the call cancels it.
-                    () = self.tx.closed() => return Err(TurnOutcome::Disconnected),
+                    () = self.tx.closed() => return Err(StepFailure::Disconnected),
                     step = ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request) => step,
                 }
             };
@@ -1628,7 +1705,7 @@ impl Planning<'_> {
                     max_tokens = TURN_LONG_STEP_MAX_TOKENS;
                     messages.push(ChatMessage::user(LONG_STEP_RETRY.to_string()));
                 }
-                Err(e) => return Err(provider_failure(self.tx, &e, "planning step").await),
+                Err(e) => return Err(StepFailure::Provider(e)),
             }
         }
     }
@@ -4781,6 +4858,8 @@ mod tests {
         requests: Mutex<Vec<ChatRequest>>,
         responses: Mutex<Vec<serde_json::Value>>,
         delay: Duration,
+        /// Calls (1-based) that take a time of their own.
+        slow_calls: Vec<(usize, Duration)>,
         /// Text pieces the scripted final-phase stream yields.
         deltas: Mutex<Vec<String>>,
         stream_calls: AtomicUsize,
@@ -4796,6 +4875,7 @@ mod tests {
                 requests: Mutex::new(Vec::new()),
                 responses: Mutex::new(responses),
                 delay: Duration::ZERO,
+                slow_calls: Vec::new(),
                 deltas: Mutex::new(Vec::new()),
                 stream_calls: AtomicUsize::new(0),
                 stream_requests: Mutex::new(Vec::new()),
@@ -4809,6 +4889,11 @@ mod tests {
 
         fn slow(self, delay: Duration) -> Self {
             Self { delay, ..self }
+        }
+
+        fn slow_calls(self, slow_calls: &[(usize, Duration)]) -> Self {
+            let slow_calls = slow_calls.to_vec();
+            Self { slow_calls, ..self }
         }
 
         fn call_count(&self) -> usize {
@@ -4863,6 +4948,9 @@ mod tests {
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
+            if let Some((_, delay)) = self.slow_calls.iter().find(|(at, _)| *at == call + 1) {
+                tokio::time::sleep(*delay).await;
+            }
             Ok(self.next_response())
         }
 
@@ -4909,6 +4997,13 @@ mod tests {
         }
     }
 
+    fn limits(turn: Duration) -> TurnLimits {
+        TurnLimits {
+            turn,
+            ..TurnLimits::DEFAULT
+        }
+    }
+
     /// Drive `spawn_turn` with a scripted provider and collect the typed
     /// events until the stream closes.
     async fn run_collected(
@@ -4927,7 +5022,7 @@ mod tests {
     ) -> Vec<TurnEvent> {
         let (_tmp, state) = web_state();
         let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
-        spawn_turn(Arc::new(state), llm, ctx, conversation, tx, timeout);
+        spawn_turn(Arc::new(state), llm, ctx, conversation, tx, limits(timeout));
         let mut events = Vec::new();
         while let Some(event) = rx.recv().await {
             events.push(event);
@@ -5412,7 +5507,7 @@ mod tests {
             if fields
                 .0
                 .iter()
-                .any(|field| field == "message=assistant turn finished")
+                .any(|field| field.starts_with("message=assistant "))
             {
                 self.0.lock().unwrap().push(fields.0);
             }
@@ -5425,7 +5520,8 @@ mod tests {
         /// The only line of the turn, as a map; the field set is exact, so a
         /// new field that could carry content fails here.
         fn only_line(&self) -> HashMap<String, String> {
-            let lines = self.0.lock().unwrap();
+            let mut lines = self.0.lock().unwrap().clone();
+            lines.retain(|line| line.contains(&"message=assistant turn finished".to_owned()));
             assert_eq!(lines.len(), 1, "one line per turn: {lines:?}");
             let line: HashMap<String, String> = lines[0]
                 .iter()
@@ -5467,7 +5563,7 @@ mod tests {
             ctx(None),
             vec![ChatMessage::user("SECRET-QUESTION")],
             tx,
-            timeout,
+            limits(timeout),
         );
         while rx.recv().await.is_some() {}
         capture.only_line()
@@ -5587,12 +5683,208 @@ mod tests {
             ctx(None),
             vec![ChatMessage::user("hi")],
             tx,
-            Duration::from_secs(20),
+            limits(Duration::from_secs(20)),
         );
         while done.strong_count() > 1 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(capture.only_line()["outcome"], "\"disconnected\"");
+    }
+
+    const NEEDLE_PAGE: &str = "found/needle.md";
+
+    /// A turn that asks about a needle over a wiki with one page of that name:
+    /// `[listing, answer]` makes the engine read it and ask the model again.
+    #[allow(clippy::disallowed_methods)] // A fixture, not a route writing pages.
+    async fn needle_turn(
+        llm: Arc<ScriptedLlm>,
+        limits: TurnLimits,
+    ) -> (tempfile::TempDir, tokio::sync::mpsc::Receiver<TurnEvent>) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let writer = &store.writer;
+        let workspace_id = writer.get_or_create_workspace("default").await.unwrap();
+        let project_id = writer
+            .get_or_create_project(workspace_id, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = ai_memory_wiki::Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        wiki.write_page(ai_memory_wiki::WritePageRequest {
+            workspace_id,
+            project_id,
+            path: ai_memory_core::PagePath::new(NEEDLE_PAGE).unwrap(),
+            frontmatter: serde_json::json!({"kind": "fact"}),
+            body: "in the haystack".to_owned(),
+            tier: ai_memory_core::Tier::Semantic,
+            pinned: false,
+            title: None,
+            admission_ctx: None,
+            author_id: None,
+            actor: ai_memory_core::ActorContext::anonymous(),
+            evidence: Vec::new(),
+            trust_class: None,
+        })
+        .await
+        .unwrap();
+        let state = WebState::new(store.reader.clone(), wiki);
+        let ctx = TurnContext {
+            scope: Some(TurnScopeIds {
+                workspace: "default".into(),
+                project: "scratch".into(),
+                workspace_id,
+                project_id,
+            }),
+            ..ctx(None)
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        let asked = vec![ChatMessage::user("where is the needle?")];
+        spawn_turn(Arc::new(state), llm, ctx, asked, tx, limits);
+        (tmp, rx)
+    }
+
+    fn list_folder(folder: &str) -> serde_json::Value {
+        serde_json::json!({"kind": "tool", "tool": "recent", "args": {"folder": folder}})
+    }
+
+    fn cite(citations: &[&str]) -> serde_json::Value {
+        serde_json::json!({"kind": "answer", "citations": citations})
+    }
+
+    /// The answer's citations, by path; panics on a turn without an answer or
+    /// with an error.
+    async fn cited_by(rx: &mut tokio::sync::mpsc::Receiver<TurnEvent>) -> Vec<String> {
+        let mut cited = None;
+        while let Some(event) = rx.recv().await {
+            match event {
+                TurnEvent::Answer { citations, .. } => cited = Some(citations),
+                TurnEvent::Error { code, .. } => panic!("the turn ended with {code}"),
+                _ => {}
+            }
+        }
+        let cited = cited.expect("the turn answers");
+        cited.into_iter().map(|page| page.path).collect()
+    }
+
+    #[test]
+    fn a_step_for_the_sources_has_twenty_seconds_inside_the_turn() {
+        assert_eq!(TurnLimits::DEFAULT.sources_step.as_secs(), 20);
+        assert_eq!(TurnLimits::DEFAULT.turn.as_secs(), 240);
+    }
+
+    /// The model had chosen to answer: asking it for the sources costs the turn
+    /// a bounded wait, on the first step after that and on any later one.
+    #[tokio::test]
+    async fn a_step_that_never_ends_after_the_reads_still_answers() {
+        let limits = TurnLimits {
+            turn: Duration::from_secs(5),
+            sources_step: Duration::from_millis(100),
+        };
+        let never = Duration::from_secs(60);
+        for (text, cited) in [("It is lost.", vec![]), (NEEDLE_PAGE, vec![NEEDLE_PAGE])] {
+            for later in [vec![], vec![list_folder("later")]] {
+                let mut script = vec![list_folder("found"), cite(&[])];
+                script.extend(later);
+                let hangs = script.len() + 1;
+                script.push(cite(&[NEEDLE_PAGE]));
+                let llm = ScriptedLlm::new(script)
+                    .with_deltas(vec![text.into()])
+                    .slow_calls(&[(hangs, never)]);
+                let llm = Arc::new(llm);
+                let (_tmp, mut rx) = needle_turn(Arc::clone(&llm), limits).await;
+                assert_eq!(cited_by(&mut rx).await, cited);
+                assert_eq!(llm.call_count(), hangs);
+            }
+        }
+    }
+
+    /// The budget is of each step, not of all of them, and a step before the
+    /// question has none of its own.
+    #[tokio::test]
+    async fn each_step_after_the_reads_has_its_own_time() {
+        let millis = Duration::from_millis;
+        let limits = TurnLimits {
+            turn: Duration::from_secs(20),
+            sources_step: millis(600),
+        };
+        let llm = ScriptedLlm::new(vec![
+            list_folder("found"),
+            cite(&[]),
+            list_folder("later"),
+            cite(&[NEEDLE_PAGE]),
+        ])
+        .with_deltas(vec!["It is lost.".into()])
+        .slow_calls(&[(1, millis(700)), (3, millis(350)), (4, millis(350))]);
+        let llm = Arc::new(llm);
+        let (_tmp, mut rx) = needle_turn(Arc::clone(&llm), limits).await;
+        assert_eq!(cited_by(&mut rx).await, [NEEDLE_PAGE]);
+        assert_eq!(llm.call_count(), 4);
+    }
+
+    /// A failure the person does not see is in the log, with its class and
+    /// nothing the model wrote.
+    #[tokio::test]
+    async fn a_failed_step_after_the_reads_is_logged_without_content() {
+        let nonsense = serde_json::json!({"kind": "SECRET-KIND"});
+        for (third, slow, class) in [
+            (nonsense, Duration::ZERO, "serde"),
+            (cite(&[]), Duration::from_secs(60), "step_timeout"),
+        ] {
+            let capture = TurnLogCapture::default();
+            // See `logged_turn` for the second dispatch.
+            let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+            let _guard = tracing::subscriber::set_default(capture.clone());
+            tracing::callsite::rebuild_interest_cache();
+            let llm = ScriptedLlm::new(vec![list_folder("found"), cite(&[]), third])
+                .with_deltas(vec!["SECRET-ANSWER".into()])
+                .slow_calls(&[(3, slow)]);
+            let limits = TurnLimits {
+                turn: Duration::from_secs(5),
+                sources_step: Duration::from_millis(200),
+            };
+            let (_tmp, mut rx) = needle_turn(Arc::new(llm), limits).await;
+            assert_eq!(cited_by(&mut rx).await, Vec::<String>::new());
+            assert_eq!(capture.only_line()["outcome"], "\"answered\"");
+            let lines = capture.0.lock().unwrap().clone();
+            assert_eq!(lines.len(), 2, "the failure and the turn: {lines:?}");
+            assert_eq!(
+                lines[0],
+                [
+                    "message=assistant step after the engine's reads failed; \
+                     answering without its sources"
+                        .to_owned(),
+                    format!("error_class={class}"),
+                    "error_status=None".to_owned(),
+                ]
+            );
+            assert!(!format!("{lines:?}").contains("SECRET"), "{lines:?}");
+        }
+    }
+
+    /// Nobody is left to answer: the turn ends there, with no final phase.
+    #[tokio::test]
+    async fn a_client_that_leaves_after_the_reads_ends_the_turn() {
+        let capture = TurnLogCapture::default();
+        // See `logged_turn` for the second dispatch.
+        let _companion = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(capture.clone());
+        tracing::callsite::rebuild_interest_cache();
+        let llm = ScriptedLlm::new(vec![list_folder("found"), cite(&[])])
+            .slow_calls(&[(3, Duration::from_secs(60))]);
+        let llm = Arc::new(llm);
+        let (_tmp, rx) = needle_turn(Arc::clone(&llm), limits(Duration::from_secs(5))).await;
+        while llm.call_count() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(rx);
+        // The turn holds the other reference to the provider.
+        while Arc::strong_count(&llm) > 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let line = capture.only_line();
+        assert_eq!(line["outcome"], "\"disconnected\"");
+        assert_eq!(line["model_calls"], "3", "no final phase was started");
+        assert_eq!(capture.0.lock().unwrap().len(), 1, "not a failed step");
+        assert_eq!(llm.stream_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -5742,6 +6034,7 @@ mod tests {
             vec![ChatMessage::user("hi")],
             &tx,
             &TurnMeter::start(),
+            SOURCES_STEP_TIMEOUT,
         )
         .await;
         assert_eq!(outcome, TurnOutcome::Disconnected);

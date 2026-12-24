@@ -246,6 +246,11 @@ impl LlmProvider for FakeLlm {
                 model: "fake-1".into(),
                 completion_tokens: None,
             }),
+            down if down == json!("down") => Err(ai_memory_llm::LlmError::Provider {
+                status: 503,
+                body: "upstream".into(),
+                retry_after: None,
+            }),
             response => Ok(response),
         }
     }
@@ -8114,6 +8119,8 @@ async fn the_engine_reads_at_most_five_pages_before_the_answer() {
     let fake = FakeLlm::new(vec![
         tool("recent", json!({"folder": "decisions"})),
         json!({"missing": paths, "kind": "answer", "citations": []}),
+        // Asked which of the five answer, it names no other page.
+        answer("", vec![]),
     ]);
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     let steps = summaries(&events);
@@ -8709,6 +8716,159 @@ async fn deciding_again_and_being_sent_back_are_counted_apart() {
         assert_eq!(fake.call_count(), 4);
         assert_eq!(cited_paths(&events), [ASKED_ABOUT[1]]);
     }
+}
+
+/// The ways a planning step fails: no usable shape, cut twice, and an error of
+/// the provider.
+fn failures() -> [Vec<Value>; 3] {
+    [
+        vec![json!({"kind": "nonsense"})],
+        vec![json!("cut"), json!("cut")],
+        vec![json!("down")],
+    ]
+}
+
+/// The model had chosen to answer before it was asked for the sources. A step
+/// that fails after that, the first or a later one, leaves the answer standing
+/// with only the pages its text names.
+#[tokio::test]
+async fn a_failed_step_after_the_reads_still_answers() {
+    let h = needle_harness().await;
+    for failure in failures() {
+        for later in [vec![], vec![tool("recent", json!({"folder": "later"}))]] {
+            for (text, cited) in [
+                ("It is lost.", vec![]),
+                (ASKED_ABOUT[1], vec![ASKED_ABOUT[1]]),
+            ] {
+                let mut script = vec![list_found(), answer("", vec![])];
+                script.extend(later.clone());
+                script.extend(failure.clone());
+                let calls = script.len();
+                // Never asked for: the failure ends the planning.
+                script.push(answer("", vec![ASKED_ABOUT[0]]));
+                let fake = FakeLlm::new(script);
+                fake.set_deltas(vec![text.into()]);
+                let events = scripted_turn(&h, &h.alice, None, &fake).await;
+                let mut expected = vec!["step"; 3 + later.len()];
+                expected.extend(["delta", "answer", "done"]);
+                assert_eq!(names(&events), expected, "{failure:?}");
+                assert_eq!(fake.call_count(), calls);
+                assert_eq!(cited_paths(&events), cited);
+                let sent = final_requests(&fake);
+                assert_eq!(sent.len(), 1);
+                assert!(sent[0].contains("haystack"));
+                assert!(!sent[0].contains("ran out of steps"));
+            }
+        }
+    }
+}
+
+/// Before the model is asked for the sources, a step that fails ends the turn,
+/// also when the model had been sent back for something missing.
+#[tokio::test]
+async fn a_failed_step_before_the_reads_ends_the_turn() {
+    let h = needle_harness().await;
+    let lacking = json!({"missing": ["the price"], "kind": "answer", "citations": []});
+    for failure in failures() {
+        for before in [vec![list_found()], vec![list_found(), lacking.clone()]] {
+            let mut script = before;
+            script.extend(failure.clone());
+            script.push(answer("", vec![]));
+            let fake = FakeLlm::new(script);
+            let events = scripted_turn(&h, &h.alice, None, &fake).await;
+            assert_eq!(names(&events), ["step", "error", "done"], "{failure:?}");
+            let error = events[1].1.as_ref().unwrap();
+            assert_eq!(error["code"], "provider_error");
+            assert!(final_requests(&fake).is_empty());
+        }
+    }
+}
+
+/// Six pages the engine picks by their title, one more than it may read, and
+/// three it only reads when the model names them.
+async fn crowded_harness() -> (Harness, [&'static str; 3]) {
+    let h = harness(vec![], true).await;
+    for n in 0..6 {
+        let path = format!("found/needle-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "in the haystack").await;
+    }
+    let drawers = [
+        "found/drawer-a.md",
+        "found/drawer-b.md",
+        "found/drawer-c.md",
+    ];
+    for path in drawers {
+        seed_page(&h.wiki, h.ws, h.scratch, path, "a tin box").await;
+    }
+    (h, drawers)
+}
+
+/// How many reads of a turn were of a page picked by title, and which were of
+/// the others.
+fn reads_of(events: &[(String, Option<Value>)]) -> (usize, Vec<String>) {
+    let steps = summaries(events);
+    let read = steps.iter().filter_map(|step| step.strip_prefix("read "));
+    let (titled, named): (Vec<&str>, Vec<&str>) =
+        read.partition(|step| step.starts_with("found/needle-"));
+    let path = |step: &str| step[..step.find(".md").unwrap() + 3].to_owned();
+    (titled.len(), named.into_iter().map(path).collect())
+}
+
+/// The pages picked by title took the five reads. A page the model names after
+/// it saw them is read all the same, two at most, and no sixth one by title.
+#[tokio::test]
+async fn pages_named_after_the_reads_have_two_reads_more() {
+    let (h, drawers) = crowded_harness().await;
+    let missing = |paths: &[&str]| json!({"missing": paths, "kind": "answer", "citations": []});
+    for (second, read, cited) in [
+        (answer("", vec![drawers[0]]), 1, 1),
+        (missing(&drawers[..1]), 1, 0),
+        (missing(&drawers), 2, 0),
+        (answer("", drawers.to_vec()), 2, 2),
+        (answer("", vec![]), 0, 0),
+    ] {
+        let fake = FakeLlm::new(vec![list_found(), answer("", vec![]), second.clone()]);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        let (titled, named) = reads_of(&events);
+        assert_eq!(titled, 5, "{second}");
+        assert_eq!(named, drawers[..read], "{second}");
+        assert_eq!(cited_paths(&events), drawers[..cited], "{second}");
+        assert_eq!(fake.call_count(), 3);
+        assert_eq!(final_requests(&fake)[0].contains("a tin box"), read > 0);
+    }
+}
+
+/// The same reads are there when the steps run out after the model was asked.
+#[tokio::test]
+async fn pages_named_as_the_steps_run_out_have_the_two_reads() {
+    let (h, drawers) = crowded_harness().await;
+    let looking = |n: usize| {
+        json!({"missing": drawers, "kind": "tool", "tool": "search",
+               "args": {"query": format!("zebra{n}")}})
+    };
+    let fake = FakeLlm::new(vec![
+        list_found(),
+        answer("", vec![]),
+        looking(1),
+        looking(2),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(
+        reads_of(&events),
+        (5, drawers[..2].iter().map(ToString::to_string).collect())
+    );
+    assert_eq!(cited_paths(&events), Vec::<String>::new());
+    assert!(final_requests(&fake)[0].contains("ran out of steps"));
+}
+
+/// The first decision has no extra read: what it names counts in the five.
+#[tokio::test]
+async fn pages_named_before_the_reads_count_in_the_five() {
+    let (h, drawers) = crowded_harness().await;
+    let fake = FakeLlm::new(vec![list_found(), answer("", drawers.to_vec())]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(reads_of(&events), (2, drawers.map(String::from).to_vec()));
+    assert_eq!(cited_paths(&events), drawers);
 }
 
 /// A turn that proposed a change, or was refused a project, answers as before.
