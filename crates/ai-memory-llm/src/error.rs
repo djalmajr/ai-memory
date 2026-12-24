@@ -47,6 +47,22 @@ pub enum LlmError {
         retry_after_secs: u64,
     },
 
+    /// A gateway could not check the caller's quota (`quota_unavailable`), which
+    /// says nothing about how much is left: never exhausted quota, whatever
+    /// words `body` holds. Otherwise it stands for the [`Self::Capacity`],
+    /// [`Self::RateLimited`] or [`Self::Provider`] its status calls for.
+    #[error("provider error {status}: {body}")]
+    QuotaUnavailable {
+        /// HTTP status code.
+        status: u16,
+        /// Bounded response body.
+        body: String,
+        /// Provider-requested delay before another equivalent request.
+        retry_after: Option<Duration>,
+        /// Refused before delivery, as in [`Self::Capacity`].
+        refused: bool,
+    },
+
     /// The request may have reached the model. One delayed replay also failed.
     #[error("ambiguous LLM request failed after one delayed retry ({class}{status:?})")]
     AmbiguousRetryExhausted {
@@ -233,6 +249,9 @@ impl LlmError {
                     FailoverClass::Transient
                 }
             }
+            Self::QuotaUnavailable { status, .. } if Self::status_is_transient(*status) => {
+                FailoverClass::Transient
+            }
             Self::Http(e) if e.is_timeout() || e.is_connect() => FailoverClass::Transient,
             Self::FallbackQuotaExhausted { .. } => FailoverClass::QuotaExhausted,
             _ => FailoverClass::Permanent,
@@ -322,6 +341,7 @@ impl LlmError {
     pub fn is_fast_retryable(&self) -> bool {
         match self {
             Self::Capacity { .. } => true,
+            Self::QuotaUnavailable { refused, .. } => *refused,
             Self::Http(error) => error.is_connect(),
             _ => false,
         }
@@ -331,7 +351,12 @@ impl LlmError {
     #[must_use]
     pub fn is_ambiguous_delivery(&self) -> bool {
         match self {
-            Self::Provider { status, .. } => *status == 499 || *status >= 500,
+            Self::Provider { status, .. }
+            | Self::QuotaUnavailable {
+                status,
+                refused: false,
+                ..
+            } => *status == 499 || *status >= 500,
             Self::Http(error) => error.is_timeout(),
             _ => false,
         }
@@ -344,6 +369,11 @@ impl LlmError {
             Self::RateLimited {
                 retry_after_secs, ..
             } => *retry_after_secs,
+            Self::QuotaUnavailable {
+                status: 429,
+                retry_after,
+                ..
+            } => retry_after.map(crate::openai::whole_seconds_rounded_up),
             _ => None,
         }
     }
@@ -364,7 +394,7 @@ impl LlmError {
     pub fn http_status(&self) -> Option<u16> {
         match self {
             Self::Http(e) => e.status().map(|status| status.as_u16()),
-            Self::Provider { status, .. } => Some(*status),
+            Self::Provider { status, .. } | Self::QuotaUnavailable { status, .. } => Some(*status),
             Self::RateLimited { .. } => Some(429),
             Self::Capacity { .. } => Some(503),
             Self::AmbiguousRetryExhausted { status, .. } => *status,
@@ -379,7 +409,9 @@ impl LlmError {
     #[must_use]
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
-            Self::Provider { retry_after, .. } => *retry_after,
+            Self::Provider { retry_after, .. } | Self::QuotaUnavailable { retry_after, .. } => {
+                *retry_after
+            }
             Self::RateLimited {
                 retry_after_secs: Some(secs),
                 ..
@@ -405,9 +437,9 @@ impl LlmError {
             {
                 "quota-exhausted"
             }
-            Self::Provider { .. } => "provider",
-            Self::RateLimited { .. } => "rate_limit",
-            Self::Capacity { .. } => "capacity",
+            Self::RateLimited { .. } | Self::QuotaUnavailable { status: 429, .. } => "rate_limit",
+            Self::Capacity { .. } | Self::QuotaUnavailable { refused: true, .. } => "capacity",
+            Self::Provider { .. } | Self::QuotaUnavailable { .. } => "provider",
             Self::AmbiguousRetryExhausted { .. } => "ambiguous_retry_exhausted",
             Self::AdmissionFull => "admission_full",
             Self::InputLimit { .. } => "input_limit",

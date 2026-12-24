@@ -106,3 +106,46 @@ async fn anthropic_text_only_bodies_are_unchanged() {
         [plain.clone(), structured, plain]
     );
 }
+
+/// The error of a request without images shows the provider's body as it came,
+/// cut at 1 KiB, even when that body holds image data.
+#[tokio::test]
+async fn errors_without_images_keep_the_provider_text() {
+    let short = r#"{"error":{"message":"bad data:image/png;base64,AAECAwQFBgcICQoLDA0ODxAREhM=","type":"Odd Type"}}"#;
+    let long = format!(
+        r#"{{"error":{{"message":"monthly quota {}","type":"quota_unavailable"}}}}"#,
+        "x".repeat(2_000)
+    );
+    for (body, shown) in [
+        (short.to_string(), short.to_string()),
+        (long.clone(), format!("{}…", &long[..1_024])),
+    ] {
+        for status in [400, 429, 503] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(
+                    ResponseTemplate::new(status)
+                        .insert_header("Retry-After", "1")
+                        .set_body_string(&body),
+                )
+                .mount(&server)
+                .await;
+            let openai = OpenAiProvider::new(SecretString::from("k"), "gpt-4o")
+                .unwrap()
+                .with_base_url(server.uri());
+            let compat = OpenAiCompatProvider::new(server.uri(), None, "local").unwrap();
+            let anthropic = AnthropicProvider::new(SecretString::from("k"), "claude-opus-5-6")
+                .unwrap()
+                .with_base_url(server.uri());
+            for provider in [&openai as &dyn LlmProvider, &compat, &anthropic] {
+                let error = provider.complete(request()).await.unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("provider error {status}: {shown}"),
+                    "{}",
+                    provider.name()
+                );
+            }
+        }
+    }
+}

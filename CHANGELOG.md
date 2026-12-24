@@ -15,9 +15,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - The LLM provider layer can carry PNG, JPEG and WebP images in a user message, for
   `openai`, `openai-compat` and `anthropic`. Every other provider refuses such a
   request before any network call, and a fallback without image support is skipped.
-  Each image counts as 4784 input tokens, and image data that a provider repeats in
-  an error is removed from it. No route sends images yet, and a request without
-  them is unchanged. (#78)
+  Each image counts as an estimated 3136 input tokens. The provider's answer to a
+  request with images is never logged, and its errors keep only the status, the
+  reason ai-memory recognized and a plain error type and code. No route sends images
+  yet, and a request without them is unchanged. (#78)
 - `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
   only the `/management/v1` page routes to signed-in browser users, so a shared
   server can let people confirm the assistant's page proposals without exposing
@@ -226,7 +227,8 @@ version in [`docs/changelog/`](docs/changelog/):
   before any model takes the request: a 503 with `Retry-After` and the error type
   `llm_media_capacity`, `llm_session_capacity`, `llm_cold_prefill_capacity` or
   `quota_unavailable`. The last one is a failed quota check, so it does not start
-  the quota cooldown. A stream that opens with 200 and reports any of the refusal
+  the quota cooldown. The type is read before the error body is cut to 1 KiB, so a
+  long message does not hide it. A stream that opens with 200 and reports any of the refusal
   types before the answer starts now goes to the next candidate too. (#78)
 - Fixed `[[llm_fallbacks]]` not answering the request that finds the primary out. A
   gateway with no backend ready answers 503 with `Retry-After` and the error type

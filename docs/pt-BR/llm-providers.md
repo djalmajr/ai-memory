@@ -593,14 +593,25 @@ responde com o próprio erro ou ignora a imagem. Em uma cadeia de fallback, quem
 decide é o provedor principal; veja
 [as regras da cadeia](llm-provider-fallback.md#pedidos-com-imagens).
 
-A imagem vai somente para o provedor configurado. Ela não é armazenada, e os dados
-de imagem que um provedor repete em um erro são trocados por `[image data]` antes
-de o erro chegar a um log, ao relatório de saúde ou a quem chamou. Cada imagem
-conta como 4784 tokens de entrada no `llm_max_input_tokens` e nas estimativas por
-carga de trabalho, qualquer que seja o tamanho: é o máximo que uma imagem custa em
-um modelo Claude de alta resolução, e cobre a maioria dos modelos da OpenAI para
-uma imagem de até 1568 px de lado. O `gpt-4o-mini` informa mais do que isso por
-imagem.
+A imagem vai somente para o provedor configurado e não é armazenada. Um provedor
+pode repeti-la em uma resposta, então a resposta a um pedido com imagens não vai
+para o log, em nenhum nível. O erro de um pedido assim não mostra o texto do
+provedor no log, no relatório de saúde nem a quem chamou. Ele guarda:
+
+- o status HTTP;
+- `error.type` e `error.code`, quando são identificadores curtos em minúsculas, como
+  `invalid_request_error`, ou um número igual ao status;
+- uma mensagem fixa, que também diz quando a conta está sem crédito ou cota, ou
+  quando o endpoint rejeitou `response_format`.
+
+Para ver a mensagem original, consulte o log do provedor ou do gateway.
+
+Cada imagem conta como 3136 tokens de entrada no `llm_max_input_tokens` e nas
+estimativas por carga de trabalho, qualquer que seja o tamanho. É uma estimativa: é
+o máximo que uma imagem de até 1568 px de lado custa em um modelo Claude, e uma
+imagem menor custa menos. Os modelos da OpenAI contam de outras formas. O
+`gpt-4o-mini` informa várias vezes mais por imagem, então ali o limite pode deixar
+passar um pedido grande demais.
 
 ## Telemetria de carga de trabalho
 
@@ -619,7 +630,7 @@ reinicialização, incluindo uma por mudança de configuração, inicia um novo 
 fecha um segmento, e uma janela que abrange reinicializações soma seus segmentos.
 
 `estimated_input_tokens` e `estimated_output_tokens` usam uma estimativa deliberadamente
-grosseira de quatro caracteres por token, mais 4784 tokens por imagem, para que chamadas
+grosseira de quatro caracteres por token, mais 3136 tokens por imagem, para que chamadas
 estruturadas e normais permaneçam comparáveis. `reported_input_tokens` e `reported_output_tokens` contam apenas
 respostas para as quais o provedor forneceu o consumo (usage); `usage_reported_calls` exibe
 essa cobertura. Para saídas estruturadas, os contadores usam o consumo informado

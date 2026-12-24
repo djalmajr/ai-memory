@@ -1,29 +1,30 @@
 //! Images attached to a user message: the type, the refusal every provider
-//! without image support answers with, and the scrub that keeps an echoed
-//! image out of provider errors.
+//! without image support answers with, and the fixed texts that replace what a
+//! provider answered to a request with images.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use base64::display::Base64Display;
 use base64::engine::general_purpose::{GeneralPurpose, STANDARD};
-use regex::Regex;
 use serde::{Serialize, Serializer};
 
 use crate::error::{LlmError, LlmResult};
+use crate::openai_compat::rejects_response_format;
 use crate::provider::{DeltaStream, LlmProvider};
+use crate::quota::is_quota_exhaustion;
 use crate::types::{ChatRequest, Role};
 
 /// Input tokens counted for each attached image, whatever its size, by the
 /// admission limit and the health estimate.
 ///
-/// Providers bill an image by its dimensions, never by the length of its
-/// base64. This is the most one image costs on a high-resolution Claude model
-/// (<https://platform.claude.com/docs/en/build-with-claude/vision#resolution-and-token-cost>).
-/// It also covers the OpenAI models that bill by patch at a 1.62 multiplier or
-/// less, for an image of up to 1568 px a side
-/// (<https://developers.openai.com/api/docs/guides/images-vision#calculating-costs>).
-/// `gpt-4o-mini` reports more than this per image, so the count is low there.
-pub const IMAGE_INPUT_TOKENS: usize = 4_784;
+/// An estimate: providers bill an image by its dimensions, never by the length
+/// of its base64. Claude covers it with 28 px patches
+/// (<https://platform.claude.com/docs/en/build-with-claude/vision#resolution-and-token-cost>),
+/// so this is the most an image of up to 1568 px a side costs there: 56 x 56.
+/// A smaller image costs less. OpenAI counts by other rules
+/// (<https://developers.openai.com/api/docs/guides/images-vision#calculating-costs>),
+/// and `gpt-4o-mini` reports several times more than this per image.
+pub const IMAGE_INPUT_TOKENS: usize = 3_136;
 
 /// Image formats both the OpenAI and the Anthropic APIs document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,24 +143,62 @@ pub(crate) fn ensure_images_accepted<P: LlmProvider + ?Sized>(
     Ok(())
 }
 
-/// A data URL's payload, or a run of base64 long enough to be image data.
-/// `\` and `%` keep JSON- and URL-escaped runs in one piece. `_` and `-` end a
-/// run, so error codes such as `billing_hard_limit_reached` survive.
-static IMAGE_DATA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)base64,[^"\s]*|[a-z0-9+/=\\%]{24,}"#).unwrap());
+/// What stands for text a provider sent about a request with images.
+const WITHHELD: &str = "content withheld: the request carried images";
 
-/// Remove image data a provider echoed in its error. Errors reach logs,
+/// Whether `value` is a plain error identifier such as `invalid_request_error`:
+/// short lowercase words joined by `_`. A provider can put anything in
+/// `error.type`, so a piece of base64 or hexadecimal is turned away by its
+/// uppercase letters and digits. The word `base64` itself may name the problem.
+fn is_plain_identifier(value: &str) -> bool {
+    value.len() <= 48
+        && value.split('_').all(|word| {
+            word == "base64"
+                || (1..=16).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
+/// The body kept from a failed request with images. It repeats nothing the
+/// provider wrote except a plain `error.type` and `error.code`: an echoed image
+/// can come back in any encoding, so none is searched for. `body` must be the
+/// whole one, because the message says what it was classified as, in words that
+/// [`is_quota_exhaustion`] and [`rejects_response_format`] read again later.
+pub(crate) fn withheld_error_body(status: u16, body: &str) -> String {
+    let reason = if is_quota_exhaustion(status, body) {
+        "the account is out of credits or quota; "
+    } else if rejects_response_format(status, body) {
+        "the endpoint rejected response_format; "
+    } else {
+        ""
+    };
+    let mut kept = serde_json::Map::new();
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        // An error inside a stream arrives without its `error` wrapper.
+        let error = value.get("error").unwrap_or(&value);
+        for key in ["type", "code"] {
+            match error.get(key) {
+                Some(serde_json::Value::String(id)) if is_plain_identifier(id) => {
+                    kept.insert(key.into(), id.as_str().into());
+                }
+                // OpenRouter repeats the HTTP status here.
+                Some(code) if code.as_u64() == Some(u64::from(status)) => {
+                    kept.insert(key.into(), status.into());
+                }
+                _ => {}
+            }
+        }
+    }
+    kept.insert("message".into(), format!("{reason}{WITHHELD}").into());
+    serde_json::json!({ "error": kept }).to_string()
+}
+
+/// Replace whatever text of the provider an error holds. Errors reach logs,
 /// health and the caller. Applied only to requests that carried images, so
-/// every other error keeps its text.
+/// every other error keeps its text. Applying it twice changes nothing.
 pub(crate) fn hide_image_data(error: LlmError, had_images: bool) -> LlmError {
     if !had_images {
         return error;
     }
-    let hide = |text: String| {
-        IMAGE_DATA_RE
-            .replace_all(&text, "[image data]")
-            .into_owned()
-    };
     match error {
         LlmError::Provider {
             status,
@@ -167,25 +206,29 @@ pub(crate) fn hide_image_data(error: LlmError, had_images: bool) -> LlmError {
             retry_after,
         } => LlmError::Provider {
             status,
-            body: hide(body),
+            body: withheld_error_body(status, &body),
             retry_after,
         },
         LlmError::RateLimited {
             body,
             retry_after_secs,
         } => LlmError::RateLimited {
-            body: hide(body),
+            body: withheld_error_body(429, &body),
             retry_after_secs,
         },
         LlmError::Capacity {
             body,
             retry_after_secs,
         } => LlmError::Capacity {
-            body: hide(body),
+            body: withheld_error_body(503, &body),
             retry_after_secs,
         },
-        LlmError::Serde(text) => LlmError::Serde(hide(text)),
-        LlmError::UnexpectedShape(text) => LlmError::UnexpectedShape(hide(text)),
+        // serde quotes the value it did not expect.
+        LlmError::Serde(_) => LlmError::Serde(format!("unexpected response; {WITHHELD}")),
+        // The URL can be the target of a redirect, which the endpoint chose.
+        LlmError::Http(error) => LlmError::Http(error.without_url()),
+        // The rest holds no text of the provider; `QuotaUnavailable` is built
+        // with the withheld body.
         other => other,
     }
 }

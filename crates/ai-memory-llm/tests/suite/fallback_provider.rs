@@ -318,6 +318,13 @@ async fn a_refusal_before_delivery_streams_from_the_reserve(
 #[case::text_then_event(
     "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\nevent: error\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
 )]
+// A chunk without choices does not take the start back.
+#[case::role_then_empty_choices_then_data(
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[]}\n\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+#[case::role_then_empty_choices_then_event(
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[]}\n\nevent: error\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
 #[case::metering_data("data: {\"error\":{\"type\":\"token_metering_unavailable\"}}\n\n")]
 #[case::metering_event(
     "event: error\ndata: {\"error\":{\"type\":\"token_metering_unavailable\"}}\n\n"

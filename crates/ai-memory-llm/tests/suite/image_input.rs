@@ -60,6 +60,35 @@ async fn answering(status: u16, body: String) -> MockServer {
     server
 }
 
+/// One server whose answer the test changes, so a table of cases does not pay
+/// for a server and a client each.
+#[derive(Clone)]
+struct Answer(Arc<Mutex<ResponseTemplate>>);
+
+impl wiremock::Respond for Answer {
+    fn respond(&self, _: &wiremock::Request) -> ResponseTemplate {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl Answer {
+    async fn server() -> (Self, MockServer) {
+        let answer = Self(Arc::new(Mutex::new(ResponseTemplate::new(500))));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(answer.clone())
+            .mount(&server)
+            .await;
+        (answer, server)
+    }
+
+    fn set(&self, status: u16, body: impl Into<String>) {
+        *self.0.lock().unwrap() = ResponseTemplate::new(status)
+            .insert_header("Retry-After", "7")
+            .set_body_string(body);
+    }
+}
+
 async fn calls(server: &MockServer) -> usize {
     server.received_requests().await.unwrap().len()
 }
@@ -404,82 +433,313 @@ fn leaks(text: &str, encoded: &str) -> bool {
         .any(|piece| text.contains(std::str::from_utf8(piece).unwrap()))
 }
 
+/// What replaces the provider's text, spelled out.
+const WITHHELD: &str = r#"{"error":{"message":"content withheld: the request carried images"}}"#;
+
+fn image_providers(server: &MockServer) -> [Box<dyn LlmProvider>; 4] {
+    [
+        Box::new(openai(server)),
+        Box::new(compat(server, false)),
+        Box::new(compat(server, true)),
+        Box::new(anthropic(server)),
+    ]
+}
+
+/// An echo is replaced whole, however the provider encoded it: the exact text
+/// leaves no room for a piece of the image.
 #[rstest::rstest]
 #[tokio::test]
 async fn an_image_echoed_by_the_provider_stays_out_of_every_error(
-    #[values(0, 1, 2, 3, 4, 5, 6, 7)] echo: usize,
+    #[values(400, 422, 429, 500, 503)] status: u16,
 ) {
     let (image, encoded) = big_image();
-    let asked = user_with_images("q", vec![image]);
-    let escaped = encoded.replace('/', "\\/");
+    let bytes = &(0..3_072u32)
+        .map(|n| (n * 7 + n / 251) as u8)
+        .collect::<Vec<u8>>()[600..900];
+    let part = &encoded[800..1200];
+    let wrapped = |every: usize| {
+        let pieces: Vec<_> = part.as_bytes().chunks(every).collect();
+        String::from_utf8(pieces.join(&b'\n')).unwrap()
+    };
+    let hex = |separator: &str| {
+        let pairs: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        pairs.join(separator)
+    };
     let echoes = [
-        // JSON echo, the same with escaped slashes, bare base64, line-wrapped.
-        (
-            400,
-            format!(r#"{{"error":"bad url data:image/png;base64,{encoded}"}}"#),
-        ),
-        (
-            400,
-            format!(r#"{{"error":"bad url data:image\/png;base64,{escaped}"}}"#),
-        ),
-        (422, format!("bad url {encoded}")),
-        (
-            400,
-            format!("bad url {}\n{}", &encoded[..76], &encoded[76..152]),
-        ),
-        (429, format!("bad url {encoded}")),
-        (500, format!("bad url {encoded}")),
-        // A 200 whose shape is wrong: serde quotes the unexpected string.
-        (
-            200,
-            format!(r#"{{"model":"m","choices":"{encoded}","content":"{encoded}"}}"#),
-        ),
-        // An error inside a stream.
-        (200, format!("event: error\ndata: bad url {encoded}\n\n")),
+        part.to_string(),
+        format!("data:image/png;base64,{part}"),
+        format!(r"data:image\/png;base64,{}", part.replace('/', "\\/")),
+        part.replace('+', "-").replace('/', "_"),
+        part.replace('+', "%2B").replace('/', "%2F"),
+        part.replace('+', "&#43;").replace('/', "&#x2F;"),
+        wrapped(76),
+        wrapped(20),
+        format!("data:image/png;base64,{}", wrapped(20)),
+        hex(""),
+        hex(" "),
+        hex("\\x"),
+        format!(r#"{{"type":"Buffer","data":{bytes:?}}}"#),
+        bytes.escape_ascii().to_string(),
     ];
-    let (status, body) = echoes.into_iter().nth(echo).unwrap();
-    let server = answering(status, body).await;
-    for provider in [
-        Box::new(openai(&server)) as Box<dyn LlmProvider>,
-        Box::new(compat(&server, false)),
-        Box::new(compat(&server, true)),
-        Box::new(anthropic(&server)),
-    ] {
-        for error in errors(provider.as_ref(), &asked).await {
-            let shown = format!("{error} {error:?}");
-            assert!(
-                !leaks(&shown, &encoded),
-                "{} {status}: {shown}",
-                provider.name()
-            );
-            if status >= 400 {
-                assert_eq!(error.http_status(), Some(status));
-                assert!(shown.contains("bad url"), "the reason survives: {shown}");
+    let (answer, server) = Answer::server().await;
+    let providers = image_providers(&server);
+    for echo in echoes {
+        for body in [
+            format!("bad url {echo}"),
+            json!({"error": {"message": format!("bad url {echo}")}}).to_string(),
+            json!({"error": echo}).to_string(),
+        ] {
+            answer.set(status, body);
+            for provider in &providers {
+                let asked = user_with_images("q", vec![image.clone()]);
+                for error in errors(provider.as_ref(), &asked).await {
+                    let label = provider.name();
+                    assert_eq!(
+                        error.to_string(),
+                        format!("provider error {status}: {WITHHELD}"),
+                        "{label}"
+                    );
+                    assert_eq!(error.http_status(), Some(status), "{label}");
+                }
             }
         }
     }
 }
 
-/// The scrub must not hide the words the failover classification reads, and
-/// must not touch the error of a request without images.
+/// A 200 the client cannot read: serde quotes the value it did not expect, and
+/// a stream reports its error in an event.
 #[tokio::test]
-async fn hiding_image_data_keeps_the_error_code_and_other_requests_errors() {
+async fn an_image_echoed_in_a_200_stays_out_of_every_error() {
     let (image, encoded) = big_image();
-    let body = format!(r#"{{"error":{{"code":"insufficient_quota","message":"x {encoded}"}}}}"#);
-    let server = answering(429, body).await;
-    let provider = openai(&server);
-    let error = provider
-        .complete(user_with_images("q", vec![image]))
-        .await
-        .unwrap_err();
-    assert!(error.is_quota_exhausted(), "{error}");
-    assert!(!leaks(&error.to_string(), &encoded));
+    let asked = user_with_images("q", vec![image]);
+    for body in [
+        format!(r#"{{"model":"m","choices":"{encoded}","content":"{encoded}"}}"#),
+        format!("event: error\ndata: bad url {encoded}\n\n"),
+        format!("data: {{\"error\":{{\"message\":\"bad url {encoded}\"}}}}\n\n"),
+        format!("data: {{\"choices\":\"{encoded}\"}}\n\n"),
+    ] {
+        let server = answering(200, body).await;
+        for provider in image_providers(&server) {
+            for error in errors(provider.as_ref(), &asked).await {
+                let shown = format!("{error} {error:?}");
+                assert!(
+                    shown.contains("content withheld") || error.class() == "truncated-response",
+                    "{shown}"
+                );
+                assert!(!leaks(&shown, &encoded), "{}: {shown}", provider.name());
+            }
+        }
+    }
+}
 
-    let error = provider
-        .complete(user_with_images("q", vec![]))
-        .await
-        .unwrap_err();
-    assert!(!error.to_string().contains("[image data]"), "{error}");
+/// The endpoint chooses where a redirect goes, and a transport error names it.
+#[tokio::test]
+async fn an_image_echoed_in_a_redirect_stays_out_of_the_error() {
+    let (image, encoded) = big_image();
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("Location", format!("/{}", &encoded[..400]).as_str()),
+        )
+        .mount(&server)
+        .await;
+    for provider in image_providers(&server) {
+        for (images, leaked) in [(vec![image.clone()], false), (vec![], true)] {
+            for error in errors(provider.as_ref(), &user_with_images("q", images)).await {
+                assert!(matches!(error, LlmError::Http(_)), "{error:?}");
+                let shown = format!("{error} {error:?}");
+                assert_eq!(leaks(&shown, &encoded), leaked, "{shown}");
+            }
+        }
+    }
+}
+
+/// The reply names its own model, and a truncated or empty one is reported
+/// with a model name.
+#[tokio::test]
+async fn an_image_echoed_as_the_model_name_stays_out_of_every_error() {
+    let (image, encoded) = big_image();
+    for (finish, content) in [("length", "x"), ("stop", ""), ("stop", "no object")] {
+        let reply = json!({
+            "model": encoded,
+            "choices": [{"message": {"content": content}, "finish_reason": finish}],
+        });
+        let server = answering(200, reply.to_string()).await;
+        for strict in [false, true] {
+            let error = compat(&server, strict)
+                .complete_structured_raw(user_with_images("q", vec![image.clone()]), schema())
+                .await
+                .unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(!leaks(&shown, &encoded), "{shown}");
+        }
+    }
+}
+
+/// Only a plain identifier survives from the provider's error.
+#[tokio::test]
+async fn an_error_type_or_code_is_kept_only_when_it_is_a_plain_identifier() {
+    let (image, encoded) = big_image();
+    let asked = user_with_images("q", vec![image]);
+    let long = "word_".repeat(12);
+    let (answer, server) = Answer::server().await;
+    let providers = image_providers(&server);
+    for (value, kept) in [
+        (json!("invalid_request_error"), true),
+        (json!("llm_cold_prefill_capacity"), true),
+        (json!("invalid_base64_image"), true),
+        (json!(422), true),
+        (json!(encoded), false),
+        (json!(&encoded[..12]), false),
+        (json!(format!("invalid_{}", &encoded[..12])), false),
+        (json!(format!("data:image/png;base64,{encoded}")), false),
+        (json!(format!("base64_{}", &encoded[40..60])), false),
+        (json!("AAcOFRwjKjE"), false),
+        (json!("89504e470d0a1a0a"), false),
+        (json!("abcdefghijklmnopq"), false),
+        (json!("invalid request"), false),
+        (json!(format!("{long}end")), false),
+        (json!(""), false),
+        (json!(1_234_567_890_123_u64), false),
+        (json!([137, 80, 78, 71]), false),
+        (json!({"data": encoded}), false),
+    ] {
+        for key in ["type", "code"] {
+            let body = json!({"error": {key: value, "message": "m", "param": encoded}});
+            answer.set(422, body.to_string());
+            let mut expected = json!({"message": "content withheld: the request carried images"});
+            if kept {
+                expected[key] = value.clone();
+            }
+            for provider in &providers {
+                let error = provider.complete(asked.clone()).await.unwrap_err();
+                let LlmError::Provider { body, .. } = error else {
+                    panic!("{error:?}");
+                };
+                let shown: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(shown, json!({ "error": expected }), "{key} {value}");
+            }
+        }
+    }
+}
+
+/// A gateway that could not check the quota is a refusal, and an exhausted
+/// quota stays one, whatever the length of the body or what it quotes.
+#[tokio::test]
+async fn quota_is_classified_on_the_whole_body_with_and_without_images() {
+    let (image, encoded) = big_image();
+    let words = "word ".repeat(300);
+    let quoted = format!("req \"data:image/png;base64,{}\"", &encoded[..100]);
+    let cases = [
+        ("quota_unavailable", "monthly quota".to_string(), false),
+        (
+            "quota_unavailable",
+            format!("{quoted} monthly quota"),
+            false,
+        ),
+        ("quota_unavailable", format!("monthly quota {words}"), false),
+        ("insufficient_quota", "no".to_string(), true),
+        ("server_error", "monthly quota".to_string(), true),
+        ("server_error", format!("{quoted} monthly quota"), true),
+        ("server_error", format!("monthly quota {words}"), true),
+    ];
+    let (answer, server) = Answer::server().await;
+    let [openai, compat, strict, anthropic] = image_providers(&server);
+    for (kind, message, exhausted) in cases {
+        // Written by hand: the message comes first, so a cut loses the type.
+        let message = Value::from(message);
+        let body = format!(r#"{{"error":{{"message":{message},"type":"{kind}"}}}}"#);
+        for status in [429, 503] {
+            answer.set(status, &body);
+            for images in [vec![], vec![image.clone()]] {
+                let label = format!("{status} images={} {body:.90}", images.len());
+                let asked = user_with_images("q", images);
+                for provider in [&openai, &compat, &strict] {
+                    for error in errors(provider.as_ref(), &asked).await {
+                        assert_eq!(error.is_quota_exhausted(), exhausted, "{label}");
+                        let refused = !exhausted && status == 503;
+                        assert_eq!(error.is_fast_retryable(), refused, "{label}");
+                        assert_eq!(error.should_fail_over(), refused || exhausted, "{label}");
+                        assert_eq!(error.is_ambiguous_delivery(), exhausted && status == 503);
+                        assert_eq!(error.is_provider_unavailable(), refused, "{label}");
+                        assert_eq!(error.is_transient(), !exhausted, "{label}");
+                        assert_eq!(error.retry_after().unwrap().as_secs(), 7, "{label}");
+                        let replay = (!exhausted && status == 429).then_some(7);
+                        assert_eq!(error.retry_after_secs(), replay, "{label}");
+                        let class = match (exhausted, status) {
+                            (true, _) => "quota-exhausted",
+                            (false, 503) => "capacity",
+                            (false, _) => "rate_limit",
+                        };
+                        assert_eq!(error.class(), class, "{label}");
+                    }
+                }
+                for error in errors(anthropic.as_ref(), &asked).await {
+                    assert_eq!(error.is_quota_exhausted(), exhausted, "anthropic {label}");
+                }
+            }
+        }
+    }
+}
+
+/// With images nothing of the body is kept, so what lies past the 1 KiB cut
+/// still counts.
+#[tokio::test]
+async fn with_images_a_reason_past_the_cut_still_classifies_the_error() {
+    let (image, _) = big_image();
+    let asked = user_with_images("q", vec![image]);
+    let far = "word ".repeat(300);
+
+    let (answer, server) = Answer::server().await;
+    let providers = image_providers(&server);
+    let text = user_with_images("q", vec![]);
+    for status in [400, 401, 429, 503] {
+        answer.set(status, format!("{far} your credit balance is too low"));
+        for provider in &providers {
+            let label = format!("{} {status}", provider.name());
+            for error in errors(provider.as_ref(), &asked).await {
+                assert!(error.is_quota_exhausted(), "{label}: {error}");
+                assert_eq!(error.retry_after_secs(), None, "no replay of a 429");
+            }
+            // Control: without images only the shown 1 KiB counts, as always.
+            for error in errors(provider.as_ref(), &text).await {
+                assert!(!error.is_quota_exhausted(), "{label}: {error}");
+                let replay = (status == 429 && provider.name() != "anthropic").then_some(7);
+                assert_eq!(error.retry_after_secs(), replay, "{label}");
+            }
+        }
+    }
+
+    // A rejected `response_format` sends the strict call to the tolerant one.
+    for (reason, sent) in [("response_format is not supported", 2), ("bad", 1)] {
+        let server = answering(400, format!("{far} {reason}")).await;
+        compat(&server, true)
+            .complete_structured_raw(asked.clone(), schema())
+            .await
+            .unwrap_err();
+        assert_eq!(calls(&server).await, sent, "{reason}");
+    }
+}
+
+/// A refusal inside a stream holds none of the provider's text either.
+#[tokio::test]
+async fn a_stream_refusal_with_images_is_still_a_refusal() {
+    let (image, encoded) = big_image();
+    for kind in ["llm_media_capacity", "quota_unavailable"] {
+        let message = format!("\"{encoded}\" monthly quota");
+        let error = json!({"error": {"type": kind, "message": message}});
+        let server = answering(200, format!("data: {error}\n\n")).await;
+        let mut stream = compat(&server, false)
+            .complete_stream(user_with_images("q", vec![image.clone()]))
+            .await
+            .unwrap();
+        let error = stream.next().await.unwrap().unwrap_err();
+        assert!(error.is_fast_retryable(), "{error:?}");
+        assert_eq!(error.is_quota_exhausted(), kind != "quota_unavailable");
+        assert!(error.to_string().contains(kind), "{error}");
+        assert!(!leaks(&format!("{error:?}"), &encoded), "{error:?}");
+    }
 }
 
 type Reply = Box<dyn Fn() -> LlmResult<String> + Send + Sync>;
@@ -745,7 +1005,7 @@ async fn admission_refuses_an_image_before_taking_a_permit() {
     assert!(matches!(refused, Err(LlmError::ImagesUnsupported(_))));
 }
 
-/// Four characters a token for the text, 4784 for each image whatever its size.
+/// Four characters a token for the text, 3136 for each image whatever its size.
 #[tokio::test]
 async fn the_health_estimate_counts_a_fixed_cost_per_image() {
     let estimate = async |images: Vec<ChatImage>| {
@@ -765,9 +1025,9 @@ async fn the_health_estimate_counts_a_fixed_cost_per_image() {
     let image = |size| ChatImage::new(ImageMediaType::Png, vec![7u8; size]);
     // "Be brief." + "before" + "ok" + "four" = 21 characters.
     assert_eq!(estimate(vec![]).await, 6);
-    assert_eq!(estimate(vec![image(1)]).await, 6 + 4_784);
-    assert_eq!(estimate(vec![image(1_000_000)]).await, 6 + 4_784);
-    assert_eq!(estimate(vec![image(1), image(9)]).await, 6 + 2 * 4_784);
+    assert_eq!(estimate(vec![image(1)]).await, 6 + 3_136);
+    assert_eq!(estimate(vec![image(1_000_000)]).await, 6 + 3_136);
+    assert_eq!(estimate(vec![image(1), image(9)]).await, 6 + 2 * 3_136);
 }
 
 #[derive(Clone, Default)]
@@ -784,13 +1044,34 @@ impl std::io::Write for Captured {
     }
 }
 
-/// The whole stack at `TRACE`, against a provider that echoes the image back:
-/// neither the logs nor the health snapshot may hold any of it.
+/// The whole stack at `TRACE`, against a provider that repeats the image in an
+/// error or in a successful answer: neither the logs nor the health snapshot
+/// may hold any of it.
 #[tokio::test]
 async fn logs_and_health_never_hold_image_data() {
     let (image, encoded) = big_image();
-    let echo = format!("response_format bad url data:image/png;base64,{encoded}");
-    let server = answering(400, echo).await;
+    let echo = format!("You sent data:image/png;base64,{encoded}");
+    let answer = |content: String| {
+        json!({
+            "model": encoded,
+            "choices": [{"message": {"content": content}, "finish_reason": "stop"}],
+            "content": [{"type": "text", "text": content}],
+        })
+        .to_string()
+    };
+    let object = json!({"answer": echo}).to_string();
+    let servers = [
+        answering(400, format!("response_format bad url {echo}")).await,
+        answering(200, answer(echo.clone())).await,
+        answering(200, answer(format!("{echo} {{\"a\": {encoded}}}"))).await,
+        answering(200, answer(object)).await,
+        answering(200, format!("data: {{\"choices\":\"{encoded}\"}}\n\n")).await,
+        answering(
+            200,
+            format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{encoded}\"}}}}]}}\n\n"),
+        )
+        .await,
+    ];
     let log = Captured::default();
     let writer = log.clone();
     let subscriber = || {
@@ -807,26 +1088,47 @@ async fn logs_and_health_never_hold_image_data() {
     let _guard = tracing::subscriber::set_default(subscriber());
     tracing::callsite::rebuild_interest_cache();
 
-    for provider in [
-        Arc::new(compat(&server, true)) as Arc<dyn LlmProvider>,
-        Arc::new(anthropic(&server)),
-    ] {
-        let chain = FallbackLlmProvider::new(vec![Candidate::new("primary", "m", provider)]);
-        let admitted = AdmittedLlmProvider::new(Arc::new(chain), None, None).unwrap();
-        let health = ProviderHealth::default();
-        let provider = health.wrap_llm_provider(Arc::new(admitted), "primary", "m", None);
-        let asked = user_with_images("q", vec![image.clone()]);
-        assert_eq!(errors(provider.as_ref(), &asked).await.len(), 6);
-
-        let snapshot = serde_json::to_string(&health.snapshot()).unwrap();
-        assert!(snapshot.contains("error"), "{snapshot}");
-        assert!(!leaks(&snapshot, &encoded), "{snapshot}");
+    for (index, server) in servers.iter().enumerate() {
+        for provider in [
+            Arc::new(openai(server)) as Arc<dyn LlmProvider>,
+            Arc::new(compat(server, true)),
+            Arc::new(compat(server, false)),
+            Arc::new(anthropic(server)),
+        ] {
+            let chain = FallbackLlmProvider::new(vec![Candidate::new("primary", "m", provider)]);
+            let admitted = AdmittedLlmProvider::new(Arc::new(chain), None, None).unwrap();
+            let health = ProviderHealth::default();
+            let provider = health.wrap_llm_provider(Arc::new(admitted), "primary", "m", None);
+            let asked = user_with_images("q", vec![image.clone()]);
+            for entry in 0..3 {
+                let result = call(provider.as_ref(), entry, asked.clone()).await;
+                assert!(index > 0 || result.is_err());
+            }
+            if let Ok(stream) = provider.complete_stream(asked).await {
+                let _ = stream.collect::<Vec<_>>().await;
+            }
+            let snapshot = serde_json::to_string(&health.snapshot()).unwrap();
+            assert!(index > 0 || snapshot.contains("content withheld"));
+            assert!(!leaks(&snapshot, &encoded), "{snapshot}");
+        }
     }
-    let log = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
-    assert!(log.contains("LLM chat attempt failed"), "the capture works");
-    assert!(
-        log.contains("bad url"),
-        "the strict fallback logs the reason"
-    );
-    assert!(!leaks(&log, &encoded));
+    let text = || String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let logged = text();
+    for expected in [
+        "LLM chat attempt failed",
+        "LLM chat attempt completed",
+        "rejected response_format",
+        "parse-shape mismatch",
+        "no balanced JSON object found total_len=",
+    ] {
+        assert!(logged.contains(expected), "the capture works: {expected}");
+    }
+    assert!(!leaks(&logged, &encoded));
+
+    // Control: without images the tolerant parser still shows the reply.
+    let asked = user_with_images("q", vec![]);
+    let _ = compat(&servers[1], false)
+        .complete_structured_raw(asked, schema())
+        .await;
+    assert!(leaks(&text(), &encoded));
 }

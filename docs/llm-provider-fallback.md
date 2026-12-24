@@ -189,7 +189,8 @@ uses no durable circuit state and no separate forced request deadline.
 
 The error type is `error.type` in the JSON body of an OpenAI-compatible
 endpoint. `quota_unavailable` is a failed quota check, not an exhausted quota, so it
-gets the short cooldown. The call that gets the refusal is the one the next candidate answers,
+gets the short cooldown, whatever its message says. The type is read from the whole
+body, before it is cut to 1 KiB. The call that gets the refusal is the one the next candidate answers,
 with no wait. Without another candidate the caller gets the error at once; a 503
 of any other kind is replayed after 60 to 75 seconds first.
 
@@ -226,7 +227,8 @@ ran.
 that are safe to retry immediately. The quota check lives in
 `crates/ai-memory-llm/src/quota.rs`. It reads only the bounded error body that
 `LlmError::Provider` already carries (at most 1 KiB, with secrets scrubbed),
-returns a boolean, and logs no part of the body.
+returns a boolean, and logs no part of the body. For a request with images it reads
+the whole body, because none of it is kept.
 
 | Provider | Signal treated as `QuotaExhausted` |
 | --- | --- |

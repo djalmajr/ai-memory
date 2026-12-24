@@ -664,13 +664,24 @@ see it. A text-only model behind `openai-compat` answers with its own error, or
 ignores the image. In a fallback chain the primary decides; see
 [the chain's rules](llm-provider-fallback.md#requests-with-images).
 
-An image goes only to the configured provider. It is not stored, and image data
-that a provider repeats in an error is replaced with `[image data]` before the
-error reaches a log, the health report or the caller. Each image counts as 4784
-input tokens in `llm_max_input_tokens` and in the workload estimates, whatever
-its size: that is the most one image costs on a high-resolution Claude model, and
-it covers most OpenAI models for an image of up to 1568 px a side. `gpt-4o-mini`
-reports more than that per image.
+An image goes only to the configured provider, and it is not stored. A provider
+can repeat it in an answer, so the answer to a request with images is not logged
+at any level. An error of such a request does not show the provider's text in a
+log, in the health report or to the caller. It keeps:
+
+- the HTTP status;
+- `error.type` and `error.code`, when they are short lowercase identifiers such as
+  `invalid_request_error`, or a number equal to the status;
+- a fixed message, which also says when the account is out of credits or quota, or
+  when the endpoint rejected `response_format`.
+
+To see the provider's own message, look at the provider's or the gateway's log.
+
+Each image counts as 3136 input tokens in `llm_max_input_tokens` and in the
+workload estimates, whatever its size. This is an estimate: it is the most that an
+image of up to 1568 px a side costs on a Claude model, and a smaller image costs
+less. OpenAI models count in other ways. `gpt-4o-mini` reports several times more
+per image, so there the limit can let through a request that is too large.
 
 ## Workload telemetry
 
@@ -691,7 +702,7 @@ restart, including one for a configuration change, starts a new value, so it
 closes a segment, and a window spanning restarts adds its segments.
 
 `estimated_input_tokens` and `estimated_output_tokens` use a deliberately
-coarse four-characters-per-token estimate, plus 4784 tokens for each image, so
+coarse four-characters-per-token estimate, plus 3136 tokens for each image, so
 structured and plain calls remain comparable. `reported_input_tokens` and `reported_output_tokens` count only
 responses for which the provider supplied usage; `usage_reported_calls` shows
 that coverage. For structured output, the counters use the token counts on

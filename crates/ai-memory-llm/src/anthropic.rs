@@ -13,7 +13,7 @@ use crate::error::{LlmError, LlmResult};
 use crate::images::{Base64Data, ensure_images_accepted, hide_image_data};
 use crate::openai_compat::{first_json_object, strip_reasoning_blocks};
 use crate::provider::LlmProvider;
-use crate::response::{provider_error, response_json_limited};
+use crate::response::{ProviderFailure, response_json_limited};
 use crate::types::{
     ChatMessage, ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort,
     StructuredResponse, Usage,
@@ -158,6 +158,9 @@ impl AnthropicProvider {
 
 #[derive(Debug, Serialize)]
 struct AnthropicRequest<'a> {
+    /// Not sent: tells the error path that the reply must not be repeated.
+    #[serde(skip)]
+    had_images: bool,
     model: &'a str,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -482,6 +485,7 @@ impl AnthropicProvider {
             .map(|(effort, claude)| claude.reasoning_fields(effort))
             .unwrap_or((None, None));
         AnthropicRequest {
+            had_images: request.has_images(),
             model: &self.model,
             max_tokens: request.max_tokens,
             system: request.system.as_deref(),
@@ -502,9 +506,9 @@ impl AnthropicProvider {
         !claude.is_some_and(ClaudeId::rejects_forced_tool_choice)
     }
 
-    async fn post<B: Serialize, R: DeserializeOwned>(
+    async fn post<R: DeserializeOwned>(
         &self,
-        body: &B,
+        body: &AnthropicRequest<'_>,
         operation_id: LlmOperationId,
     ) -> LlmResult<R> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
@@ -535,7 +539,9 @@ impl AnthropicProvider {
         }
         let resp = headers.apply(builder).json(body).send().await?;
         if !resp.status().is_success() {
-            return Err(provider_error(resp).await);
+            return Err(ProviderFailure::read(resp)
+                .await
+                .into_error(body.had_images));
         }
         response_json_limited::<R>(resp).await
     }

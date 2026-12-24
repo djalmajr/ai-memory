@@ -1039,9 +1039,7 @@ mod tests {
         assert_eq!(inner.calls.load(Ordering::Acquire), 0);
     }
 
-    // Mutation captured: silently accepting a missing tokenizer would leave
-    // the configured token ceiling unenforced after server startup.
-    /// The input limit counts 4784 tokens an image, whatever its size.
+    /// The input limit counts 3136 tokens an image, whatever its size.
     #[tokio::test]
     async fn the_input_limit_counts_a_fixed_cost_per_image() {
         use crate::images::{ChatImage, ImageMediaType};
@@ -1064,11 +1062,13 @@ mod tests {
             counter.count_request(&request, None).unwrap()
         };
         let text = count(&[]);
-        assert_eq!(count(&[1]), text + 4_784);
-        assert_eq!(count(&[1_000_000]), text + 4_784);
-        assert_eq!(count(&[1, 9]), text + 2 * 4_784);
+        assert_eq!(count(&[1]), text + 3_136);
+        assert_eq!(count(&[1_000_000]), text + 3_136);
+        assert_eq!(count(&[1, 9]), text + 2 * 3_136);
     }
 
+    // Mutation captured: silently accepting a missing tokenizer would leave
+    // the configured token ceiling unenforced after server startup.
     #[test]
     fn capped_provider_fails_startup_without_a_readable_tokenizer() {
         let inner = Arc::new(ScriptedProvider::new(vec![]));

@@ -174,7 +174,8 @@ Um 503 com `Retry-After` e tipo de erro `llm_capacity`, `llm_backend_capacity`,
 receber o pedido, que vai na hora para o próximo candidato. O mesmo vale para um
 desses tipos em um stream aberto com 200, antes de qualquer pedaço da resposta.
 `quota_unavailable` é uma falha ao consultar a cota, não cota esgotada, e recebe a
-pausa curta.
+pausa curta, seja qual for a mensagem. O tipo é lido no corpo inteiro, antes do corte
+em 1 KiB.
 
 A mesma regra cobre as trocas de credenciais à frente de um provedor: a
 troca de token do Copilot e a renovação de `openai-oauth`/OIDC. Um 429 ou 5xx
@@ -217,7 +218,8 @@ saldo zerado falhava toda consolidação e o fallback configurado nunca rodava.
 `should_fail_over()` derivam dele. A verificação de cota fica em
 `crates/ai-memory-llm/src/quota.rs`. Ela lê apenas o corpo de erro delimitado que
 `LlmError::Provider` já carrega (no máximo 1 KiB, com segredos removidos),
-retorna um booleano e não registra nenhuma parte do corpo.
+retorna um booleano e não registra nenhuma parte do corpo. Em um pedido com imagens,
+ela lê o corpo inteiro, porque nada dele é guardado.
 
 | Provedor | Sinal tratado como `QuotaExhausted` |
 | --- | --- |

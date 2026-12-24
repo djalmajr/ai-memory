@@ -13,7 +13,7 @@ use crate::api_key_file::ApiKeyFile;
 use crate::error::{LlmError, LlmResult};
 use crate::images::{DataUrl, ensure_images_accepted, hide_image_data, hide_image_data_in_stream};
 use crate::provider::{DeltaStream, LlmProvider};
-use crate::response::{provider_error, response_json_limited};
+use crate::response::{ProviderFailure, response_json_limited};
 use reqwest::header::{HeaderName, HeaderValue};
 
 use crate::types::{
@@ -139,7 +139,7 @@ enum SseDispatch {
 /// Whether a gateway's `error` object says that no backend took the request,
 /// for lack of room, of any backend, or of an answer about the caller's quota.
 /// Any other type leaves the delivery uncertain.
-fn is_refusal_before_delivery(error: &serde_json::Value) -> bool {
+pub(crate) fn is_refusal_before_delivery(error: &serde_json::Value) -> bool {
     matches!(
         error.get("type").and_then(serde_json::Value::as_str),
         Some(
@@ -152,6 +152,16 @@ fn is_refusal_before_delivery(error: &serde_json::Value) -> bool {
                 | "quota_unavailable"
         )
     )
+}
+
+/// A refusal before delivery that arrived as the first event of a stream. An
+/// event carries no `Retry-After`, and its body is never cut, so the type stays
+/// readable in it.
+fn stream_refusal(body: String) -> LlmError {
+    LlmError::Capacity {
+        body,
+        retry_after_secs: 0,
+    }
 }
 
 /// `started` turns true at the first chunk of a completion: from then on a
@@ -168,10 +178,7 @@ fn dispatch_sse_event(event: SseEvent, status: u16, started: &mut bool) -> SseDi
             && serde_json::from_str::<serde_json::Value>(&joined)
                 .is_ok_and(|value| value.get("error").is_some_and(is_refusal_before_delivery))
         {
-            return SseDispatch::Fail(LlmError::Capacity {
-                body: joined,
-                retry_after_secs: 0,
-            });
+            return SseDispatch::Fail(stream_refusal(joined));
         }
         return SseDispatch::Fail(LlmError::Provider {
             status,
@@ -197,10 +204,8 @@ fn dispatch_sse_event(event: SseEvent, status: u16, started: &mut bool) -> SseDi
         Ok(chunk) => {
             if let Some(error) = chunk.error {
                 if !*started && is_refusal_before_delivery(&error) {
-                    return SseDispatch::Fail(LlmError::Capacity {
-                        body: serde_json::json!({ "error": error }).to_string(),
-                        retry_after_secs: 0,
-                    });
+                    let body = serde_json::json!({ "error": error }).to_string();
+                    return SseDispatch::Fail(stream_refusal(body));
                 }
                 return SseDispatch::Fail(LlmError::Provider {
                     status,
@@ -612,6 +617,9 @@ impl OpenAiProvider {
 
 #[derive(Debug, Serialize)]
 struct OpenAiRequest<'a> {
+    /// Not sent: tells the error path that the reply must not be repeated.
+    #[serde(skip)]
+    had_images: bool,
     model: &'a str,
     messages: Vec<OpenAiMsg<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -961,6 +969,7 @@ impl OpenAiProvider {
                 enable_thinking: false,
             });
         OpenAiRequest {
+            had_images: request.has_images(),
             model: &self.model,
             messages,
             stream: self.stream,
@@ -1000,14 +1009,16 @@ impl OpenAiProvider {
         }
     }
 
-    async fn post<B: Serialize>(
+    async fn post(
         &self,
-        body: &B,
+        body: &OpenAiRequest<'_>,
         operation_id: LlmOperationId,
     ) -> LlmResult<OpenAiResponse> {
         let resp = self.send_resolved(body, &operation_id).await?;
         if !resp.status().is_success() {
-            return Err(provider_error(resp).await);
+            return Err(ProviderFailure::read(resp)
+                .await
+                .into_error(body.had_images));
         }
         response_json_limited::<OpenAiResponse>(resp).await
     }
@@ -1015,9 +1026,9 @@ impl OpenAiProvider {
     /// Resolve the API key (including the key-file 401 retry) and send;
     /// status checking and body handling stay with the caller. Shared by
     /// `post` and `complete_stream` so both keep one transport contract.
-    async fn send_resolved<B: Serialize>(
+    async fn send_resolved(
         &self,
-        body: &B,
+        body: &OpenAiRequest<'_>,
         operation_id: &LlmOperationId,
     ) -> LlmResult<reqwest::Response> {
         match &self.api_key_file {
@@ -1066,7 +1077,7 @@ impl OpenAiProvider {
             .await
             .map_err(|error| hide_image_data(error, had_images))?;
         if !resp.status().is_success() {
-            return Err(hide_image_data(provider_error(resp).await, had_images));
+            return Err(ProviderFailure::read(resp).await.into_error(had_images));
         }
         Ok(hide_image_data_in_stream(
             sse_delta_stream(resp, self.model.clone()),
@@ -1074,9 +1085,9 @@ impl OpenAiProvider {
         ))
     }
 
-    async fn send<B: Serialize>(
+    async fn send(
         &self,
-        body: &B,
+        body: &OpenAiRequest<'_>,
         operation_id: &LlmOperationId,
         api_key: &SecretString,
     ) -> LlmResult<reqwest::Response> {
@@ -1165,36 +1176,9 @@ impl OpenAiProvider {
         };
         let status = response.status();
         if !status.is_success() && status != reqwest::StatusCode::UNAUTHORIZED {
-            // `provider_error` is the one reader of the provider's retry
-            // hint; the typed rejections below only reclassify its result.
-            let error = match provider_error(response).await {
-                // Exhausted quota needs the quota cooldown, with no delayed
-                // rate-limit replay, even when the provider reports it as 429.
-                error if error.is_quota_exhausted() => error,
-                LlmError::Provider {
-                    body, retry_after, ..
-                } if status == reqwest::StatusCode::TOO_MANY_REQUESTS => LlmError::RateLimited {
-                    body,
-                    retry_after_secs: retry_after.map(whole_seconds_rounded_up),
-                },
-                LlmError::Provider {
-                    body,
-                    retry_after: Some(retry_after),
-                    ..
-                } if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    && serde_json::from_str::<serde_json::Value>(&body)
-                        .ok()
-                        .is_some_and(|value| {
-                            value.get("error").is_some_and(is_refusal_before_delivery)
-                        }) =>
-                {
-                    LlmError::Capacity {
-                        body,
-                        retry_after_secs: whole_seconds_rounded_up(retry_after),
-                    }
-                }
-                error => error,
-            };
+            let error = ProviderFailure::read(response)
+                .await
+                .into_chat_completions_error(body.had_images);
             warn!(
                 operation_id = %operation_id,
                 status = status.as_u16(),
@@ -1252,7 +1236,7 @@ fn insert_request_metadata(headers: &mut ExtraHeaders, operation_id: &LlmOperati
 /// rounded up so a sub-second hint never becomes an immediate replay.
 /// Saturates: the hint is provider-controlled, and a wrapped sum would turn
 /// the longest possible delay into a zero-second one.
-fn whole_seconds_rounded_up(delay: Duration) -> u64 {
+pub(crate) fn whole_seconds_rounded_up(delay: Duration) -> u64 {
     delay
         .as_secs()
         .saturating_add(u64::from(delay.subsec_nanos() > 0))

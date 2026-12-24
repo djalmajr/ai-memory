@@ -15,6 +15,7 @@ use secrecy::SecretString;
 use tracing::debug;
 
 use crate::error::{LlmError, LlmResult};
+use crate::images::hide_image_data;
 use crate::openai::{
     OpenAiProvider, RequestDialect, enforce_strict_object_schemas, is_length_truncated,
 };
@@ -410,10 +411,15 @@ impl OpenAiCompatProvider {
         // honour `response_format`. Put the schema in the prompt before
         // extracting the first balanced `{…}` object from the response.
         let request = with_tolerant_schema_prompt(request, &schema)?;
-        let (res, finish_reason) = self
+        let had_images = request.has_images();
+        let (mut res, finish_reason) = self
             .inner
             .complete_with_operation_id_and_finish_reason(request, operation_id)
             .await?;
+        if had_images {
+            // The errors below name the model, and this one is the reply's.
+            res.model = self.inner.model().to_string();
+        }
         // A `length` stop means the engine hit its output budget before
         // the JSON could finish (the Qwen3-with-thinking-on case this
         // guard exists for). Terminal and content-free: a tolerant retry
@@ -444,6 +450,12 @@ impl OpenAiCompatProvider {
                     // 4 KB tells the full story for any reasonable
                     // structured-output response. Includes head + tail
                     // because some failures truncate the closing brace.
+                    // A model can repeat its input, so the reply to a
+                    // request with images is never logged.
+                    if had_images {
+                        debug!(total_len = cleaned.len(), "no balanced JSON object found");
+                        return Err(no_json_object());
+                    }
                     let head = truncate_with_ellipsis(&cleaned, 2000);
                     let tail = suffix_within_bytes(&cleaned, 2000);
                     debug!(
@@ -452,11 +464,10 @@ impl OpenAiCompatProvider {
                         total_len = cleaned.len(),
                         "no balanced JSON object found"
                     );
-                    return Err(LlmError::UnexpectedShape(
-                        "openai-compat response did not contain a JSON object".into(),
-                    ));
+                    return Err(no_json_object());
                 };
-                serde_json::from_str(slice)?
+                serde_json::from_str(slice)
+                    .map_err(|error| hide_image_data(error.into(), had_images))?
             }
         };
         Ok(StructuredResponse {
@@ -464,6 +475,10 @@ impl OpenAiCompatProvider {
             usage: res.usage,
         })
     }
+}
+
+fn no_json_object() -> LlmError {
+    LlmError::UnexpectedShape("openai-compat response did not contain a JSON object".into())
 }
 
 fn with_tolerant_schema_prompt(
@@ -497,6 +512,11 @@ fn is_response_format_rejection(err: &LlmError) -> bool {
     let LlmError::Provider { status, body, .. } = err else {
         return false;
     };
+    rejects_response_format(*status, body)
+}
+
+/// [`is_response_format_rejection`] on the status and the body.
+pub(crate) fn rejects_response_format(status: u16, body: &str) -> bool {
     if !matches!(status, 400 | 422 | 501) {
         return false;
     }
