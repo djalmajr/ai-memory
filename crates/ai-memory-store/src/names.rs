@@ -1,7 +1,8 @@
 //! Find projects and pages by name while the person is still typing.
 //!
 //! Every word typed has to be the start of a word of the title, the path, the
-//! project or the workspace. This reads the names and compares them here
+//! project or the workspace, or the starts of several of its words with no
+//! space between them. This reads the names and compares them here
 //! instead of asking `pages_fts`: a prefix of one or two letters there walks
 //! every indexed term that starts with it, body text included, which costs
 //! far more than reading the titles, and the project and workspace names are
@@ -121,6 +122,53 @@ fn has_word(folded: &str, word: &str) -> bool {
     folded.split(' ').any(|own| own.starts_with(word))
 }
 
+/// The shortest start of a word that counts when words are typed together,
+/// unless it is the whole word or the last thing typed.
+const JOINED_START: usize = 3;
+/// Text this long is no longer words typed together. One bit of a `u64` for
+/// each length already matched has to fit.
+const JOINED_MAX: usize = 63;
+
+/// Whether `word` is the starts of words of `folded`, in order and with no space
+/// between them: "ligaproje" is "ligacao entre projetos". Other words may stand
+/// between. For the start of a single word, ask [`has_word`] first. The last start may have any length, so a name does
+/// not leave the list while its next word is being typed.
+fn joins_words(folded: &str, word: &str) -> bool {
+    let typed = word.chars().count();
+    if !(JOINED_START + 1..=JOINED_MAX).contains(&typed) {
+        return false;
+    }
+    // Bit `n` is set when the first `n` characters are starts of words so far.
+    let mut matched = 1_u64;
+    for own in folded.split(' ') {
+        let mut next = matched;
+        for from in (0..typed).filter(|from| matched & (1 << from) != 0) {
+            let rest = word.chars().skip(from);
+            let same = own.chars().zip(rest).take_while(|(a, b)| a == b).count();
+            let whole = same > 0 && own.chars().nth(same).is_none();
+            for length in 1..=same {
+                let last = from + length == typed;
+                if length >= JOINED_START || last || (whole && length == same) {
+                    next |= 1 << (from + length);
+                }
+            }
+        }
+        matched = next;
+        if matched & (1 << typed) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// How the project or the workspace has a word of the query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InScope {
+    No,
+    Joined,
+    Start,
+}
+
 /// The order of the page groups; a lower one comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum PageGroup {
@@ -128,6 +176,8 @@ enum PageGroup {
     Title,
     TitleAndPath,
     WithScope,
+    /// A word is the starts of several words typed together.
+    Joined,
 }
 
 /// A page's place in the result: the smallest comes first. The names only
@@ -141,8 +191,8 @@ struct Scope {
     workspace: String,
     project: String,
     folded_project: String,
-    /// Whether the project or the workspace has each word of the query.
-    has: Vec<bool>,
+    /// How the project or the workspace has each word of the query.
+    has: Vec<InScope>,
 }
 
 impl ReaderPool {
@@ -150,8 +200,9 @@ impl ReaderPool {
     /// names match `query`. Page bodies are never read.
     ///
     /// Pages come in groups: the title starts with the text, the title has
-    /// every word, the title and the path have them, and the rest, which need
-    /// the project or workspace name. In a group, session pages come last and
+    /// every word, the title and the path have them, the ones that need the
+    /// project or workspace name, and the ones found only by words typed
+    /// together. In a group, session pages come last and
     /// the newest first. Projects whose name starts with the text come first,
     /// and then the ones with the most recent activity.
     ///
@@ -169,13 +220,25 @@ impl ReaderPool {
         limit: usize,
         viewer: Option<UserId>,
     ) -> StoreResult<NameMatches> {
+        self.read_names(move |conn| {
+            // One snapshot, so the pages are read under the grants just checked.
+            let snapshot = conn.unchecked_transaction()?;
+            find_names(&snapshot, &query, limit, viewer)
+        })
+        .await
+    }
+
+    /// Run `read` in the only place of the search by name.
+    async fn read_names<F, T>(&self, read: F) -> StoreResult<T>
+    where
+        F: FnOnce(&Connection) -> StoreResult<T> + Send + 'static,
+        T: Send + 'static,
+    {
         let place = self.names_place().await?;
         self.with_conn(move |conn| {
             // Held until the read ends, also when the caller has gone away.
             let _place = place;
-            // One snapshot, so the pages are read under the grants just checked.
-            let snapshot = conn.unchecked_transaction()?;
-            find_names(&snapshot, &query, limit, viewer)
+            read(conn)
         })
         .await
     }
@@ -244,12 +307,13 @@ fn find_names(
                 best.pop();
             }
         }
-        if scope.has.iter().all(|has| *has) {
+        if !scope.has.contains(&InScope::No) {
             let (observed, started): (Option<i64>, Option<i64>) = activity_of
                 .query_row(params![scope.workspace_id, scope.project_id], |row| {
                     Ok((row.get(0)?, row.get(1)?))
                 })?;
             projects.push((
+                scope.has.contains(&InScope::Joined),
                 !scope.folded_project.starts_with(&query.phrase),
                 Reverse(newest_page.max(observed).max(started)),
                 index,
@@ -262,7 +326,7 @@ fn find_names(
         projects: projects
             .into_iter()
             .take(limit)
-            .map(|(_, _, index)| NamedProject {
+            .map(|(_, _, _, index)| NamedProject {
                 workspace: scopes[index].workspace.clone(),
                 project: scopes[index].project.clone(),
             })
@@ -281,8 +345,13 @@ fn find_names(
 }
 
 /// The group a page belongs to, or `None` when a word is nowhere in its names.
-/// `in_scope` tells, for each word, whether the project or workspace has it.
-fn page_group(query: &NameQuery, title: &str, path: &str, in_scope: &[bool]) -> Option<PageGroup> {
+/// `in_scope` tells, for each word, how the project or workspace has it.
+fn page_group(
+    query: &NameQuery,
+    title: &str,
+    path: &str,
+    in_scope: &[InScope],
+) -> Option<PageGroup> {
     let mut group = PageGroup::Title;
     for (word, in_scope) in query.words.iter().zip(in_scope) {
         if has_word(title, word) {
@@ -290,8 +359,13 @@ fn page_group(query: &NameQuery, title: &str, path: &str, in_scope: &[bool]) -> 
         }
         group = group.max(if has_word(path, word) {
             PageGroup::TitleAndPath
-        } else if *in_scope {
+        } else if *in_scope == InScope::Start {
             PageGroup::WithScope
+        } else if *in_scope == InScope::Joined
+            || joins_words(title, word)
+            || joins_words(path, word)
+        {
+            PageGroup::Joined
         } else {
             return None;
         });
@@ -325,7 +399,16 @@ fn readable_scopes(
             has: query
                 .words
                 .iter()
-                .map(|word| has_word(&folded_project, word) || has_word(&folded_workspace, word))
+                .map(|word| {
+                    let names = [&folded_project, &folded_workspace];
+                    if names.iter().any(|name| has_word(name, word)) {
+                        InScope::Start
+                    } else if names.iter().any(|name| joins_words(name, word)) {
+                        InScope::Joined
+                    } else {
+                        InScope::No
+                    }
+                })
                 .collect(),
             workspace,
             project,
@@ -381,5 +464,83 @@ mod tests {
         drop(taken);
         find().await.unwrap();
         find().await.unwrap();
+    }
+
+    /// A search its caller gave up on keeps the place until its read ends, so
+    /// it never runs beside the one that follows.
+    #[tokio::test]
+    async fn an_abandoned_search_keeps_the_place_until_its_read_ends() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::Store::open(tmp.path()).unwrap();
+        let reader = store.reader.clone();
+        let (started, reading) = tokio::sync::oneshot::channel();
+        let (finish, finished) = std::sync::mpsc::channel::<()>();
+        let search = tokio::spawn(async move {
+            reader
+                .read_names(move |_| {
+                    let _ = started.send(());
+                    let _ = finished.recv();
+                    Ok(())
+                })
+                .await
+        });
+        reading.await.unwrap();
+        search.abort();
+        assert!(search.await.unwrap_err().is_cancelled());
+
+        let mut next = Box::pin(store.reader.names_place());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut next)
+                .await
+                .is_err(),
+            "the place was given back during the read"
+        );
+        finish.send(()).unwrap();
+        let given_back = tokio::time::timeout(Duration::from_secs(5), next).await;
+        assert!(
+            matches!(given_back, Ok(Ok(_))),
+            "the place was not given back"
+        );
+    }
+
+    #[test]
+    fn words_typed_together_are_starts_of_words_in_order() {
+        let title = "ligacao entre projetos";
+        for typed in [
+            "ligaproje",
+            "ligap",
+            "ligacaoentreprojetos",
+            "ligaentproj",
+            "entreproj",
+            "ligent",
+        ] {
+            assert!(joins_words(title, typed), "{typed}");
+        }
+        // Another order, letters left over, a start shorter than three, too short.
+        for typed in [
+            "projeliga",
+            "ligaprojx",
+            "liproje",
+            "ligaenproj",
+            "ligacoes",
+            "lig",
+            "",
+        ] {
+            assert!(!joins_words(title, typed), "{typed}");
+        }
+        // A short word counts when it is whole.
+        assert!(joins_words("troca de fornecedor", "trocadeforn"));
+        assert!(!joins_words("troca dentro", "trocadexx"));
+        // The first start that fits is not always the one that leads to the end.
+        assert!(joins_words("conta contagem mensal", "contagemmen"));
+        assert!(joins_words("abc abcabd xyz", "abcabdx"));
+        // Nor is the longest: "cas" and "alt", not "casa".
+        assert!(joins_words("casa alta", "casalt"));
+        // As long as it goes, and past it, without a panic.
+        let long = format!("{} {}", "a".repeat(40), "b".repeat(40));
+        let typed = |b: usize| format!("{}{}", "a".repeat(40), "b".repeat(b));
+        assert!(joins_words(&long, &typed(JOINED_MAX - 40)));
+        assert!(!joins_words(&long, &typed(JOINED_MAX - 39)));
+        assert!(joins_words("東京都 記録簿", "東京都記"));
     }
 }

@@ -529,6 +529,35 @@ async fn only_what_the_viewer_may_read_is_found() {
     );
 }
 
+/// Words typed with no space between them are found after everything found
+/// word by word, by the title, the path, the project or the workspace.
+#[tokio::test]
+async fn words_typed_together_are_found_after_the_rest() {
+    let f = Fixture::new();
+    let scope = ("casa", "loja-estoque");
+    f.page(scope, "a.md", "Ligação entre projetos", 9).await;
+    f.page(scope, "b.md", "O antigo ligaproje", 1).await;
+    f.page(scope, "liga/projeto.md", "Outro nome", 8).await;
+    f.page(scope, "c.md", "Alvo da ligação", 7).await;
+    assert_eq!(
+        f.page_paths("ligaproje").await,
+        ["b.md", "a.md", "liga/projeto.md"]
+    );
+    // Beside a word that is found by itself.
+    assert_eq!(f.page_paths("ligaproje entre").await, ["a.md"]);
+    assert!(f.page_paths("ligaproje nada").await.is_empty());
+
+    // A project is found too, after the ones found word by word.
+    f.page(("casa", "nova-lojaest"), "d.md", "D", 1).await;
+    assert_eq!(
+        f.project_names("lojaest").await,
+        ["casa/nova-lojaest", "casa/loja-estoque"]
+    );
+    assert_eq!(f.page_paths("lojaestoq alvo").await, ["c.md"]);
+    // Not across the names of the project and the page.
+    assert!(f.page_paths("lojaligacao").await.is_empty());
+}
+
 /// Only what is under `sessions/` is a session page.
 #[tokio::test]
 async fn a_folder_called_sessions_elsewhere_is_not_a_session() {
