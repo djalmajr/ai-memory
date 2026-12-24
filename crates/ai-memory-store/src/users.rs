@@ -467,6 +467,7 @@ pub fn delete_user(
         ("sessions", "actor_user"),
         ("agent_messages", "from_owner_user"),
         ("agent_messages", "claimed_by_user"),
+        ("agent_message_receipts", "claimed_by_user"),
         ("auto_improve_proposals", "staged_by_actor_user"),
         ("managed_runs", "owner_user"),
         ("page_access", "actor"),
@@ -1377,6 +1378,17 @@ mod tests {
             };
             let alice_message = message("user:alice");
             let bob_message = message("user:bob");
+            let receipt = |session: ai_memory_core::SessionId, owner: &str| {
+                conn.execute(
+                    "INSERT INTO agent_message_receipts \
+                     (message_id, session_id, claimed_at, claimed_by_agent, claimed_by_user) \
+                     VALUES (?1, ?2, 1, 'open-code', ?3)",
+                    params![alice_message.as_bytes(), session.as_bytes(), owner],
+                )
+                .unwrap();
+            };
+            receipt(alice_session, "user:alice");
+            receipt(bob_session, "user:bob");
 
             let run_id = ai_memory_core::AutoImproveRunId::new();
             conn.execute(
@@ -1506,6 +1518,16 @@ mod tests {
                 (message_from, message_claimed),
                 (marker.clone(), marker.clone())
             );
+            let receipt_owner = |session: ai_memory_core::SessionId| -> String {
+                conn.query_row(
+                    "SELECT claimed_by_user FROM agent_message_receipts WHERE session_id = ?1",
+                    params![session.as_bytes()],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(receipt_owner(alice_session), marker);
+            assert_eq!(receipt_owner(bob_session), "user:bob");
             let proposal_owner: String = conn
                 .query_row(
                     "SELECT staged_by_actor_user FROM auto_improve_proposals WHERE id = ?1",
