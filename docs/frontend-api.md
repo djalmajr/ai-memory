@@ -812,7 +812,8 @@ existing `available` and `reason`, which describe the chat model:
 {
   "available": true,
   "reason": "ok",
-  "transcription": { "available": true, "max_bytes": 8388608, "max_seconds": 120 }
+  "transcription": { "available": true, "max_bytes": 8388608, "max_seconds": 120 },
+  "mentions": true
 }
 ```
 
@@ -836,6 +837,54 @@ Errors carry a stable `code` beside `error`:
 `401` and `403` come from the shared sign-in and CSRF checks and have no
 `code`. The speech service's own message is never returned or logged. Closing
 the connection cancels the call.
+
+### 4.15 Assistant mentions
+
+```
+POST /api/v1/assistant/turn
+```
+
+A question may name the projects and pages it is about, usually picked with "@".
+Each item of `messages` with `role: "user"` takes an optional `mentions` list:
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "text": "compare @appliance with @API contract",
+      "mentions": [
+        { "workspace": "default", "project": "appliance" },
+        { "workspace": "default", "project": "skedly", "path": "notes/api-contract.md" }
+      ]
+    }
+  ],
+  "scope": { "workspace": "default", "project": "skedly" }
+}
+```
+
+Without a `path` the item is a project; with one it is a page. A message takes at
+most 10 mentions, and more answer `400`. Offer the "@" only when
+`GET /api/v1/assistant/status` has `"mentions": true`; a server without the field
+ignores the list.
+
+- **Pages** are read before the model's first step. Each one is a `step` event of
+  `read_page` and can appear in `citations`. Many long pages share 60,000
+  characters, and one that was cut is reported to the model as read in part.
+- **Projects** bound `search` and `recent`: without a project of their own, these
+  tools cover the mentioned projects and no other, even when nothing is found. The
+  model can still pass another project or ask for all of them.
+- **`scope`** keeps meaning "here" and "this project". It is also where a proposal
+  goes when it names no project. On a turn with a `scope`, a page proposal may
+  also target a project mentioned in the last question that the person can write.
+  Mentioning a page there lets the turn propose a change to that page only: no
+  other page of its project, and no creation when the page does not exist.
+  Administrator operations stay in the project of the `scope`.
+- **Earlier questions** keep their mentions in the history sent to the model. Send
+  them on every turn. Only those of the last question guide the turn.
+
+A mention passes the same read check as any tool call. One that does not exist and
+one the person may not read get the same answer, and the turn goes on without it.
 
 ## 5. Limits and pagination
 

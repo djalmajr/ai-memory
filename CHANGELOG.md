@@ -19,6 +19,18 @@ version in [`docs/changelog/`](docs/changelog/):
   request with images is never logged, and its errors keep only the status, the
   reason ai-memory recognized and a plain error type and code. No route sends images
   yet, and a request without them is unchanged. (#78)
+- The web assistant accepts projects and pages the person mentions with "@".
+  Each question of `POST /api/v1/assistant/turn` takes up to 10 `mentions`
+  (`{"workspace", "project", "path"?}`), and `GET /api/v1/assistant/status`
+  reports `"mentions": true`. A mentioned page is read before the model's first
+  step and can be a source of the answer. With a mentioned project, `search` and
+  `recent` cover only the mentioned ones unless told otherwise, and an empty
+  result no longer brings in other projects. Page proposals may target a
+  mentioned project the person can write, or change a mentioned page of such a
+  project. A change to a mentioned page of another project that does not say the
+  project is asked which one, and never offered as a new page of the open project.
+  A mention the person may not read answers like one that does not
+  exist. Requests without `mentions` are unchanged. (#76)
 - `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
   only the `/management/v1` page routes to signed-in browser users, so a shared
   server can let people confirm the assistant's page proposals without exposing
@@ -252,6 +264,22 @@ version in [`docs/changelog/`](docs/changelog/):
   does not cost the answer. It, and the question about which pages answer, are only
   asked with 60 seconds of the turn left, and the steps after them always leave 40
   seconds for the final answer. (#75)
+- Fixed the web assistant answering a request for a change with "confirm it in the card
+  above" when there was no card. Each step of the model now also says whether the
+  person's last message asks for a change. If it decides to answer such a request
+  without having called a proposal tool, the turn asks it once for the proposal or for
+  the reason there is none, and only where the person has a proposal tool to use. What
+  the model says last counts: when it corrects itself and says that no change was asked
+  for, the answer speaks of none. The final answer is told how many cards the turn
+  showed; with none, it may not mention a card or something to confirm, and if the
+  person's own question asks for a change it says that the change was not prepared. A
+  decision to answer goes back to the model at most twice in a turn, whatever the
+  reason, and only with 60 seconds of the turn left; the steps after it always leave 40
+  seconds for the final answer. The answer keeps the sources of the decision given back
+  when the next one lists none, fails or takes too long. A proposal may name a page it
+  read by its full name, `workspace/project/path`, under the same permission checks, and
+  a model that only repeats a proposal already sent ends the planning. The content still
+  comes from the model, and nothing changes until the person confirms. (#77)
 - Fixed the web assistant not finding a page that says the same thing in other
   words. Its search across projects compared words only; with an embedder
   configured it now also compares meaning, in one query over the pages the person
