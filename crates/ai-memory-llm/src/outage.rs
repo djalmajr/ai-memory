@@ -16,10 +16,12 @@ tokio::task_local! {
 
 /// Run `work` and also return whether its last LLM call reached a candidate
 /// only after an earlier one of the chain was out with a non-quota HTTP 503,
-/// answered then or still holding its circuit open.
+/// answered then or still holding its circuit open. A call that exhausted the
+/// chain counts a 503 of any candidate, the last one included.
 ///
-/// Meaningful when `work` failed with the error of that call. It is `false`
-/// for a single provider, and when the call was refused before the chain.
+/// Meaningful when `work` failed with the error of that call, or because it
+/// refused the answer of that call. It is `false` for a single provider, when
+/// the call was refused before the chain, and when `work` made no call.
 /// Calls that `work` moves to another task are not seen.
 pub async fn noting_earlier_outage<F: Future>(work: F) -> (F::Output, bool) {
     EARLIER_OUTAGE
@@ -28,6 +30,11 @@ pub async fn noting_earlier_outage<F: Future>(work: F) -> (F::Output, bool) {
             (output, EARLIER_OUTAGE.with(Cell::get))
         })
         .await
+}
+
+/// The note of the current scope; `false` outside any.
+pub(crate) fn noted() -> bool {
+    EARLIER_OUTAGE.try_with(Cell::get).unwrap_or(false)
 }
 
 /// Replace the note of the current scope, if there is one.

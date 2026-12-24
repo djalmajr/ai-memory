@@ -336,8 +336,9 @@ impl FallbackLlmProvider {
         ))
     }
 
-    /// Tell a caller that asked for it whether a candidate before the one about
-    /// to be called is out with a 503. That candidate's own error does not say.
+    /// Tell a caller that asked for it whether one of the candidates that
+    /// failed so far is out with a 503. The error of the next one does not say,
+    /// nor does the one the admission guard puts in place of an exhausted chain.
     fn note_earlier_outage(failures: &[CandidateFailure]) {
         crate::outage::note(failures.iter().any(|failure| failure.provider_unavailable));
     }
@@ -347,6 +348,7 @@ impl FallbackLlmProvider {
         failures: Vec<CandidateFailure>,
         transport_unreachable: bool,
     ) -> LlmError {
+        Self::note_earlier_outage(&failures);
         let quota_until = if failures.iter().all(|failure| failure.quota_until.is_some()) {
             let deadlines = failures.iter().filter_map(|failure| failure.quota_until);
             deadlines.clone().min().zip(deadlines.max())
