@@ -343,6 +343,52 @@ Rules:
   page.
 - `rank`: **lower is better** in both modes.
 
+### 4.5.1 Names
+
+```http
+GET /api/v1/names?q=<text>&limit=<n>
+```
+
+Finds projects and pages by name while the person is still typing, for a list
+such as the assistant's "@". The text of a page is never searched.
+
+```json
+{
+  "projects": [{ "workspace": "e2e-ws", "project": "estoque" }],
+  "pages": [
+    {
+      "workspace": "e2e-ws",
+      "project": "e2e-proj",
+      "path": "notes/x.md",
+      "title": "Página semeada do E2E"
+    }
+  ]
+}
+```
+
+- `q` is split into words at everything that is not a letter or a number, so
+  quotes, `OR` or `*` have no special meaning. Case and accents do not count:
+  `historico` finds `histórico`. A `q` without a letter or a number is `400`,
+  and anything past 4096 bytes is dropped, as in a search.
+- Every word must be the start of a word of the page's title, path, project or
+  workspace, and each word can match a different one: `estoque cont` finds the
+  page `Contagem mensal` of the project `estoque`. A project matches by its own
+  name and its workspace's.
+- Pages come in this order: the title starts with the text; the title has every
+  word; the title and the path have them; the rest, which need the project or
+  workspace name. In each group, session pages come last and the most recently
+  updated first.
+- Projects whose name starts with the text come first, then the others, each
+  group with the most recent activity first.
+- `limit` applies to each list and is clamped to `1..=50`. Default `8`. A value
+  that is not a whole number is `400`.
+- The caller sees the projects and pages a global search covers (§4.5), and a
+  trusted-proxy caller, who cannot search globally, gets the same `403`. The
+  response is `Cache-Control: private, no-store`.
+- In text written without spaces between words, such as Japanese, a whole run is
+  one word: it is found by its start, not from the middle. In Arabic, a word with
+  the article is found by typing the article too, and vowel marks count.
+
 ### 4.6 Recent
 
 ```http
@@ -965,6 +1011,7 @@ with more than 64 KiB of text gets a `400` with `error` and no `code`.
   observations take an `offset`; observations also report `total`.
 - Session observation bodies are capped per row by `body_max_chars`
   (`200..=16384`, default `4000`) with a visible truncation marker.
+- `GET /api/v1/names`: `limit` clamps to `1..=50` for each list.
 - `POST /api/v1/search`: at most **25 scopes** per request.
 - HTTP body cap: **10 MB** (shared with the MCP body limit; you won't
   hit this for normal API traffic).
