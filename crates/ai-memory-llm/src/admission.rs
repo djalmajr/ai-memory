@@ -359,6 +359,9 @@ impl AdmittedLlmProvider {
         F: FnMut() -> Fut,
         Fut: Future<Output = LlmResult<T>>,
     {
+        // A call refused here reaches no candidate: it must not inherit the
+        // note of the call before it.
+        crate::outage::note(false);
         self.enforce_input_limit(request, schema)?;
         // Keep this permit across an ambiguous delivery's quarantine and
         // sole replay. The provider may still be decoding the first request;
@@ -1127,6 +1130,72 @@ mod tests {
         guard.complete(ChatRequest::user_prompt("x")).await.unwrap();
         assert!(started.elapsed() >= Duration::from_millis(20));
         assert_eq!(inner.calls.load(Ordering::Acquire), 2);
+    }
+
+    /// The guard replaces an ambiguous failure of the reserve by its own error
+    /// after one replay. The note of the primary's 503 stays with it, and a
+    /// call the guard refuses before the chain does not inherit it.
+    #[tokio::test]
+    async fn the_note_of_an_earlier_outage_survives_the_replay_and_no_more() {
+        let out = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "5")
+                    .set_body_json(serde_json::json!({"error": {"type": "llm_unavailable"}})),
+            )
+            .mount(&out)
+            .await;
+        let slow = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&slow)
+            .await;
+        let candidate = |url: String| {
+            let provider = crate::OpenAiCompatProvider::new(url, None, "m").unwrap();
+            crate::Candidate::new("c", "m", Arc::new(provider.with_timeout_secs(1)))
+        };
+        let chain = |urls: Vec<String>| {
+            let chain = crate::FallbackLlmProvider::new(urls.into_iter().map(candidate).collect());
+            let mut guard = AdmittedLlmProvider::new(Arc::new(chain), None, None).unwrap();
+            guard.ambiguous_cooldown = Duration::from_millis(1);
+            guard.jitter_max_secs = 1;
+            guard
+        };
+        let mut reserved = chain(vec![out.uri(), slow.uri()]);
+        let alone = chain(vec![slow.uri()]);
+        let ask = || ChatRequest::user_prompt("x");
+        let ((result, noted), (_, noted_alone)) = tokio::join!(
+            crate::noting_earlier_outage(reserved.complete(ask())),
+            crate::noting_earlier_outage(alone.complete(ask())),
+        );
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                LlmError::AmbiguousRetryExhausted { status: None, .. }
+            ),
+            "{error:?}"
+        );
+        assert!(noted && !noted_alone);
+        assert_eq!(
+            slow.received_requests().await.unwrap().len(),
+            4,
+            "the guard replays each call once and no more"
+        );
+
+        let full = {
+            reserved.max_waiters = 0;
+            reserved
+        };
+        let ((), noted) = crate::noting_earlier_outage(async {
+            crate::outage::note(true);
+            let _busy = full.in_flight.clone().try_acquire_owned().unwrap();
+            let refused = full.complete(ask()).await;
+            assert!(matches!(refused, Err(LlmError::AdmissionFull)));
+        })
+        .await;
+        assert!(!noted, "a refused call reached no candidate");
     }
 
     // Mutation captured: a second ambiguous failure must not escape as a

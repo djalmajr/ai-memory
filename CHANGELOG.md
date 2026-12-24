@@ -233,12 +233,17 @@ version in [`docs/changelog/`](docs/changelog/):
   fallback it fails at once, with no second try after that wait. A 503 without
   `Retry-After` or with another type, and any 502, are handled as before. Queued
   session summaries now wait when every candidate is out and at least one of them
-  with a 503; a chain in that state used to end the session as failed. (#75)
+  with a 503; a chain in that state used to end the session as failed. They also
+  wait when a fallback fails on its own, by rejecting the request, timing out or
+  answering badly, while a candidate before it is out with a 503. Each such failure
+  spends one of the session's 5 attempts, and the last one ends it with the
+  fallback's error. (#75)
 - Fixed the web assistant saying that it searched and found nothing when it had not
   searched. A decision to answer without a single tool call now goes back to the
   model once, to search if the message asks for something the memory may have. That
   is one more model call for a greeting too. If nothing was searched after that,
-  the final answer is told so and may not claim a search. A failure of that call
+  the final answer is told so and may not claim a search in that turn, though it may
+  repeat what earlier messages say. A failure of that call
   does not cost the answer. It, and the question about which pages answer, are only
   asked with 60 seconds of the turn left, and the steps after them always leave 40
   seconds for the final answer. (#75)
