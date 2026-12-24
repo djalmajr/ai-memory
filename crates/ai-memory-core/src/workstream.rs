@@ -536,6 +536,29 @@ pub struct RenamedManagedWorkstream {
     pub to: String,
 }
 
+/// Request to expire active managed-run leases matching an exact launcher
+/// `lease_owner` within one authorized scope and operator bucket (#2795).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelManagedRunsByLeaseRequest {
+    /// Workspace name resolved by the host CLI.
+    pub workspace: String,
+    /// Project name resolved by the host CLI (empty when `project_id` is set).
+    #[serde(default)]
+    pub project: String,
+    /// Select an existing project within `workspace` by ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    /// Exact non-empty `lease_owner` minted for the supervised launch.
+    pub lease_owner: String,
+}
+
+/// Response from `POST /workstream/runs/cancel-by-lease`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelManagedRunsByLeaseResponse {
+    /// Number of active managed runs expired by this request.
+    pub cancelled_runs: usize,
+}
+
 /// Stored workstream event returned by history reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkstreamEvent {
@@ -584,6 +607,51 @@ impl WorkstreamEvent {
             WorkstreamEventKind::Compaction => self.role.as_deref().unwrap_or("native compaction"),
             WorkstreamEventKind::Annotation => self.role.as_deref().unwrap_or("import note"),
             WorkstreamEventKind::Message => self.role.as_deref().unwrap_or("message"),
+        }
+    }
+}
+
+/// State of a hook-attached session's managed-workstream lease (#2113).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachedSessionState {
+    /// The session holds an active (or renewed) lease on the workstream.
+    Active,
+    /// The session's idle lease lapsed and a newer run claimed the workstream.
+    Superseded,
+    /// No hook-attached run is bound to this session in this checkout.
+    Unattached,
+}
+
+/// Response from polling a hook-attached session's managed run (#2113).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollAttachedSessionResponse {
+    /// Current attachment state for this native session.
+    pub state: AttachedSessionState,
+    /// Active managed run id when `state == Active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<ManagedRunId>,
+    /// Workstream id when `state` is `Active` or `Superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_id: Option<WorkstreamId>,
+    /// Workstream name when `state` is `Active` or `Superseded`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workstream_name: Option<String>,
+    /// Previously persisted native transcript cursor when `state == Active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cursor: Option<String>,
+}
+
+impl PollAttachedSessionResponse {
+    /// Construct an unattached poll outcome.
+    #[must_use]
+    pub fn unattached() -> Self {
+        Self {
+            state: AttachedSessionState::Unattached,
+            run_id: None,
+            workstream_id: None,
+            workstream_name: None,
+            source_cursor: None,
         }
     }
 }

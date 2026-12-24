@@ -30,6 +30,7 @@ const HARNESS_STORE_OVERRIDES: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GROK_HOME",
+    "JUNIE_HOME",
     "KIMI_CODE_HOME",
     "KIRO_HOME",
     "PI_CODING_AGENT_DIR",
@@ -78,6 +79,9 @@ pub fn free_port() -> u16 {
 /// What `serve` logs once its HTTP listener is bound, with the address.
 const SERVE_READY: &str = "MCP HTTP server ready";
 
+/// The log filter that shows [`SERVE_READY`].
+const SERVE_LOG_FILTER: &str = "ai_memory_cli::commands::serve=info";
+
 /// Start `ai-memory serve` on a free loopback port and wait until it answers
 /// HTTP. `command` builds the configured serve command for a port; the
 /// child's stderr goes to `log`, with the serve module's log turned on.
@@ -94,12 +98,25 @@ pub async fn start_serve(
     log: &Path,
     command: impl Fn(u16) -> Command,
 ) -> (ServerGuard, String) {
-    start_serve_on(client, log, command, free_port).await
+    start_serve_on(client, log, SERVE_LOG_FILTER, command, free_port).await
+}
+
+/// [`start_serve`] with more of the server's log in `log`, for a test that
+/// reads it. `extra` is added to the filter the readiness check needs.
+pub async fn start_serve_logging(
+    client: &reqwest::Client,
+    log: &Path,
+    extra: &str,
+    command: impl Fn(u16) -> Command,
+) -> (ServerGuard, String) {
+    let filter = format!("{SERVE_LOG_FILTER},{extra}");
+    start_serve_on(client, log, &filter, command, free_port).await
 }
 
 async fn start_serve_on(
     client: &reqwest::Client,
     log: &Path,
+    filter: &str,
     command: impl Fn(u16) -> Command,
     mut next_port: impl FnMut() -> u16,
 ) -> (ServerGuard, String) {
@@ -112,7 +129,7 @@ async fn start_serve_on(
         let stderr = fs::File::create(log).expect("create serve log");
         let mut server = ServerGuard(
             command(port)
-                .env("RUST_LOG", "ai_memory_cli::commands::serve=info")
+                .env("RUST_LOG", filter)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(stderr)
@@ -274,6 +291,7 @@ mod slow {
         let (_server, base) = start_serve_on(
             &client,
             &root.join("serve.log"),
+            SERVE_LOG_FILTER,
             |port| serve(&root, port),
             || ports.next().unwrap_or_else(free_port),
         )

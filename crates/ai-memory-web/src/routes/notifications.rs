@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use ai_memory_core::AuthorizedViewer;
+use ai_memory_store::ScopeCaller;
 use axum::{
     Extension, Json,
     extract::State,
@@ -29,46 +30,15 @@ struct Notifications {
 
 pub(crate) async fn handler(
     State(state): State<Arc<WebState>>,
+    level: Option<Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<Extension<AuthorizedViewer>>,
-    auth: Option<Extension<ai_memory_core::AuthLevel>>,
 ) -> Response {
-    let caller = super::scope_caller_from_extensions(auth, viewer);
-    let mut read_cache = super::api::RequestReadCache::default();
-    let mut counts = if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        Vec::new()
-    } else {
-        match state.reader.pending_inbox_counts(caller.user_id()).await {
-            Ok(counts) => counts,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        }
+    let caller = super::caller_from_auth(level, viewer);
+    let mut counts = match counts_for_caller(&state, caller).await {
+        Ok(counts) => counts,
+        Err(status) => return status.into_response(),
     };
-    if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        let projects = match state.reader.list_projects_with_stats(None).await {
-            Ok(projects) => projects,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let projects = match super::api::projects_for_caller(
-            &state,
-            caller,
-            projects,
-            &mut read_cache,
-        )
-        .await
-        {
-            Ok(projects) => projects,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        counts = match super::inbox::proxy_counts_for_projects(&state, &projects).await {
-            Ok(counts) => counts,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-    }
-    counts.sort_by(|a, b| {
-        b.pending
-            .cmp(&a.pending)
-            .then_with(|| a.workspace_name.cmp(&b.workspace_name))
-            .then_with(|| a.project_name.cmp(&b.project_name))
-    });
+    sort_counts(&mut counts);
     let notifications = Notifications {
         pending: counts
             .iter()
@@ -85,4 +55,35 @@ pub(crate) async fn handler(
             .collect(),
     };
     ([(header::CACHE_CONTROL, "no-store")], Json(notifications)).into_response()
+}
+
+/// Pending mail per project `caller` may read: the gate of the navigation badge
+/// and of `GET /api/v1/inbox/pending-counts`. A trusted-proxy caller goes
+/// through the listing the mailbox itself uses, so neither count includes mail
+/// the mailbox hides from it.
+pub(super) async fn counts_for_caller(
+    state: &WebState,
+    caller: ScopeCaller,
+) -> Result<Vec<ai_memory_store::InboxCount>, StatusCode> {
+    if caller == ScopeCaller::ProxyUser {
+        return Ok(super::inbox::listings_for_caller(state, caller)
+            .await?
+            .counts);
+    }
+    state
+        .reader
+        .pending_inbox_counts(caller)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+/// Most pending first, then by workspace and project name: the order the
+/// navigation badge and `GET /api/v1/inbox/pending-counts` both list.
+pub(crate) fn sort_counts(counts: &mut [ai_memory_store::InboxCount]) {
+    counts.sort_by(|a, b| {
+        b.pending
+            .cmp(&a.pending)
+            .then_with(|| a.workspace_name.cmp(&b.workspace_name))
+            .then_with(|| a.project_name.cmp(&b.project_name))
+    });
 }

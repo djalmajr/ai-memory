@@ -119,6 +119,7 @@ pub enum TranscriptCapability {
     /// The native store can export a normalized visible-event transcript.
     Export,
     /// Recovery can only rely on lifecycle events retained in the hook spool.
+    /// A live run may still import the transcript: it needs no exact end bound.
     SpoolOnly,
 }
 
@@ -157,6 +158,10 @@ pub enum ManagedHarness {
     Copilot,
     /// Google Gemini CLI (`gemini`).
     Gemini,
+    /// Qwen Code (`qwen`).
+    Qwen,
+    /// JetBrains Junie CLI (`junie`).
+    Junie,
 }
 
 impl ManagedHarness {
@@ -178,6 +183,8 @@ impl ManagedHarness {
             "antigravity" | "antigravity-cli" | "agy" => Some(Self::Antigravity),
             "copilot" | "copilot-cli" => Some(Self::Copilot),
             "gemini" | "gemini-cli" => Some(Self::Gemini),
+            "qwen" | "qwen-code" | "qwencode" => Some(Self::Qwen),
+            "junie" | "junie-cli" => Some(Self::Junie),
             _ => None,
         }
     }
@@ -218,6 +225,8 @@ impl ManagedHarness {
             Self::Antigravity => AgentKind::AntigravityCli,
             Self::Copilot => AgentKind::CopilotCli,
             Self::Gemini => AgentKind::GeminiCli,
+            Self::Qwen => AgentKind::QwenCode,
+            Self::Junie => AgentKind::Junie,
         }
     }
 
@@ -245,6 +254,8 @@ impl ManagedHarness {
             Self::Antigravity => "agy",
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
+            Self::Junie => "junie",
         }
     }
 
@@ -267,6 +278,8 @@ impl ManagedHarness {
             Self::Antigravity => "antigravity",
             Self::Copilot => "copilot",
             Self::Gemini => "gemini",
+            Self::Qwen => "qwen",
+            Self::Junie => "junie",
         }
     }
 }
@@ -425,6 +438,11 @@ pub fn build_launch_plan_with_env_lookup(
     let session_dir = match harness {
         ManagedHarness::Pi | ManagedHarness::Omp => flag_path(&args, &["--session-dir"]),
         ManagedHarness::Crush => flag_path(&args, &["--data-dir", "-D"]),
+        // The store can also move through Qwen Code's settings files, which
+        // are read against the launch checkout.
+        ManagedHarness::Qwen => {
+            roots.and_then(|roots| qwen_session_dir(roots.cwd, roots.home, get))
+        }
         _ => None,
     }
     .or_else(|| {
@@ -447,8 +465,9 @@ pub fn build_launch_plan_with_env_lookup(
     for id in expected.as_deref().into_iter().chain(linked_session_id) {
         ai_memory_core::NativeSessionIdentity::parse(id, &ai_memory_core::Sanitizer::builtin())?;
     }
-    // Command Code, Copilot, and Gemini also resolve a session name, index, or
-    // keyword (`latest`) on `--resume`; only an exact UUID identifies the
+    // Command Code, Copilot, Gemini, and Qwen also resolve a session name,
+    // index, or keyword (`latest`) on `--resume`, or open a picker for a bare
+    // one; only an exact UUID identifies the
     // session before launch. Claude's `--resume` also takes a session name or a
     // transcript path, while its `--session-id` names the id itself and stays
     // subject to the identity check in `run`.
@@ -457,7 +476,10 @@ pub fn build_launch_plan_with_env_lookup(
     if claude_resume
         || matches!(
             harness,
-            ManagedHarness::CommandCode | ManagedHarness::Copilot | ManagedHarness::Gemini
+            ManagedHarness::CommandCode
+                | ManagedHarness::Copilot
+                | ManagedHarness::Gemini
+                | ManagedHarness::Qwen
         )
     {
         expected = expected.filter(|value| Uuid::parse_str(value).is_ok());
@@ -616,6 +638,35 @@ pub fn build_launch_plan_with_env_lookup(
                 args.extend([OsString::from(selector), OsString::from(&id)]);
                 expected = Some(id);
             }
+            ManagedHarness::Qwen => {
+                // Qwen Code takes a caller-chosen id on `--session-id` for a
+                // fresh session (an id that already exists is an error) and
+                // appends to an existing one with `--resume <id>` (verified on
+                // 0.29.6).
+                let id = linked_session_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let selector = if linked_session_id.is_some() {
+                    "--resume"
+                } else {
+                    "--session-id"
+                };
+                args.extend([OsString::from(selector), OsString::from(&id)]);
+                expected = Some(id);
+            }
+            ManagedHarness::Junie => {
+                // Junie CLI generates its own session id (`session-YYMMDD-HHMMSS-xxxx`)
+                // for a fresh session, so only a linked resume injects a
+                // selector (`--session-id <id> --resume`).
+                if let Some(id) = linked_session_id {
+                    args.extend([
+                        OsString::from("--session-id"),
+                        OsString::from(id),
+                        OsString::from("--resume"),
+                    ]);
+                    expected = Some(id.to_string());
+                }
+            }
         }
     }
 
@@ -647,6 +698,8 @@ pub fn apply_yolo(harness: ManagedHarness, args: &mut Vec<OsString>) {
         ManagedHarness::Antigravity => Some("--dangerously-skip-permissions"),
         ManagedHarness::Copilot => Some("--yolo"),
         ManagedHarness::Gemini => Some("--yolo"),
+        ManagedHarness::Qwen => Some("--yolo"),
+        ManagedHarness::Junie => Some("--brave"),
     };
     if let Some(flag) = flag {
         // Kimi's `--yolo` has hidden aliases (`--yes`, `--auto-approve`) and
@@ -663,6 +716,9 @@ pub fn apply_yolo(harness: ManagedHarness, args: &mut Vec<OsString>) {
             // Gemini documents `-y` as the short alias of `--yolo` and
             // `--approval-mode` as the explicit approval-mode selector.
             ManagedHarness::Gemini => &["--yolo", "-y", "--approval-mode"],
+            // Qwen Code has the same `-y` alias and `--approval-mode`
+            // selector; an explicit narrower mode is never widened.
+            ManagedHarness::Qwen => &["--yolo", "-y", "--approval-mode"],
             _ => &[flag],
         };
         if !has_flag(args, present) {
@@ -737,25 +793,59 @@ fn has_claude_bypass_settings(args: &[OsString]) -> bool {
     })
 }
 
-/// Keep OpenCode's server and tool processes inside an ai-jail lifecycle.
+/// Give a managed OpenCode V2 launch a server of its own.
 ///
 /// OpenCode V2 normally delegates to a shared per-user service. That service
-/// can outlive the jailed client and create tool processes outside the jail's
-/// PID namespace. A private `--standalone` server stays inside the namespace,
-/// so Linux tears down its remaining descendants when the jail exits. An
-/// explicit `--server` remains authoritative: it deliberately selects an
-/// external service and must not be silently overridden.
+/// keeps the environment of whichever launch started it, so its plugin would
+/// report that launch's run id for every later session. Under ai-jail it can
+/// also outlive the jailed client and create tool processes outside the jail's
+/// PID namespace. A private `--standalone` server has this launch's
+/// environment and ends with it
+/// (<https://github.com/anomalyco/opencode/blob/dev/services/site/src/docs/content/network.mdx>).
+/// An explicit `--server` remains authoritative:
+/// it deliberately selects an external service and must not be silently
+/// overridden.
 ///
 /// Returns whether `--standalone` was added.
-pub fn apply_jail_process_isolation(harness: ManagedHarness, args: &mut Vec<OsString>) -> bool {
+pub fn apply_opencode_private_server(harness: ManagedHarness, args: &mut Vec<OsString>) -> bool {
     if harness != ManagedHarness::OpenCode2
         || launch_mode(harness, args) != LaunchMode::Session
         || has_flag(args, &["--standalone", "--server"])
     {
         return false;
     }
-    args.push(OsString::from("--standalone"));
+    // After `--` the flag would be a positional argument.
+    let end = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    args.insert(end, OsString::from("--standalone"));
     true
+}
+
+/// Where `--no-daemon` belongs in a managed Codex launch's final arguments, or
+/// `None` when the launch must not get it.
+///
+/// Interactive Codex joins a shared app-server daemon, whose clients "use the
+/// environment inherited when the daemon started"
+/// (<https://github.com/openai/codex/blob/main/codex-rs/app-server-daemon/README.md>).
+/// Its hooks would report the run that started it, not this one. `exec` never
+/// uses the daemon, `agents` and `queue` are about the daemon's own sessions,
+/// and an explicit `--remote` selects a server on purpose.
+#[must_use]
+pub fn codex_no_daemon_position(harness: ManagedHarness, args: &[OsString]) -> Option<usize> {
+    if harness != ManagedHarness::Codex
+        || launch_mode(harness, args) != LaunchMode::Session
+        || codex_exec(args)
+        || ["agents", "queue", "migrate-rollouts", "migrate-nfs-db"]
+            .iter()
+            .any(|command| first_arg_is(args, command))
+        || has_flag(args, &["--no-daemon", "--remote"])
+    {
+        return None;
+    }
+    let subcommand = first_arg_is(args, "resume") || first_arg_is(args, "fork");
+    Some(usize::from(subcommand))
 }
 
 /// Whether a native invocation may use ai-memory's one-time adoption prompt.
@@ -803,6 +893,34 @@ fn noninteractive_invocation(harness: ManagedHarness, args: &[OsString]) -> bool
         ManagedHarness::Copilot => has_flag(args, &["--prompt", "-p"]),
         // `-i`/`--prompt-interactive` seeds a prompt and keeps the session open.
         ManagedHarness::Gemini => has_flag(args, &["--prompt", "-p"]),
+        // A positional query is one-shot unless `-i`/`--prompt-interactive`
+        // keeps the session open (`qwen --help`, 0.29.6). Structured stdin
+        // (`--input-format stream-json`) is a headless SDK channel.
+        ManagedHarness::Qwen => {
+            has_flag(args, &["--prompt", "-p"])
+                || flag_value(args, &["--input-format"]).as_deref() == Some("stream-json")
+                || qwen_root_positional(args).is_some()
+                    && !has_flag(args, &["--prompt-interactive", "-i"])
+        }
+        // `--prompt` starts interactive mode with an initial prompt (adoptable);
+        // `--task` or a positional task, `--output-format`, `--input-format`,
+        // `--act-as-interactive`, `--review`, `--ship`, and `--demo` run
+        // headless or as one-shot modes
+        // (<https://junie.jetbrains.com/docs/parameters.html>).
+        ManagedHarness::Junie => {
+            has_flag(
+                args,
+                &[
+                    "--task",
+                    "--output-format",
+                    "--input-format",
+                    "--act-as-interactive",
+                    "--review",
+                    "--ship",
+                    "--demo",
+                ],
+            ) || junie_root_positional(args).is_some()
+        }
     }
 }
 
@@ -838,6 +956,14 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             ],
         )
     {
+        return LaunchMode::Passthrough;
+    }
+    if harness == ManagedHarness::Qwen && qwen_runs_outside_managed_session(args) {
+        return LaunchMode::Passthrough;
+    }
+    // ACP mode belongs to the ACP client, and `--project`/`-p` runs Junie in
+    // another directory, whose session is not this checkout's.
+    if harness == ManagedHarness::Junie && has_flag(args, &["--acp", "--project", "-p"]) {
         return LaunchMode::Passthrough;
     }
     if matches!(harness, ManagedHarness::Kiro | ManagedHarness::KiroV3) {
@@ -1071,16 +1197,25 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "wrap",
         ]
         .as_slice(),
+        // Every root utility command in Antigravity CLI 1.5.28 (`agy --help`).
         ManagedHarness::Antigravity => [
+            "acp",
             "agent",
             "agents",
             "changelog",
+            "conversations",
             "help",
             "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
             "models",
             "plugin",
             "plugins",
+            "remote-control",
             "update",
+            "usage",
         ]
         .as_slice(),
         // Every root command in Copilot CLI 1.0.92 (`copilot --help`).
@@ -1117,10 +1252,22 @@ fn launch_mode(harness: ManagedHarness, args: &[OsString]) -> LaunchMode {
             "gemma",
         ]
         .as_slice(),
+        // Every root command in Qwen Code 0.29.6 (`qwen --help`).
+        ManagedHarness::Qwen => QWEN_ROOT_COMMANDS,
+        // Root utility subcommands in Junie CLI 26.12 (`junie --help`).
+        ManagedHarness::Junie => [
+            "update",
+            "list-models",
+            "cache",
+            "teleport-session",
+            "continue-session",
+        ]
+        .as_slice(),
     };
     let first = match harness {
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => kiro_root_subcommand(args),
         ManagedHarness::Gemini => gemini_root_subcommand(args),
+        ManagedHarness::Qwen => qwen_root_positional(args),
         _ => args.first().and_then(|arg| arg.to_str()),
     };
     if first.is_some_and(|value| utility.contains(&value)) {
@@ -1226,11 +1373,54 @@ pub fn has_native_session_selector(harness: ManagedHarness, args: &[OsString]) -
         ManagedHarness::Gemini => {
             has_flag(args, &["--resume", "-r", "--session-id", "--session-file"])
         }
+        // A bare `--resume` opens Qwen Code's session picker and `--continue`
+        // resumes the newest session of the project; `--fork-session` only
+        // modifies one of those. All are explicit user choices.
+        ManagedHarness::Qwen => has_flag(
+            args,
+            &[
+                "--resume",
+                "-r",
+                "--continue",
+                "-c",
+                "--session-id",
+                "--fork-session",
+            ],
+        ),
+        // Junie CLI uses `--session-id`, `--resume`, and `--fork-session`, and
+        // takes a `junie://sessions/<id>` link as the positional argument
+        // (<https://junie.jetbrains.com/docs/parameters.html>).
+        ManagedHarness::Junie => {
+            has_flag(args, &["--session-id", "--resume", "--fork-session"])
+                || junie_session_link(args).is_some()
+        }
     }
+}
+
+/// Scheme Junie CLI session links use (`junie://sessions/<id>`).
+const JUNIE_SESSION_LINK_PREFIX: &str = "junie://sessions/";
+
+/// The session id of a `junie://sessions/<id>` link passed as Junie's
+/// positional argument.
+fn junie_session_link(args: &[OsString]) -> Option<String> {
+    args.iter()
+        .filter_map(|arg| arg.to_str())
+        .find_map(|arg| arg.strip_prefix(JUNIE_SESSION_LINK_PREFIX))
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned)
 }
 
 fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<String> {
     match harness {
+        // `--fork-session` writes a new session, so the resumed id is not the
+        // one the run produces; only a `--session-id` names the fork (Claude
+        // Code changelog: "custom session IDs when forking sessions with
+        // `--session-id` combined with `--resume` or `--continue` and
+        // `--fork-session`").
+        // <https://code.claude.com/docs/en/cli-reference>
+        ManagedHarness::Claude if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id"])
+        }
         ManagedHarness::Claude => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Codex => {
             if codex_exec(args) && args.get(1).and_then(|arg| arg.to_str()) == Some("resume") {
@@ -1243,7 +1433,11 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
             }
         }
         ManagedHarness::OpenCode | ManagedHarness::OpenCode2 => {
-            flag_value(args, &["--session", "-s"])
+            if has_flag(args, &["--fork"]) {
+                None
+            } else {
+                flag_value(args, &["--session", "-s"])
+            }
         }
         ManagedHarness::Pi => flag_value(args, &["--session", "--session-id"]),
         ManagedHarness::Crush => flag_value(args, &["--session", "-s"]),
@@ -1251,15 +1445,184 @@ fn explicit_session_id(harness: ManagedHarness, args: &[OsString]) -> Option<Str
         // A bare `--session`/`--resume` opens the picker: `flag_value`
         // returns `None` when no value follows, as intended.
         ManagedHarness::Kimi => flag_value(args, &["--session", "-S", "--resume", "-r"]),
+        ManagedHarness::CommandCode if has_flag(args, &["--fork-session"]) => None,
         ManagedHarness::CommandCode => flag_value(args, &["--session", "--resume", "-r"]),
         ManagedHarness::Kiro | ManagedHarness::KiroV3 => flag_value(args, &["--resume-id"]),
+        // Grok's fork takes its new id from `-s`/`--session-id`, which with
+        // `-r`/`-c` is only accepted together with `--fork-session`.
+        // <https://docs.grok.com/build/cli/reference>,
+        // <https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/14-headless-mode.md>
+        ManagedHarness::Grok if has_flag(args, &["--fork-session"]) => {
+            flag_value(args, &["--session-id", "-s"])
+        }
         ManagedHarness::Grok => flag_value(args, &["--resume", "-r", "--session-id", "-s"]),
-        // A bare `--continue` names no conversation: the id is only known
-        // after the fact, from the conversation store.
+        // A bare `--continue` names no conversation in `build_launch_plan`:
+        // `run` resolves it against the checkout's conversation store when a
+        // local top-level conversation exists, or leaves `--continue` intact
+        // when none does.
         ManagedHarness::Antigravity => flag_value(args, &["--conversation", "--resume", "-r"]),
         ManagedHarness::Copilot => flag_value(args, &["--resume", "-r", "--session-id"]),
         ManagedHarness::Gemini => flag_value(args, &["--resume", "-r", "--session-id"]),
+        // `--fork-session` writes a new session, so the resumed id is not
+        // the one the run produces.
+        ManagedHarness::Qwen => {
+            if has_flag(args, &["--fork-session"]) {
+                None
+            } else {
+                flag_value(args, &["--resume", "-r", "--session-id"])
+            }
+        }
+        // `--fork-session` copies the session into a new one, so the selected
+        // id is not the one the run produces.
+        ManagedHarness::Junie => {
+            if has_flag(args, &["--fork-session"]) {
+                None
+            } else {
+                flag_value(args, &["--session-id"])
+                    .map(|value| {
+                        value
+                            .strip_prefix(JUNIE_SESSION_LINK_PREFIX)
+                            .unwrap_or(&value)
+                            .to_owned()
+                    })
+                    .or_else(|| junie_session_link(args))
+            }
+        }
     }
+}
+
+/// Flags in Antigravity CLI 1.5.28 (`agy --help`) that consume the next
+/// argument when not written in `--flag=value` form. Skipping their values
+/// keeps a prompt such as `-i --continue` from being treated as the
+/// `--continue` selector.
+const ANTIGRAVITY_VALUE_FLAGS: &[&str] = &[
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "--effort",
+    "-i",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "--output-format",
+    "-p",
+    "--print",
+    "--print-timeout",
+    "--project",
+    "--prompt",
+    "--prompt-interactive",
+    "-r",
+    "--resume",
+    "--settings",
+];
+
+fn antigravity_bool_flag(arg: &str, names: &[&str]) -> Option<bool> {
+    for name in names {
+        if arg == *name {
+            return Some(true);
+        }
+        if let Some(raw) = arg.strip_prefix(&format!("{name}=")) {
+            return match raw {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn antigravity_continue_flag_indices(args: &[OsString]) -> Option<Vec<usize>> {
+    let mut indices = Vec::new();
+    let mut continue_enabled = false;
+    let mut remote_agent = false;
+    let mut new_project = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            index += 1;
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if ["--conversation", "--resume", "-r"]
+            .iter()
+            .any(|name| text == *name || text.starts_with(&format!("{name}=")))
+        {
+            return None;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--remote-agent"]) {
+            remote_agent = value;
+            index += 1;
+            continue;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--new-project"]) {
+            new_project = value;
+            index += 1;
+            continue;
+        }
+        if ANTIGRAVITY_VALUE_FLAGS.contains(&text) {
+            index += 2;
+            continue;
+        }
+        if let Some(value) = antigravity_bool_flag(text, &["--continue", "-c"]) {
+            indices.push(index);
+            continue_enabled = value;
+        }
+        index += 1;
+    }
+    (!remote_agent && !new_project && continue_enabled && !indices.is_empty()).then_some(indices)
+}
+
+/// Whether an Antigravity session invocation passed `--continue` / `-c`
+/// without an explicit `--conversation` / `--resume` / `-r` ID, `--remote-agent`,
+/// or `--new-project`.
+///
+/// `ai-memory run` canonicalizes the checkout working directory, while `agy
+/// --continue` matches recorded workspace `file://` URIs literally without
+/// resolving symlinks. Resolving `--continue` against the checkout's local
+/// conversation store lets `agy` resume a conversation opened through a
+/// symlinked path spelling (for example `~/Projects/repo` vs
+/// `/mnt/data/Projects/repo`).
+#[must_use]
+pub fn antigravity_requests_continue(harness: ManagedHarness, args: &[OsString]) -> bool {
+    harness == ManagedHarness::Antigravity
+        && launch_mode(harness, args) == LaunchMode::Session
+        && antigravity_continue_flag_indices(args).is_some()
+}
+
+/// Replace Antigravity's bare `--continue` / `-c` flag in `plan` with
+/// `--conversation <session_id>` and record `expected_session_id`.
+///
+/// Returns `Ok(false)` without touching `plan` when `plan.args` does not
+/// carry an eligible `--continue` / `-c` request.
+pub fn rewrite_antigravity_continue(plan: &mut LaunchPlan, session_id: &str) -> Result<bool> {
+    ai_memory_core::NativeSessionIdentity::parse(
+        session_id,
+        &ai_memory_core::Sanitizer::builtin(),
+    )?;
+    if plan.mode != LaunchMode::Session {
+        return Ok(false);
+    }
+    let Some(indices) = antigravity_continue_flag_indices(&plan.args) else {
+        return Ok(false);
+    };
+    let last = *indices.last().unwrap_or(&0);
+    let mut rebuilt = Vec::with_capacity(plan.args.len() + 1);
+    for (index, arg) in plan.args.iter().enumerate() {
+        if index == last {
+            rebuilt.push(OsString::from("--conversation"));
+            rebuilt.push(OsString::from(session_id));
+        } else if !indices.contains(&index) {
+            rebuilt.push(arg.clone());
+        }
+    }
+    plan.args = rebuilt;
+    plan.expected_session_id = Some(session_id.to_owned());
+    Ok(true)
 }
 
 fn first_arg_is(args: &[OsString], expected: &str) -> bool {
@@ -1303,6 +1666,226 @@ fn kiro_root_positional(args: &[OsString]) -> Option<usize> {
         return Some(index);
     }
     None
+}
+
+/// Every root command of Qwen Code 0.29.6 (`qwen --help`). None starts a
+/// managed conversation, so all pass through.
+const QWEN_ROOT_COMMANDS: &[&str] = &[
+    "agents",
+    "attach",
+    "autofix-pr",
+    "auth",
+    "batch",
+    "board",
+    "channel",
+    "daemon",
+    "extensions",
+    "hooks",
+    "mcp",
+    "memory",
+    "review",
+    "sandbox",
+    "serve",
+    "sessions",
+    "update",
+];
+
+/// Qwen Code root options that take one value (`qwen --help`, 0.29.6).
+/// `--resume` and `--worktree` take an optional one, which yargs still binds
+/// to a following non-option argument.
+const QWEN_VALUE_OPTIONS: &[&str] = &[
+    "--telemetry-target",
+    "--telemetry-otlp-endpoint",
+    "--telemetry-otlp-protocol",
+    "--telemetry-outfile",
+    "--proxy",
+    "--model",
+    "-m",
+    "--advisor",
+    "--workflow-mode",
+    "--prompt",
+    "-p",
+    "--prompt-interactive",
+    "-i",
+    "--system-prompt",
+    "--append-system-prompt",
+    "--output-style",
+    "--sandbox",
+    "-s",
+    "--sandbox-image",
+    "--approval-mode",
+    "--channel",
+    "--mcp-config",
+    "--openai-logging-dir",
+    "--openai-api-key",
+    "--openai-base-url",
+    "--input-format",
+    "--output-format",
+    "-o",
+    "--json-fd",
+    "--json-file",
+    "--json-schema",
+    "--input-file",
+    "--resume",
+    "-r",
+    "--session-id",
+    "--worktree",
+    "--max-session-turns",
+    "--max-wall-time",
+    "--max-tool-calls",
+    "--max-subagent-depth",
+    "--auth-type",
+];
+
+/// Qwen Code array options: yargs binds every following non-option argument.
+const QWEN_ARRAY_OPTIONS: &[&str] = &[
+    "--fallback-model",
+    "--allowed-mcp-server-names",
+    "--disable-mcp-server",
+    "--allowed-tools",
+    "--extensions",
+    "-e",
+    "--include-directories",
+    "--add-dir",
+    "--core-tools",
+    "--exclude-tools",
+    "--disabled-slash-commands",
+];
+
+/// The first root positional of a Qwen Code invocation: a utility command or
+/// the one-shot query. Option values are skipped the way yargs binds them, and
+/// a boolean option may carry an explicit `true`/`false`. An argument that is
+/// not UTF-8 counts as the positional.
+fn qwen_root_positional(args: &[OsString]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            return Some("");
+        };
+        index += 1;
+        if text == "--" {
+            return args.get(index).map(|arg| arg.to_str().unwrap_or(""));
+        }
+        if !text.starts_with('-') || text == "-" {
+            return Some(text);
+        }
+        if text.contains('=') {
+            continue;
+        }
+        let next_is_value = |index: usize| {
+            args.get(index)
+                .and_then(|arg| arg.to_str())
+                .is_some_and(|value| !value.starts_with('-'))
+        };
+        if QWEN_VALUE_OPTIONS.contains(&text) {
+            if next_is_value(index) {
+                index += 1;
+            }
+        } else if QWEN_ARRAY_OPTIONS.contains(&text) {
+            while next_is_value(index) {
+                index += 1;
+            }
+        } else if args
+            .get(index)
+            .is_some_and(|value| value == "true" || value == "false")
+        {
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Junie CLI options that take a value (`junie --help`, 26.12; the CLI
+/// reference at <https://junie.jetbrains.com/docs/parameters.html>). Boolean
+/// options may take an explicit `true`/`false`.
+const JUNIE_VALUE_OPTIONS: &[&str] = &[
+    "-a",
+    "--auth",
+    "--service-account-id",
+    "--service-account-secret",
+    "--workspace-id",
+    "--anthropic-api-key",
+    "--google-api-key",
+    "--grok-api-key",
+    "--meta-api-key",
+    "--openai-api-key",
+    "--openrouter-api-key",
+    "--litellm-url",
+    "--litellm-api-key",
+    "--input-format",
+    "--output-format",
+    "--json-output-file",
+    "--guidelines-filename",
+    "--ide-guidelines",
+    "--model",
+    "--project",
+    "-p",
+    "--session-id",
+    "--prompt",
+    "--system-prompt",
+    "--task",
+    "--effort",
+    "--provider",
+    "--max-steps",
+    "--allowed-tools",
+    "-c",
+    "--cache-dir",
+    "--config-location",
+    "--mcp-location",
+    "--model-location",
+    "--skill-location",
+    "--command-location",
+    "--agent",
+    "--agent-location",
+    "--extensions-default-location",
+    "--max-rounds",
+];
+
+/// The first positional argument of a Junie launch, which Junie runs as a
+/// headless task. A `junie://sessions/<id>` link is a session selector, not a
+/// task.
+fn junie_root_positional(args: &[OsString]) -> Option<&str> {
+    let mut index = 0;
+    while index < args.len() {
+        let Some(text) = args[index].to_str() else {
+            return Some("");
+        };
+        index += 1;
+        if text == "--" {
+            return args.get(index).map(|arg| arg.to_str().unwrap_or(""));
+        }
+        if !text.starts_with('-') || text == "-" {
+            if text.starts_with(JUNIE_SESSION_LINK_PREFIX) {
+                continue;
+            }
+            return Some(text);
+        }
+        if text.contains('=') {
+            continue;
+        }
+        let next = args.get(index).and_then(|arg| arg.to_str());
+        if JUNIE_VALUE_OPTIONS.contains(&text) {
+            if next.is_some_and(|value| !value.starts_with('-')) {
+                index += 1;
+            }
+        } else if next.is_some_and(|value| value == "true" || value == "false") {
+            index += 1;
+        }
+    }
+    None
+}
+
+/// Qwen Code invocations that never produce a transcript of this checkout:
+/// listing extensions, ACP mode (the ACP client owns the sessions), chat
+/// recording turned off, and `--worktree`, whose session lives in another
+/// checkout.
+fn qwen_runs_outside_managed_session(args: &[OsString]) -> bool {
+    has_flag(args, &["--list-extensions", "-l", "--acp", "--worktree"])
+        || args.iter().any(|arg| arg == "--chat-recording=false")
+        || args
+            .windows(2)
+            .any(|pair| pair[0] == "--chat-recording" && pair[1] == "false")
+        || has_flag(args, &["--no-chat-recording"])
 }
 
 /// Gemini accepts its global debug option before a utility command. Leave
@@ -1457,7 +2040,230 @@ pub fn store_override_vars(harness: ManagedHarness) -> &'static [&'static str] {
         ManagedHarness::Grok => &["GROK_HOME"],
         ManagedHarness::Copilot => &["COPILOT_HOME"],
         ManagedHarness::Gemini => &["GEMINI_CLI_HOME"],
+        ManagedHarness::Qwen => &["QWEN_RUNTIME_DIR", "QWEN_HOME"],
+        ManagedHarness::Junie => &["JUNIE_HOME"],
         ManagedHarness::Crush | ManagedHarness::CommandCode | ManagedHarness::Antigravity => &[],
+    }
+}
+
+/// The `projects` folder Qwen Code writes a launch's sessions under, or `None`
+/// for the default `~/.qwen/projects`. It follows `Storage.getRuntimeBaseDir()`
+/// in Qwen Code 0.29.6: `QWEN_RUNTIME_DIR`, then `advanced.runtimeOutputDir`
+/// from the merged settings, then `QWEN_HOME`
+/// (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
+/// Each value expands a leading `~` against `home` and resolves a relative
+/// path against the launch `cwd`, as Qwen Code's `Storage.resolvePath` does.
+/// `get` is the launch environment.
+fn qwen_session_dir(
+    cwd: &Path,
+    home: &Path,
+    get: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Option<PathBuf> {
+    let resolve = |value: &str| qwen_resolve_path(value, cwd, home);
+    let env_text =
+        |name: &str| env_dir_override(get(name)).map(|value| value.to_string_lossy().into_owned());
+    let base = env_text("QWEN_RUNTIME_DIR")
+        .map(|value| resolve(&value))
+        .or_else(|| {
+            qwen_settings_runtime_output_dir(cwd, home, get)
+                .map(|value| resolve(&qwen_expand_env(&value, get)))
+        })
+        .or_else(|| env_text("QWEN_HOME").map(|value| resolve(&value)))?;
+    Some(base.join("projects"))
+}
+
+/// `advanced.runtimeOutputDir` from Qwen Code's settings layers, merged in its
+/// order: system defaults, user, workspace, then system settings
+/// (`readSettingsLayers` / `mergeSettings` in Qwen Code 0.29.6,
+/// <https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/cli/src/config/settings.ts>).
+/// The workspace layer counts only while folder trust is off, Qwen Code's
+/// default; with it on, whether this checkout is trusted depends on rules
+/// ai-memory does not model, so the workspace value is not used. An empty
+/// value in the winning layer resets to the default, as `setRuntimeBaseDir`
+/// does.
+fn qwen_settings_runtime_output_dir(
+    cwd: &Path,
+    home: &Path,
+    get: impl Fn(&str) -> Option<OsString> + Copy,
+) -> Option<String> {
+    let env_path = |name: &str| env_dir_override(get(name));
+    let system = env_path("QWEN_CODE_SYSTEM_SETTINGS_PATH").unwrap_or_else(|| {
+        PathBuf::from(if cfg!(target_os = "macos") {
+            "/Library/Application Support/QwenCode/settings.json"
+        } else if cfg!(windows) {
+            "C:\\ProgramData\\qwen-code\\settings.json"
+        } else {
+            "/etc/qwen-code/settings.json"
+        })
+    });
+    let system_defaults = env_path("QWEN_CODE_SYSTEM_DEFAULTS_PATH").unwrap_or_else(|| {
+        system
+            .parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join("system-defaults.json")
+    });
+    let user = env_path("QWEN_HOME")
+        .map(|dir| qwen_resolve_path(&dir.to_string_lossy(), cwd, home))
+        .unwrap_or_else(|| home.join(".qwen"))
+        .join("settings.json");
+    let workspace = cwd.join(".qwen").join("settings.json");
+
+    let read = |path: &Path| qwen_read_settings(path).unwrap_or(serde_json::Value::Null);
+    let system = read(&system);
+    let system_defaults = read(&system_defaults);
+    let user_settings = read(&user);
+    let folder_trust = [&system_defaults, &user_settings, &system]
+        .into_iter()
+        .rev()
+        .find_map(|layer| {
+            layer
+                .pointer("/security/folderTrust/enabled")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false);
+    // The workspace file of a launch from the home folder is the user file.
+    let workspace = if folder_trust || same_existing_file(&workspace, &user) {
+        serde_json::Value::Null
+    } else {
+        read(&workspace)
+    };
+    [&system_defaults, &user_settings, &workspace, &system]
+        .into_iter()
+        .rev()
+        .find_map(|layer| {
+            layer
+                .pointer("/advanced/runtimeOutputDir")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn same_existing_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// One Qwen Code settings file: JSON with `//` and `/* */` comments and an
+/// optional byte-order mark, as its loader accepts through
+/// `strip-json-comments`. A missing, oversized, or malformed file reads as
+/// absent, as Qwen Code then ignores it too.
+fn qwen_read_settings(path: &Path) -> Option<serde_json::Value> {
+    const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SETTINGS_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str(&strip_json_comments(raw))
+        .ok()
+        .filter(serde_json::Value::is_object)
+}
+
+/// Replace `//` line and `/* */` block comments outside string literals with
+/// spaces, keeping line breaks.
+// Hand-rolled rather than jsonc-parser: Qwen Code rejects trailing commas,
+// which jsonc-parser would accept, and a file it ignores must read as absent.
+fn strip_json_comments(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    while let Some(character) = chars.next() {
+        if in_string {
+            output.push(character);
+            if character == '\\' {
+                if let Some(escaped) = chars.next() {
+                    output.push(escaped);
+                }
+            } else if character == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match (character, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                output.push(character);
+            }
+            ('/', Some('/')) => {
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        output.push('\n');
+                        break;
+                    }
+                }
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut previous = '\0';
+                for skipped in chars.by_ref() {
+                    if skipped == '\n' {
+                        output.push('\n');
+                    }
+                    if previous == '*' && skipped == '/' {
+                        break;
+                    }
+                    previous = skipped;
+                }
+                output.push(' ');
+            }
+            _ => output.push(character),
+        }
+    }
+    output
+}
+
+/// Qwen Code expands `$NAME` and `${NAME}` in settings strings from the
+/// environment and leaves an unset reference as written.
+fn qwen_expand_env(value: &str, get: impl Fn(&str) -> Option<OsString>) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('$') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let (name, consumed) = if let Some(braced) = after.strip_prefix('{') {
+            match braced.find('}') {
+                Some(end) => (&braced[..end], end + 2),
+                None => ("", 0),
+            }
+        } else {
+            let end = after
+                .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], end)
+        };
+        match get(name).filter(|_| !name.is_empty()) {
+            Some(found) => output.push_str(&found.to_string_lossy()),
+            None => output.push_str(&rest[start..start + 1 + consumed]),
+        }
+        rest = &rest[start + 1 + consumed..];
+    }
+    output.push_str(rest);
+    output
+}
+
+/// Qwen Code's `Storage.resolvePath`: a leading `~` is the home folder and a
+/// relative path is taken against `cwd`.
+fn qwen_resolve_path(value: &str, cwd: &Path, home: &Path) -> PathBuf {
+    let path = if value == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = value
+        .strip_prefix("~/")
+        .or_else(|| value.strip_prefix("~\\"))
+    {
+        rest.split(['/', '\\'])
+            .filter(|segment| !segment.is_empty())
+            .fold(home.to_path_buf(), |path, segment| path.join(segment))
+    } else {
+        PathBuf::from(value)
+    };
+    if path.is_absolute() {
+        clean_path(&path)
+    } else {
+        clean_path(&cwd.join(path))
     }
 }
 
@@ -1945,6 +2751,15 @@ fn environment_session_dir_with(
         // `GEMINI_CLI_HOME` overrides `os.homedir()`, so sessions live under
         // `<GEMINI_CLI_HOME>/.gemini/tmp/<project>/chats/`.
         ManagedHarness::Gemini => value("GEMINI_CLI_HOME").map(|dir| dir.join(".gemini/tmp")),
+        // Qwen Code's `Storage.getRuntimeBaseDir()` prefers
+        // `QWEN_RUNTIME_DIR`, then `QWEN_HOME` (its whole `~/.qwen`), and
+        // keeps sessions under `<base>/projects/<sanitized-cwd>/chats/`
+        // (<https://github.com/QwenLM/qwen-code/blob/v0.29.6/packages/core/src/config/storage.ts>).
+        ManagedHarness::Qwen => value("QWEN_RUNTIME_DIR")
+            .or_else(|| value("QWEN_HOME"))
+            .map(|dir| dir.join("projects")),
+        // Sessions live under `<JUNIE_HOME>/sessions/<session-id>/`.
+        ManagedHarness::Junie => value("JUNIE_HOME").map(|dir| dir.join("sessions")),
     }
 }
 
@@ -2479,9 +3294,9 @@ mod tests {
     }
 
     #[test]
-    fn jailed_opencode_uses_a_private_server_by_default() {
+    fn managed_opencode_uses_a_private_server_by_default() {
         let mut interactive = Vec::new();
-        assert!(apply_jail_process_isolation(
+        assert!(apply_opencode_private_server(
             ManagedHarness::OpenCode2,
             &mut interactive
         ));
@@ -2490,7 +3305,7 @@ mod tests {
         let mut run = ["run", "inspect this checkout"]
             .map(OsString::from)
             .to_vec();
-        assert!(apply_jail_process_isolation(
+        assert!(apply_opencode_private_server(
             ManagedHarness::OpenCode2,
             &mut run
         ));
@@ -2498,17 +3313,29 @@ mod tests {
             strings(&run),
             ["run", "inspect this checkout", "--standalone"]
         );
+
+        let mut separated = ["run", "--", "--literal prompt"]
+            .map(OsString::from)
+            .to_vec();
+        assert!(apply_opencode_private_server(
+            ManagedHarness::OpenCode2,
+            &mut separated
+        ));
+        assert_eq!(
+            strings(&separated),
+            ["run", "--standalone", "--", "--literal prompt"]
+        );
     }
 
     #[test]
-    fn jailed_opencode_preserves_explicit_server_selection() {
+    fn managed_opencode_preserves_explicit_server_selection() {
         for original in [
             vec!["--standalone"],
             vec!["--server", "http://127.0.0.1:4096"],
             vec!["run", "--server=http://127.0.0.1:4096", "inspect"],
         ] {
             let mut args = original.iter().map(OsString::from).collect::<Vec<_>>();
-            assert!(!apply_jail_process_isolation(
+            assert!(!apply_opencode_private_server(
                 ManagedHarness::OpenCode2,
                 &mut args
             ));
@@ -2517,27 +3344,53 @@ mod tests {
     }
 
     #[test]
-    fn jail_process_isolation_ignores_utilities_and_other_harnesses() {
+    fn opencode_private_server_ignores_utilities_and_other_harnesses() {
         let mut service = ["service", "status"].map(OsString::from).to_vec();
-        assert!(!apply_jail_process_isolation(
+        assert!(!apply_opencode_private_server(
             ManagedHarness::OpenCode2,
             &mut service
         ));
         assert_eq!(strings(&service), ["service", "status"]);
 
         let mut codex = Vec::new();
-        assert!(!apply_jail_process_isolation(
+        assert!(!apply_opencode_private_server(
             ManagedHarness::Codex,
             &mut codex
         ));
         assert!(codex.is_empty());
 
         let mut opencode_v1 = Vec::new();
-        assert!(!apply_jail_process_isolation(
+        assert!(!apply_opencode_private_server(
             ManagedHarness::OpenCode,
             &mut opencode_v1
         ));
         assert!(opencode_v1.is_empty());
+    }
+
+    #[test]
+    fn managed_codex_leaves_the_shared_daemon_only_for_its_own_sessions() {
+        let position = |harness, args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            codex_no_daemon_position(harness, &args)
+        };
+        for (args, expected) in [
+            (&[][..], Some(0)),
+            (&["fix the bug"][..], Some(0)),
+            (&["-m", "some-model"][..], Some(0)),
+            (&["resume", "codex-id"][..], Some(1)),
+            (&["fork", "--last"][..], Some(1)),
+            (&["exec", "inspect"][..], None),
+            (&["e", "inspect"][..], None),
+            (&["agents"][..], None),
+            (&["queue", "codex-id"][..], None),
+            (&["app-server", "daemon", "stop"][..], None),
+            (&["--no-daemon"][..], None),
+            (&["resume", "--remote", "ws://127.0.0.1:4500"][..], None),
+            (&["--remote=ws://127.0.0.1:4500"][..], None),
+        ] {
+            assert_eq!(position(ManagedHarness::Codex, args), expected, "{args:?}");
+        }
+        assert_eq!(position(ManagedHarness::Claude, &[]), None);
     }
 
     #[test]
@@ -3506,6 +4359,71 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_selector_never_expects_the_session_it_forks_from() {
+        let parent = "11111111-1111-4111-8111-111111111111";
+        let fork = "22222222-2222-4222-8222-222222222222";
+        let args = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
+        for (harness, forked, resumed) in [
+            (
+                ManagedHarness::Claude,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+            (
+                ManagedHarness::OpenCode,
+                args(&["--session", parent, "--fork"]),
+                args(&["--session", parent]),
+            ),
+            (
+                ManagedHarness::OpenCode2,
+                args(&["-s", parent, "--fork"]),
+                args(&["-s", parent]),
+            ),
+            (
+                ManagedHarness::Grok,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+            (
+                ManagedHarness::CommandCode,
+                args(&["--resume", parent, "--fork-session"]),
+                args(&["--resume", parent]),
+            ),
+        ] {
+            let plan = build_launch_plan(harness, None, forked.clone(), Some(parent)).unwrap();
+            assert_eq!(plan.args, forked, "{harness:?}");
+            assert_eq!(plan.expected_session_id, None, "{harness:?} fork");
+            let plan = build_launch_plan(harness, None, resumed, Some(parent)).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(parent),
+                "{harness:?} resume"
+            );
+        }
+        let plan = build_launch_plan(
+            ManagedHarness::Claude,
+            None,
+            args(&["--resume", parent, "--fork-session", "--session-id", fork]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.expected_session_id.as_deref(), Some(fork));
+        // Grok names a fork with `-s`/`--session-id` the same way; the parent
+        // given to `-r` is never the expected id.
+        for named in [
+            args(&["-r", parent, "--fork-session", "-s", fork]),
+            args(&["--continue", "--fork-session", "--session-id", fork]),
+        ] {
+            let plan = build_launch_plan(ManagedHarness::Grok, None, named, None).unwrap();
+            assert_eq!(
+                plan.expected_session_id.as_deref(),
+                Some(fork),
+                "Grok named fork"
+            );
+        }
+    }
+
+    #[test]
     fn grok_utility_subcommands_are_passed_through() {
         for utility in ["agent", "sessions", "login", "export", "doctor", "wrap"] {
             let plan = build_launch_plan(
@@ -4167,12 +5085,23 @@ mod tests {
     #[test]
     fn antigravity_utility_subcommands_are_passed_through() {
         for utility in [
+            "acp",
+            "agent",
+            "agents",
+            "changelog",
+            "conversations",
+            "help",
+            "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
             "models",
             "plugin",
+            "plugins",
+            "remote-control",
             "update",
-            "agents",
-            "install",
-            "changelog",
+            "usage",
         ] {
             let plan = build_launch_plan(
                 ManagedHarness::Antigravity,
@@ -4184,6 +5113,66 @@ mod tests {
             assert_eq!(plan.mode, LaunchMode::Passthrough, "{utility}");
             assert_eq!(strings(&plan.args), [utility]);
         }
+    }
+
+    #[test]
+    fn antigravity_continue_rewrites_only_eligible_local_continue_flags() {
+        let id = "007ff45c-fd6e-43de-8ce0-72978ee1aaa9";
+        for (input, expected) in [
+            (vec!["--continue"], vec!["--conversation", id]),
+            (
+                vec!["-c", "--effort", "high"],
+                vec!["--conversation", id, "--effort", "high"],
+            ),
+            (
+                vec!["--continue=false", "-c=true", "--", "-c"],
+                vec!["--conversation", id, "--", "-c"],
+            ),
+        ] {
+            let native: Vec<OsString> = input.iter().map(OsString::from).collect();
+            assert!(
+                antigravity_requests_continue(ManagedHarness::Antigravity, &native),
+                "{input:?}"
+            );
+            let mut plan =
+                build_launch_plan(ManagedHarness::Antigravity, None, native, Some("linked"))
+                    .unwrap();
+            assert!(rewrite_antigravity_continue(&mut plan, id).unwrap());
+            assert_eq!(strings(&plan.args), expected, "{input:?}");
+            assert_eq!(plan.expected_session_id.as_deref(), Some(id));
+        }
+
+        for ineligible in [
+            vec!["--continue=false"],
+            vec!["-c", "--continue=false"],
+            vec!["-i", "--continue"],
+            vec!["--prompt", "-c"],
+            vec!["--", "--continue"],
+            vec!["--continue", "--remote-agent"],
+            vec!["--continue", "--new-project"],
+            vec!["--continue", "--conversation", "chosen"],
+            vec!["--continue", "-r=chosen"],
+            vec!["conversations", "list", "--continue"],
+        ] {
+            let native: Vec<OsString> = ineligible.iter().map(OsString::from).collect();
+            assert!(
+                !antigravity_requests_continue(ManagedHarness::Antigravity, &native),
+                "{ineligible:?} must not trigger local continue rewrite"
+            );
+            let mut plan =
+                build_launch_plan(ManagedHarness::Antigravity, None, native.clone(), None).unwrap();
+            assert!(!rewrite_antigravity_continue(&mut plan, id).unwrap());
+            assert_eq!(plan.args, native);
+        }
+
+        let mut plan = build_launch_plan(
+            ManagedHarness::Antigravity,
+            None,
+            vec![OsString::from("--continue")],
+            None,
+        )
+        .unwrap();
+        assert!(rewrite_antigravity_continue(&mut plan, "sk-abcdefghijklmnopqrstuvwx").is_err());
     }
 
     /// `--print` and its `--prompt` alias answer and exit; `-i`
@@ -4257,6 +5246,7 @@ mod tests {
             ManagedHarness::Grok,
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
+            ManagedHarness::Qwen,
         ]
         .into_iter()
         .chain(hookless)
@@ -4545,5 +5535,625 @@ mod tests {
             environment_session_dir_with(ManagedHarness::Gemini, None, None, get).as_deref(),
             Some(std::path::Path::new("/stores/g/.gemini/tmp"))
         );
+    }
+
+    fn qwen_args(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn qwen_fresh_and_linked_resume_inject_native_selectors() {
+        let fresh = build_launch_plan(
+            ManagedHarness::Qwen,
+            None,
+            qwen_args(&["-m", "qwen3"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fresh.mode, LaunchMode::Session);
+        let generated = fresh.expected_session_id.as_deref().unwrap();
+        assert!(Uuid::parse_str(generated).is_ok());
+        assert_eq!(
+            strings(&fresh.args),
+            ["-m", "qwen3", "--session-id", generated]
+        );
+
+        let linked = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let resumed = build_launch_plan(
+            ManagedHarness::Qwen,
+            None,
+            qwen_args(&["-m", "qwen3"]),
+            Some(linked),
+        )
+        .unwrap();
+        assert_eq!(resumed.mode, LaunchMode::Session);
+        assert_eq!(resumed.expected_session_id.as_deref(), Some(linked));
+        assert_eq!(strings(&resumed.args), ["-m", "qwen3", "--resume", linked]);
+    }
+
+    #[test]
+    fn qwen_explicit_selectors_always_win_over_linked_session() {
+        let exact = "129fb520-b2ec-4e15-abf0-5f066da4c94b";
+        let resume_eq = format!("--resume={exact}");
+        for (native, expected) in [
+            (vec!["--resume", exact], Some(exact)),
+            (vec!["-r", exact], Some(exact)),
+            (vec![resume_eq.as_str()], Some(exact)),
+            (vec!["--session-id", exact], Some(exact)),
+            // A bare `--resume` opens the picker; `--continue` names no id.
+            (vec!["--resume"], None),
+            (vec!["--continue"], None),
+            (vec!["-c"], None),
+            // A fork writes a new session, so the resumed id is not the one
+            // the run produces.
+            (vec!["--resume", exact, "--fork-session"], None),
+            (vec!["-c", "--fork-session"], None),
+        ] {
+            let native = qwen_args(&native);
+            let plan = build_launch_plan(
+                ManagedHarness::Qwen,
+                None,
+                native.clone(),
+                Some("linked-id"),
+            )
+            .unwrap();
+            assert_eq!(plan.args, native, "{native:?} must stay byte-identical");
+            assert_eq!(plan.expected_session_id.as_deref(), expected, "{native:?}");
+            assert!(!allows_native_session_adoption(
+                ManagedHarness::Qwen,
+                &native
+            ));
+        }
+    }
+
+    #[test]
+    fn qwen_utility_commands_and_flags_are_passed_through() {
+        for utility in QWEN_ROOT_COMMANDS {
+            for args in [
+                vec![*utility, "list"],
+                vec!["--debug", utility],
+                vec!["-d", "true", utility],
+            ] {
+                let native = qwen_args(&args);
+                let plan =
+                    build_launch_plan(ManagedHarness::Qwen, None, native.clone(), Some("linked"))
+                        .unwrap();
+                assert_eq!(plan.mode, LaunchMode::Passthrough, "{args:?}");
+                assert_eq!(plan.args, native);
+            }
+        }
+        for args in [
+            &["--help"][..],
+            &["-h"],
+            &["--version"],
+            &["-v"],
+            &["--list-extensions"],
+            &["-l"],
+            &["--acp"],
+            &["--worktree"],
+            &["--worktree", "feature"],
+            &["--worktree=#12"],
+            &["--chat-recording", "false"],
+            &["--chat-recording=false"],
+            &["--no-chat-recording"],
+        ] {
+            let plan =
+                build_launch_plan(ManagedHarness::Qwen, None, qwen_args(args), None).unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{args:?}");
+            assert_eq!(strings(&plan.args), args);
+        }
+        // Recording explicitly on is an ordinary managed session.
+        let plan = build_launch_plan(
+            ManagedHarness::Qwen,
+            None,
+            qwen_args(&["--chat-recording", "true"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.mode, LaunchMode::Session);
+    }
+
+    #[test]
+    fn qwen_one_shot_queries_block_adoption_but_interactive_seed_does_not() {
+        for args in [
+            &["-p", "summarize"][..],
+            &["--prompt=summarize"],
+            &["summarize the repo"],
+            &["-m", "qwen3", "summarize"],
+            &["--allowed-tools", "a", "b", "--", "summarize"],
+            &["--debug", "false", "summarize"],
+            &["--input-format", "stream-json"],
+        ] {
+            let native = qwen_args(args);
+            assert!(
+                !allows_native_session_adoption(ManagedHarness::Qwen, &native),
+                "{args:?}"
+            );
+            assert!(!is_interactive_session_invocation(
+                ManagedHarness::Qwen,
+                &native
+            ));
+            let plan = build_launch_plan(ManagedHarness::Qwen, None, native, None).unwrap();
+            assert_eq!(plan.mode, LaunchMode::Session, "{args:?}");
+        }
+        for args in [
+            &[][..],
+            &["-i", "summarize"],
+            &["--prompt-interactive", "summarize"],
+            &["summarize", "-i", "first"],
+            // Option values and array values are not queries.
+            &["-m", "qwen3"],
+            &["--model", "qwen3", "--approval-mode", "auto-edit"],
+            &["--allowed-tools", "run_shell_command", "read_file"],
+            &["--yolo", "true"],
+        ] {
+            let native = qwen_args(args);
+            assert!(
+                allows_native_session_adoption(ManagedHarness::Qwen, &native),
+                "{args:?}"
+            );
+            assert!(is_interactive_session_invocation(
+                ManagedHarness::Qwen,
+                &native
+            ));
+        }
+    }
+
+    #[test]
+    fn qwen_yolo_avoids_duplicating_short_flag_or_approval_mode() {
+        let mut plain = qwen_args(&["-m", "qwen3"]);
+        apply_yolo(ManagedHarness::Qwen, &mut plain);
+        assert_eq!(strings(&plain), ["-m", "qwen3", "--yolo"]);
+
+        for already in [
+            vec!["--yolo"],
+            vec!["-y"],
+            vec!["--approval-mode", "auto-edit"],
+            vec!["--approval-mode=plan"],
+        ] {
+            let mut args = qwen_args(&already);
+            apply_yolo(ManagedHarness::Qwen, &mut args);
+            assert_eq!(strings(&args), already, "{already:?} must not duplicate");
+        }
+    }
+
+    #[test]
+    fn qwen_names_and_store_overrides_are_wired() {
+        for name in ["qwen", "qwen-code", "qwencode"] {
+            assert_eq!(ManagedHarness::from_name(name), Some(ManagedHarness::Qwen));
+        }
+        assert_eq!(ManagedHarness::Qwen.agent_kind(), AgentKind::QwenCode);
+        assert_eq!(ManagedHarness::Qwen.executable(), "qwen");
+        assert_eq!(ManagedHarness::Qwen.as_str(), "qwen");
+        assert!(!ManagedHarness::Qwen.lacks_session_end_hook());
+        assert_eq!(
+            store_override_vars(ManagedHarness::Qwen),
+            ["QWEN_RUNTIME_DIR", "QWEN_HOME"]
+        );
+        let home_only = |name: &str| (name == "QWEN_HOME").then(|| OsString::from("/stores/q"));
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Qwen, None, None, home_only).as_deref(),
+            Some(std::path::Path::new("/stores/q/projects"))
+        );
+        // `QWEN_RUNTIME_DIR` outranks `QWEN_HOME`, as in Qwen Code's storage.
+        let both = |name: &str| match name {
+            "QWEN_HOME" => Some(OsString::from("/stores/q")),
+            "QWEN_RUNTIME_DIR" => Some(OsString::from("/runtime/q")),
+            _ => None,
+        };
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Qwen, None, None, both).as_deref(),
+            Some(std::path::Path::new("/runtime/q/projects"))
+        );
+    }
+
+    /// A hermetic Qwen Code layout: system files live in the temp dir, never
+    /// in the machine's real `/Library` or `/etc`.
+    struct QwenSettingsFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+        cwd: PathBuf,
+        env: Vec<(String, String)>,
+    }
+
+    impl QwenSettingsFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let home = root.join("home");
+            let cwd = root.join("repo");
+            std::fs::create_dir_all(home.join(".qwen")).unwrap();
+            std::fs::create_dir_all(cwd.join(".qwen")).unwrap();
+            let env = vec![
+                (
+                    "QWEN_CODE_SYSTEM_SETTINGS_PATH".to_owned(),
+                    root.join("system/settings.json").display().to_string(),
+                ),
+                (
+                    "QWEN_CODE_SYSTEM_DEFAULTS_PATH".to_owned(),
+                    root.join("system/system-defaults.json")
+                        .display()
+                        .to_string(),
+                ),
+            ];
+            std::fs::create_dir_all(root.join("system")).unwrap();
+            Self {
+                _temp: temp,
+                root,
+                home,
+                cwd,
+                env,
+            }
+        }
+
+        fn write(&self, path: &Path, body: &str) {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+
+        /// A settings file that only sets `advanced.runtimeOutputDir`.
+        fn write_dir(&self, path: &Path, dir: &str) {
+            self.write(
+                path,
+                &serde_json::json!({"advanced": {"runtimeOutputDir": dir}}).to_string(),
+            );
+        }
+
+        /// An absolute path under the fixture, valid on every platform.
+        fn abs(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn abs_str(&self, name: &str) -> String {
+            self.abs(name).display().to_string()
+        }
+
+        fn user(&self) -> PathBuf {
+            self.home.join(".qwen/settings.json")
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.cwd.join(".qwen/settings.json")
+        }
+
+        fn system(&self) -> PathBuf {
+            self.root.join("system/settings.json")
+        }
+
+        fn set(&mut self, name: &str, value: &str) {
+            self.env.push((name.to_owned(), value.to_owned()));
+        }
+
+        fn session_dir(&self) -> Option<PathBuf> {
+            let env = self.env.clone();
+            let get = move |name: &str| {
+                env.iter()
+                    .rev()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| OsString::from(value))
+            };
+            qwen_session_dir(&self.cwd, &self.home, &get)
+        }
+    }
+
+    #[test]
+    fn qwen_settings_runtime_output_dir_moves_the_session_store() {
+        let mut fixture = QwenSettingsFixture::new();
+        // No override anywhere: the adapter default (`~/.qwen/projects`).
+        assert_eq!(fixture.session_dir(), None);
+
+        // JSONC with a BOM and comments, as Qwen Code accepts it.
+        fixture.write(
+            &fixture.user(),
+            "\u{feff}{\n  // moved by the user\n  \"advanced\": { /* inline */ \"runtimeOutputDir\": \"~/qwen-out\" },\n  \"url\": \"http://a//b\"\n}",
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.home.join("qwen-out/projects"))
+        );
+
+        // A relative value is taken against the launch checkout.
+        fixture.write(
+            &fixture.user(),
+            r#"{"advanced": {"runtimeOutputDir": ".qwen-runtime"}}"#,
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.cwd.join(".qwen-runtime/projects"))
+        );
+
+        // `$NAME` / `${NAME}` expand from the launch environment.
+        let out = fixture.abs_str("var-qwen");
+        fixture.set("QWEN_OUT", &out);
+        fixture.write(
+            &fixture.user(),
+            r#"{"advanced": {"runtimeOutputDir": "${QWEN_OUT}/runs"}}"#,
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("var-qwen").join("runs").join("projects"))
+        );
+    }
+
+    #[test]
+    fn qwen_runtime_dir_precedence_matches_qwen_storage() {
+        let mut fixture = QwenSettingsFixture::new();
+        fixture.write_dir(&fixture.user(), &fixture.abs_str("from-user"));
+        // The workspace layer overrides the user layer.
+        fixture.write_dir(&fixture.workspace(), &fixture.abs_str("from-workspace"));
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-workspace").join("projects"))
+        );
+        // System settings override every other layer.
+        fixture.write_dir(&fixture.system(), &fixture.abs_str("from-system"));
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-system").join("projects"))
+        );
+        // Settings outrank `QWEN_HOME`...
+        let qwen_home = fixture.abs_str("qwen-home");
+        fixture.set("QWEN_HOME", &qwen_home);
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-system").join("projects"))
+        );
+        // ...and `QWEN_RUNTIME_DIR` outranks settings.
+        let runtime = fixture.abs_str("qwen-runtime");
+        fixture.set("QWEN_RUNTIME_DIR", &runtime);
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("qwen-runtime").join("projects"))
+        );
+    }
+
+    #[test]
+    fn qwen_settings_follow_qwen_home_and_empty_values_reset() {
+        let mut fixture = QwenSettingsFixture::new();
+        // With `QWEN_HOME` set, the user layer is `$QWEN_HOME/settings.json`,
+        // not `~/.qwen/settings.json`.
+        let moved = fixture.root.join("moved-home");
+        fixture.write_dir(
+            &moved.join("settings.json"),
+            &fixture.abs_str("from-moved-user"),
+        );
+        fixture.write_dir(&fixture.user(), &fixture.abs_str("from-default-user"));
+        fixture.set("QWEN_HOME", &moved.display().to_string());
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-moved-user").join("projects"))
+        );
+        // An empty value in a higher layer resets to the default base,
+        // which is `QWEN_HOME` here.
+        fixture.write(
+            &fixture.workspace(),
+            r#"{"advanced": {"runtimeOutputDir": ""}}"#,
+        );
+        assert_eq!(fixture.session_dir(), Some(moved.join("projects")));
+        // Malformed settings read as absent rather than failing the launch.
+        fixture.write(&moved.join("settings.json"), "{ not json");
+        fixture.write(&fixture.workspace(), "[1, 2]");
+        assert_eq!(fixture.session_dir(), Some(moved.join("projects")));
+    }
+
+    #[test]
+    fn qwen_folder_trust_keeps_the_workspace_layer_out() {
+        let fixture = QwenSettingsFixture::new();
+        let user_dir = fixture.abs_str("from-user");
+        fixture.write(
+            &fixture.user(),
+            &serde_json::json!({
+                "security": {"folderTrust": {"enabled": true}},
+                "advanced": {"runtimeOutputDir": user_dir}
+            })
+            .to_string(),
+        );
+        fixture.write_dir(&fixture.workspace(), &fixture.abs_str("from-workspace"));
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-user").join("projects"))
+        );
+        // Control: with folder trust off (the default) the workspace wins.
+        fixture.write(
+            &fixture.user(),
+            &serde_json::json!({
+                "security": {"folderTrust": {"enabled": false}},
+                "advanced": {"runtimeOutputDir": user_dir}
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            fixture.session_dir(),
+            Some(fixture.abs("from-workspace").join("projects"))
+        );
+    }
+
+    #[test]
+    fn qwen_launch_plan_reads_the_settings_store() {
+        let fixture = QwenSettingsFixture::new();
+        fixture.write_dir(&fixture.user(), &fixture.abs_str("from-user"));
+        let plan = build_launch_plan_with_env(
+            ManagedHarness::Qwen,
+            None,
+            Vec::new(),
+            None,
+            &fixture.env,
+            Some(LaunchRoots {
+                home: &fixture.home,
+                cwd: &fixture.cwd,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.session_dir.as_deref(),
+            Some(fixture.abs("from-user").join("projects").as_path())
+        );
+    }
+
+    #[test]
+    fn json_comment_stripping_leaves_strings_alone() {
+        let input = "{\"a\": \"x // y /* z */\", // c\n \"b\": \"q\\\"//\" /* d\n e */}";
+        let value: serde_json::Value = serde_json::from_str(&strip_json_comments(input)).unwrap();
+        assert_eq!(value["a"], "x // y /* z */");
+        assert_eq!(value["b"], "q\"//");
+        assert_eq!(
+            qwen_expand_env("$UNSET/${ALSO_UNSET}/$", |_| None),
+            "$UNSET/${ALSO_UNSET}/$"
+        );
+    }
+
+    #[test]
+    fn junie_launch_resume_yolo_utility_and_home_override_are_wired() {
+        for name in ["junie", "junie-cli"] {
+            assert_eq!(ManagedHarness::from_name(name), Some(ManagedHarness::Junie));
+        }
+        assert_eq!(ManagedHarness::Junie.agent_kind(), AgentKind::Junie);
+        assert_eq!(ManagedHarness::Junie.executable(), "junie");
+        assert_eq!(ManagedHarness::Junie.as_str(), "junie");
+        assert!(!ManagedHarness::Junie.lacks_session_end_hook());
+        assert_eq!(store_override_vars(ManagedHarness::Junie), ["JUNIE_HOME"]);
+        let get = |name: &str| (name == "JUNIE_HOME").then(|| OsString::from("/stores/j"));
+        assert_eq!(
+            environment_session_dir_with(ManagedHarness::Junie, None, None, get).as_deref(),
+            Some(std::path::Path::new("/stores/j/sessions"))
+        );
+
+        let fresh = build_launch_plan(ManagedHarness::Junie, None, vec![], None).unwrap();
+        assert_eq!(fresh.mode, LaunchMode::Session);
+        assert!(fresh.args.is_empty());
+        assert_eq!(fresh.expected_session_id, None);
+
+        let resumed = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from("--model"), OsString::from("sonnet")],
+            Some("session-261214-103654-1dby"),
+        )
+        .unwrap();
+        assert_eq!(
+            strings(&resumed.args),
+            [
+                "--model",
+                "sonnet",
+                "--session-id",
+                "session-261214-103654-1dby",
+                "--resume"
+            ]
+        );
+        assert_eq!(
+            resumed.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        let explicit = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from(
+                "--session-id=junie://sessions/session-261214-103654-1dby",
+            )],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        // A positional session link selects the session like `--session-id`,
+        // so the run adds no second selector.
+        let linked = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![OsString::from(
+                "junie://sessions/session-261214-103654-1dby",
+            )],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(
+            strings(&linked.args),
+            ["junie://sessions/session-261214-103654-1dby"]
+        );
+        assert_eq!(
+            linked.expected_session_id.as_deref(),
+            Some("session-261214-103654-1dby")
+        );
+
+        // `--fork-session` writes a new session: the parent id is not expected.
+        let forked = build_launch_plan(
+            ManagedHarness::Junie,
+            None,
+            vec![
+                OsString::from("--session-id"),
+                OsString::from("session-261214-103654-1dby"),
+                OsString::from("--fork-session"),
+            ],
+            Some("session-other"),
+        )
+        .unwrap();
+        assert_eq!(forked.expected_session_id, None);
+
+        for utility in [
+            "update",
+            "list-models",
+            "cache",
+            "teleport-session",
+            "continue-session",
+        ] {
+            let plan = build_launch_plan(
+                ManagedHarness::Junie,
+                None,
+                vec![OsString::from(utility)],
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{utility}");
+        }
+
+        let mut args = vec![OsString::from("--model"), OsString::from("sonnet")];
+        apply_yolo(ManagedHarness::Junie, &mut args);
+        assert_eq!(strings(&args), ["--model", "sonnet", "--brave"]);
+        apply_yolo(ManagedHarness::Junie, &mut args);
+        assert_eq!(strings(&args), ["--model", "sonnet", "--brave"]);
+
+        assert!(!allows_native_session_adoption(
+            ManagedHarness::Junie,
+            &[OsString::from("--task"), OsString::from("fix bug")]
+        ));
+        assert!(allows_native_session_adoption(
+            ManagedHarness::Junie,
+            &[OsString::from("--prompt"), OsString::from("fix bug")]
+        ));
+        // A positional task runs headless; an option's value is not one.
+        for headless in [
+            vec!["fix bug"],
+            vec!["--model", "sonnet", "fix bug"],
+            vec!["--brave", "true", "fix bug"],
+            vec!["--act-as-interactive", "explain the build"],
+        ] {
+            let args: Vec<_> = headless.iter().map(OsString::from).collect();
+            assert!(
+                !allows_native_session_adoption(ManagedHarness::Junie, &args),
+                "{headless:?}"
+            );
+        }
+        for interactive in [vec!["--model", "sonnet"], vec!["--brave"]] {
+            let args: Vec<_> = interactive.iter().map(OsString::from).collect();
+            assert!(
+                allows_native_session_adoption(ManagedHarness::Junie, &args),
+                "{interactive:?}"
+            );
+        }
+        for outside in [vec!["--acp", "true"], vec!["-p", "../other"]] {
+            let plan = build_launch_plan(
+                ManagedHarness::Junie,
+                None,
+                outside.iter().map(OsString::from).collect(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(plan.mode, LaunchMode::Passthrough, "{outside:?}");
+        }
     }
 }

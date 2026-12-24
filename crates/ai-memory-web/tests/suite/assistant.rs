@@ -1348,6 +1348,7 @@ async fn briefing_and_sessions_tools_run_under_the_grant() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3898,6 +3899,204 @@ async fn api_proxy_inbound_links_from_a_private_profile_are_filtered() {
     assert!(!body.contains("profile/backlinker.md"), "{body}");
 }
 
+/// The search with a trace answers a trusted proxy as the plain search does, by
+/// GET and by POST: nothing across projects, with or without words, and nothing
+/// of a private profile.
+#[tokio::test]
+async fn api_proxy_search_explain_is_refused_like_the_search() {
+    let marker = "APIEXPLAIN52";
+    let h = proxy_search_fixture(marker).await;
+    let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
+    let post = async |uri: &str, body: Value| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
+            .header("x-memory-actor-user", "ci-bot")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+    for route in ["/api/v1/search", "/api/v1/search/explain"] {
+        let everywhere = format!("{route}?q=apiexplain52");
+        let private = format!("{everywhere}&workspace=default&project={profile}");
+        for (uri, body) in [
+            (everywhere.clone(), json!({"q": "apiexplain52"})),
+            (format!("{route}?q="), json!({"q": ""})),
+            (
+                private,
+                json!({"q": "apiexplain52", "workspace": "default", "project": profile}),
+            ),
+        ] {
+            for (status, text) in [search_as_proxy(&h, &uri).await, post(route, body).await] {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {text}");
+                assert!(!text.contains(marker), "{uri}: {text}");
+                assert!(!text.contains("profile/private.md"), "{uri}: {text}");
+            }
+        }
+        // Controls: an ordinary project answers, and root reads the profile.
+        let scratch = json!({
+            "q": "webproxyreadable52", "workspace": "default", "project": "scratch",
+        });
+        let uri = format!("{route}?q=webproxyreadable52&workspace=default&project=scratch");
+        for (status, text) in [search_as_proxy(&h, &uri).await, post(route, scratch).await] {
+            assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+            assert!(text.contains("notes/readable.md"), "{uri}: {text}");
+        }
+        let root = get_as_root(&h, &everywhere).await;
+        assert_eq!(root.status, StatusCode::OK, "{}", root.text);
+        assert!(root.text.contains(marker), "{}", root.text);
+    }
+}
+
+/// The dashboard's JSON routes give a trusted proxy what their pages do.
+#[tokio::test]
+async fn api_proxy_dashboard_routes_hide_the_private_profile() {
+    let (h, profile, profile_id) = proxy_html_fixture("APIDASH54").await;
+    let session = ai_memory_core::SessionId::new();
+    h.store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: session,
+            workspace_id: h.ws,
+            project_id: profile_id,
+            agent_kind: AgentKind::Codex,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    for route in [
+        format!("workspaces/default/projects/{profile}/usage"),
+        format!("workspaces/default/projects/{profile}/sessions/{session}/usage"),
+        format!("workspaces/default/projects/{profile}/sessions/{session}/retrievals"),
+        format!("source-files?workspace=default&project={profile}"),
+    ] {
+        let uri = format!("/api/v1/{route}");
+        let (status, body) = search_as_proxy(&h, &uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(!body.contains("APIDASH54"), "{uri}: {body}");
+        // Control: the same address answers root.
+        let root = get_as_root(&h, &uri).await;
+        assert_eq!(root.status, StatusCode::OK, "{uri}: {}", root.text);
+    }
+    for uri in [
+        "/api/v1/workspaces/default/projects/scratch/usage",
+        "/api/v1/source-files?workspace=default&project=scratch",
+    ] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    }
+    let (status, body) = search_as_proxy(&h, "/api/v1/workstreams").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// The count of waiting mail is the one of the navigation badge: without mail
+/// that has a private profile at either end, and without a name that two
+/// projects answer to.
+#[tokio::test]
+async fn api_proxy_pending_counts_match_what_the_mailbox_shows() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    let (h, profile, profile_id) = proxy_html_fixture("APICOUNTS54").await;
+    let writer = &h.store.writer;
+    let declared = writer
+        .get_or_create_project(h.ws, "widget", None)
+        .await
+        .unwrap();
+    writer
+        .resolve_project_by_identity_for_capture(
+            h.ws,
+            RepositoryIdentity {
+                identity: "github.com/acme/widget".to_owned(),
+                source: IdentitySource::GitRemote,
+            },
+            IdentityStyle::Path,
+            "acme-widget",
+            Some("/work/widget".to_owned()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    for (from, to) in [
+        (h.scratch, h.scratch),
+        (profile_id, h.scratch),
+        (h.scratch, profile_id),
+        (h.scratch, declared),
+    ] {
+        writer
+            .insert_message(ai_memory_core::NewAgentMessage {
+                from_workspace_id: h.ws,
+                from_project_id: from,
+                from_agent: AgentKind::Other,
+                from_session_id: None,
+                from_owner_user: None,
+                to_workspace_id: h.ws,
+                to_project_id: to,
+                to_agent: None,
+                to_session: None,
+                to_environment: None,
+                subject: None,
+                body: "waiting".into(),
+                nature: ai_memory_core::MessageNature::Unknown,
+                evidence: None,
+                intent: None,
+                expires_at: None,
+                broadcast: false,
+            })
+            .await
+            .unwrap();
+    }
+    let counts = |text: &str| -> Vec<(String, u64)> {
+        let body: Value = serde_json::from_str(text).unwrap();
+        let projects = body["projects"].as_array().unwrap().iter();
+        let mut counts: Vec<(String, u64)> = projects
+            .map(|project| {
+                let name = project["project"].as_str().unwrap().to_owned();
+                (name, project["pending"].as_u64().unwrap())
+            })
+            .collect();
+        counts.sort();
+        assert_eq!(body["pending"], counts.iter().map(|(_, n)| n).sum::<u64>());
+        counts
+    };
+    let mut everything = vec![
+        (profile, 1),
+        ("scratch".to_owned(), 2),
+        ("widget".to_owned(), 1),
+    ];
+    everything.sort();
+    for uri in ["/api/v1/inbox/pending-counts", "/web/inbox/notifications"] {
+        let (status, body) = search_as_proxy(&h, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert_eq!(counts(&body), [("scratch".to_owned(), 1)], "{uri}");
+        let root = get_as_root(&h, uri).await;
+        assert_eq!(counts(&root.text), everything, "{uri}");
+    }
+}
+
+async fn get_as_root(h: &Harness, uri: &str) -> Outcome {
+    call(
+        &h.router,
+        "GET",
+        uri,
+        Some(&h.root),
+        Some(&h.root.csrf),
+        None,
+        Body::empty(),
+    )
+    .await
+}
+
 async fn proxy_search_fixture(marker: &str) -> Harness {
     let h = harness(vec![], true).await;
     let profile = ai_memory_core::profile::user_profile_project(h.alice_id);
@@ -5077,6 +5276,7 @@ async fn web_proxy_html_private_profile_routes_are_refused() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -5154,6 +5354,11 @@ async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
         body: "private body GLOBALHTML54".into(),
         nature: ai_memory_core::MessageNature::Unknown,
         evidence: None,
+        to_session: None,
+        to_environment: None,
+        intent: None,
+        expires_at: None,
+        broadcast: false,
     };
     h.store
         .writer
@@ -5173,6 +5378,11 @@ async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
         body: "private profile notification body GLOBALHTML54".into(),
         nature: ai_memory_core::MessageNature::Unknown,
         evidence: None,
+        to_session: None,
+        to_environment: None,
+        intent: None,
+        expires_at: None,
+        broadcast: false,
     };
     h.store
         .writer
@@ -5192,6 +5402,11 @@ async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
         body: "public body remains visible".into(),
         nature: ai_memory_core::MessageNature::Unknown,
         evidence: None,
+        to_session: None,
+        to_environment: None,
+        intent: None,
+        expires_at: None,
+        broadcast: false,
     };
     h.store.writer.insert_message(public_message).await.unwrap();
 
@@ -5440,6 +5655,11 @@ async fn insert_html_message(
             body: format!("body for {subject}"),
             nature: ai_memory_core::MessageNature::Unknown,
             evidence: None,
+            to_session: None,
+            to_environment: None,
+            intent: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap()
@@ -6024,6 +6244,7 @@ async fn web_proxy_html_global_counts_and_directory_match_project_mailbox() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -6628,6 +6849,7 @@ async fn seed_worked_session(
             actor_user: owner
                 .map(|name| ai_memory_core::IdentityKey::User(name.into()).storage_key()),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -9650,6 +9872,57 @@ impl ai_memory_llm::Reranker for LastFirst {
                 relevance: n as f32 / 100.0,
             })
             .collect())
+    }
+}
+
+/// A stage set to read the page and not only the snippet does so for the
+/// assistant's search too, as it does for `/api/v1/search`.
+#[tokio::test]
+async fn the_reranker_reads_as_much_of_a_page_for_the_assistant_as_for_the_search() {
+    #[derive(Default)]
+    struct Texts(Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl ai_memory_llm::Reranker for Texts {
+        fn name(&self) -> &'static str {
+            "texts"
+        }
+        fn model(&self) -> &str {
+            "test"
+        }
+        async fn rerank(
+            &self,
+            _query: &str,
+            candidates: &[ai_memory_llm::RerankCandidate],
+        ) -> LlmResult<Vec<ai_memory_llm::RerankScore>> {
+            let texts = candidates.iter().map(|candidate| candidate.snippet.clone());
+            self.0.lock().unwrap().extend(texts);
+            Ok(Vec::new())
+        }
+    }
+    let h = harness(vec![], true).await;
+    let far = format!("zebra {} FAR-FROM-THE-MATCH", "filler ".repeat(100));
+    for path in ["notes/one.md", "notes/two.md"] {
+        seed_page(&h.wiki, h.ws, h.scratch, path, &far).await;
+    }
+    for (chars, whole) in [(Some(2_000), true), (None, false)] {
+        let reranker = Arc::new(Texts::default());
+        let stage = ai_memory_llm::RerankStage::new(reranker.clone()).with_candidate_chars(chars);
+        let recall = Recall {
+            embedder: None,
+            rerank: Some(stage),
+        };
+        let args = json!({"query": "zebra"});
+        let fake = FakeLlm::new(vec![tool("search", args), answer("", vec!["none.md"])]);
+        recall_turn(&h, &h.alice, Some(("default", "scratch")), &fake, recall).await;
+        let texts = reranker.0.lock().unwrap().clone();
+        assert_eq!(texts.len(), 2, "{chars:?}: {texts:?}");
+        for text in texts {
+            assert_eq!(
+                text.contains("FAR-FROM-THE-MATCH"),
+                whole,
+                "{chars:?}: {text}"
+            );
+        }
     }
 }
 

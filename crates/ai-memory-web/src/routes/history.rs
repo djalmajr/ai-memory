@@ -190,12 +190,12 @@ pub(crate) async fn load(
 pub(crate) async fn handler(
     axum::Extension(i18n): axum::Extension<ai_memory_core::i18n::Localizer>,
     State(state): State<Arc<WebState>>,
+    level: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     viewer: Option<axum::Extension<ai_memory_core::AuthorizedViewer>>,
-    auth: Option<axum::Extension<ai_memory_core::AuthLevel>>,
     Path((workspace, project, path)): Path<(String, String, String)>,
     Query(query): Query<HistoryQuery>,
 ) -> Response {
-    let caller = super::scope_caller_from_extensions(auth, viewer);
+    let caller = super::caller_from_auth(level, viewer);
     let history = match load(&state, caller, &workspace, &project, &path, &query).await {
         Ok(history) => history,
         Err(HistoryError::Scope(refusal)) => {
@@ -243,7 +243,10 @@ fn render(
             is_from: Some(v.id) == from_id,
             is_to: v.id == to_id,
             compare_href: v.supersedes.map_or_else(String::new, |prev| {
-                format!("{base}?from={prev}&to={}", v.id)
+                format!(
+                    "{base}?from={prev}&to={}&offset={}&limit={}",
+                    v.id, history.offset, history.limit
+                )
             }),
         })
         .collect();
@@ -289,6 +292,7 @@ fn render(
     } else {
         String::new()
     };
+    let is_listed = |id| history.versions.iter().any(|version| version.id == id);
     let view = HistoryView {
         i18n: i18n.clone(),
         workspace: workspace.to_owned(),
@@ -305,9 +309,12 @@ fn render(
         },
         shown_end,
         limit: history.limit,
+        offset: history.offset,
         newer_href,
         older_href,
         versions,
+        off_page_from: from_id.filter(|id| !is_listed(*id)),
+        off_page_to: (!is_listed(to_id)).then_some(to_id),
         from_short: history
             .from
             .as_ref()

@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use ai_memory_core::{
     ActorContext, AuthLevel, AuthorizedViewer, AutoImproveProposalId, Capability, OwnerFilter,
-    PageId, PagePath, ProjectId, UserId, WorkspaceId, is_slot_path, portable_page_key,
+    PageId, PagePath, ProjectId, WorkspaceId, is_slot_path, portable_page_key,
 };
 use ai_memory_llm::{AdmissionWaitMeter, ChatMessage, ChatRequest, LlmError, LlmProvider, Role};
 use ai_memory_store::{
@@ -283,6 +283,7 @@ struct TurnRequest<'a> {
 /// schema the model receives.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase")]
+#[schemars(transform = tag_last)]
 enum TurnStep {
     Tool {
         #[serde(default)]
@@ -318,6 +319,7 @@ enum TurnStep {
 /// sends the schema it always did.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "lowercase")]
+#[schemars(transform = tag_last)]
 enum ImageTurnStep {
     Tool {
         #[serde(default)]
@@ -338,6 +340,20 @@ enum ImageTurnStep {
         #[serde(default)]
         citations: Vec<String>,
     },
+}
+
+/// Put `kind` after the other properties of each shape. A model fills them in
+/// order, so it says what is `missing` before it decides the step; schemars
+/// 1.2.2 and later write the tag first.
+fn tag_last(schema: &mut schemars::Schema) {
+    let shapes = schema.get_mut("oneOf").and_then(|v| v.as_array_mut());
+    for shape in shapes.into_iter().flatten() {
+        if let Some(properties) = shape.get_mut("properties").and_then(|v| v.as_object_mut())
+            && let Some(kind) = properties.shift_remove("kind")
+        {
+            properties.insert("kind".to_owned(), kind);
+        }
+    }
 }
 
 impl From<ImageTurnStep> for TurnStep {
@@ -812,15 +828,10 @@ fn error_event(code: &str, message: impl Into<String>) -> TurnEvent {
 /// The grant and scope every tool of one turn runs under, resolved from the
 /// request before the first model call.
 struct TurnContext {
-    /// The viewer whose grants apply; `None` covers every unrestricted
-    /// posture (no auth, auth without authorization, root), like `/api/v1`.
-    /// Only the viewer-filtered query paths use it; every guarded scope
-    /// lookup below uses `caller`.
-    viewer: Option<UserId>,
-    /// The proxy-aware scope caller every guarded lookup of this turn runs
-    /// under (F1): a non-root trusted-proxy bearer has no `AuthorizedViewer`
-    /// and must still be gated against reserved scopes, which reducing the
-    /// caller to `Option<UserId>` would silently skip.
+    /// Who the whole turn reads as: the guarded lookups and the queries that
+    /// filter by grant take it entire. A non-root trusted-proxy bearer has no
+    /// `AuthorizedViewer` (F1); reduced to `Option<UserId>` it would look
+    /// unrestricted.
     caller: ScopeCaller,
     /// Owner filter for observation excerpts and handoff-derived text.
     owner: OwnerFilter,
@@ -1328,7 +1339,6 @@ pub(super) async fn turn_handler(
     let owner = super::api::owner_filter_for(actor.clone());
     let level = auth.map(|Extension(level)| level);
     let viewer = viewer.map(|Extension(viewer)| viewer);
-    let viewer_id = viewer.map(AuthorizedViewer::user);
     // Keep this decision identical to `require_root_for_multiuser_admin`:
     // operator distinction is read per turn, then the capability is checked
     // with the resulting boolean. Fail closed if that distinction cannot be
@@ -1437,11 +1447,11 @@ pub(super) async fn turn_handler(
         None => false,
     };
     // Without a scope the model has to name a project, and it invents names it
-    // was not given. A proxy caller has no viewer to filter the list by.
+    // was not given. A proxy caller never reads across projects.
     let list_projects = async |named: &[&str]| {
         state
             .reader
-            .readable_projects(viewer_id, named, PROJECTS_LISTED)
+            .readable_projects(caller, named, PROJECTS_LISTED)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "assistant project listing failed");
@@ -1463,7 +1473,6 @@ pub(super) async fn turn_handler(
     // After the project names were taken from the words of the person alone.
     show_earlier_mentions(&mut conversation, &mentions);
     let mut ctx = TurnContext {
-        viewer: viewer_id,
         caller,
         owner,
         session_owner,
@@ -4064,15 +4073,14 @@ async fn project_by_name(
 ) -> Result<(String, String), ToolRefusal> {
     let found = state
         .reader
-        .readable_projects(ctx.viewer, &[name], SAME_NAME_LIMIT)
+        .readable_projects(ctx.caller, &[name], SAME_NAME_LIMIT)
         .await
         .map_err(|error| {
             tracing::warn!(%error, "assistant project lookup by name failed");
             ToolRefusal::Failed
         })?
         .names;
-    // The full caller decides: a proxy bearer has no viewer for the filter in
-    // the query.
+    // The guarded lookup decides, as for every other target.
     let mut readable = Vec::new();
     for (workspace, project) in found {
         if grant_target(state, ctx, &workspace, &project).await.is_ok() {
@@ -5630,7 +5638,7 @@ async fn search_everywhere(
         asked.wordings,
         asked.embedded,
         SEARCH_LIMIT + 1,
-        ctx.viewer,
+        ctx.caller,
         excluded,
     )
     .await
@@ -5653,12 +5661,11 @@ async fn hit_lines(
     sources: &mut SourceRegistry,
 ) -> Vec<String> {
     // F2: every hit must pass the same guarded read the tools run before it
-    // reaches the model. The scopeless branch filters by `ctx.viewer`, which
-    // a proxy bearer leaves empty; the full caller closes that hole (private
-    // profiles included) without changing the store.
+    // reaches the model. The scopeless branch is already filtered by the
+    // store; this also covers a grant that ended during the turn.
     let mut lines = Vec::with_capacity(hits.len());
     for hit in hits {
-        let meta = match state.reader.page_meta_by_id(hit.id).await {
+        let meta = match state.reader.page_meta_by_id(hit.id, ctx.caller).await {
             Ok(meta) => meta,
             Err(e) => {
                 tracing::warn!(error = %e, "assistant hit metadata lookup failed");
@@ -6092,7 +6099,7 @@ async fn recent_list(
     // One more than shown, to know whether the list is whole.
     let pages = state
         .reader
-        .recent_pages_without_sessions(scope, limit + 1, ctx.viewer, filter)
+        .recent_pages_without_sessions(scope, limit + 1, ctx.caller, filter)
         .await;
     // Sessions are a list of their own: only their folder brings them along.
     let with_sessions = matches!(folder, None | Some("sessions/"));
@@ -6102,7 +6109,7 @@ async fn recent_list(
             .recent_sessions(
                 scope,
                 share_of(RECENT_LIMIT, sharing),
-                ctx.viewer,
+                ctx.caller,
                 ctx.session_owner.clone(),
             )
             .await
@@ -6645,7 +6652,6 @@ mod tests {
 
     fn ctx(scope: Option<(&str, &str)>) -> TurnContext {
         TurnContext {
-            viewer: None,
             caller: ScopeCaller::Unrestricted,
             owner: OwnerFilter::Unattributed,
             session_owner: OwnerFilter::Unattributed,
@@ -8112,16 +8118,23 @@ mod tests {
 
     #[test]
     fn the_step_schema_asks_what_is_missing_first() {
-        let schema = serde_json::to_value(schemars::schema_for!(TurnStep)).unwrap();
-        let shapes = schema["oneOf"].as_array().unwrap();
-        assert_eq!(shapes.len(), 2);
-        for shape in shapes {
-            let first = shape["properties"].as_object().unwrap().keys().next();
-            assert_eq!(first.map(String::as_str), Some("missing"), "{shape}");
-            // One more thing to say about proposals here led greetings into
-            // tools that do not exist.
-            assert!(shape["properties"]["asks_for_change"].is_object());
-            assert!(shape["properties"]["why_not_proposed"].is_null());
+        for schema in [
+            schemars::schema_for!(TurnStep),
+            schemars::schema_for!(ImageTurnStep),
+        ] {
+            let schema = serde_json::to_value(schema).unwrap();
+            let shapes = schema["oneOf"].as_array().unwrap();
+            assert_eq!(shapes.len(), 2);
+            for shape in shapes {
+                let properties = shape["properties"].as_object().unwrap();
+                let first = properties.keys().next();
+                assert_eq!(first.map(String::as_str), Some("missing"), "{shape}");
+                assert!(properties["kind"].is_object(), "{shape}");
+                // One more thing to say about proposals here led greetings into
+                // tools that do not exist.
+                assert!(properties["asks_for_change"].is_object());
+                assert!(!properties.contains_key("why_not_proposed"));
+            }
         }
         // A model that owes a proposal is not offered the answer again.
         let owed = serde_json::to_value(schemars::schema_for!(OwedStep)).unwrap();

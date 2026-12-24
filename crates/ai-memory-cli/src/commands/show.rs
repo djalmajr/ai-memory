@@ -15,6 +15,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::style::Stylize as _;
 use crossterm::{cursor, execute, terminal};
 use serde::{Deserialize, Serialize};
+use unicode_width::{UnicodeWidthChar as _, UnicodeWidthStr as _};
 
 use crate::cli::{
     InstallInstructionsArgs, InstallSkillsAgent, RunArgs, RunHarnessChoice, ShowArgs,
@@ -460,10 +461,8 @@ fn print_json(
             .map(|choice| harness_name(*choice))
             .collect(),
     };
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    serde_json::to_writer_pretty(&mut out, &output).context("rendering project list JSON")?;
-    writeln!(out)?;
+    let json = serde_json::to_string_pretty(&output).context("rendering project list JSON")?;
+    crate::terminal::outln!("{json}")?;
     Ok(())
 }
 
@@ -532,11 +531,9 @@ fn scan_for_projects(root: &Path) -> Vec<PathBuf> {
             found.push(canonical);
         }
     }
-    found.sort_by(|left, right| {
-        directory_modified_us(right)
-            .cmp(&directory_modified_us(left))
-            .then_with(|| left.cmp(right))
-    });
+    // Read each mtime once: an agent creating files in a project changes it
+    // mid-sort, and a comparator that re-reads it can panic (#3096).
+    found.sort_by_cached_key(|path| (std::cmp::Reverse(directory_modified_us(path)), path.clone()));
     found
 }
 
@@ -697,7 +694,7 @@ fn humanize_age(timestamp: Option<&str>) -> String {
     let Ok(then) = raw.parse::<jiff::Timestamp>() else {
         return "unknown activity".to_owned();
     };
-    super::humanize_age_secs((jiff::Timestamp::now() - then).get_seconds())
+    super::humanize_age_secs((jiff::Timestamp::now() - then).as_secs())
 }
 
 pub(super) fn harness_name(harness: RunHarnessChoice) -> String {
@@ -1088,16 +1085,21 @@ fn scroll_offset(selected: usize, total: usize, viewport: usize, current: usize)
     offset.min(total.saturating_sub(viewport))
 }
 
+/// Cut `text` to at most `width` terminal columns.
 fn truncate(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    if text.chars().count() <= width {
+    if text.width() <= width {
         return text.to_owned();
     }
+    let mut used = 1; // the ellipsis
     let mut output = text
         .chars()
-        .take(width.saturating_sub(1))
+        .take_while(|character| {
+            used += character.width().unwrap_or(0);
+            used <= width
+        })
         .collect::<String>();
     output.push('…');
     output
@@ -1136,7 +1138,7 @@ fn draw(
             &terminal_text(&choice.label),
             width.saturating_sub(marker.len()),
         );
-        let used = marker.len() + label.chars().count();
+        let used = marker.len() + label.width();
         if index == selected {
             write!(
                 out,
@@ -1190,6 +1192,18 @@ fn clear(drawn: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row wider than the terminal wraps, and the next redraw then moves up
+    /// too few lines and leaves the old rows on screen.
+    #[test]
+    fn truncate_measures_terminal_columns_not_characters() {
+        assert_eq!(truncate("日本語", 6), "日本語");
+        assert_eq!(truncate("日本語", 5), "日本…");
+        assert_eq!(truncate("日本語", 4), "日…");
+        assert_eq!(truncate("checkout", 5), "chec…");
+        assert_eq!(truncate("日", 1), "…");
+        assert_eq!(truncate("日", 0), "");
+    }
 
     #[test]
     fn search_matches_names_case_insensitively_and_keeps_original_indices() {

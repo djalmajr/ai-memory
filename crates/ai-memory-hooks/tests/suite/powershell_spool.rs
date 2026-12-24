@@ -146,6 +146,8 @@ fn run_powershell(program: &str, home: &Path, envs: &[(&str, &str)]) -> std::pro
         .env_remove("AI_MEMORY_AUTH_TOKEN")
         .env_remove("AI_MEMORY_HOOK_URL")
         .env_remove("AI_MEMORY_SESSION_ID")
+        .env_remove("AI_MEMORY_SESSION_ORIGIN")
+        .env_remove("AI_MEMORY_LINEAGE")
         .env_remove("AI_MEMORY_CAPTURE_OWNER");
     for (key, value) in envs {
         command.env(key, value);
@@ -513,7 +515,14 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
          Record-Slot 'ws-start'; \
          Invoke-AiMemoryHook -Event 'post-tool-use' -Agent 'devin'; \
          Invoke-AiMemoryHook -Event 'session-end' -Agent 'devin'; \
-         Record-Slot 'ws-end'",
+         Record-Slot 'ws-end'; \
+         [System.IO.File]::WriteAllText($slot, \"  new-slot `r`n\"); \
+         [System.IO.File]::WriteAllText(\"$slot.retired\", \" old-slot`r`n\"); \
+         $query = Get-AiMemorySessionIdQuery -Agent 'devin' -Event 'post-tool-use'; \
+         Add-Content -LiteralPath $report -Value ('late-retirement=' + $query); \
+         [System.IO.File]::WriteAllText(\"$slot.retired\", \"  new-slot `r`n\"); \
+         $query = Get-AiMemorySessionIdQuery -Agent 'devin' -Event 'post-tool-use'; \
+         Add-Content -LiteralPath $report -Value ('retired-fallback-replaced=' + ($query -clike '&session_id=devin-*'))",
         lib = hook_lib()
     );
 
@@ -560,6 +569,8 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
             "pin-nested=present:stale-slot",
             expected_ws.as_str(),
             "ws-end=missing",
+            "late-retirement=&session_id=new-slot",
+            "retired-fallback-replaced=True",
         ]
     );
 
@@ -591,4 +602,136 @@ fn powershell_devin_session_id_pin_and_native_precedence() {
             "expected {minted_qs} in {request:?}"
         );
     }
+}
+
+#[test]
+fn powershell_hook_forwards_only_exact_lowercase_automation_session_origin() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let receiver = thread::spawn(move || {
+        let resp = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        serve_requests(&listener, &stop_flag, resp)
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let program = format!(
+        ". '{lib}'; \
+         $repo = $env:AI_MEMORY_TEST_REPO; \
+         $payload = @{{ cwd = $repo; session_id = 'origin-ps-1'; prompt = 'hi' }} | ConvertTo-Json -Compress; \
+         function Read-AiMemoryStdin {{ $payload }}; \
+         foreach ($v in @('automation', ' automation ', 'Automation', 'auto mation', 'interactive')) {{ \
+             $env:AI_MEMORY_SESSION_ORIGIN = $v; \
+             Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex' \
+         }}; \
+         Remove-Item Env:AI_MEMORY_SESSION_ORIGIN -ErrorAction SilentlyContinue; \
+         Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'",
+        lib = hook_lib()
+    );
+
+    let output = run_powershell(
+        &program,
+        home.path(),
+        &[
+            ("AI_MEMORY_HOOK_URL", server.as_str()),
+            ("AI_MEMORY_DATA_DIR", data_dir.to_str().unwrap()),
+            ("AI_MEMORY_TEST_REPO", repo.to_str().unwrap()),
+        ],
+    );
+    stop.store(true, Ordering::Release);
+    let requests = receiver.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "PowerShell session_origin harness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.len(), 6, "unexpected: {requests:?}");
+    let expected = [true, true, false, false, false, false];
+    for (req, should_forward) in requests.iter().zip(expected) {
+        if should_forward {
+            assert!(
+                req.contains("&session_origin=automation"),
+                "expected &session_origin=automation in {req:?}"
+            );
+        } else {
+            assert!(
+                !req.contains("session_origin="),
+                "unexpected session_origin in {req:?}"
+            );
+        }
+    }
+}
+
+/// `AI_MEMORY_LINEAGE` (#2702) follows the native hook's rule: a valid key is
+/// trimmed and forwarded, a blank one is silent, and an invalid one is dropped
+/// with a stderr line that never echoes it while the event still posts.
+#[test]
+fn powershell_hook_forwards_only_a_valid_lineage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let receiver = thread::spawn(move || {
+        let resp = b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        serve_requests(&listener, &stop_flag, resp)
+    });
+
+    let home = tempfile::tempdir().unwrap();
+    let data_dir = home.path().join("data");
+    let repo = home.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    let program = format!(
+        ". '{lib}'; \
+         $repo = $env:AI_MEMORY_TEST_REPO; \
+         $payload = @{{ cwd = $repo; session_id = 'lineage-ps-1'; prompt = 'hi' }} | ConvertTo-Json -Compress; \
+         function Read-AiMemoryStdin {{ $payload }}; \
+         foreach ($v in @(' orca:bot-7.chat_42 ', '   ', 'has space', 'semi;colon')) {{ \
+             $env:AI_MEMORY_LINEAGE = $v; \
+             Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex' \
+         }}; \
+         Remove-Item Env:AI_MEMORY_LINEAGE -ErrorAction SilentlyContinue; \
+         Invoke-AiMemoryHook -Event 'user-prompt' -Agent 'codex'",
+        lib = hook_lib()
+    );
+
+    let output = run_powershell(
+        &program,
+        home.path(),
+        &[
+            ("AI_MEMORY_HOOK_URL", server.as_str()),
+            ("AI_MEMORY_DATA_DIR", data_dir.to_str().unwrap()),
+            ("AI_MEMORY_TEST_REPO", repo.to_str().unwrap()),
+        ],
+    );
+    stop.store(true, Ordering::Release);
+    let requests = receiver.join().unwrap();
+
+    assert!(
+        output.status.success(),
+        "PowerShell lineage harness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.len(), 5, "every event still posts: {requests:?}");
+    assert!(
+        requests[0].contains("&lineage=orca%3Abot-7.chat_42"),
+        "expected the trimmed, encoded lineage in {:?}",
+        requests[0]
+    );
+    for req in &requests[1..] {
+        assert!(!req.contains("lineage="), "unexpected lineage in {req:?}");
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("ignoring AI_MEMORY_LINEAGE").count(),
+        2,
+        "one diagnostic per invalid value: {stderr}"
+    );
+    assert!(!stderr.contains("has space") && !stderr.contains("semi;colon"));
 }

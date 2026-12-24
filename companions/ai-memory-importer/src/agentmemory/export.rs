@@ -84,6 +84,8 @@ pub(crate) struct ExportArgs {
     pub(crate) dest_prefix: String,
     #[arg(long, env = "AI_MEMORY_SERVER_URL", default_value = DEFAULT_SERVER_URL)]
     pub(crate) server_url: String,
+    #[command(flatten)]
+    pub(crate) auth: crate::AuthArgs,
     /// Write the pages. Without this flag the command only prints a plan.
     #[arg(long)]
     pub(crate) apply: bool,
@@ -484,7 +486,11 @@ pub(crate) async fn run(args: ExportArgs) -> Result<()> {
     }
     manifest.write(manifest_path)?;
 
-    let client = ImportClient::new(&args.server_url)?;
+    let client = ImportClient::connect(
+        &args.server_url,
+        args.auth.auth_token_file.as_deref(),
+        args.auth.data_dir.as_deref(),
+    )?;
     let destinations: BTreeSet<Destination> = plan
         .pages
         .iter()
@@ -951,7 +957,12 @@ pub(crate) fn plan(
     let mut summary_by_session: HashMap<&str, &Summary> = HashMap::new();
     for summary in &summaries {
         validate_id(&summary.session_id, "summary session")?;
-        summary_by_session.insert(summary.session_id.as_str(), summary);
+        if summary_by_session
+            .insert(summary.session_id.as_str(), summary)
+            .is_some()
+        {
+            bail!("duplicate summary for session {:?}", summary.session_id);
+        }
     }
     let mut session_ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
     for summary in &summaries {

@@ -1,7 +1,7 @@
 //! Scoped metadata for the human operations dashboard.
 
 use ai_memory_core::{
-    AgentKind, AgentMessage, MessageBox, MessageState, OwnerFilter, ProjectId, SessionId, UserId,
+    AgentKind, AgentMessage, MessageBox, MessageState, OwnerFilter, ProjectId, SessionId,
     WorkspaceId,
 };
 use rusqlite::params;
@@ -42,14 +42,36 @@ pub struct AgentUsage {
     pub calls: u64,
 }
 
+/// The keyset-paged mailbox history, newest first. `after` adds the exclusive
+/// cursor, a row value so the mailbox cursor index seeks to it.
+pub(crate) fn history_sql(mailbox: MessageBox, after: bool) -> String {
+    let side = match mailbox {
+        MessageBox::Inbox => "to",
+        MessageBox::Outbox => "from",
+    };
+    let (state, cursor) = if after {
+        ("?5", " AND (created_at, id) < (?4, ?6)")
+    } else {
+        ("?4", "")
+    };
+    format!(
+        "SELECT {} FROM agent_messages \
+         WHERE {side}_workspace_id=?1 AND {side}_project_id=?2 \
+           AND ({state} IS NULL OR state={state}){cursor} \
+         ORDER BY created_at DESC,id DESC LIMIT ?3",
+        crate::ops::MESSAGE_COLUMNS
+    )
+}
+
 impl ReaderPool {
     /// List registered project/harness recipients in one access-filtered query.
     pub async fn registered_agents(
         &self,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<Vec<RegisteredAgent>> {
+        let caller = viewer.into();
         self.with_conn(move |conn| {
-            let visible = crate::reader::readable_repository_predicate("p.id", viewer);
+            let visible = crate::reader::readable_repository_predicate("p.id", caller);
             let mut stmt = conn.prepare(&format!(
                 "SELECT w.name,p.name,s.agent_kind FROM sessions s \
                  JOIN projects p ON p.id=s.project_id AND p.workspace_id=s.workspace_id \
@@ -125,17 +147,57 @@ impl ReaderPool {
         .await
     }
 
-    /// Pending shared mail and mail addressed to this harness, without claiming.
+    /// Pending mail this harness and session could claim, without claiming:
+    /// shared mail, mail addressed to `agent`, and mail addressed to `session`
+    /// (#2745). Mail addressed to another session is not counted; without a
+    /// session only unaddressed mail is. Expired mail is not counted (#2857),
+    /// and neither is mail addressed to an environment (#3008).
+    /// The count reads the pop's own claim predicate.
     pub async fn pending_messages_for_agent(
         &self,
         ws: WorkspaceId,
         project: ProjectId,
         agent: AgentKind,
+        session: Option<SessionId>,
     ) -> StoreResult<u64> {
-        self.with_conn(move |conn| Ok(conn.query_row(
-            "SELECT COUNT(*) FROM agent_messages WHERE to_workspace_id=?1 AND to_project_id=?2 AND state='pending' AND (to_agent IS NULL OR to_agent=?3)",
-            params![ws.as_bytes(),project.as_bytes(),agent.as_str()],|r|r.get(0)
-        )?)).await
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM agent_messages \
+                     WHERE to_workspace_id = :ws AND to_project_id = :proj AND {}",
+                    crate::ops::CLAIMABLE_MESSAGE_PREDICATE
+                ),
+                rusqlite::named_params! {
+                    ":ws": ws.as_bytes(),
+                    ":proj": project.as_bytes(),
+                    ":agent": agent.as_str(),
+                    ":session": session.as_ref().map(|s| &s.as_bytes()[..]),
+                    // The notice callers declare no environment (#3008), so
+                    // environment-addressed mail is not counted for them.
+                    ":environment": None::<&str>,
+                    ":now": jiff::Timestamp::now().as_microsecond(),
+                },
+                |r| r.get(0),
+            )?)
+        })
+        .await
+    }
+
+    /// Count all messages held for editing in the recipient inbox, regardless of pagination.
+    pub async fn editing_message_count(
+        &self,
+        ws: WorkspaceId,
+        project: ProjectId,
+    ) -> StoreResult<usize> {
+        self.with_conn(move |conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM agent_messages \
+                 WHERE to_workspace_id = ?1 AND to_project_id = ?2 AND state = 'editing'",
+                params![ws.as_bytes(), project.as_bytes()],
+                |row| row.get(0),
+            )?)
+        })
+        .await
     }
 
     /// Read queued and historical mail without claiming it. The opposite
@@ -167,55 +229,34 @@ impl ReaderPool {
         limit: usize,
         after: Option<(i64, ai_memory_core::MessageId)>,
     ) -> StoreResult<Vec<AgentMessage>> {
-        self.with_conn(move |conn| {
-            let scope = match mailbox {
-                MessageBox::Inbox => "to_workspace_id",
-                MessageBox::Outbox => "from_workspace_id",
-            };
-            let proj = match mailbox {
-                MessageBox::Inbox => "to_project_id",
-                MessageBox::Outbox => "from_project_id",
-            };
-            match after {
-                Some((after_created_at, after_id)) => {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
-                         AND (?5 IS NULL OR state=?5) \
-                         AND (created_at < ?4 OR (created_at = ?4 AND id < ?6)) \
-                         ORDER BY created_at DESC,id DESC LIMIT ?3",
-                        crate::ops::MESSAGE_COLUMNS
-                    ))?;
-                    let rows = stmt.query_map(
-                        params![
-                            ws.as_bytes(),
-                            project.as_bytes(),
-                            limit.clamp(1, 100) as i64,
-                            after_created_at,
-                            state.map(|s| s.as_str()),
-                            after_id.as_bytes(),
-                        ],
-                        crate::ops::row_to_agent_message,
-                    )?;
-                    rows.map(|r| r?).collect()
-                }
-                None => {
-                    let mut stmt = conn.prepare(&format!(
-                        "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
-                         AND (?4 IS NULL OR state=?4) \
-                         ORDER BY created_at DESC,id DESC LIMIT ?3",
-                        crate::ops::MESSAGE_COLUMNS
-                    ))?;
-                    let rows = stmt.query_map(
-                        params![
-                            ws.as_bytes(),
-                            project.as_bytes(),
-                            limit.clamp(1, 100) as i64,
-                            state.map(|s| s.as_str()),
-                        ],
-                        crate::ops::row_to_agent_message,
-                    )?;
-                    rows.map(|r| r?).collect()
-                }
+        self.with_conn(move |conn| match after {
+            Some((after_created_at, after_id)) => {
+                let mut stmt = conn.prepare(&history_sql(mailbox, true))?;
+                let rows = stmt.query_map(
+                    params![
+                        ws.as_bytes(),
+                        project.as_bytes(),
+                        limit.clamp(1, 100) as i64,
+                        after_created_at,
+                        state.map(|s| s.as_str()),
+                        after_id.as_bytes(),
+                    ],
+                    crate::ops::row_to_agent_message,
+                )?;
+                rows.map(|r| r?).collect()
+            }
+            None => {
+                let mut stmt = conn.prepare(&history_sql(mailbox, false))?;
+                let rows = stmt.query_map(
+                    params![
+                        ws.as_bytes(),
+                        project.as_bytes(),
+                        limit.clamp(1, 100) as i64,
+                        state.map(|s| s.as_str()),
+                    ],
+                    crate::ops::row_to_agent_message,
+                )?;
+                rows.map(|r| r?).collect()
             }
         })
         .await
@@ -240,9 +281,14 @@ impl ReaderPool {
                 MessageBox::Inbox => "to_project_id",
                 MessageBox::Outbox => "from_project_id",
             };
+            // Only the pending view tracks deliverable mail. The unfiltered
+            // history and the editing view must keep their rows until removal.
+            let pending_at = (state == Some(MessageState::Pending))
+                .then(|| jiff::Timestamp::now().as_microsecond());
             let mut stmt = conn.prepare(&format!(
                 "SELECT {} FROM agent_messages WHERE {scope}=?1 AND {proj}=?2 \
                  AND (?5 IS NULL OR state=?5) \
+                 AND (?6 IS NULL OR expires_at IS NULL OR expires_at > ?6) \
                  ORDER BY created_at DESC,id DESC LIMIT ?3 OFFSET ?4",
                 crate::ops::MESSAGE_COLUMNS
             ))?;
@@ -253,6 +299,7 @@ impl ReaderPool {
                     limit.clamp(1, 100) as i64,
                     offset.min(i64::MAX as usize) as i64,
                     state.map(|s| s.as_str()),
+                    pending_at,
                 ],
                 crate::ops::row_to_agent_message,
             )?;

@@ -1,7 +1,7 @@
 //! Version-specific, access-filtered knowledge evidence.
 use crate::{ReaderPool, RelatedPage, StoreResult};
 use ai_memory_core::{
-    ObservationId, ObservationKind, OwnerFilter, PageId, ProjectId, SessionId, UserId, WorkspaceId,
+    ObservationId, ObservationKind, OwnerFilter, PageId, ProjectId, SessionId, WorkspaceId,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -82,7 +82,7 @@ struct PageProvenanceQuery {
     ws: WorkspaceId,
     project: ProjectId,
     path: String,
-    viewer: Option<UserId>,
+    viewer: crate::ScopeCaller,
     owner: OwnerFilter,
     offset: usize,
     disagreement_limit: Option<usize>,
@@ -202,7 +202,7 @@ impl ReaderPool {
         ws: WorkspaceId,
         project: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         owner: OwnerFilter,
         offset: usize,
     ) -> StoreResult<Option<PageProvenance>> {
@@ -210,7 +210,7 @@ impl ReaderPool {
             ws,
             project,
             path,
-            viewer,
+            viewer: viewer.into(),
             owner,
             offset,
             disagreement_limit: Some(20),
@@ -228,7 +228,7 @@ impl ReaderPool {
         ws: WorkspaceId,
         project: ProjectId,
         path: String,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
         owner: OwnerFilter,
         offset: usize,
     ) -> StoreResult<Option<PageProvenance>> {
@@ -236,7 +236,7 @@ impl ReaderPool {
             ws,
             project,
             path,
-            viewer,
+            viewer: viewer.into(),
             owner,
             offset,
             disagreement_limit: None,

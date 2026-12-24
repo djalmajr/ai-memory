@@ -41,7 +41,8 @@ askama.workspace = true
 # Stream adapter for the assistant's SSE responses (already a workspace dep;
 # axum's `Sse` needs a `Stream`, and tokio's channel is not one by itself).
 futures-util.workspace = true
-pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+mermaid-rs-renderer.workspace = true
+pulldown-cmark = { workspace = true, features = ["html"] }
 
 [build-dependencies]
 anyhow.workspace = true

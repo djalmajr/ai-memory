@@ -245,6 +245,7 @@ async fn dashboard_metric_links_sort_filter_and_reject_unknown_views() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -365,6 +366,59 @@ async fn smoke_page_view_returns_200() {
 }
 
 #[tokio::test]
+async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // A body that tries to close the holding element and open a script.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/share.md",
+        "# Share\n\n- **bold** item\n\n</textarea><script>alert(1)</script>",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/notes/share.md")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+
+    let start = text
+        .find(r#"<textarea id="page-markdown""#)
+        .expect("source holder");
+    let holder = &text[start..start + text[start..].find("</textarea>").unwrap()];
+    // The source, not the rendered HTML, with its leading H1 kept.
+    assert!(holder.contains("# Share"), "{holder}");
+    assert!(holder.contains("- **bold** item"), "{holder}");
+    // The first `</textarea>` after the holder opens is the template's own,
+    // so the body's copy and its script tag arrived escaped.
+    assert!(!holder.contains("<script>"), "{holder}");
+    assert!(holder.contains("&lt;script&gt;alert(1)"), "{holder}");
+    assert!(text.contains("data-copy-markdown"), "copy action");
+    assert!(
+        text.contains(r#"data-download-markdown data-filename="notes/share.md""#),
+        "download action names the file"
+    );
+}
+
+#[tokio::test]
 async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -433,6 +487,47 @@ async fn page_view_keeps_a_leading_h1_that_is_not_the_title() {
             && !text.contains(r#"<h1 id="same-title">Same title</h1>"#),
         "an H1 that repeats the title should not render twice: {text}"
     );
+}
+
+#[tokio::test]
+async fn page_view_preserves_the_anchor_of_a_deduplicated_title() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/build.md",
+        "# Build Instructions\n\n[Jump](#build-instructions)\n\n## Build Instructions\n\nContent.",
+    ))
+    .await
+    .unwrap();
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let (status, html) = get_text(&app, "/w/default/scratch/p/notes/build.md", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        html.contains(r##"href="#build-instructions">Jump</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"id="build-instructions">Build Instructions</h1>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h2 id="build-instructions-1">Build Instructions</h2>"#),
+        "{html}"
+    );
+    assert_eq!(html.matches(r#"id="build-instructions""#).count(), 1);
+    assert_eq!(html.matches(">Build Instructions</h1>").count(), 1);
 }
 
 // ── /web HTML chrome for multi-user attribution ──────────────────────
@@ -843,6 +938,57 @@ async fn web_search_without_a_term_lists_recent_pages() {
     assert!(!empty.contains("most recently updated pages"), "{empty}");
 }
 
+#[tokio::test]
+async fn web_search_without_a_term_filters_recent_pages_before_the_limit() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let project = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let mut matching = new_page(ws, project, "keep.md", "Matching decision", "body");
+    matching.frontmatter_json = serde_json::json!({"kind": "decision"});
+    store.writer.upsert_page(matching).await.unwrap();
+
+    // The ten newest pages each match one of the two filters.
+    for i in 0..10 {
+        let mut newer = new_page(
+            ws,
+            project,
+            &format!("recent-{i}.md"),
+            "Other recent page",
+            "body",
+        );
+        if i % 2 == 0 {
+            newer.frontmatter_json = serde_json::json!({"kind": "decision"});
+            newer.tier = Tier::Episodic;
+        }
+        store.writer.upsert_page(newer).await.unwrap();
+    }
+
+    let web = router(store.reader, wiki);
+    for uri in [
+        "/search?kind=decision&tier=semantic",
+        "/search?scope=default/scratch&kind=decision&tier=semantic",
+    ] {
+        let (status, html) = get_text(&web, uri, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            html.contains("Matching decision"),
+            "{uri} omitted the matching page"
+        );
+        assert!(
+            !html.contains("Other recent page"),
+            "{uri} included an unrelated page"
+        );
+    }
+}
+
 async fn search_body_with_pages_at(n: usize, uri: &str) -> String {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -1080,6 +1226,195 @@ async fn encoded_markdown_links_resolve_and_remain_in_the_source_scope() {
     let html = std::str::from_utf8(&body).unwrap();
     assert!(html.contains("Home target"));
     assert!(!html.contains("Sibling target") && !html.contains("Foreign target"));
+}
+
+/// Reading the page and checking its links on disk must not hold an async
+/// worker: a FIFO in the page's place stalls the read until a writer comes,
+/// and the runtime's only worker has to keep running other tasks meanwhile.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_slow_page_file_does_not_stall_the_async_worker() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(ws, proj, "slow.md", "# Slow"))
+        .await
+        .unwrap();
+    let file = tmp.path().join(format!("wiki/{ws}/{proj}/slow.md"));
+    std::fs::remove_file(&file).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ticks);
+    let heartbeat = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    // Opening the FIFO for writing waits for the reader, so `before` is taken
+    // while the handler is already blocked in its read.
+    let writer = std::thread::spawn(move || {
+        use std::io::Write as _;
+        let mut fifo = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let before = ticks.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let during = ticks.load(Ordering::Relaxed) - before;
+        fifo.write_all(b"# Slow\n\nArrived [late](other.md).\n")
+            .unwrap();
+        during
+    });
+    let response = router(store.reader.clone(), wiki)
+        .oneshot(
+            Request::builder()
+                .uri("/w/default/scratch/p/slow.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    heartbeat.abort();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("Arrived"));
+    assert!(writer.join().unwrap() > 0, "the worker was blocked");
+}
+
+/// #2839: a nested page's body links open the pages its link index lists.
+/// `./` and `../` links resolve from the page's directory; a bare link opens
+/// the project-root page when one exists in the same project and the page
+/// beside it otherwise.
+#[tokio::test]
+async fn nested_page_body_links_open_the_pages_the_link_index_lists() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // A root `c.md` in a sibling project must not count as existing here.
+    let other = store
+        .writer
+        .get_or_create_project(ws, "other", None)
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(ws, other, "c.md", "# Foreign root c"))
+        .await
+        .unwrap();
+    wiki.write_page(wiki_req(ws, other, "guide.md", "# Foreign guide"))
+        .await
+        .unwrap();
+    for (path, body) in [
+        ("decisions/my note.md", "# Decision\n\n## Details\n\nWhy."),
+        ("concepts/b.md", "# Sibling\n\nNested sibling."),
+        ("b.md", "# Root page\n\nAt the root."),
+        ("concepts/c.md", "# Only beside\n\nNo root c."),
+        ("concepts/guide.md", "# Guide\n\n## Setup\n\nInstall steps."),
+        (
+            "concepts/a.md",
+            "[decision](<../decisions/my note.md#details>), [sibling](./b.md), \
+             [beside](c.md), [root](b.md) and [setup](guide#setup)",
+        ),
+    ] {
+        wiki.write_page(wiki_req(ws, proj, path, body))
+            .await
+            .unwrap();
+    }
+    let links = store
+        .reader
+        .page_links(ws, proj, "concepts/a.md".into(), None)
+        .await
+        .unwrap();
+    let mut indexed: Vec<String> = links.links.iter().map(|l| l.path.clone()).collect();
+    indexed.sort_unstable();
+    assert_eq!(
+        indexed,
+        [
+            "b.md",
+            "concepts/b.md",
+            "concepts/c.md",
+            "concepts/guide.md",
+            "decisions/my note.md"
+        ]
+    );
+
+    let app = router(store.reader.clone(), wiki.clone());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/w/default/scratch/p/concepts/a.md")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let html = std::str::from_utf8(&body).unwrap();
+    // Only the rendered body: the sidebar lists the index's links too.
+    let start = html.find(r#"<div class="markdown-body">"#).unwrap();
+    let markdown_body = &html[start..start + html[start..].find("</div>").unwrap()];
+    let mut rendered: Vec<String> = markdown_body
+        .split(r#"href="w/default/scratch/p/"#)
+        .skip(1)
+        .filter_map(|rest| rest.split(['"', '#']).next())
+        .map(|href| href.replace("%20", " "))
+        .collect();
+    rendered.sort_unstable();
+    assert_eq!(rendered, indexed, "{markdown_body}");
+    assert!(
+        html.contains(r##"href="w/default/scratch/p/decisions/my%20note.md#details""##),
+        "{html}"
+    );
+    assert!(
+        markdown_body.contains(r##"href="w/default/scratch/p/concepts/guide.md#setup""##),
+        "{markdown_body}"
+    );
+    assert!(!html.contains(r#"href="../decisions"#), "{html}");
+
+    for (uri, text) in [
+        ("/w/default/scratch/p/decisions/my%20note.md", "Why."),
+        ("/w/default/scratch/p/concepts/b.md", "Nested sibling."),
+        ("/w/default/scratch/p/concepts/c.md", "No root c."),
+        ("/w/default/scratch/p/concepts/guide.md", "Install steps."),
+        ("/w/default/scratch/p/b.md", "At the root."),
+    ] {
+        let target = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(target.status(), StatusCode::OK, "{uri}");
+        let body = axum::body::to_bytes(target.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&body).unwrap().contains(text), "{uri}");
+    }
 }
 
 #[tokio::test]
@@ -2020,6 +2355,7 @@ async fn seed_session(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -3213,6 +3549,128 @@ async fn api_handoff_listing_serves_body_to_named_caller() {
 }
 
 #[tokio::test]
+async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synthesizing_nulls() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let author_session = ai_memory_core::SessionId::from_native("author-session-1");
+    let receiver_session = ai_memory_core::SessionId::from_native("receiver-session-2");
+    for (id, agent) in [
+        (author_session, ai_memory_core::AgentKind::ClaudeCode),
+        (receiver_session, ai_memory_core::AgentKind::Codex),
+    ] {
+        store
+            .writer
+            .begin_session(ai_memory_core::NewSession {
+                occurred_at: None,
+                id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: agent,
+                cwd: None,
+                actor_user: Some(user_key("alice").storage_key()),
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut with_sessions = handoff_for(ws, proj, "with_sessions", Some(&user_key("alice")));
+    with_sessions.from_session_id = Some(author_session);
+    let hid_with = store.writer.insert_handoff(with_sessions).await.unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: hid_with,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: ai_memory_core::AgentKind::Codex,
+                accepting_session: Some(receiver_session),
+                accepting_user: Some(user_key("alice").storage_key()),
+                owner_filter: ai_memory_core::OwnerFilter::User(user_key("alice").storage_key()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap()
+    );
+
+    let hid_null = store
+        .writer
+        .insert_handoff(handoff_for(
+            ws,
+            proj,
+            "null_sessions",
+            Some(&user_key("alice")),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .writer
+            .accept_handoff(ai_memory_core::HandoffAcceptance {
+                handoff_id: hid_null,
+                workspace_id: ws,
+                project_id: proj,
+                accepting_agent: ai_memory_core::AgentKind::Other,
+                accepting_session: None,
+                accepting_user: Some(user_key("alice").storage_key()),
+                owner_filter: ai_memory_core::OwnerFilter::User(user_key("alice").storage_key()),
+                receiving_cwd: None,
+            })
+            .await
+            .unwrap()
+    );
+
+    let app = api_router(store.reader.clone(), wiki.clone());
+    let resp = app
+        .oneshot(api_req(
+            "/workspaces/default/projects/scratch/handoffs?state=accepted",
+            Some("alice"),
+            Some(ai_memory_core::AuthLevel::User),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json: Value = serde_json::from_slice(&raw).unwrap();
+    let entries = json["handoffs"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{json}");
+
+    let recorded = entries
+        .iter()
+        .find(|e| e["id"] == hid_with.to_string())
+        .unwrap();
+    assert_eq!(recorded["from_session_id"], author_session.to_string());
+    assert_eq!(recorded["accepted_by"], "user:alice");
+    assert_eq!(recorded["accepted_by_agent"], "codex");
+    assert_eq!(
+        recorded["accepted_by_session"],
+        receiver_session.to_string()
+    );
+
+    let unrecorded = entries
+        .iter()
+        .find(|e| e["id"] == hid_null.to_string())
+        .unwrap();
+    assert!(unrecorded["from_session_id"].is_null());
+    assert_eq!(unrecorded["accepted_by"], "user:alice");
+    assert_eq!(unrecorded["accepted_by_agent"], "other");
+    assert!(unrecorded["accepted_by_session"].is_null());
+}
+
+#[tokio::test]
 async fn api_workspace_overview_health_detail_lists_pages() {
     let (_tmp, store, wiki) = setup().await;
     let ws = store
@@ -3404,6 +3862,12 @@ async fn api_search_empty_query_returns_empty_array() {
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("private, no-store")
+    );
 
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
@@ -3413,6 +3877,89 @@ async fn api_search_empty_query_returns_empty_array() {
         json.as_array().expect("array").is_empty(),
         "empty query yields no hits: {json}"
     );
+}
+
+/// A blank `q` answers `[]` only for a request whose scope is valid: the scope
+/// rules do not depend on the search term.
+#[tokio::test]
+async fn api_search_validates_scope_before_answering_an_empty_query() {
+    let (_tmp, store, wiki) = setup().await;
+
+    for (uri, status) in [
+        ("/search?q=&workspace=default", StatusCode::BAD_REQUEST),
+        (
+            "/search?q=%20&workspace=nope&project=nope",
+            StatusCode::NOT_FOUND,
+        ),
+    ] {
+        let app = api_router(store.reader.clone(), wiki.clone());
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), status, "{uri}");
+    }
+
+    let scopes: Vec<Value> = (0..26)
+        .map(|i| serde_json::json!({"workspace": "default", "project": format!("p{i}")}))
+        .collect();
+    let app = api_router(store.reader.clone(), wiki.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/search")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"q": "", "scopes": scopes}).to_string(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn api_extractor_errors_use_the_json_error_envelope() {
+    let (_tmp, store, wiki) = setup().await;
+    let app =
+        api_router(store.reader.clone(), wiki).layer(axum::extract::DefaultBodyLimit::max(24));
+    let get = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
+    let post = |content_type: &str, body: &'static str| {
+        Request::post("/search")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(body))
+            .unwrap()
+    };
+    for (request, status) in [
+        (
+            get("/workspaces/team/projects/app/sessions?limit=abc"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            get("/workspaces/team/overview?limit=1&limit=2"),
+            StatusCode::BAD_REQUEST,
+        ),
+        (post("application/json", "{"), StatusCode::BAD_REQUEST),
+        (
+            post("application/json", r#"{"limit":"bad"}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (post("text/plain", "{}"), StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        (
+            post("application/json", r#"{"q":"too long for this request"}"#),
+            StatusCode::PAYLOAD_TOO_LARGE,
+        ),
+    ] {
+        let uri = request.uri().clone();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{uri}");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "{uri}"
+        );
+        let json = json_body(response).await;
+        assert!(
+            json["error"].as_str().is_some_and(|s| !s.is_empty()),
+            "{uri}: {json}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3778,6 +4325,23 @@ async fn api_cors_supports_conditional_page_reads() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], origin);
+    // The echoed origin depends on the request, so caches must vary on it.
+    for response in [&preflight, &resp] {
+        let vary: Vec<_> = response
+            .headers()
+            .get_all(header::VARY)
+            .iter()
+            .flat_map(|value| value.to_str().unwrap().split(','))
+            .map(|name| name.trim().to_ascii_lowercase())
+            .collect();
+        for name in [
+            header::ORIGIN,
+            header::ACCESS_CONTROL_REQUEST_METHOD,
+            header::ACCESS_CONTROL_REQUEST_HEADERS,
+        ] {
+            assert!(vary.iter().any(|v| v == name.as_str()), "{vary:?}");
+        }
+    }
     assert_eq!(
         resp.headers()[header::ACCESS_CONTROL_ALLOW_CREDENTIALS],
         "true"
@@ -4404,6 +4968,7 @@ async fn project_view_shows_agent_attribution() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4478,6 +5043,7 @@ async fn project_view_shows_session_token_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4551,6 +5117,7 @@ async fn project_view_ranks_live_token_responses_and_flags_large_usage() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4605,6 +5172,78 @@ async fn project_view_ranks_live_token_responses_and_flags_large_usage() {
     }
 }
 
+/// The response pager's links refresh the Sessions table from the same URL,
+/// so they must carry the open-session filter and event sort (#2941).
+#[tokio::test]
+async fn project_response_pages_keep_the_session_view() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let sid = SessionId::new();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: sid,
+            workspace_id: ws,
+            project_id: proj,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    let calls: Vec<_> = (0..51)
+        .map(|i| ai_memory_core::TokenCall {
+            context: None,
+            call_id: format!("response-{i}"),
+            input_tokens: 100,
+            output_tokens: 20,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            model: Some("test-model".into()),
+        })
+        .collect();
+    store.writer.upsert_token_calls(sid, calls).await.unwrap();
+    let app = router(store.reader.clone(), wiki);
+    let next_href = |html: String| {
+        let html = html.replace("&amp;", "&");
+        let end = html
+            .find("&calls_offset=50#token-usage")
+            .expect("a second response page");
+        let start = html[..end].rfind('"').unwrap() + 1;
+        html[start..end].to_owned()
+    };
+
+    let (status, html) = get_text(
+        &app,
+        "/w/default/scratch?tab=tokens&state=open&sort=events",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let href = next_href(html);
+    assert!(
+        href.contains("/scratch?tab=tokens&state=open&sort=events&calls_q="),
+        "{href}"
+    );
+
+    let (status, html) = get_text(&app, "/w/default/scratch?tab=tokens", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let href = next_href(html);
+    assert!(href.contains("/scratch?tab=tokens&calls_q="), "{href}");
+}
+
 /// A session with no reported usage shows "—", never a zeroed total — the
 /// dashboard must not imply a session cost nothing when it simply never
 /// reported.
@@ -4632,6 +5271,7 @@ async fn project_view_session_without_usage_shows_dash_not_zero() {
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -4704,6 +5344,47 @@ async fn homepage_memory_explainer_is_collapsed_and_backup_banner_is_gone() {
 }
 
 // ── #603: namespace (directory) links list pages instead of 404 ──
+
+#[tokio::test]
+async fn project_tree_keeps_a_literal_root_folder_separate_from_top_level_pages() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    for (path, title) in [
+        ("top.md", "Top-level note"),
+        ("(root)/child.md", "Child note"),
+    ] {
+        store
+            .writer
+            .upsert_page(new_page(ws, proj, path, title, "body"))
+            .await
+            .unwrap();
+    }
+
+    let app = router(store.reader.clone(), wiki);
+    let (status, project) = get_body(&app, "/w/default/scratch").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        project.contains(
+            r#"href="w/default/scratch/p/%28root%29/" class="hover:text-green">(root)/</a>"#
+        ),
+        "{project}"
+    );
+    assert!(project.contains("Top-level note"), "{project}");
+
+    let (status, namespace) = get_body(&app, "/w/default/scratch/p/%28root%29/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(namespace.contains("Child note"), "{namespace}");
+    assert!(!namespace.contains("Top-level note"), "{namespace}");
+}
 
 #[tokio::test]
 async fn namespace_path_lists_its_pages() {
@@ -5233,6 +5914,267 @@ async fn a_trusted_proxy_user_is_not_subject_to_restricted_without_a_db_identity
             StatusCode::OK,
             "{uri}: trusted-proxy user without a DB identity must be admitted today (pinned boundary)"
         );
+    }
+}
+
+/// GHSA-v4vw-rf7v-cxgf read-side sibling on `/api/v1` and `/web`: while an
+/// ordinary project stays open to a non-root trusted-proxy caller
+/// (`AuthLevel::User` without `AuthorizedViewer` → `ScopeCaller::ProxyUser`),
+/// any private per-operator profile (`_profile.<user_id>`) must return `403`
+/// on direct `/api/v1` URLs, read as a missing page on `/web`, and disappear
+/// from every listing it may read (`/api/v1/projects?workspace=`, `/web/`,
+/// `/web/graph`, `/web/inbox` and cross-project page links). The reads that name
+/// no project are refused whole. The owning DB user (`alice`) and `root` still
+/// read and discover it.
+#[tokio::test]
+async fn proxy_user_cannot_read_or_discover_private_profiles_across_web_and_api() {
+    use ai_memory_core::profile::{EffectiveProfileShare, user_profile_project};
+    use ai_memory_core::{ActorContext, AuthLevel, AuthorizedViewer, NewUser, UserRole};
+
+    let (_tmp, store, wiki) = setup().await;
+    let default_ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let scratch = store
+        .writer
+        .get_or_create_project(default_ws, "scratch", None)
+        .await
+        .unwrap();
+    let private_only_ws = store
+        .writer
+        .get_or_create_workspace("private-only")
+        .await
+        .unwrap();
+    let alice = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "alice".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let alice_profile = ai_memory_store::create_profile_scope(
+        &store.reader,
+        &store.writer,
+        EffectiveProfileShare::User,
+        default_ws,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let alice_profile_name = user_profile_project(alice);
+    let (orphan_priv_proj, _) = store
+        .writer
+        .get_or_create_project_as(private_only_ws, &alice_profile_name, None, Some(alice))
+        .await
+        .unwrap();
+
+    wiki.write_page(wiki_req(
+        default_ws,
+        scratch,
+        "notes/index.md",
+        "# Scratch Index\n\nsharedsearchneedle open team notes.",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(
+        default_ws,
+        alice_profile.project_id,
+        "profile/secret.md",
+        "# Alice Secret\n\nalicesecretprofiletoken sharedsearchneedle [[default/scratch:notes/index.md]].",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(
+        private_only_ws,
+        orphan_priv_proj,
+        "profile/secret2.md",
+        "# Private Only\n\nalicesecretprofiletoken.",
+    ))
+    .await
+    .unwrap();
+
+    let api = api_router(store.reader.clone(), wiki.clone());
+    let web = router(store.reader.clone(), wiki.clone());
+
+    #[derive(Clone, Copy)]
+    enum Caller {
+        BobProxy,
+        Alice,
+        Root,
+    }
+
+    let send = |app: axum::Router, uri: String, who: Caller| async move {
+        let mut req = Request::builder().uri(&uri);
+        req = match who {
+            Caller::BobProxy => req
+                .extension(ActorContext {
+                    user: Some("bob-proxied".into()),
+                    ..ActorContext::default()
+                })
+                .extension(AuthLevel::User),
+            Caller::Alice => req
+                .extension(ActorContext {
+                    user: Some("alice".into()),
+                    ..ActorContext::default()
+                })
+                .extension(AuthLevel::User)
+                .extension(AuthorizedViewer(alice)),
+            Caller::Root => req.extension(AuthLevel::Root),
+        };
+        let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 4_000_000)
+            .await
+            .unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    };
+
+    // 1. Direct URLs naming `_profile.<alice>`: 403 on `/api/v1`; on `/web` the same
+    // not-found page as a project that does not exist.
+    let direct_api_urls = [
+        format!("/workspaces/default/projects/{alice_profile_name}/pages"),
+        format!("/workspaces/default/projects/{alice_profile_name}/pages/profile/secret.md"),
+        format!("/workspaces/default/projects/{alice_profile_name}/history/profile/secret.md"),
+        format!("/workspaces/default/projects/{alice_profile_name}/recent"),
+        format!("/workspaces/default/projects/{alice_profile_name}/briefing"),
+        format!("/workspaces/default/projects/{alice_profile_name}/overview"),
+        format!("/workspaces/default/projects/{alice_profile_name}/graph"),
+        format!("/workspaces/default/projects/{alice_profile_name}/handoffs"),
+        format!("/workspaces/default/projects/{alice_profile_name}/sessions"),
+        format!("/search?q=sharedsearchneedle&workspace=default&project={alice_profile_name}"),
+        format!("/search?q=sharedsearchneedle&scope=default/{alice_profile_name}"),
+        "/workspaces/private-only/overview".to_owned(),
+    ];
+    for uri in &direct_api_urls {
+        let (status, body) = send(api.clone(), uri.clone(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "API {uri}: {body}");
+        assert!(
+            !body.contains("alicesecretprofiletoken"),
+            "API {uri}: {body}"
+        );
+    }
+
+    let direct_web_urls = [
+        format!("/w/default/{alice_profile_name}"),
+        format!("/w/default/{alice_profile_name}/p/profile/secret.md"),
+        format!("/w/default/{alice_profile_name}/p/profile/"),
+        format!("/w/default/{alice_profile_name}/h/profile/secret.md"),
+        format!("/w/default/{alice_profile_name}/graph"),
+        format!("/search?workspace=default&project={alice_profile_name}&q=sharedsearchneedle"),
+        format!("/inbox?workspace=default&project={alice_profile_name}"),
+    ];
+    for uri in &direct_web_urls {
+        let (status, body) = send(web.clone(), uri.clone(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "Web {uri}: {body}");
+        let missing = uri.replace(&alice_profile_name, "missing-project");
+        let (status, missing) = send(web.clone(), missing, Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "Web {uri}: {missing}");
+        assert_eq!(body, missing, "Web {uri} tells a hidden project apart");
+        assert!(
+            !body.contains("alicesecretprofiletoken"),
+            "Web {uri}: {body}"
+        );
+    }
+
+    // 2. Listings, search, recent, and graph hide `_profile.<alice>` completely from BobProxy.
+    // The listing across workspaces is refused to it; what the store would list
+    // is already without them.
+    let workspaces = store
+        .reader
+        .list_workspaces_with_stats(ai_memory_store::ScopeCaller::ProxyUser)
+        .await
+        .unwrap();
+    assert_eq!(workspaces.len(), 1, "private-only workspace must be hidden");
+    assert_eq!(workspaces[0].workspace_name, "default");
+    assert_eq!(
+        workspaces[0].project_count, 1,
+        "default workspace project_count must exclude _profile.<alice>"
+    );
+    for (app, uri) in [
+        (api.clone(), "/workspaces"),
+        (api.clone(), "/projects"),
+        (api.clone(), "/search?q=sharedsearchneedle"),
+        (api.clone(), "/search?q=alicesecretprofiletoken"),
+        (api.clone(), "/graph"),
+        (web.clone(), "/search?q=sharedsearchneedle"),
+        (web.clone(), "/search"),
+    ] {
+        let (status, body) = send(app, uri.to_owned(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert!(!body.contains(&alice_profile_name), "{uri}: {body}");
+        assert!(!body.contains("alicesecretprofiletoken"), "{uri}: {body}");
+    }
+
+    for (app, uri) in [
+        (api.clone(), "/projects?workspace=default"),
+        (
+            api.clone(),
+            "/workspaces/default/projects/scratch/pages/notes/index.md",
+        ),
+        (web.clone(), "/"),
+        (web.clone(), "/graph"),
+        (web.clone(), "/inbox"),
+        (web.clone(), "/w/default/scratch/p/notes/index.md"),
+    ] {
+        let (status, body) = send(app, uri.to_owned(), Caller::BobProxy).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        assert!(
+            !body.contains(&alice_profile_name),
+            "BobProxy leaked private profile name on {uri}: {body}"
+        );
+        assert!(
+            !body.contains("alicesecretprofiletoken"),
+            "BobProxy leaked private profile content on {uri}: {body}"
+        );
+    }
+
+    // Control: BobProxy's search of a named project returns the `scratch` hit.
+    let (_, bob_search_body) = send(
+        api.clone(),
+        "/search?q=sharedsearchneedle&workspace=default&project=scratch".into(),
+        Caller::BobProxy,
+    )
+    .await;
+    let bob_hits: serde_json::Value = serde_json::from_str(&bob_search_body).unwrap();
+    assert_eq!(bob_hits.as_array().unwrap().len(), 1);
+    assert_eq!(bob_hits[0]["project"], "scratch");
+
+    // 3. Legitimate controls: Alice and Root read `_profile.<alice>` directly and in search/graph.
+    for who in [Caller::Alice, Caller::Root] {
+        let (status, body) = send(
+            api.clone(),
+            format!("/workspaces/default/projects/{alice_profile_name}/pages/profile/secret.md"),
+            who,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("alicesecretprofiletoken"));
+
+        let (status, body) = send(
+            web.clone(),
+            format!("/w/default/{alice_profile_name}/p/profile/secret.md"),
+            who,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("alicesecretprofiletoken"));
+
+        let (_, search_body) =
+            send(api.clone(), "/search?q=alicesecretprofiletoken".into(), who).await;
+        let hits: serde_json::Value = serde_json::from_str(&search_body).unwrap();
+        assert!(!hits.as_array().unwrap().is_empty(), "{search_body}");
+
+        let (_, graph_body) = send(api.clone(), "/graph".into(), who).await;
+        assert!(graph_body.contains(&alice_profile_name), "{graph_body}");
     }
 }
 
@@ -5901,10 +6843,15 @@ async fn send_mail(
             to_workspace_id: to.0,
             to_project_id: to.1,
             to_agent: None,
+            to_session: None,
             subject: Some(subject.to_owned()),
             body: body.to_owned(),
             nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
             evidence: None,
+            expires_at: None,
+            broadcast: false,
         })
         .await
         .unwrap();
@@ -5929,6 +6876,180 @@ async fn get_text(
         .await
         .unwrap();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The inbox page marks broadcast mail (#2855), which every session may
+/// collect once, and leaves ordinary mail unmarked.
+#[tokio::test]
+async fn web_inbox_marks_broadcast_mail() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let note = "Broadcast: every session can collect it once";
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(
+        &store,
+        (ws, sender),
+        (ws, recipient),
+        "Ordinary",
+        "one taker",
+    )
+    .await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Ordinary"), "{body}");
+    assert!(!body.contains(note), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Everyone".to_owned()),
+            body: "all sessions".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            to_environment: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: true,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(body.matches(note).count(), 1, "{body}");
+}
+
+/// The inbox page shows a sender-declared intent (#2986) and nothing for
+/// mail sent without one.
+#[tokio::test]
+async fn web_inbox_shows_the_senders_declared_intent() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(&store, (ws, sender), (ws, recipient), "Plain", "no intent").await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Sender intent:"), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            subject: Some("Rerun".to_owned()),
+            body: "please rerun the tests".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: Some(ai_memory_core::MessageIntent::ActionRequested),
+            to_environment: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(
+        body.matches("Sender intent: action_requested").count(),
+        1,
+        "{body}"
+    );
+}
+
+/// The inbox page names the environment that alone may collect a message
+/// (#3008) and says nothing for mail any environment may collect.
+#[tokio::test]
+async fn web_inbox_names_the_addressed_environment() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+    send_mail(&store, (ws, sender), (ws, recipient), "Plain", "anyone").await;
+    let (status, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("Only environment"), "{body}");
+    store
+        .writer
+        .insert_message(ai_memory_core::NewAgentMessage {
+            from_workspace_id: ws,
+            from_project_id: sender,
+            from_agent: AgentKind::Other,
+            from_session_id: None,
+            from_owner_user: None,
+            to_workspace_id: ws,
+            to_project_id: recipient,
+            to_agent: None,
+            to_session: None,
+            to_environment: Some(ai_memory_core::EnvironmentLabel::parse("laptop").unwrap()),
+            subject: Some("Cache".to_owned()),
+            body: "rebuild the cache".to_owned(),
+            nature: ai_memory_core::MessageNature::Unknown,
+            intent: None,
+            evidence: None,
+            expires_at: None,
+            broadcast: false,
+        })
+        .await
+        .unwrap();
+    let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
+    assert_eq!(
+        body.matches("Only environment laptop can collect it")
+            .count(),
+        1,
+        "{body}"
+    );
 }
 
 /// The mailbox shows a project only mail addressed TO it, escapes the
@@ -6215,10 +7336,11 @@ async fn web_project_page_without_a_project_renders_an_empty_mailbox() {
     }
 }
 
-/// The mailbox matches the URL's exact project name, as the page list does,
-/// so a legacy alias never shows another project's mail beside no pages.
+/// A project alias opens the project it names: its pages, its mail and the
+/// page view, with links written under the stored name, so the page list and
+/// mailbox agree with the routes keyed by the resolved ids (#2955).
 #[tokio::test]
-async fn web_mailbox_does_not_follow_a_project_alias() {
+async fn web_project_pages_follow_a_project_alias() {
     let (tmp, store, wiki) = setup().await;
     let ws = store
         .writer
@@ -6235,6 +7357,9 @@ async fn web_mailbox_does_not_follow_a_project_alias() {
         .get_or_create_project(ws, "acme-api", None)
         .await
         .unwrap();
+    wiki.write_page(wiki_req(ws, acme, "notes/a.md", "# Aliased page\n\nbody"))
+        .await
+        .unwrap();
     send_mail(&store, (ws, sender), (ws, acme), "Aliased mail", "body").await;
     rusqlite::Connection::open(tmp.path().join("db").join(ai_memory_store::DB_FILENAME))
         .unwrap()
@@ -6243,23 +7368,28 @@ async fn web_mailbox_does_not_follow_a_project_alias() {
             [acme.as_bytes().to_vec()],
         )
         .unwrap();
-    // Control: the alias does resolve, so the test bites without the fix.
-    let resolved = ai_memory_store::lookup_existing_scope(&store.reader, "default", "api")
-        .await
-        .unwrap();
-    assert_eq!(resolved.project_id, acme);
 
     let web = router(store.reader.clone(), wiki.clone());
-    let (status, body) = get_text(&web, "/w/default/api", None).await;
+    for name in ["api", "acme-api"] {
+        let (status, body) = get_text(&web, &format!("/w/default/{name}"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert!(body.contains("Aliased mail"), "{name}: {body}");
+        assert!(
+            body.contains("w/default/acme-api/p/notes/a.md"),
+            "{name}: {body}"
+        );
+
+        let (status, body) = get_text(&web, &format!("/w/default/{name}/p/notes/a.md"), None).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert!(body.contains("Aliased page"), "{name}: {body}");
+    }
+
+    // Control: a name that resolves to no project still renders empty.
+    let (status, body) = get_text(&web, "/w/default/other", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body.contains("Aliased mail"), "{body}");
-    assert!(
-        body.contains("No pending messages for this project."),
-        "{body}"
-    );
-
-    let (_, body) = get_text(&web, "/w/default/acme-api", None).await;
-    assert!(body.contains("Aliased mail"), "{body}");
+    let (status, _) = get_text(&web, "/w/default/other/p/notes/a.md", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // ── Accessibility basics: skip link, labelled search inputs, breadcrumb semantics ──
@@ -6489,8 +7619,8 @@ async fn namespace_title_sort_breaks_ties_by_recency() {
         .await
         .unwrap();
     for (path, title) in [
-        ("notes/a-old.md", "Same"),
-        ("notes/z-new.md", "Same"),
+        ("notes/a-old.md", "Äpfel"),
+        ("notes/z-new.md", "äPFEL"),
         ("notes/m-first.md", "Alpha"),
     ] {
         store
@@ -6503,8 +7633,11 @@ async fn namespace_title_sort_breaks_ties_by_recency() {
 
     let (_, body) = get_body(&app, "/w/default/scratch/p/notes/?sort=title").await;
     let at = |p: &str| body.find(p).unwrap_or_else(|| panic!("{p} missing"));
-    assert!(at("m-first.md") < at("z-new.md"), "Alpha before Same");
-    assert!(at("z-new.md") < at("a-old.md"), "newer duplicate first");
+    assert!(at("m-first.md") < at("z-new.md"), "Alpha before Äpfel");
+    assert!(
+        at("z-new.md") < at("a-old.md"),
+        "titles that are equal after Unicode lowercasing sort by recency"
+    );
     assert!(body.contains("aria-current=\"true\""));
 }
 
@@ -7012,12 +8145,17 @@ async fn header_search_carries_the_current_project() {
     }
 }
 
-/// Projects come back newest first; the selector still shows one group per
-/// workspace, in name order, even when recency interleaves the workspaces.
+/// The selector groups and orders projects by name, including projects
+/// with no activity.
 #[tokio::test]
 async fn search_page_scope_selector_groups_each_workspace_once() {
     let (_tmp, store, wiki) = setup().await;
-    for (workspace, project) in [("aaa", "one"), ("zzz", "two"), ("aaa", "three")] {
+    for (workspace, project, has_page) in [
+        ("aaa", "one", true),
+        ("zzz", "two", true),
+        ("aaa", "two", false),
+        ("aaa", "three", true),
+    ] {
         let ws = store
             .writer
             .get_or_create_workspace(workspace)
@@ -7028,9 +8166,11 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
             .get_or_create_project(ws, project, None)
             .await
             .unwrap();
-        wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
-            .await
-            .unwrap();
+        if has_page {
+            wiki.write_page(wiki_req(ws, proj, "notes/a.md", "# A\n\nbody"))
+                .await
+                .unwrap();
+        }
     }
     let app = router(store.reader.clone(), wiki.clone());
 
@@ -7052,7 +8192,8 @@ async fn search_page_scope_selector_groups_each_workspace_once() {
     };
     assert!(pos(r#"label="aaa""#) < pos(r#"label="zzz""#));
     assert!(pos(r#"value="aaa/one""#) < pos(r#"value="aaa/three""#));
-    assert!(pos(r#"value="aaa/three""#) < pos(r#"label="zzz""#));
+    assert!(pos(r#"value="aaa/three""#) < pos(r#"value="aaa/two""#));
+    assert!(pos(r#"value="aaa/two""#) < pos(r#"label="zzz""#));
 }
 
 #[tokio::test]
@@ -7128,9 +8269,16 @@ async fn search_page_scope_selector_round_trips_and_rejects_malformed_values() {
     let (_, empty) = get_text(&app, "/search?q=nomatchatall&scope=default/scratch", None).await;
     assert!(empty.contains("Search all projects"), "{empty}");
 
-    // An empty selector value means every project.
-    let (_, all) = get_text(&app, "/search?q=selectortoken&scope=", None).await;
-    assert!(all.contains("a.md") && all.contains("b.md"), "{all}");
+    // The empty selector means every project, even if old scope parameters remain.
+    for uri in [
+        "/search?q=selectortoken&scope=",
+        "/search?q=selectortoken&scope=&workspace=default&project=scratch",
+        "/search?q=selectortoken&scope=%20&workspace=default&project=scratch",
+    ] {
+        let (status, all) = get_text(&app, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert!(all.contains("a.md") && all.contains("b.md"), "{uri}: {all}");
+    }
 
     for bad in ["scratch", "%2Fscratch", "default%2F", "%2F"] {
         let (status, _) = get_text(&app, &format!("/search?q=x&scope={bad}"), None).await;
@@ -7182,19 +8330,99 @@ async fn search_alias_fixture() -> (
     (tmp, store, wiki, ws, project)
 }
 
+/// The project in an `/api/v1` URL resolves through its stored name or an
+/// alias (here the stored `api` and the identity's `acme-api`), and every
+/// route answers the same for each spelling: the page reads keyed by name
+/// used to list nothing for an alias while the id-keyed routes followed it
+/// (#2955).
 #[tokio::test]
-async fn legacy_recent_uses_the_exact_project_name() {
+async fn api_routes_agree_on_a_project_alias() {
     let (_tmp, store, wiki, _, _) = search_alias_fixture().await;
     let app = api_router(store.reader.clone(), wiki);
-    let (status, body) = get_body(&app, "/workspaces/default/projects/api/recent?limit=1").await;
-    assert_eq!(status, StatusCode::OK);
-    let rows: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(rows[0]["path"], "notes/alias.md");
+    for name in ["api", "acme-api"] {
+        let base = format!("/workspaces/default/projects/{name}");
+        for route in [
+            format!("{base}/pages"),
+            format!("{base}/recent"),
+            format!("{base}/recent?updated_since=2000-01-01T00:00:00Z"),
+            format!("{base}/pages/notes/alias.md"),
+            format!("{base}/graph"),
+        ] {
+            let (status, body) = get_body(&app, &route).await;
+            assert_eq!(status, StatusCode::OK, "{route}: {body}");
+            assert!(body.contains("notes/alias.md"), "{route}: {body}");
+        }
+    }
+    // Control: a name that is neither the stored name nor an alias is refused.
+    for route in [
+        "/workspaces/default/projects/other/pages",
+        "/workspaces/default/projects/other/recent",
+        "/workspaces/default/projects/other/pages/notes/alias.md",
+    ] {
+        let (status, body) = get_body(&app, route).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{route}: {body}");
+    }
+}
 
-    let (status, body) =
-        get_body(&app, "/workspaces/default/projects/acme-api/recent?limit=1").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, "[]");
+/// Following an alias never skips the grant: in a restricted project an
+/// outsider naming it by either spelling is refused on the page routes of
+/// `/api/v1` and the web, while a granted reader gets the page (#2955).
+#[tokio::test]
+async fn project_alias_page_reads_require_a_grant() {
+    use ai_memory_core::{NewUser, UserRole};
+    use ai_memory_store::{AccessMode, GrantLevel};
+
+    let (_tmp, store, wiki, _, project) = search_alias_fixture().await;
+    store
+        .writer
+        .set_access_mode(project, AccessMode::Restricted)
+        .await
+        .unwrap();
+    let mut users = Vec::new();
+    for username in ["reader", "outsider"] {
+        users.push(
+            store
+                .writer
+                .create_human_user(
+                    NewUser {
+                        username: username.into(),
+                        name: None,
+                        email: None,
+                    },
+                    UserRole::User,
+                    None,
+                    false,
+                )
+                .await
+                .unwrap(),
+        );
+    }
+    store
+        .writer
+        .grant_memory(users[0], project, GrantLevel::Read, None)
+        .await
+        .unwrap();
+    let api = api_router(store.reader.clone(), wiki.clone());
+    let web = router(store.reader.clone(), wiki);
+    for name in ["api", "acme-api"] {
+        for (app, uri) in [
+            (&api, format!("/workspaces/default/projects/{name}/pages")),
+            (&api, format!("/workspaces/default/projects/{name}/recent")),
+            (
+                &api,
+                format!("/workspaces/default/projects/{name}/pages/notes/alias.md"),
+            ),
+            (&web, format!("/w/default/{name}")),
+            (&web, format!("/w/default/{name}/p/notes/alias.md")),
+        ] {
+            let (status, body) = get_text(app, &uri, Some(users[1])).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            assert!(!body.contains("aliaslookupword"), "{uri}: {body}");
+            let (status, body) = get_text(app, &uri, Some(users[0])).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            assert!(body.contains("notes/alias.md"), "{uri}: {body}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -7499,4 +8727,135 @@ async fn web_pages_refuse_browser_caching() {
         None,
         "a static asset keeps its own caching"
     );
+}
+
+#[tokio::test]
+async fn mermaid_page_keeps_untrusted_markup_inert() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    let source = r#"# Preview
+
+```mermaid
+flowchart LR
+  A["</code><script>alert(42)</script>"] --> B
+```
+
+```mermaid
+flowchart LR
+  A --> B
+  click A "https://example.invalid"
+```
+
+```mermaid
+sequenceDiagram
+    A->>B: Hello
+```
+
+```mermaid
+invalid </code><img src=x onerror=alert(42)>
+```
+
+```rust
+let x = "<svg>";
+```
+"#;
+    wiki.write_page(wiki_req(ws, proj, "example.md", source))
+        .await
+        .unwrap();
+    let req = Request::builder()
+        .uri("/w/default/scratch/p/example.md")
+        .header(header::ACCEPT_LANGUAGE, "pt-BR")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(store.reader.clone(), wiki)
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let page = std::str::from_utf8(&bytes).unwrap();
+    assert!(!page.contains("<script>alert(42)"));
+    assert!(!page.contains("<img src=x"));
+    assert!(!page.contains("<svg>"));
+    assert!(!page.contains("href=\"https://example.invalid"));
+    assert!(page.contains("&lt;script&gt;alert(42)"));
+    assert!(page.contains("invalid &lt;/code&gt;"));
+    assert!(page.contains("language-rust"));
+    assert!(page.contains("Ver código Mermaid"));
+    assert_eq!(page.matches("data:image/svg+xml;base64,").count(), 2);
+    assert_eq!(page.matches("language-mermaid").count(), 4);
+}
+
+async fn get_in(app: &axum::Router, uri: &str, language: &str) -> (StatusCode, String) {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(header::ACCEPT_LANGUAGE, language)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// The project mailbox's empty-subject fallback and a page's contradiction
+/// labels are fixed web text, so a pt-BR request shows them in Portuguese
+/// like their neighbours, and the project page names an untitled message the
+/// way `/inbox` does.
+#[tokio::test]
+async fn ptbr_pages_translate_mailbox_fallbacks_and_contradiction_labels() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    let recipient = store
+        .writer
+        .get_or_create_project(ws, "recipient", None)
+        .await
+        .unwrap();
+    send_mail(&store, (ws, sender), (ws, recipient), "", "hello").await;
+    wiki.write_page(wiki_req(ws, recipient, "b.md", "# B\n\nother"))
+        .await
+        .unwrap();
+    let mut claim = wiki_req(ws, recipient, "a.md", "# A\n\nclaim");
+    claim.frontmatter = serde_json::json!({"kind": "fact", "relations": {"contradicts": ["b.md"]}});
+    wiki.write_page(claim).await.unwrap();
+    let web = router(store.reader.clone(), wiki.clone());
+
+    let (status, project) = get_in(&web, "/w/default/recipient", "pt-BR").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!project.contains("(no subject)"), "{project}");
+    assert!(project.contains("Mensagem sem título"));
+    let (_, a) = get_in(&web, "/w/default/recipient/p/a.md", "pt-BR").await;
+    assert!(a.contains("Esta página contradiz") && !a.contains("This page contradicts"));
+    let (_, b) = get_in(&web, "/w/default/recipient/p/b.md", "pt-BR").await;
+    assert!(b.contains("Contradita por") && !b.contains("Contradicted by"));
+
+    let (_, english) = get_in(&web, "/w/default/recipient/p/a.md", "en").await;
+    assert!(english.contains("This page contradicts"));
 }

@@ -22,7 +22,7 @@ REPORT = {"mutants": [], "complete": False}
 CASES = [
     {'name': 'expose-foreign-page-citations', 'file': 'crates/ai-memory-store/src/provenance.rs', 'start': 'pub async fn page_provenance(', 'end': '\n}', 'before': 'AND s.workspace_id=?2 AND s.project_id=?3', 'after': 'AND ?2 IS NOT NULL AND ?3 IS NOT NULL', 'command': ['cargo', 'test', '-p', 'ai-memory-web', '--lib', 'contextual_page_sources_preserve_shared_pages_and_refuse_foreign_or_private_evidence']},
     {'name': 'ignore-response-time-lower-bound', 'file': 'crates/ai-memory-store/src/reader.rs', 'start': 'pub async fn token_usage_report_page(', 'end': '/// Total reported token usage', 'before': 'COALESCE(c.response_at,c.observed_at)>=?13', 'after': 'COALESCE(c.response_at,c.observed_at)>=COALESCE(c.response_at,c.observed_at)', 'command': ['cargo', 'test', '-p', 'ai-memory-store', '--lib', 'token_investigation_filters_before_paging_and_keeps_native_context']},
-    {'name': 'expose-private-page-contradictions', 'file': 'crates/ai-memory-store/src/provenance.rs', 'start': 'pub async fn page_provenance(', 'end': '\n}', 'before': 'readable_repository_predicate("pg.project_id", viewer)', 'after': 'readable_repository_predicate("pg.project_id", viewer.and(None))', 'command': ['cargo', 'test', '-p', 'ai-memory-web', '--lib', 'contextual_page_sources_preserve_shared_pages_and_refuse_foreign_or_private_evidence']},
+    {'name': 'expose-private-page-contradictions', 'file': 'crates/ai-memory-store/src/provenance.rs', 'start': 'pub async fn page_provenance(', 'end': '\n}', 'before': 'readable_repository_predicate("pg.project_id", viewer)', 'after': 'readable_repository_predicate("pg.project_id", (viewer, crate::ScopeCaller::Unrestricted).1)', 'command': ['cargo', 'test', '-p', 'ai-memory-web', '--lib', 'contextual_page_sources_preserve_shared_pages_and_refuse_foreign_or_private_evidence']},
     {'name': 'expose-other-owners-page-sources', 'file': 'crates/ai-memory-store/src/provenance.rs', 'start': 'pub async fn page_provenance(', 'end': '\n}', 'before': 'OwnerFilter::User(a) => (1, a)', 'after': 'OwnerFilter::User(a) => (0, a)', 'command': ['cargo', 'test', '-p', 'ai-memory-web', '--lib', 'contextual_page_sources_preserve_shared_pages_and_refuse_foreign_or_private_evidence']},
     {'name': 'expose-admin-feature-settings', 'file': 'crates/ai-memory-web/src/features.rs', 'start': 'pub(crate) async fn states(', 'end': '\n}', 'before': 'if private && !admin', 'after': 'if private && false && !admin', 'command': ['cargo', 'test', '-p', 'ai-memory-web', '--lib', 'contextual_states_report_effective_configuration_and_mask_admin_settings']},
     {'name': 'ignore-exact-model-filter', 'file': 'crates/ai-memory-store/src/reader.rs', 'start': 'pub async fn token_usage_report_page(', 'end': '/// Total reported token usage', 'before': "COALESCE(c.model,'Not reported')=?10", 'after': "COALESCE(c.model,'Not reported')=COALESCE(c.model,'Not reported')", 'command': ['cargo', 'test', '-p', 'ai-memory-store', '--lib', 'token_investigation_filters_before_paging_and_keeps_native_context']},
@@ -34,9 +34,9 @@ CASES = [
     },
     {
         "name": "advance-usage-before-enqueue", "file": "crates/ai-memory-cli/src/commands/hook.rs",
-        "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts {",
-        "before": "if hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)).is_err()",
-        "after": "if { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }.is_err()",
+        "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts",
+        "before": "let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))",
+        "after": "let queued = { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }",
         "command": ["cargo", "test", "-p", "ai-memory-cli", "--test", "suite", "native_hook_recovers_a_response_backlog_and_does_not_advance_on_spool_failure"],
     },
     {
@@ -54,8 +54,8 @@ CASES = [
 
     {
         "name": "expose-private-notification-projects", "file": "crates/ai-memory-web/src/routes/notifications.rs",
-        "start": "pub(crate) async fn handler(", "end": "let notifications =",
-        "before": "pending_inbox_counts(caller.user_id())", "after": "pending_inbox_counts(caller.user_id().filter(|_| false))",
+        "start": "pub(super) async fn counts_for_caller(", "end": "/// Most pending first",
+        "before": "pending_inbox_counts(caller)", "after": "pending_inbox_counts((caller, ai_memory_store::ScopeCaller::Unrestricted).1)",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_notifications_are_read_only_and_hide_restricted_projects"],
     },
     {
@@ -72,8 +72,8 @@ CASES = [
     },
     {
         "name": "expose-restricted-mailbox-projects", "file": "crates/ai-memory-web/src/routes/inbox.rs",
-        "start": "pub(crate) async fn handler(", "end": "#[derive(Deserialize)]",
-        "before": "list_projects_with_stats(viewer_id)", "after": "list_projects_with_stats(viewer_id.and(None))",
+        "start": "pub(super) async fn listings_for_caller(", "end": "fn visible_project_labels(",
+        "before": "list_projects_with_stats(caller)", "after": "list_projects_with_stats((caller, ai_memory_store::ScopeCaller::Unrestricted).1)",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_inbox_queue_context_hides_foreign_projects_and_preserves_mail"],
     },
     {
@@ -97,8 +97,8 @@ CASES = [
     },
     {
         "name": "allow-the-wrong-harness-to-claim", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn pop_message_in_transaction(", "end": "/// Cancel",
-        "replacements": [("(to_agent IS NULL OR to_agent = ?3)", "(?3 IS NOT NULL)", 2), ("(to_agent IS NULL OR to_agent = ?4)", "(?4 IS NOT NULL)", 1)],
+        "start": "pub(crate) const CLAIMABLE_MESSAGE_PREDICATE", "end": "/// For a listing read",
+        "replacements": [("(to_agent IS NULL OR to_agent = :agent)", "(:agent IS NOT NULL)", 1)],
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "addressed_messages_are_claimed_once_only_by_the_selected_harness"],
     },
     {
@@ -123,8 +123,8 @@ CASES = [
     {
         "name": "hold-foreign-mail-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
         "start": "pub(crate) fn begin_message_edit_with_authority(", "end": "/// Put an `editing` message",
-        "before": "to_workspace_id = ?2 AND to_project_id = ?3",
-        "after": "?2 IS NOT NULL AND ?3 IS NOT NULL",
+        "before": "to_workspace_id = :ws AND to_project_id = :proj",
+        "after": ":ws IS NOT NULL AND :proj IS NOT NULL",
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],
     },
     {
@@ -147,8 +147,8 @@ CASES = [
     },
     {
         "name": "claim-mail-held-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn pop_message_in_transaction(", "end": "/// Cancel",
-        "replacements": [("state = 'pending'", "state IN ('pending', 'editing')", 3)],
+        "start": "pub(crate) const CLAIMABLE_MESSAGE_PREDICATE", "end": "/// For a listing read",
+        "replacements": [("state = 'pending'", "state IN ('pending', 'editing')", 1)],
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],
     },
 ]

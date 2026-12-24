@@ -411,6 +411,7 @@ mod quota {
             compat_stream: None,
             request_timeout_secs: 5,
             reasoning_effort: None,
+            temperature: None,
             extra_headers: ExtraHeaders::default(),
             request_metadata_headers: false,
         })
@@ -607,5 +608,74 @@ mod quota {
             assert!(!rendered.contains(leak), "{leak} leaked: {rendered}");
         }
         assert!(!format!("{:?}", chain.candidate_health()).contains("credit balance"));
+    }
+}
+
+/// A reserve built from its own profile keeps its own temperature and headers
+/// on every entry point, the stream included, when a refusal hands it the call.
+#[tokio::test]
+async fn a_refused_call_reaches_the_reserve_with_its_own_temperature_and_headers() {
+    use ai_memory_llm::{
+        ExtraHeaders, ProviderAuth, ProviderChoice, ProviderConfig, build_provider,
+    };
+
+    let (first, second) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .insert_header("Retry-After", "1")
+                .set_body_json(serde_json::json!({"error": {"type": "llm_capacity"}})),
+        )
+        .mount(&first)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_response_body("{}")))
+        .mount(&second)
+        .await;
+    let candidate = |server: &MockServer, model: &str, temperature, header: &str| {
+        let provider = build_provider(ProviderConfig {
+            provider: ProviderChoice::OpenAiCompat,
+            model: model.into(),
+            auth: ProviderAuth::optional_api_key_from_env("LLM_API_KEY", None),
+            base_url: Some(server.uri()),
+            compat_strict: true,
+            compat_disable_thinking: false,
+            compat_stream: None,
+            request_timeout_secs: 5,
+            reasoning_effort: None,
+            extra_headers: ExtraHeaders::parse([header]).unwrap(),
+            request_metadata_headers: false,
+            temperature,
+        })
+        .unwrap();
+        assert!(provider.supports_images(), "{model}");
+        Candidate::new("openai-compat", model, provider)
+    };
+    for entry in 0..3 {
+        let chain = FallbackLlmProvider::new(vec![
+            candidate(&first, "first", None, "x-team: primary"),
+            candidate(&second, "second", Some(1.0), "x-team: reserve"),
+        ]);
+        let mut request = ChatRequest::user_prompt("hi");
+        request.temperature = Some(0.5);
+        match entry {
+            0 => drop(chain.complete(request).await.unwrap()),
+            1 => drop(
+                chain
+                    .complete_structured_raw(request, serde_json::json!({"type": "object"}))
+                    .await
+                    .unwrap(),
+            ),
+            // The body is no event stream; only the request matters here.
+            _ => drop(chain.complete_stream(request).await),
+        }
+        for (server, team, temperature) in [(&first, "primary", 0.5), (&second, "reserve", 1.0)] {
+            let sent = server.received_requests().await.unwrap();
+            assert_eq!(sent.len(), entry + 1, "{team}");
+            let last = &sent[entry];
+            assert_eq!(last.headers["x-team"], team);
+            let body: serde_json::Value = serde_json::from_slice(&last.body).unwrap();
+            assert_eq!(body["temperature"], temperature, "{team}, entry {entry}");
+        }
     }
 }

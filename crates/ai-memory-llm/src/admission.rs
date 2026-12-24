@@ -15,9 +15,11 @@ use tracing::{info, warn};
 use crate::error::{LlmError, LlmResult};
 use crate::images::{IMAGE_INPUT_TOKENS, ensure_images_accepted};
 use crate::provider::{DeltaStream, LlmProvider};
-use crate::types::{ChatRequest, ChatResponse, LlmOperationId};
+use crate::types::{ChatRequest, ChatResponse, LlmOperationId, StructuredResponse};
 
 const MAX_WAITERS: usize = 32;
+/// Calls the background lane sends at once.
+const BACKGROUND_IN_FLIGHT: usize = 1;
 /// Largest accepted `llm_interactive_max_in_flight`.
 const MAX_INTERACTIVE_IN_FLIGHT: usize = 8;
 const AMBIGUOUS_COOLDOWN: Duration = Duration::from_secs(60);
@@ -139,6 +141,9 @@ pub fn validate_interactive_max_in_flight(permits: usize) -> LlmResult<()> {
 pub struct AdmittedLlmProvider {
     inner: Arc<dyn LlmProvider>,
     in_flight: Arc<Semaphore>,
+    /// Size of `in_flight` on the background lane; `None` on the interactive
+    /// one. See [`LlmProvider::shared_in_flight_limit`].
+    shared_limit: Option<usize>,
     waiting: Arc<AtomicUsize>,
     max_waiters: usize,
     tokenizer: Option<Arc<Tokenizer>>,
@@ -182,7 +187,13 @@ impl AdmissionWaitMeter {
 
 /// Reports one queue wait to the task's meter when it ends, granted or
 /// cancelled.
-struct WaitClock(Instant);
+pub(crate) struct WaitClock(Instant);
+
+impl WaitClock {
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+}
 
 impl Drop for WaitClock {
     fn drop(&mut self) {
@@ -231,7 +242,8 @@ impl AdmittedLlmProvider {
         };
         Ok(Self {
             inner,
-            in_flight: Arc::new(Semaphore::new(1)),
+            in_flight: Arc::new(Semaphore::new(BACKGROUND_IN_FLIGHT)),
+            shared_limit: Some(BACKGROUND_IN_FLIGHT),
             waiting: Arc::new(AtomicUsize::new(0)),
             max_waiters: MAX_WAITERS,
             tokenizer,
@@ -263,6 +275,7 @@ impl AdmittedLlmProvider {
         Self {
             inner,
             in_flight: self.in_flight.clone(),
+            shared_limit: self.shared_limit,
             waiting: self.waiting.clone(),
             max_waiters: self.max_waiters,
             tokenizer: self.tokenizer.clone(),
@@ -431,18 +444,28 @@ impl AdmittedLlmProvider {
     }
 }
 
-/// The admission permit rides with the stream: released when the stream
+/// A permit (admission's or the slot scheduler's) rides with the stream: released when the stream
 /// delivers its terminal item — or when the caller drops it. An alive,
 /// unfinished stream is really in flight; a finished or dropped one never
-/// holds admission open. After the terminal item the stream is fused: it
+/// holds its permit. After the terminal item the stream is fused: it
 /// keeps answering `None` without touching the inner stream.
-struct PermitHeldStream {
+pub(crate) struct PermitHeldStream<P> {
     inner: DeltaStream,
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<P>,
     finished: bool,
 }
 
-impl futures_util::Stream for PermitHeldStream {
+impl<P> PermitHeldStream<P> {
+    pub(crate) fn new(inner: DeltaStream, permit: P) -> Self {
+        Self {
+            inner,
+            permit: Some(permit),
+            finished: false,
+        }
+    }
+}
+
+impl<P: Unpin> futures_util::Stream for PermitHeldStream<P> {
     type Item = LlmResult<String>;
 
     fn poll_next(
@@ -519,11 +542,7 @@ impl LlmProvider for AdmittedLlmProvider {
                 self.inner.complete_stream(request.clone())
             })
             .await?;
-        Ok(Box::pin(PermitHeldStream {
-            inner: result,
-            permit: Some(permit),
-            finished: false,
-        }))
+        Ok(Box::pin(PermitHeldStream::new(result, permit)))
     }
 
     async fn complete_structured_raw_with_operation_id(
@@ -542,6 +561,25 @@ impl LlmProvider for AdmittedLlmProvider {
         .await
     }
 
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        schema: serde_json::Value,
+        operation_id: Option<LlmOperationId>,
+    ) -> LlmResult<StructuredResponse> {
+        // One id for the call and its replay, minted here when the caller
+        // brought none.
+        let operation_id = operation_id.unwrap_or_default();
+        self.execute(&request, Some(&schema), || {
+            self.inner.complete_structured_with_usage(
+                request.clone(),
+                schema.clone(),
+                Some(operation_id.clone()),
+            )
+        })
+        .await
+    }
+
     fn candidate_health(&self) -> Vec<crate::health::CandidateHealth> {
         self.inner.candidate_health()
     }
@@ -552,8 +590,13 @@ impl LlmProvider for AdmittedLlmProvider {
         // permits.
         let mut admitted = self.sharing(self.inner.clone());
         admitted.in_flight = lane.in_flight;
+        admitted.shared_limit = None;
         admitted.waiting = lane.waiting;
         Some(Arc::new(admitted))
+    }
+
+    fn shared_in_flight_limit(&self) -> Option<usize> {
+        self.shared_limit
     }
 }
 

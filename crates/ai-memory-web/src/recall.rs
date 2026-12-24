@@ -17,14 +17,15 @@
 //!
 //! [`ReaderPool::hybrid_search_scopes`]: ai_memory_store::ReaderPool::hybrid_search_scopes
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{OwnerFilter, ProjectId, UserId, WorkspaceId};
+use ai_memory_core::{OwnerFilter, PageId, ProjectId, WorkspaceId};
 use ai_memory_llm::{Embedder, QueryVector, RerankCandidate, RerankStage};
 use ai_memory_store::{
-    HybridSearch, PageFilter, PageHit, ReaderPool, SearchExplain, StoreResult, StreamTimings,
-    VectorQuery,
+    HybridSearch, PageFilter, PageHit, ReaderPool, ScopeCaller, SearchExplain, StoreResult,
+    StreamTimings, VectorQuery,
 };
 
 use crate::state::WebState;
@@ -98,13 +99,14 @@ pub(crate) async fn search_scopes(
     let hits = match &state.recall.rerank {
         Some(stage) => {
             let started = explain.then(std::time::Instant::now);
+            let texts = CandidateTexts::load(state, stage, &hits, limit, |(hit, _)| hit).await;
             let hits = stage
                 .apply(
                     query,
                     hits,
                     limit,
                     stage.timeout(),
-                    |(hit, _)| rerank_candidate(hit),
+                    |(hit, _)| texts.candidate(hit),
                     |(_, details), relevance| {
                         if let Some(details) = details.as_mut() {
                             details.rerank_score = Some(relevance);
@@ -233,13 +235,14 @@ pub(crate) async fn search_wordings(
         ReaderPool::merge_ranked_hits(ranked, fetch_limit)
     };
     if let (Some(stage), Some(query)) = (rerank, wordings.first()) {
+        let texts = CandidateTexts::load(state, stage, &hits, limit, |hit| hit).await;
         hits = stage
             .apply(
                 query,
                 hits,
                 limit,
                 stage.timeout(),
-                rerank_candidate,
+                |hit| texts.candidate(hit),
                 |_, _| {},
             )
             .await;
@@ -251,10 +254,9 @@ pub(crate) async fn search_wordings(
     })
 }
 
-/// Search every project `viewer` may read, by the words of each wording and,
-/// with an embedder, by its meaning. Never call it for a caller that has no
-/// viewer and is not unrestricted: `None` reads every project. `excluded` leaves
-/// one project out, before the limit.
+/// Search every project `caller` may read, by the words of each wording and,
+/// with an embedder, by its meaning. The store filters by the caller before the
+/// limit; `excluded` leaves one project out there too.
 ///
 /// The words alone answer when the embedder is off, late or failing, and when
 /// the stored vectors cannot be compared.
@@ -263,7 +265,7 @@ pub(crate) async fn search_everywhere(
     wordings: &[&str],
     embedded: &[Option<QueryVector>],
     limit: usize,
-    viewer: Option<UserId>,
+    caller: ScopeCaller,
     excluded: Option<ProjectId>,
 ) -> StoreResult<Vec<PageHit>> {
     let vectors: Vec<Option<VectorQuery<'_>>> = embedded
@@ -273,7 +275,7 @@ pub(crate) async fn search_everywhere(
     if vectors.iter().any(Option::is_some) {
         match state
             .reader
-            .search_everywhere(wordings, &vectors, limit, viewer, excluded)
+            .search_everywhere(wordings, &vectors, limit, caller, excluded)
             .await
         {
             Ok(hits) => return Ok(hits),
@@ -284,7 +286,7 @@ pub(crate) async fn search_everywhere(
     }
     state
         .reader
-        .search_everywhere(wordings, &[], limit, viewer, excluded)
+        .search_everywhere(wordings, &[], limit, caller, excluded)
         .await
 }
 
@@ -297,11 +299,50 @@ fn as_vector_query(embedding: &QueryVector) -> VectorQuery<'_> {
     }
 }
 
-fn rerank_candidate(hit: &PageHit) -> RerankCandidate {
-    RerankCandidate {
-        id: hit.id.to_string(),
-        title: hit.title.clone(),
-        snippet: ai_memory_store::plain_snippet(&hit.snippet),
+/// What the reranker reads of each hit: the snippet, or a window of the page
+/// around it when the stage is configured with `candidate_chars`.
+struct CandidateTexts {
+    bodies: HashMap<PageId, String>,
+    window: bool,
+}
+
+impl CandidateTexts {
+    /// Load the page text of the prefix `stage` will score. A failed read
+    /// leaves the snippets.
+    async fn load<T>(
+        state: &WebState,
+        stage: &RerankStage,
+        hits: &[T],
+        limit: usize,
+        hit: impl Fn(&T) -> &PageHit,
+    ) -> Self {
+        let window = stage.candidate_window();
+        let count = stage.candidate_count(hits.len(), limit);
+        let bodies = match stage.candidate_chars() {
+            Some(max_chars) if count > 0 => {
+                let ids = hits.iter().take(count).map(|item| hit(item).id).collect();
+                state
+                    .reader
+                    .page_body_prefixes(ids, max_chars)
+                    .await
+                    .unwrap_or_default()
+            }
+            _ => HashMap::new(),
+        };
+        Self { bodies, window }
+    }
+
+    fn candidate(&self, hit: &PageHit) -> RerankCandidate {
+        let snippet = ai_memory_store::plain_snippet(&hit.snippet);
+        RerankCandidate {
+            id: hit.id.to_string(),
+            title: hit.title.clone(),
+            snippet: ai_memory_llm::reranker::candidate_text_for_hit(
+                &snippet,
+                self.bodies.get(&hit.id).map(String::as_str),
+                self.window,
+            ),
+        }
     }
 }
 

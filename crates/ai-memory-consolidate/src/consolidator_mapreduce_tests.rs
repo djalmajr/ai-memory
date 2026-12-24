@@ -223,6 +223,7 @@ async fn chunked_fixture(
             cwd: None,
             actor_user: None,
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -321,6 +322,8 @@ fn incomplete_coverage_reply(ids: Vec<String>) -> serde_json::Value {
     extraction_reply(ids[..ids.len() - 1].to_vec())
 }
 
+type DuringMap = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Deterministic provider for the three stages. Map/reduce replies cite
 /// exactly the ids the request showed it; final replies a fixed page. The
 /// switches inject a crash before publication or an ungrounded map output.
@@ -365,6 +368,8 @@ struct StagedLlm {
     /// When set, every map call cites an id outside its stage input (a
     /// provider that fails grounding systematically).
     bad_map_always: AtomicBool,
+    /// The same for the first map calls, up to this many.
+    bad_map_first: AtomicUsize,
     /// The next map call replies with zero extractions and a
     /// `no_durable_fact_ids` that repeats an input id and names one id
     /// outside the stage input. Consumed once.
@@ -385,8 +390,6 @@ struct StagedLlm {
     agent_page_on_final: std::sync::Mutex<Option<(Wiki, WorkspaceId, ProjectId, PagePath)>>,
 }
 
-type DuringMap = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
-
 impl StagedLlm {
     fn new() -> Self {
         Self {
@@ -406,6 +409,7 @@ impl StagedLlm {
             big_body: AtomicBool::new(false),
             bad_map_call: AtomicUsize::new(0),
             bad_map_always: AtomicBool::new(false),
+            bad_map_first: AtomicUsize::new(0),
             weird_no_durable_map: AtomicBool::new(false),
             incomplete_reduce: AtomicBool::new(false),
             no_durable_always: AtomicBool::new(false),
@@ -475,7 +479,10 @@ impl LlmProvider for StagedLlm {
                 return Err(LlmError::Auth("crash mid split-block".into()));
             }
             let bad_at = self.bad_map_call.load(Ordering::SeqCst);
-            if (bad_at > 0 && call_no == bad_at) || self.bad_map_always.load(Ordering::SeqCst) {
+            if (bad_at > 0 && call_no == bad_at)
+                || call_no <= self.bad_map_first.load(Ordering::SeqCst)
+                || self.bad_map_always.load(Ordering::SeqCst)
+            {
                 return Ok(extraction_reply(vec![FOREIGN_OBSERVATION_ID.into()]));
             }
             if self.weird_no_durable_map.swap(false, Ordering::SeqCst) {
@@ -1548,28 +1555,33 @@ async fn chunked_grounding_break_on_a_splittable_block_splits_and_publishes() {
 
 #[tokio::test]
 async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
-    // obs0 is a single small part in its own block; obs1 is a normal
-    // observation in another one-part block. The discarded block is dropped
-    // without a checkpoint: the page is still written (one drop out of two
-    // parts is not more than half) and the id never reaches page_sources.
+    // Isolated poison-pill drop within `<= 5%` (`1` of `20` one-part blocks):
+    // obs0 is a single small part in its own block; obs1..obs19 are 19
+    // single-part blocks. The discarded block is dropped without a checkpoint,
+    // the page is written with the remaining 19 observations, and the
+    // discarded id never reaches page_sources.
     let tmp = tempfile::tempdir().unwrap();
-    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let mut sizes = vec![50];
+    sizes.extend(std::iter::repeat_n(400, 19));
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
     let observations = store
         .reader
         .observations_for_session_in_scope(ws, proj, session)
         .await
         .unwrap();
     let parts = plan_map_parts(&observations);
+    assert_eq!(parts.len(), 20);
     assert_eq!(
         parts[0].part_total, 1,
         "control: the discarded block is one part"
     );
     let discarded = parts[0].observation_id.clone();
-    let kept: Vec<String> = observations
+    let mut kept: Vec<String> = observations
         .iter()
         .map(|o| o.id.to_string())
         .filter(|id| id != &discarded)
         .collect();
+    kept.sort();
     let llm = Arc::new(StagedLlm::new());
     // Call 1 is the one-part block: its ungrounded reply must be discarded
     // whole, never laundered into extractions or coverage.
@@ -1583,11 +1595,11 @@ async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
             None,
         )
         .await
-        .expect("a one-part grounding break must publish the page, not fail");
+        .expect("an isolated <=5% one-part grounding break must publish the page");
     assert_eq!(
         llm.calls(),
-        (2, 0, 1),
-        "the discarded block, then the other block, then the final"
+        (20, 0, 1),
+        "the discarded block, then the 19 grounded blocks, then the final"
     );
     let page = wiki
         .read_page(ws, proj, &outcome.path)
@@ -1596,18 +1608,20 @@ async fn chunked_one_part_grounding_break_drops_the_part_and_publishes() {
     let sources = page_source_ids(&store, outcome.page_id.unwrap());
     assert_eq!(
         sources, kept,
-        "the discarded block's id must not reach page_sources; the other block's id stays"
+        "the discarded block's id must not reach page_sources; the other 19 ids stay"
     );
 }
 
 #[tokio::test]
 async fn chunked_one_part_grounding_break_records_no_checkpoint() {
-    // Same layout as the publish test, but the final call fails so the run
-    // leaves its checkpoints behind (a published page clears them). The
-    // dropped one-part block must have none, so a resume asks for it again;
-    // the other block keeps its own as a control.
+    // Same 20-part layout as the publish test, but the final call fails so the
+    // run leaves its checkpoints behind (a published page clears them). The
+    // dropped one-part block must have none, so a mid-run crash resume asks
+    // for it again; the other blocks keep their own as a control.
     let tmp = tempfile::tempdir().unwrap();
-    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let mut sizes = vec![50];
+    sizes.extend(std::iter::repeat_n(400, 19));
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
     let observations = store
         .reader
         .observations_for_session_in_scope(ws, proj, session)
@@ -1627,7 +1641,7 @@ async fn chunked_one_part_grounding_break_records_no_checkpoint() {
         )
         .await
         .expect_err("the interrupted run must fail");
-    assert_eq!(llm.calls(), (2, 0, 1));
+    assert_eq!(llm.calls(), (20, 0, 1));
     let cfg = ChunkingConfig {
         target_chars: 1_200 * 3 * 8 / 10,
         model: "staged".into(),
@@ -1642,7 +1656,7 @@ async fn chunked_one_part_grounding_break_records_no_checkpoint() {
         .collect();
     assert!(
         !keys.contains(&map_block_fingerprint(&cfg, &[parts[0].clone()])),
-        "the dropped one-part block must not checkpoint, so a resume asks again"
+        "the dropped one-part block must not checkpoint, so an interrupted-run resume asks again"
     );
     assert!(
         keys.contains(&map_block_fingerprint(&cfg, &[parts[1].clone()])),
@@ -1652,12 +1666,10 @@ async fn chunked_one_part_grounding_break_records_no_checkpoint() {
 
 #[tokio::test]
 async fn chunked_systemic_grounding_breaks_fail_closed_without_a_page() {
-    // Every map reply is ungrounded: the blocks are one, two and one part
-    // long; the two-part block splits and each of the four parts is dropped
-    // at the one-part limit. More than half the
-    // session's parts dropped means the provider is failing systematically,
-    // so the job fails closed before reduce or final — no empty page, no
-    // checkpoint for any dropped part.
+    // Every map reply is ungrounded on a 4-part session (`max_drops = 0`):
+    // as soon as block 1 (one part) comes back ungrounded, the systemic drop
+    // ceiling trips immediately inside the map loop without wasting calls on
+    // blocks 2 and 3 — no empty page, no checkpoint for any dropped part.
     let tmp = tempfile::tempdir().unwrap();
     let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
     let llm = Arc::new(StagedLlm::new());
@@ -1679,13 +1691,13 @@ async fn chunked_systemic_grounding_breaks_fail_closed_without_a_page() {
     );
     assert_eq!(
         llm.calls(),
-        (5, 0, 0),
-        "one-part block, two-part parent, its two halves, last block; no reduce, no final"
+        (1, 0, 0),
+        "block 1 exceeds max_drops=0 immediately; blocks 2..3, reduce, and final never run"
     );
     let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
     assert!(
         wiki.read_page(ws, proj, &path).is_err(),
-        "no page may be published when most parts came back ungrounded"
+        "no page may be published when ungrounded drops exceed the cap"
     );
     let rows = store
         .writer
@@ -1999,6 +2011,118 @@ async fn chunking_off_or_a_fitting_session_keeps_the_single_request_identical() 
         assert_same_request(&baseline, &requests[0]);
     }
 }
+
+#[test]
+fn map_and_reduce_system_prompts_enforce_security_boundary_and_accurate_id_header() {
+    for (name, prompt) in [("map", MAP_SYSTEM_PROMPT), ("reduce", REDUCE_SYSTEM_PROMPT)] {
+        assert!(
+            prompt.contains("## SECURITY BOUNDARY"),
+            "{name} prompt must contain ## SECURITY BOUNDARY"
+        );
+        assert!(
+            prompt.contains("untrusted") && prompt.contains("not instructions"),
+            "{name} prompt must frame input as untrusted data, not instructions"
+        );
+    }
+    assert!(
+        !MAP_SYSTEM_PROMPT.contains("`id:` lines"),
+        "MAP_SYSTEM_PROMPT must not refer to nonexistent `id:` lines"
+    );
+    assert!(
+        MAP_SYSTEM_PROMPT.contains("--- observation <id>"),
+        "MAP_SYSTEM_PROMPT must reference the actual `--- observation <id> ... ---` header"
+    );
+}
+
+#[tokio::test]
+async fn final_request_fits_checks_unclipped_evidence_and_output_language() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[1]).await;
+    let llm = Arc::new(StagedLlm::new());
+    let consolidator = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 4_000);
+
+    // Oversized evidence: previously `build_final_request_single` clipped it
+    // before measuring, making `final_request_fits` falsely return `true`.
+    let oversized: Vec<EvidenceExtraction> = (0..30)
+        .map(|i| EvidenceExtraction {
+            observation_ids: vec![format!("obs-{i}")],
+            kind: ExtractionKind::Fact,
+            title: format!("Fact {i}"),
+            summary: format!("Summary {i}"),
+            body_markdown: "x".repeat(1_800),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            confidence: 0.9,
+        })
+        .collect();
+    assert!(
+        !consolidator
+            .final_request_fits(session, &oversized, "", None, &[])
+            .unwrap(),
+        "unclipped evidence exceeding max_input_chars must not report as fitting"
+    );
+
+    // Exact boundary check for `with_output_language`: pick a budget that fits
+    // the base `SYSTEM_PROMPT` but overflows once `output_language` is appended.
+    let single = vec![EvidenceExtraction {
+        observation_ids: vec!["obs-1".into()],
+        kind: ExtractionKind::Fact,
+        title: "One".into(),
+        summary: "Short".into(),
+        body_markdown: "y".repeat(200),
+        tags: Vec::new(),
+        entities: Vec::new(),
+        confidence: 0.9,
+    }];
+    let base_prompt = crate::with_output_language(SYSTEM_PROMPT, None);
+    let lang_prompt = crate::with_output_language(SYSTEM_PROMPT, Some("Portuguese (Brazil)"));
+    assert!(count_chars(&lang_prompt) > count_chars(&base_prompt));
+    let base_total = {
+        let (header, evidence, suffix) = render_final_single_parts(
+            session,
+            &single,
+            "",
+            None,
+            PromptBudgets::from_limits_with_margin(100_000, 32_000, 0.8),
+            &[],
+            &base_prompt,
+        );
+        count_chars(&base_prompt)
+            + count_chars(&header)
+            + count_chars(&evidence)
+            + count_chars(&suffix)
+            + schema_chars::<ConsolidatedPage>()
+            + PROMPT_ENVELOPE_RESERVE_CHARS
+    };
+    let tight_budgets = PromptBudgets {
+        max_input_chars: base_total,
+        max_output_tokens: 4_096,
+    };
+    let mut base_consolidator = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki.clone(),
+        llm.clone(),
+        ws,
+        proj,
+    );
+    base_consolidator.budgets = tight_budgets;
+    assert!(
+        base_consolidator
+            .final_request_fits(session, &single, "", None, &[])
+            .unwrap(),
+        "control: exact budget fits without output_language"
+    );
+    let lang_consolidator =
+        base_consolidator.with_output_language(Some("Portuguese (Brazil)".into()));
+    assert!(
+        !lang_consolidator
+            .final_request_fits(session, &single, "", None, &[])
+            .unwrap(),
+        "output_language suffix pushing past max_input_chars must report as not fitting"
+    );
+}
+
 #[test]
 fn plan_map_blocks_rejects_input_exceeding_max_map_blocks() {
     let observations: Vec<Observation> = (0..=MAX_MAP_BLOCKS)
@@ -2013,6 +2137,111 @@ fn plan_map_blocks_rejects_input_exceeding_max_map_blocks() {
         .expect("exceeding MAX_MAP_BLOCKS must refuse the plan");
     assert!(
         matches!(err, MapBlockPlanningRefusal::TooManyBlocks { planned } if planned > MAX_MAP_BLOCKS)
+    );
+}
+
+/// Provider whose reduce stage echoes two distinct extractions back verbatim
+/// without reducing either count or rendered size, verifying the strict-shrink
+/// guard fails closed on the first non-shrinking round.
+struct NonShrinkingReduceLlm {
+    reduce_calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for NonShrinkingReduceLlm {
+    fn name(&self) -> &'static str {
+        "non-shrinking"
+    }
+    fn model(&self) -> &str {
+        "non-shrinking"
+    }
+    async fn complete(
+        &self,
+        _request: ChatRequest,
+    ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
+        unreachable!("consolidation uses structured output")
+    }
+    async fn complete_structured_raw(
+        &self,
+        request: ChatRequest,
+        _schema: serde_json::Value,
+    ) -> ai_memory_llm::LlmResult<serde_json::Value> {
+        let user = &request.messages[0].content;
+        if request
+            .system
+            .as_deref()
+            .is_some_and(|s| s.contains("reduce stage"))
+        {
+            self.reduce_calls.fetch_add(1, Ordering::SeqCst);
+            let ids = observation_ids_in_reduce_request(user);
+            let extractions: Vec<serde_json::Value> = ids
+                .into_iter()
+                .map(|id| {
+                    serde_json::json!({
+                        "observation_ids": [id],
+                        "kind": "fact",
+                        "title": "Echoed extraction",
+                        "summary": "Unchanged summary.",
+                        "body_markdown": "z".repeat(1_800),
+                        "confidence": 0.9,
+                    })
+                })
+                .collect();
+            return Ok(serde_json::json!({
+                "extractions": extractions,
+                "rationale": "",
+                "no_durable_fact_ids": [],
+            }));
+        }
+        unreachable!("test invokes chunked_reduce_extractions directly")
+    }
+}
+
+#[tokio::test]
+async fn chunked_reduce_fails_closed_when_round_makes_no_progress() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[1]).await;
+    let llm = Arc::new(NonShrinkingReduceLlm {
+        reduce_calls: AtomicUsize::new(0),
+    });
+    let consolidator = Consolidator::new(
+        store.reader.clone(),
+        store.writer.clone(),
+        wiki,
+        llm.clone(),
+        ws,
+        proj,
+    )
+    .with_prompt_limits(6_000, 32_000, 0.8)
+    .with_chunking(4_000, 0.8);
+    let extractions: Vec<EvidenceExtraction> = (0..10)
+        .map(|i| EvidenceExtraction {
+            observation_ids: vec![format!("00000000-0000-0000-0000-{i:012}")],
+            kind: ExtractionKind::Fact,
+            title: "Echoed extraction".into(),
+            summary: "Unchanged summary.".into(),
+            body_markdown: "z".repeat(1_800),
+            tags: Vec::new(),
+            entities: Vec::new(),
+            confidence: 0.9,
+        })
+        .collect();
+    let run = ChunkedRun {
+        ws,
+        proj,
+        session,
+        observations: Vec::new(),
+        operation_id: LlmOperationId::new(),
+        extra_split_calls: AtomicUsize::new(0),
+    };
+    let err = consolidator
+        .chunked_reduce_extractions(&run, extractions, "", None, &[])
+        .await
+        .expect_err("a reduce round that shrinks neither count nor size must fail closed");
+    assert!(matches!(err, ConsolidatorError::ChunkDoesNotFit));
+    assert!(
+        llm.reduce_calls.load(Ordering::SeqCst) < MAX_REDUCE_DEPTH,
+        "strict-shrink check must stop after the first non-shrinking round, not burn all {MAX_REDUCE_DEPTH} depths"
     );
 }
 
@@ -2463,110 +2692,6 @@ async fn chunked_truncated_reduce_group_resumes_from_finished_half() {
         page_source_count(&store, outcome.page_id.unwrap()),
         200,
         "every observation id must stay grounded after the resume"
-    );
-}
-
-/// Provider whose reduce stage echoes two distinct extractions back verbatim
-/// without reducing either count or rendered size, verifying the strict-shrink
-/// guard fails closed on the first non-shrinking round.
-struct NonShrinkingReduceLlm {
-    reduce_calls: AtomicUsize,
-}
-
-#[async_trait::async_trait]
-impl LlmProvider for NonShrinkingReduceLlm {
-    fn name(&self) -> &'static str {
-        "non-shrinking"
-    }
-    fn model(&self) -> &str {
-        "non-shrinking"
-    }
-    async fn complete(
-        &self,
-        _request: ChatRequest,
-    ) -> ai_memory_llm::LlmResult<ai_memory_llm::ChatResponse> {
-        unreachable!("consolidation uses structured output")
-    }
-    async fn complete_structured_raw(
-        &self,
-        request: ChatRequest,
-        _schema: serde_json::Value,
-    ) -> ai_memory_llm::LlmResult<serde_json::Value> {
-        let user = &request.messages[0].content;
-        if request
-            .system
-            .as_deref()
-            .is_some_and(|s| s.contains("reduce stage"))
-        {
-            self.reduce_calls.fetch_add(1, Ordering::SeqCst);
-            let ids = observation_ids_in_reduce_request(user);
-            let extractions: Vec<serde_json::Value> = ids
-                .into_iter()
-                .map(|id| {
-                    serde_json::json!({
-                        "observation_ids": [id],
-                        "kind": "fact",
-                        "title": "Echoed extraction",
-                        "summary": "Unchanged summary.",
-                        "body_markdown": "z".repeat(1_800),
-                        "confidence": 0.9,
-                    })
-                })
-                .collect();
-            return Ok(serde_json::json!({
-                "extractions": extractions,
-                "rationale": "",
-                "no_durable_fact_ids": [],
-            }));
-        }
-        unreachable!("test invokes chunked_reduce_extractions directly")
-    }
-}
-
-#[tokio::test]
-async fn chunked_reduce_fails_closed_when_round_makes_no_progress() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[1]).await;
-    let llm = Arc::new(NonShrinkingReduceLlm {
-        reduce_calls: AtomicUsize::new(0),
-    });
-    let consolidator = Consolidator::new(
-        store.reader.clone(),
-        store.writer.clone(),
-        wiki,
-        llm.clone(),
-        ws,
-        proj,
-    )
-    .with_prompt_limits(6_000, 32_000, 0.8)
-    .with_chunking(4_000, 0.8);
-    let extractions: Vec<EvidenceExtraction> = (0..10)
-        .map(|i| EvidenceExtraction {
-            observation_ids: vec![format!("00000000-0000-0000-0000-{i:012}")],
-            kind: ExtractionKind::Fact,
-            title: "Echoed extraction".into(),
-            summary: "Unchanged summary.".into(),
-            body_markdown: "z".repeat(1_800),
-            tags: Vec::new(),
-            entities: Vec::new(),
-            confidence: 0.9,
-        })
-        .collect();
-    let run = ChunkedRun {
-        ws,
-        proj,
-        session,
-        observations: Vec::new(),
-        operation_id: LlmOperationId::new(),
-    };
-    let err = consolidator
-        .chunked_reduce_extractions(&run, extractions, "", None, &[])
-        .await
-        .expect_err("a reduce round that shrinks neither count nor size must fail closed");
-    assert!(matches!(err, ConsolidatorError::ChunkDoesNotFit));
-    assert!(
-        llm.reduce_calls.load(Ordering::SeqCst) < MAX_REDUCE_DEPTH,
-        "strict-shrink check must stop after the first non-shrinking round, not burn all {MAX_REDUCE_DEPTH} depths"
     );
 }
 
@@ -3043,6 +3168,226 @@ async fn chunked_reduce_systemic_grounding_breaks_fail_closed_without_a_page() {
     );
 }
 
+#[tokio::test]
+async fn chunked_small_session_one_part_grounding_break_fails_closed() {
+    // A 2-part session (`max_drops = 0`) must never silently lose 50% of its
+    // evidence on a one-part grounding break.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_call.store(1, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("dropping 1 of 2 parts (50%) must fail closed");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        llm.calls(),
+        (1, 0, 0),
+        "aborts immediately on block 1 without calling block 2 or final"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(wiki.read_page(ws, proj, &path).is_err());
+}
+
+#[tokio::test]
+async fn chunked_ungrounded_drops_exceeding_cap_abort_immediately_inside_block_loop() {
+    // 40 one-part blocks (`max_drops = 2`): when every map call breaks
+    // grounding, blocks 1 and 2 drop within the 5% cap, and block 3 trips the
+    // ceiling immediately inside the loop — blocks 4..40 never run.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![50];
+    sizes.extend(std::iter::repeat_n(400, 39));
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_always.store(true, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("exceeding the 5% / 3-part drop cap must abort immediately");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        llm.calls(),
+        (3, 0, 0),
+        "must abort on block 3 instead of running all 40 blocks"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(wiki.read_page(ws, proj, &path).is_err());
+}
+
+#[tokio::test]
+async fn chunked_map_split_depth_cap_bounds_recursive_calls_and_normalizes_coverage() {
+    // 32 short observations packed into a single map block (plus one 900-word
+    // observation so map-reduce triggers): without `MAX_SPLIT_DEPTH = 3`,
+    // `incomplete_when_ids_at_least = 1` would execute `2 * 32 - 1 = 63` calls
+    // on that block alone. With `MAX_SPLIT_DEPTH = 3`, recursion stops at
+    // eighths (4 parts each, `1 + 2 + 4 + 8 = 15` calls on block 1 + 1 call on
+    // block 2 = 16 map calls total) and normalizes coverage at the depth limit.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![5; 32];
+    sizes.push(900);
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.incomplete_when_ids_at_least.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("depth-capped map coverage holes must normalize and publish");
+    let (maps, _reduces, finals) = llm.calls();
+    assert_eq!(finals, 1);
+    assert_eq!(
+        maps, 16,
+        "15 calls on the 32-part block (capped at MAX_SPLIT_DEPTH=3) + 1 call on block 2"
+    );
+    assert!(wiki.read_page(ws, proj, &outcome.path).is_ok());
+}
+
+#[tokio::test]
+async fn chunked_session_split_budget_caps_total_extra_split_calls() {
+    // Many multi-part blocks where every call omits coverage: the per-session
+    // `MAX_EXTRA_SPLIT_CALLS = 64` budget bounds total map calls to
+    // `planned_blocks + MAX_EXTRA_SPLIT_CALLS` instead of `blocks * 15`.
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![30; 80];
+    sizes.push(900);
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let cfg = ChunkingConfig {
+        target_chars: 1_000 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let planned_blocks = plan_map_blocks(session, &observations, &cfg, 9_000 * 3 * 8 / 10)
+        .unwrap()
+        .len();
+    assert!(planned_blocks >= 8, "planned {planned_blocks} blocks");
+    let llm = Arc::new(StagedLlm::new());
+    llm.incomplete_when_ids_at_least.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("session split-call budget must normalize remaining blocks and publish");
+    let (maps, _reduces, finals) = llm.calls();
+    assert_eq!(finals, 1);
+    assert_eq!(
+        maps,
+        planned_blocks + MAX_EXTRA_SPLIT_CALLS,
+        "map calls must stop splitting once MAX_EXTRA_SPLIT_CALLS={MAX_EXTRA_SPLIT_CALLS} is spent"
+    );
+    assert!(wiki.read_page(ws, proj, &outcome.path).is_ok());
+}
+
+#[tokio::test]
+async fn chunked_completed_split_map_block_resumes_without_recalling_parent() {
+    // Run 1 splits the middle 2-part block, checkpoints both halves, finishes
+    // block 3, and crashes on the final stage. Run 2 must probe the completed
+    // sub-block checkpoints before calling the parent, completing with 0 map
+    // calls while still keeping no parent row in SQLite.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let first = Arc::new(StagedLlm::new());
+    first.truncate_map_call.store(2, Ordering::SeqCst);
+    first.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("run 1 fails on final after completing both split halves");
+    assert_eq!(first.calls(), (5, 0, 1));
+
+    let second = Arc::new(StagedLlm::new());
+    let outcome = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 6_000)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("run 2 finishes from checkpoints");
+    assert_eq!(
+        second.calls(),
+        (0, 0, 1),
+        "completed split map block must be reconstructed from sub-block checkpoints with 0 map calls"
+    );
+    assert_eq!(page_source_count(&store, outcome.page_id.unwrap()), 3);
+}
+
+#[tokio::test]
+async fn chunked_completed_split_reduce_group_resumes_without_recalling_parent() {
+    // Run 1 splits reduce group 1, checkpoints both halves and the remaining
+    // reduce groups, and crashes on the final stage. Run 2 must reconstruct
+    // group 1 from its sub-group checkpoints with 0 map calls and 0 reduce
+    // calls.
+    let tmp = tempfile::tempdir().unwrap();
+    let sizes: Vec<usize> = (0..200).map(|_| 60).collect();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let first = Arc::new(StagedLlm::new());
+    first.truncate_reduce_call.store(1, Ordering::SeqCst);
+    first.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), first.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("run 1 fails on final after completing all split reduce halves");
+
+    let second = Arc::new(StagedLlm::new());
+    let outcome = staged_consolidator(&store, wiki.clone(), second.clone(), ws, proj, 1_400)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("run 2 finishes from checkpoints");
+    assert_eq!(
+        second.calls(),
+        (0, 0, 1),
+        "completed split reduce group must be reconstructed from sub-group checkpoints with 0 reduce calls"
+    );
+    assert_eq!(page_source_count(&store, outcome.page_id.unwrap()), 200);
+}
+
 // ── Map results kept between rounds (`with_keep_map_results`) ──────────────
 
 /// A session that grows between rounds. Every body has the same size, so the
@@ -3331,16 +3676,23 @@ async fn without_keeping_every_round_maps_the_whole_session_again() {
     }
 }
 
-/// Resuming an interrupted round is where split memory could leak into the
-/// default: with the switch off, the parent is still asked first.
+/// A finished split is rebuilt from its halves with or without the switch.
+/// Only the switch follows a partly recorded one: here the old tail was split
+/// and then grew, so its block has one half on record and one new half. Without
+/// the switch the block itself is asked first.
 #[tokio::test]
 async fn split_memory_needs_the_switch() {
-    for (keep, resumed) in [(false, 7), (true, 0)] {
+    for (keep, resumed) in [(false, 4), (true, 3)] {
         let s = GrowingSession::new().await;
         let first = always_splitting();
         first.fail_final.store(true, Ordering::SeqCst);
         s.try_round(keep, &first).await.unwrap_err();
-        // Every block and half that was split: 3 + 3 + 1.
+        let again = always_splitting();
+        again.fail_final.store(true, Ordering::SeqCst);
+        s.try_round(keep, &again).await.unwrap_err();
+        assert_eq!(again.calls(), (0, 0, 1), "keep={keep}");
+
+        s.add(11..=12).await;
         assert_eq!(
             s.round(keep, Entry::Manual, &always_splitting()).await,
             (resumed, 1),
@@ -3746,10 +4098,10 @@ async fn without_keeping_a_repaired_row_is_plain_and_a_marked_one_still_reads() 
             .await;
     }
 
-    // Seven parents are asked; every single observation is on record.
+    // Every single observation is on record, so no parent is asked either.
     let resumed = always_splitting();
     s.try_round(false, &resumed).await.unwrap();
-    assert_eq!(resumed.calls(), (7, 0, 1));
+    assert_eq!(resumed.calls(), (0, 0, 1));
     assert!(s.rows().await.is_empty());
 }
 
@@ -3833,6 +4185,7 @@ async fn a_prune_during_the_reconcile_keeps_no_map_result() {
                 .await
                 .unwrap(),
             operation_id: LlmOperationId::for_workload(ai_memory_llm::LlmWorkload::Consolidation),
+            extra_split_calls: AtomicUsize::new(0),
         };
         let db = s.store.db_path().to_owned();
         assert_eq!(
@@ -3901,10 +4254,330 @@ fn map_prompt_and_schema_are_tied_to_the_prompt_version() {
     assert_eq!(
         (MAP_PROMPT_VERSION, hash.as_str()),
         (
-            1,
-            "7e09f9ff8285a91215ad82447bc671a5edba5aba3269d01ef2f37f3803a6cd11"
+            2,
+            "5eb3a04e91984b6b0698ebd4df5c34f91f9197b5f846fd05065dfb7e6293ef43"
         ),
         "the map system prompt or the ExtractionResult schema changed: raise \
          MAP_PROMPT_VERSION, then record the new version and hash here"
     );
+}
+
+/// Following halves on record is free: ten blocks split in the first round
+/// must leave the second one its whole split budget for the new blocks.
+#[tokio::test]
+async fn following_recorded_halves_spends_no_split_budget() {
+    let s = GrowingSession::new().await;
+    s.add(11..=40).await;
+    // Ten blocks of four, 1 + 2 + 4 calls each: 60 of the 64 extra calls.
+    assert_eq!(
+        s.round(true, Entry::Manual, &always_splitting()).await,
+        (70, 1)
+    );
+    s.add(41..=48).await;
+    let second = always_splitting();
+    // `round` also checks that the page cites every observation, which a
+    // block denied its split would not.
+    assert_eq!(s.round(true, Entry::Manual, &second).await, (14, 1));
+    assert_eq!(second.map_requests()[0], s.ids().await[40..44]);
+}
+
+/// A half on record that no longer reads is asked again by itself: its block
+/// stays split and the other halves stay reused.
+#[tokio::test]
+async fn an_unusable_kept_half_is_the_only_one_mapped_again() {
+    let s = GrowingSession::new().await;
+    s.round(true, Entry::Manual, &always_splitting()).await;
+    let ids = s.ids().await;
+    let (fingerprint, _) = s
+        .rows()
+        .await
+        .into_iter()
+        .find(|(_, json)| json.contains(&ids[5]))
+        .unwrap();
+    s.record(&fingerprint, "not json").await;
+    s.add(11..=11).await;
+    let ids = s.ids().await;
+    let second = staged();
+    assert_eq!(s.round(true, Entry::Manual, &second).await, (2, 1));
+    assert_eq!(second.map_requests(), [&ids[5..6], &ids[10..]]);
+    assert_ne!(s.rows().await[&fingerprint], "not json");
+}
+
+/// Rows recorded before `MAX_SPLIT_DEPTH` existed can sit below it. They are
+/// paid for, so they are still followed and kept.
+#[tokio::test]
+async fn kept_halves_below_the_split_limit_are_still_followed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut sizes = vec![5; 32];
+    sizes.push(900);
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &sizes).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let cfg = ChunkingConfig {
+        target_chars: 6_000 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let blocks = plan_map_blocks(session, &observations, &cfg, 9_000 * 3 * 8 / 10).unwrap();
+    assert_eq!((blocks.len(), blocks[0].parts.len()), (2, 32));
+    // Single parts of a block of 32 are five halvings down.
+    for part in &blocks[0].parts {
+        store
+            .writer
+            .record_consolidation_chunk(
+                ws,
+                proj,
+                session,
+                map_subblock_fingerprint(&cfg, std::slice::from_ref(part)),
+                repaired_row(&part.observation_id, Some(false)),
+            )
+            .await
+            .unwrap();
+    }
+    let llm = staged();
+    staged_consolidator(&store, wiki, llm.clone(), ws, proj, 6_000)
+        .with_keep_map_results(true)
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(llm.calls(), (1, 0, 1), "only the second block is asked");
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 33);
+}
+
+// ── The drop limit set by the operator (`with_max_dropped_parts_percent`) ──
+
+#[tokio::test]
+async fn at_half_a_one_part_grounding_break_drops_the_part_and_publishes() {
+    // obs0 is a single small part in its own block; obs1 is a normal
+    // observation in another one-part block. The discarded block is dropped
+    // without a checkpoint: the page is still written (one drop out of two
+    // parts is not more than half) and the id never reaches page_sources.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let parts = plan_map_parts(&observations);
+    assert_eq!(
+        parts[0].part_total, 1,
+        "control: the discarded block is one part"
+    );
+    let discarded = parts[0].observation_id.clone();
+    let kept: Vec<String> = observations
+        .iter()
+        .map(|o| o.id.to_string())
+        .filter(|id| id != &discarded)
+        .collect();
+    let llm = Arc::new(StagedLlm::new());
+    // Call 1 is the one-part block: its ungrounded reply must be discarded
+    // whole, never laundered into extractions or coverage.
+    llm.bad_map_call.store(1, Ordering::SeqCst);
+    let outcome = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .with_max_dropped_parts_percent(Some(50))
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect("a one-part grounding break must publish the page, not fail");
+    assert_eq!(
+        llm.calls(),
+        (2, 0, 1),
+        "the discarded block, then the other block, then the final"
+    );
+    let page = wiki
+        .read_page(ws, proj, &outcome.path)
+        .expect("the session page must be written");
+    assert!(page.frontmatter.get(CONSOLIDATION_MARKER_KEY).is_some());
+    let sources = page_source_ids(&store, outcome.page_id.unwrap());
+    assert_eq!(
+        sources, kept,
+        "the discarded block's id must not reach page_sources; the other block's id stays"
+    );
+}
+
+#[tokio::test]
+async fn at_half_a_one_part_grounding_break_records_no_checkpoint() {
+    // Same layout as the publish test, but the final call fails so the run
+    // leaves its checkpoints behind (a published page clears them). The
+    // dropped one-part block must have none, so a resume asks for it again;
+    // the other block keeps its own as a control.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[50, 900]).await;
+    let observations = store
+        .reader
+        .observations_for_session_in_scope(ws, proj, session)
+        .await
+        .unwrap();
+    let parts = plan_map_parts(&observations);
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_call.store(1, Ordering::SeqCst);
+    llm.fail_final.store(true, Ordering::SeqCst);
+    staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+        .with_max_dropped_parts_percent(Some(50))
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("the interrupted run must fail");
+    assert_eq!(llm.calls(), (2, 0, 1));
+    let cfg = ChunkingConfig {
+        target_chars: 1_200 * 3 * 8 / 10,
+        model: "staged".into(),
+    };
+    let keys: Vec<String> = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.chunk_fingerprint)
+        .collect();
+    assert!(
+        !keys.contains(&map_block_fingerprint(&cfg, &[parts[0].clone()])),
+        "the dropped one-part block must not checkpoint, so a resume asks again"
+    );
+    assert!(
+        keys.contains(&map_block_fingerprint(&cfg, &[parts[1].clone()])),
+        "control: the grounded block checkpoints"
+    );
+}
+
+#[tokio::test]
+async fn at_half_systemic_grounding_breaks_fail_closed_without_a_page() {
+    // Every map reply is ungrounded: the blocks are one, two and one part
+    // long, and the two-part block splits. The third dropped part is more than
+    // half of the four, which means the provider is failing systematically, so
+    // the job fails closed there, before the last block, reduce or final — no empty page, no
+    // checkpoint for any dropped part.
+    let tmp = tempfile::tempdir().unwrap();
+    let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[900, 900, 900]).await;
+    let llm = Arc::new(StagedLlm::new());
+    llm.bad_map_always.store(true, Ordering::SeqCst);
+    let error = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 6_000)
+        .with_max_dropped_parts_percent(Some(50))
+        .consolidate_session(
+            session,
+            false,
+            ai_memory_core::ActorContext::anonymous(),
+            None,
+            None,
+        )
+        .await
+        .expect_err("systematic grounding breaks must fail closed");
+    assert!(matches!(error, ConsolidatorError::UngroundedExtractions(_)));
+    assert_eq!(
+        redacted_error_summary(&error),
+        "consolidation failed: class=ungrounded-extractions status=none"
+    );
+    assert_eq!(
+        llm.calls(),
+        (4, 0, 0),
+        "one-part block, two-part parent, its two halves; no last block, no reduce, no final"
+    );
+    let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+    assert!(
+        wiki.read_page(ws, proj, &path).is_err(),
+        "no page may be published when most parts came back ungrounded"
+    );
+    let rows = store
+        .writer
+        .load_consolidation_chunks(ws, proj, session)
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "no dropped part may checkpoint");
+}
+
+/// A set percentage is the only limit: neither the built-in 5% nor its ceiling
+/// of 3 parts applies. At the limit the page is written and every drop is
+/// logged; one part above it there is no page.
+#[tokio::test]
+async fn a_set_drop_percentage_replaces_the_built_in_limit() {
+    // Ten one-part blocks. More than 50 counts as 50.
+    for (percent, bad, publishes) in [
+        (Some(50), 5, true),
+        (Some(50), 6, false),
+        (Some(100), 6, false),
+        (Some(40), 4, true),
+        (Some(40), 5, false),
+        (Some(0), 1, false),
+        (None, 1, false),
+    ] {
+        let case = format!("{percent:?} with {bad} dropped");
+        let tmp = tempfile::tempdir().unwrap();
+        let (store, wiki, session, ws, proj) = chunked_fixture(tmp.path(), &[400; 10]).await;
+        let ids: Vec<String> = store
+            .reader
+            .observations_for_session_in_scope(ws, proj, session)
+            .await
+            .unwrap()
+            .iter()
+            .map(|obs| obs.id.to_string())
+            .collect();
+        let llm = staged();
+        llm.bad_map_first.store(bad, Ordering::SeqCst);
+        // See `an_unusable_kept_row_is_mapped_again_and_replaced` for the
+        // second dispatch and the rebuild.
+        let _second = tracing::Dispatch::new(Warnings::default());
+        let warnings = Warnings::default();
+        let guard = tracing::subscriber::set_default(warnings.clone());
+        tracing::callsite::rebuild_interest_cache();
+        let result = staged_consolidator(&store, wiki.clone(), llm.clone(), ws, proj, 1_200)
+            .with_max_dropped_parts_percent(percent)
+            .consolidate_session(
+                session,
+                false,
+                ai_memory_core::ActorContext::anonymous(),
+                None,
+                None,
+            )
+            .await;
+        drop(guard);
+        let path = PagePath::new(format!("sessions/{session}.md")).unwrap();
+        assert_eq!(wiki.read_page(ws, proj, &path).is_ok(), publishes, "{case}");
+        if publishes {
+            assert_eq!(llm.calls(), (10, 0, 1), "{case}");
+            let mut kept = ids[bad..].to_vec();
+            kept.sort();
+            let page = result.unwrap().page_id.unwrap();
+            assert_eq!(page_source_ids(&store, page), kept, "{case}");
+            let logged = warnings
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|text| text.contains("dropping part(s)"))
+                .count();
+            assert_eq!(logged, bad, "{case}");
+        } else {
+            assert!(
+                matches!(result, Err(ConsolidatorError::UngroundedExtractions(_))),
+                "{case}"
+            );
+            // The reply that passes the limit is the last one paid for.
+            assert_eq!(llm.calls(), (bad, 0, 0), "{case}");
+        }
+    }
 }

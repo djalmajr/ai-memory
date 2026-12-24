@@ -31,6 +31,7 @@ pub mod profile;
 pub mod projection;
 mod prompt_template;
 mod slug_digest;
+pub mod source_files;
 pub mod sweep;
 pub mod types;
 
@@ -40,18 +41,20 @@ pub use auto_improve::{
     DEFAULT_AUTO_IMPROVE_MAX_CHANGED_CHARS_PER_PROPOSAL,
     DEFAULT_AUTO_IMPROVE_MAX_EDIT_CONTENT_CHARS, DEFAULT_AUTO_IMPROVE_MAX_EDITS_PER_PROPOSAL,
     DEFAULT_AUTO_IMPROVE_MAX_FINAL_BODY_CHARS, DEFAULT_AUTO_IMPROVE_MAX_INPUT_TOKENS,
-    DEFAULT_AUTO_IMPROVE_MAX_PATCH_EDITS_PER_RUN, DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_BODY_CHARS,
-    DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_PAGES, DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS,
-    DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS, DEFAULT_AUTO_IMPROVE_MAX_REJECTION_CONTEXT,
-    DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS, DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE,
-    DEFAULT_AUTO_IMPROVE_MIN_OBSERVATIONS, DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS,
-    DEFAULT_AUTO_IMPROVE_PATCHABLE_PAGE_PREFIXES, DEFAULT_AUTO_IMPROVE_PENDING_PATH,
-    DEFAULT_AUTO_IMPROVE_PROPOSAL_ACTOR, DEFAULT_AUTO_IMPROVE_REJECTION_CONTEXT_DAYS,
-    default_auto_improve_eval_targets, redacted_auto_improve_summary, run_auto_improve_review,
+    DEFAULT_AUTO_IMPROVE_MAX_OUTPUT_TOKENS, DEFAULT_AUTO_IMPROVE_MAX_PATCH_EDITS_PER_RUN,
+    DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_BODY_CHARS, DEFAULT_AUTO_IMPROVE_MAX_PATCHABLE_PAGES,
+    DEFAULT_AUTO_IMPROVE_MAX_PROCEDURE_PAGE_TOKENS, DEFAULT_AUTO_IMPROVE_MAX_PROPOSALS,
+    DEFAULT_AUTO_IMPROVE_MAX_REJECTION_CONTEXT, DEFAULT_AUTO_IMPROVE_MAX_RULE_PAGE_TOKENS,
+    DEFAULT_AUTO_IMPROVE_MIN_CONFIDENCE, DEFAULT_AUTO_IMPROVE_MIN_OBSERVATIONS,
+    DEFAULT_AUTO_IMPROVE_MIN_SESSION_DURATION_SECS, DEFAULT_AUTO_IMPROVE_PATCHABLE_PAGE_PREFIXES,
+    DEFAULT_AUTO_IMPROVE_PENDING_PATH, DEFAULT_AUTO_IMPROVE_PROPOSAL_ACTOR,
+    DEFAULT_AUTO_IMPROVE_REJECTION_CONTEXT_DAYS, default_auto_improve_eval_targets,
+    redacted_auto_improve_summary, run_auto_improve_review,
 };
 pub use auto_improve_schedule::{
     ScheduledAutoImproveSettings, ScheduledAutoImproveTickOutcome,
     initialize_auto_improve_scheduler_scopes, run_auto_improve_scheduler_tick,
+    run_auto_improve_scheduler_tick_until,
 };
 pub use auto_improve_telemetry::{
     AutoImproveTelemetryFinding, AutoImproveTelemetryParams, AutoImproveTelemetryReport,
@@ -74,7 +77,7 @@ pub use consolidator::{
     DEFAULT_CONSOLIDATION_MAX_OUTPUT_TOKENS, MIN_CONSOLIDATION_MAX_INPUT_TOKENS,
     MIN_CONSOLIDATION_MAX_OUTPUT_TOKENS, SessionPageConsolidation, build_batch_request,
     disambiguate_colliding_session_title, effective_input_chars, existing_session_page_titles,
-    min_chunk_input_chars, redacted_error_summary,
+    min_chunk_input_chars, redacted_error_summary, sync_leading_h1,
 };
 pub use curator::{
     CuratorFinding, CuratorParams, CuratorReport, render_curator_report_markdown,
@@ -96,6 +99,10 @@ pub use lint::{
     LintOptions, LintReport, run_lint, stale_days_for,
 };
 pub use output_language::with_output_language;
+pub use source_files::{
+    CodeStaleDrift, CodeStaleStatus, RepoDiffError, changed_files_in_repo, has_git_repository,
+    inspect_source_files_in_repo,
+};
 pub use sweep::{
     ColdClusterDedup, CompactedPage, DEFAULT_OBSERVATION_PRUNE_BATCH, EmbeddingCoord, EvictedPage,
     LedgerRetention, MergedCluster, ObservationRetention, SweepError, SweepReport, run_sweep,

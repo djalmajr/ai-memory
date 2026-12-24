@@ -10,7 +10,7 @@ use ai_memory_core::{
     NewAgentMessage, ProjectId,
 };
 use ai_memory_store::{
-    ProjectAccess, ScopeResolutionError, lookup_existing_scope_guarded,
+    ProjectAccess, ScopeCaller, ScopeResolutionError, lookup_existing_scope_guarded_for_caller,
     lookup_project_id_guarded_for_caller,
 };
 use askama::Template;
@@ -52,59 +52,15 @@ pub(crate) async fn handler(
     level: Option<axum::Extension<AuthLevel>>,
     Query(query): Query<InboxQuery>,
 ) -> Response {
-    let caller = super::scope_caller_from_extensions(level, viewer);
-    let mut read_cache = super::api::RequestReadCache::default();
-    let viewer_id = caller.user_id();
-    let (mut projects, mut counts, mut directory) =
-        if caller == ai_memory_store::ScopeCaller::ProxyUser {
-            let projects = match state.reader.list_projects_with_stats(None).await {
-                Ok(projects) => projects,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            };
-            let directory = match state.reader.registered_agents(None).await {
-                Ok(directory) => directory,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            };
-            (projects, Vec::new(), directory)
-        } else {
-            match tokio::try_join!(
-                state.reader.list_projects_with_stats(viewer_id),
-                state.reader.pending_inbox_counts(viewer_id),
-                state.reader.registered_agents(viewer_id),
-            ) {
-                Ok(data) => data,
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
-        };
-    if caller == ai_memory_store::ScopeCaller::ProxyUser {
-        projects = match super::api::projects_for_caller(&state, caller, projects, &mut read_cache)
-            .await
-        {
-            Ok(projects) => projects,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        counts = match proxy_counts_for_projects(&state, &projects).await {
-            Ok(counts) => counts,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let mut visible_agents = Vec::with_capacity(directory.len());
-        for agent in directory {
-            match super::api::caller_can_read(
-                &state,
-                caller,
-                &agent.workspace,
-                &agent.project,
-                &mut read_cache,
-            )
-            .await
-            {
-                Ok(true) => visible_agents.push(agent),
-                Ok(false) => {}
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-            }
-        }
-        directory = visible_agents;
-    }
+    let caller = super::caller_from_auth(level, viewer);
+    let Listings {
+        projects,
+        counts,
+        directory,
+    } = match listings_for_caller(&state, caller).await {
+        Ok(listings) => listings,
+        Err(status) => return status.into_response(),
+    };
     let pending: HashMap<_, _> = counts
         .into_iter()
         .map(|c| ((c.workspace_name, c.project_name), c.pending))
@@ -149,13 +105,15 @@ pub(crate) async fn handler(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         },
     };
+    let explicit_state = query
+        .state
+        .as_deref()
+        .map(|_| message_state.map_or("", |state| state.as_str()));
     let filtered_href = |outbox, offset| {
         let mut href = mailbox_href(&workspace, &project, outbox, offset);
-        if let Some(state) = message_state {
+        if let Some(state) = explicit_state {
             href.push_str("&state=");
-            href.push_str(state.as_str());
-        } else {
-            href.push_str("&state=");
+            href.push_str(state);
         }
         href
     };
@@ -182,7 +140,7 @@ pub(crate) async fn handler(
         match resolved {
             Ok(s) => Some(s),
             Err(e @ ScopeResolutionError::ProjectNameAmbiguous { .. })
-                if caller != ai_memory_store::ScopeCaller::ProxyUser =>
+                if caller != ScopeCaller::ProxyUser =>
             {
                 let reason = if i18n.tag() == "en" {
                     format!("{e}.")
@@ -214,7 +172,7 @@ pub(crate) async fn handler(
         .collect::<Vec<_>>();
     let visible = visible_project_labels(&projects);
     let (messages, more) = match &scope {
-        Some(scope) if caller == ai_memory_store::ScopeCaller::ProxyUser => {
+        Some(scope) if caller == ScopeCaller::ProxyUser => {
             match proxy_message_page(
                 &state,
                 scope,
@@ -252,7 +210,7 @@ pub(crate) async fn handler(
         None => (Vec::new(), false),
     };
     let editing_count = match (&scope, inbox) {
-        (Some(scope), true) if caller == ai_memory_store::ScopeCaller::ProxyUser => {
+        (Some(scope), true) if caller == ScopeCaller::ProxyUser => {
             match proxy_message_count(
                 &state,
                 scope,
@@ -268,21 +226,15 @@ pub(crate) async fn handler(
         }
         (Some(scope), true) => match state
             .reader
-            .message_history_filtered(
-                scope.workspace_id,
-                scope.project_id,
-                MessageBox::Inbox,
-                Some(MessageState::Editing),
-                100,
-                0,
-            )
+            .editing_message_count(scope.workspace_id, scope.project_id)
             .await
         {
-            Ok(held) => held.len(),
+            Ok(count) => count,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         },
         _ => 0,
     };
+    let now = jiff::Timestamp::now();
     let rows = messages
         .into_iter()
         .map(|m| {
@@ -292,11 +244,15 @@ pub(crate) async fn handler(
                     m.origin.from_project_id.to_string(),
                 ))
                 .cloned()
-                .unwrap_or_else(|| "A project you cannot read".into());
+                .unwrap_or_else(|| i18n.text("web-unreadable-project"));
             let to = visible
                 .get(&(m.to_workspace_id.to_string(), m.to_project_id.to_string()))
                 .cloned()
-                .unwrap_or_else(|| "A project you cannot read".into());
+                .unwrap_or_else(|| i18n.text("web-unreadable-project"));
+            // History retains expired pending mail until the next sweep.
+            // An edit already in progress can still be saved or discarded.
+            let expired =
+                m.state == MessageState::Pending && m.expires_at.is_some_and(|at| at <= now);
             let raw_subject = m.subject.clone().unwrap_or_default();
             MessageRow {
                 id: m.id.to_string(),
@@ -312,8 +268,18 @@ pub(crate) async fn handler(
                     .to_agent
                     .map(|a| agent_label(a).to_owned())
                     .unwrap_or_else(|| i18n.text("web-any-project-agent")),
-                state: m.state.as_str().into(),
-                state_label: if i18n.tag() == "en" {
+                session: m.to_session.map(|s| s.to_string()).unwrap_or_default(),
+                environment: m.to_environment.map(String::from).unwrap_or_default(),
+                expires: m.expires_at.map(|at| at.to_string()).unwrap_or_default(),
+                broadcast: m.broadcast,
+                intent: m
+                    .intent
+                    .map(|intent| intent.as_str().to_owned())
+                    .unwrap_or_default(),
+                state: if expired { "expired" } else { m.state.as_str() }.into(),
+                state_label: if expired {
+                    i18n.text("web-expired")
+                } else if i18n.tag() == "en" {
                     match m.state {
                         MessageState::Pending => "Queued",
                         MessageState::Claimed => "Collected",
@@ -387,7 +353,59 @@ pub(crate) async fn handler(
     }
 }
 
-pub(crate) fn visible_project_labels(
+/// The projects, pending mail and registered agents a listing page shows.
+pub(super) struct Listings {
+    pub(super) projects: Vec<ai_memory_store::ProjectSummary>,
+    pub(super) counts: Vec<ai_memory_store::InboxCount>,
+    pub(super) directory: Vec<ai_memory_store::RegisteredAgent>,
+}
+
+/// Read [`Listings`] for `caller`; the store filters each query by it.
+///
+/// A trusted-proxy caller gets a second pass here: a name two projects answer
+/// to is left out, as opening it by name answers not-found, and mail with an
+/// endpoint it cannot read is not counted.
+pub(super) async fn listings_for_caller(
+    state: &WebState,
+    caller: ScopeCaller,
+) -> Result<Listings, StatusCode> {
+    let failed = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let (projects, counts, directory) = tokio::try_join!(
+        state.reader.list_projects_with_stats(caller),
+        // One grouped query for every card; the badge shows only where mail waits.
+        state.reader.pending_inbox_counts(caller),
+        state.reader.registered_agents(caller),
+    )
+    .map_err(failed)?;
+    if caller != ScopeCaller::ProxyUser {
+        return Ok(Listings {
+            projects,
+            counts,
+            directory,
+        });
+    }
+    let mut cache = super::api::RequestReadCache::default();
+    let projects = super::api::projects_for_caller(state, caller, projects, &mut cache)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let counts = proxy_counts_for_projects(state, &projects).await?;
+    let mut readable = Vec::with_capacity(directory.len());
+    for agent in directory {
+        if super::api::caller_can_read(state, caller, &agent.workspace, &agent.project, &mut cache)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            readable.push(agent);
+        }
+    }
+    Ok(Listings {
+        projects,
+        counts,
+        directory: readable,
+    })
+}
+
+fn visible_project_labels(
     projects: &[ai_memory_store::ProjectSummary],
 ) -> HashMap<(String, String), String> {
     projects
@@ -511,7 +529,7 @@ async fn proxy_message_count(
 
 /// Count pending mail for already-filtered projects, applying the same
 /// sender and recipient visibility gate as the project mailbox.
-pub(crate) async fn proxy_counts_for_projects(
+async fn proxy_counts_for_projects(
     state: &WebState,
     projects: &[ai_memory_store::ProjectSummary],
 ) -> Result<Vec<ai_memory_store::InboxCount>, StatusCode> {
@@ -579,9 +597,8 @@ fn wiki_write_refusal(error: &ai_memory_wiki::WikiError) -> Option<Response> {
 
 /// What a browser write needs after the checks every write shares.
 struct BrowserWriter {
-    viewer: Option<ai_memory_core::UserId>,
+    caller: ScopeCaller,
     distinguishes: bool,
-    caller: ai_memory_store::ScopeCaller,
 }
 
 /// The checks every browser write to the mailbox shares: the UI header, the
@@ -593,7 +610,7 @@ async fn authorize_browser_write(
     level: Option<axum::Extension<AuthLevel>>,
     headers: &HeaderMap,
 ) -> Result<BrowserWriter, Response> {
-    let caller = super::scope_caller_from_extensions(level, viewer);
+    let caller = super::caller_from_auth(level, viewer);
     // A custom header plus JSON prevents a cross-site form from using cached
     // Basic credentials. Cookie sessions additionally pass dual-auth CSRF.
     if headers.get("x-ai-memory-ui").and_then(|h| h.to_str().ok()) != Some("1") {
@@ -632,14 +649,9 @@ async fn authorize_browser_write(
     {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let viewer = viewer.map(|v| v.0.user());
-    if level == AuthLevel::User && viewer.is_none() {
-        return Err(StatusCode::FORBIDDEN.into_response());
-    }
     Ok(BrowserWriter {
-        viewer,
-        distinguishes,
         caller,
+        distinguishes,
     })
 }
 
@@ -652,18 +664,17 @@ pub(crate) async fn send(
     Json(input): Json<ComposeMessage>,
 ) -> Response {
     let BrowserWriter {
-        viewer,
-        distinguishes,
         caller,
+        distinguishes,
     } = match authorize_browser_write(&state, viewer, level, &headers).await {
         Ok(writer) => writer,
         Err(refusal) => return refusal,
     };
-    let source = match lookup_existing_scope_guarded(
+    let source = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.from_workspace,
         &input.from_project,
-        viewer,
+        caller,
         ProjectAccess::Write,
     )
     .await
@@ -671,11 +682,11 @@ pub(crate) async fn send(
         Ok(s) => s,
         Err(e) => return super::page::refusal_response(&e),
     };
-    let target = match lookup_existing_scope_guarded(
+    let target = match lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.to_workspace,
         &input.to_project,
-        viewer,
+        caller,
         ProjectAccess::Write,
     )
     .await
@@ -724,10 +735,15 @@ pub(crate) async fn send(
         to_workspace_id: target.workspace_id,
         to_project_id: target.project_id,
         to_agent: Some(agent),
+        to_session: None,
         subject: Some(input.subject.trim().to_owned()),
         body: input.body.trim().to_owned(),
         nature: ai_memory_core::MessageNature::Unknown,
+        intent: None,
+        to_environment: None,
         evidence: None,
+        expires_at: None,
+        broadcast: false,
     };
     match state
         .wiki
@@ -788,11 +804,11 @@ async fn editable_message(
     let id = raw_id
         .parse::<ai_memory_core::MessageId>()
         .map_err(|_| error(StatusCode::BAD_REQUEST, "That is not a message id."))?;
-    let target = lookup_existing_scope_guarded(
+    let target = lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &input.workspace,
         &input.project,
-        writer.viewer,
+        writer.caller,
         ProjectAccess::Write,
     )
     .await
@@ -810,7 +826,7 @@ async fn editable_message(
         })?;
     let visible = state
         .reader
-        .list_projects_with_stats(writer.viewer)
+        .list_projects_with_stats(writer.caller)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     let Some(origin) = visible.into_iter().find(|p| {
@@ -822,11 +838,11 @@ async fn editable_message(
             "You cannot edit mail sent from a project you cannot write to.",
         ));
     };
-    lookup_existing_scope_guarded(
+    lookup_existing_scope_guarded_for_caller(
         &state.reader,
         &origin.workspace_name,
         &origin.project_name,
-        writer.viewer,
+        writer.caller,
         ProjectAccess::Write,
     )
     .await

@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
+use ai_memory_core::lower_hex;
 use ai_memory_workstream::{ManagedHarness, OpenCodeDialect};
 use sha2::{Digest as _, Sha256};
 
@@ -49,6 +50,8 @@ pub(crate) fn agent_choice_for_harness(harness: ManagedHarness) -> Option<AgentC
         ManagedHarness::Antigravity => AgentChoice::AntigravityCli,
         ManagedHarness::Copilot => AgentChoice::CopilotCli,
         ManagedHarness::Gemini => AgentChoice::GeminiCli,
+        ManagedHarness::Qwen => AgentChoice::QwenCode,
+        ManagedHarness::Junie => AgentChoice::Junie,
         // No AgentChoice / installer support.
         ManagedHarness::Crush => return None,
     })
@@ -65,7 +68,7 @@ pub(crate) fn autowire_state_dir(data_dir: &Path) -> PathBuf {
 /// upgrade; the hashed hook and MCP config locations give each config home its
 /// own first launch.
 fn sentinel_path(data_dir: &Path, agent: AgentChoice, targets: &[String]) -> PathBuf {
-    let digest = format!("{:x}", Sha256::digest(targets.join("\n").as_bytes()));
+    let digest = lower_hex(Sha256::digest(targets.join("\n").as_bytes()));
     let name = format!(
         "{}-{}-{}",
         agent.kind().as_str(),
@@ -197,6 +200,32 @@ fn wire_targets(
         &effective_env,
         launch_cwd,
     )
+}
+
+/// Whether `harness` still needs this version's auto-wiring here, judged from
+/// ai-memory's own environment (a launch's `--env` overrides are not known
+/// yet). A jailed launch never wires, so the host uses this to say so.
+pub(crate) fn wiring_pending_on_host(
+    config: &Config,
+    harness: ManagedHarness,
+    launch_cwd: &Path,
+) -> bool {
+    let env = super::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
+    let Some(targets) = wire_targets_with_env(
+        config,
+        harness,
+        &WireOverrides::default(),
+        &[],
+        &env,
+        launch_cwd,
+    ) else {
+        return false;
+    };
+    if targets.sentinel.exists() {
+        return false;
+    }
+    // The ai-memory plugin carries the hooks and never writes a sentinel.
+    !plugin_harness(targets.agent).is_some_and(|plugin| plugin_enabled(config, plugin, &env))
 }
 
 fn wire_targets_with_env(
@@ -411,6 +440,7 @@ fn wire_installs(config: &Config, targets: WireTargets, overrides: &WireOverride
             config_file: mcp_file,
             session_aware: false,
             flavor: None,
+            tool_profile: None,
             token_env_var: false,
             stdio_bridge: false,
             bridge_data_dir: None,
@@ -465,6 +495,88 @@ pub(crate) fn ensure_wired_with(
     );
 }
 
+/// Whether auto-wiring keeps the client's existing ai-memory bridge instead of
+/// rewriting it, and if so the notices to print. Every kept bridge gets the
+/// same repair hints, so a moved binary or a changed server is named whichever
+/// rule kept the entry (#3125, #3142).
+fn kept_bridge_notices(
+    config: &Config,
+    wiring_config: &Config,
+    harness: ManagedHarness,
+    args: &InstallMcpArgs,
+) -> Option<Vec<String>> {
+    let (kept, bridge) = if install_mcp::existing_entry_is_session_aware(
+        args.client,
+        args.config_file.as_deref(),
+        &args.name,
+    ) {
+        // The sentinel is version-keyed, so this whole step re-runs on every
+        // upgrade. install-mcp replaces the `ai-memory` entry wholesale, so a
+        // plain re-run would overwrite a session-aware Claude Code bridge the
+        // user installed with `install-mcp --session-aware` back to static HTTP,
+        // silently disabling per_session for their MCP calls. Preserve it, in
+        // the file this launch would write.
+        (
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: keeping the existing session-aware {} MCP bridge; not \
+                 overwriting it with the static HTTP registration.",
+                    harness.as_str()
+                ),
+            ),
+            install_mcp::existing_bridge(args),
+        )
+    } else if wiring_config.auth.token_file_path().is_none()
+        && wiring_config.auth.renderable_bearer_token().is_some()
+        && !matches!(
+            args.client,
+            McpClient::Muse | McpClient::Qoder | McpClient::Freebuff | McpClient::Hermes
+        )
+        && let Some(bridge) = install_mcp::existing_bridge(args)
+    {
+        (
+            crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: keeping the existing {} MCP bridge; not overwriting it \
+                 with a static HTTP registration.",
+                    harness.as_str()
+                ),
+            ),
+            Some(bridge),
+        )
+    } else {
+        return None;
+    };
+    let mut notices = vec![kept];
+    if let Some(bridge) = bridge {
+        if let Some(path) = bridge.missing_executable() {
+            notices.push(crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: the bridge executable {} is missing. Update the command in {} to point to the installed ai-memory binary.",
+                    path.display(),
+                    bridge.file.display()
+                ),
+            ));
+        }
+        if let Some(configured) = bridge.different_server(wiring_config, args) {
+            notices.push(crate::localization::diagnostic(
+                &config.i18n,
+                format!(
+                    "ai-memory: that bridge targets {}, not the configured {}; change \
+                 its --server-url in {} to follow the server.",
+                    bridge.target,
+                    configured,
+                    bridge.file.display()
+                ),
+            ));
+        }
+    }
+    Some(notices)
+}
+
 pub(crate) fn ensure_wired_with_env(
     config: &Config,
     harness: ManagedHarness,
@@ -488,11 +600,7 @@ pub(crate) fn ensure_wired_with_env(
         return;
     }
     if let Some(harness) = plugin_harness(targets.agent)
-        && let Some(home) = super::run::native_home(config)
-        && super::agent_plugins::enabled(harness, &home, &|name| {
-            effective_env.get(name).map(OsStr::to_os_string)
-        })
-        .is_some()
+        && plugin_enabled(config, harness, effective_env)
     {
         // No sentinel: the check is two small file reads, and a later
         // `claude plugin uninstall` must let the next launch wire again.
@@ -541,7 +649,8 @@ pub(crate) fn ensure_wired_with_env(
         );
     }
 
-    let mut installs = wire_installs(config, targets, overrides);
+    let wiring_config = config.for_persistent_wiring();
+    let mut installs = wire_installs(&wiring_config, targets, overrides);
     if let Some(project_file) = project_hooks {
         eprintln!(
             "{}",
@@ -588,37 +697,21 @@ pub(crate) fn ensure_wired_with_env(
         None
     } else {
         match installs.mcp.take() {
-            // The sentinel is version-keyed, so this whole step re-runs on every
-            // upgrade. install-mcp replaces the `ai-memory` entry wholesale, so a
-            // plain re-run would overwrite a session-aware Claude Code bridge the
-            // user installed with `install-mcp --session-aware` back to static HTTP,
-            // silently disabling per_session for their MCP calls. Preserve it, in
-            // the file this launch would write.
-            Some(args)
-                if install_mcp::existing_entry_is_session_aware(
-                    args.client,
-                    args.config_file.as_deref(),
-                    &args.name,
-                ) =>
-            {
-                eprintln!(
-                    "{}",
-                    crate::localization::diagnostic(
-                        &config.i18n,
-                        format!(
-                            "ai-memory: keeping the existing session-aware {} MCP bridge; not \
-                     overwriting it with the static HTTP registration.",
-                            harness.as_str()
-                        )
-                    )
-                );
-                None
-            }
-            Some(args) => {
-                install_mcp::run_with_opencode_dialect(config, args, installs.opencode_dialect)
-                    .err()
-                    .map(|error| format!("{error:#}"))
-            }
+            Some(args) => match kept_bridge_notices(config, &wiring_config, harness, &args) {
+                Some(notices) => {
+                    for notice in notices {
+                        eprintln!("{notice}");
+                    }
+                    None
+                }
+                None => install_mcp::run_with_opencode_dialect(
+                    &wiring_config,
+                    args,
+                    installs.opencode_dialect,
+                )
+                .err()
+                .map(|error| format!("{error:#}")),
+            },
             None => installs.mcp_skipped,
         }
     };
@@ -642,7 +735,7 @@ pub(crate) fn ensure_wired_with_env(
     } else {
         for args in installs.hooks {
             match install_hooks::run_with_opencode_dialect_and_mcp_path(
-                config,
+                &wiring_config,
                 args,
                 installs.opencode_dialect,
                 mcp_config_path.as_deref(),
@@ -681,6 +774,20 @@ fn plugin_harness(agent: AgentChoice) -> Option<super::agent_plugins::PluginHarn
     }
 }
 
+/// Whether the ai-memory plugin is enabled for `harness` under `env`.
+fn plugin_enabled(
+    config: &Config,
+    harness: super::agent_plugins::PluginHarness,
+    env: &super::run::EffectiveChildEnv,
+) -> bool {
+    super::run::native_home(config).is_some_and(|home| {
+        super::agent_plugins::enabled(harness, &home, &|name| {
+            env.get(name).map(OsStr::to_os_string)
+        })
+        .is_some()
+    })
+}
+
 /// The `--scope project` Claude Code install covering `launch_cwd`, if any.
 /// The operator chose per-checkout capture there, so auto-wire must not add
 /// the same hooks to the user-level file on top of it. The path also keys the
@@ -716,6 +823,8 @@ mod tests {
             ManagedHarness::Antigravity,
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
+            ManagedHarness::Qwen,
+            ManagedHarness::Junie,
         ] {
             assert!(
                 agent_choice_for_harness(harness).is_some(),
@@ -1083,6 +1192,19 @@ mod tests {
                 ".gemini/settings.json",
                 Some(".gemini/settings.json"),
             ),
+            // `QWEN_HOME` is the whole `~/.qwen`; nothing is appended.
+            (
+                ManagedHarness::Qwen,
+                "QWEN_HOME",
+                "settings.json",
+                Some("settings.json"),
+            ),
+            (
+                ManagedHarness::Junie,
+                "JUNIE_HOME",
+                "config.json",
+                Some("mcp/mcp.json"),
+            ),
         ] {
             let installs = planned_installs(&config, harness, &env_pair(var, &root));
             assert_eq!(installs.hooks.len(), 1, "{harness:?}");
@@ -1227,6 +1349,8 @@ mod tests {
             (ManagedHarness::Grok, &["GROK_HOME"][..]),
             (ManagedHarness::Copilot, &["COPILOT_HOME"][..]),
             (ManagedHarness::Gemini, &["GEMINI_CLI_HOME"][..]),
+            (ManagedHarness::Qwen, &["QWEN_HOME"][..]),
+            (ManagedHarness::Junie, &["JUNIE_HOME"][..]),
         ] {
             let run_env: Vec<_> = vars
                 .iter()
@@ -1627,6 +1751,11 @@ mod tests {
                 AgentChoice::GeminiCli,
                 install_hooks::gemini_settings_path(),
             ),
+            (
+                AgentChoice::QwenCode,
+                install_hooks::qwen_code_settings_path(),
+            ),
+            (AgentChoice::Junie, install_hooks::junie_config_path()),
         ] {
             assert_eq!(
                 install_hooks::hook_config_target_with(agent, &process_env).ok(),
@@ -1649,6 +1778,8 @@ mod tests {
             ManagedHarness::Antigravity,
             ManagedHarness::Copilot,
             ManagedHarness::Gemini,
+            ManagedHarness::Qwen,
+            ManagedHarness::Junie,
         ] {
             let agent = agent_choice_for_harness(harness).unwrap();
             assert!(
@@ -1999,6 +2130,92 @@ mod tests {
         );
     }
 
+    /// A kept session-aware Claude Code bridge gets the same repair hints as
+    /// any other kept bridge: a moved binary and a server that changed are
+    /// named with the file to edit (#3125, #3142). Control: an executable that
+    /// exists and a matching server produce only the "keeping" line.
+    #[test]
+    fn a_kept_session_aware_bridge_names_a_missing_executable_and_another_server() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mcp = data.path().join("claude.json");
+        let bridge_exe = home.path().join("moved").join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        let write_bridge = |server_url: &str| {
+            let entry = serde_json::json!({
+                "mcpServers": {
+                    "ai-memory": {
+                        "type": "stdio",
+                        "command": bridge_exe.to_string_lossy(),
+                        "args": ["mcp-bridge", "--server-url", server_url]
+                    }
+                }
+            });
+            std::fs::write(&mcp, serde_json::to_string_pretty(&entry).unwrap()).unwrap();
+        };
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_server_url_for_tests("https://memory.example.invalid");
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(data.path().join("claude-settings.json")),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        let wiring_config = config.for_persistent_wiring();
+        let notices = || {
+            let targets = wire_targets(
+                &config,
+                ManagedHarness::Claude,
+                &overrides,
+                &[],
+                data.path(),
+            )
+            .unwrap();
+            let args = wire_installs(&wiring_config, targets, &overrides)
+                .mcp
+                .unwrap();
+            kept_bridge_notices(&config, &wiring_config, ManagedHarness::Claude, &args)
+                .expect("the session-aware bridge must be kept")
+        };
+
+        write_bridge("http://127.0.0.1:49374/mcp");
+        let kept = notices();
+        assert_eq!(kept.len(), 3, "{kept:#?}");
+        assert!(
+            kept[0].contains("keeping the existing session-aware"),
+            "{kept:#?}"
+        );
+        assert!(
+            kept[1].contains(&bridge_exe.display().to_string())
+                && kept[1].contains(&mcp.display().to_string()),
+            "a moved bridge binary must be named with the file to edit: {kept:#?}"
+        );
+        assert!(
+            kept[2].contains("http://127.0.0.1:49374/mcp")
+                && kept[2].contains("https://memory.example.invalid"),
+            "a bridge to another server must be named: {kept:#?}"
+        );
+
+        std::fs::create_dir_all(bridge_exe.parent().unwrap()).unwrap();
+        std::fs::write(&bridge_exe, "").unwrap();
+        write_bridge("https://memory.example.invalid/mcp");
+        let kept = notices();
+        assert_eq!(
+            kept.len(),
+            1,
+            "a healthy bridge only says it is kept: {kept:#?}"
+        );
+    }
+
     /// A harness with no installer support (Crush) is skipped before anything is
     /// written — no config touched, no sentinel churn.
     #[test]
@@ -2124,5 +2341,522 @@ mod tests {
                 .is_ok_and(|s| s.contains("ai-memory") || s.contains("ai_memory"))
         );
         assert!(std::fs::read_to_string(&mcp).is_ok_and(|s| s.contains("ai-memory")));
+    }
+
+    /// The version-keyed auto-wire re-runs `install-mcp` after every
+    /// upgrade; for Codex that re-apply keeps the keys the user set on
+    /// ai-memory's own entry, `enabled = false` included (#3152).
+    #[test]
+    fn autowire_keeps_user_keys_on_the_codex_entry() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let config = test_config(home.path(), data.path());
+        let hooks = data.path().join("codex-hooks.json");
+        let mcp = data.path().join("codex-config.toml");
+        std::fs::write(
+            &mcp,
+            "# memory\n\
+             [mcp_servers.ai-memory]\n\
+             command = \"/usr/local/bin/ai-memory\"\n\
+             args = [\"mcp-bridge\"]\n\
+             startup_timeout_sec = 30\n\
+             tool_timeout_sec = 120\n\
+             enabled = false\n\
+             enabled_tools = [\"memory_query\"]\n",
+        )
+        .unwrap();
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Codex,
+            &overrides,
+            &[],
+            &config.data_dir,
+        );
+        let out = std::fs::read_to_string(&mcp).unwrap();
+        let doc: toml_edit::DocumentMut = out.parse().unwrap();
+        let entry = &doc["mcp_servers"]["ai-memory"];
+        assert!(
+            entry.get("url").is_some(),
+            "the entry must be rewired:\n{out}"
+        );
+        assert!(entry.get("command").is_none(), "{out}");
+        assert_eq!(entry["startup_timeout_sec"].as_integer(), Some(30), "{out}");
+        assert_eq!(entry["tool_timeout_sec"].as_integer(), Some(120), "{out}");
+        assert_eq!(entry["enabled"].as_bool(), Some(false), "{out}");
+        assert!(entry.get("enabled_tools").is_some(), "{out}");
+        assert!(
+            out.starts_with("# memory\n[mcp_servers.ai-memory]\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn autowire_honors_bearer_token_file_over_ambient_env_token() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let token_file = home.path().join("agentes.token");
+        std::fs::write(&token_file, "agent-api-key\n").unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url = \"https://memory.example.invalid\"\n\n[auth]\nbearer_token_file = {:?}\n",
+                token_file.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("root-admin-token");
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+        assert_eq!(
+            config.auth.bearer_token.as_deref(),
+            Some("root-admin-token"),
+            "session itself keeps the explicit env override"
+        );
+
+        let hooks = data.path().join("hooks.json");
+        let mcp = data.path().join("mcp_config.json");
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks.clone()),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        let mcp_json = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            mcp_json.contains("mcp-bridge"),
+            "MCP config must route through mcp-bridge when bearer_token_file is set: {mcp_json}"
+        );
+        assert!(
+            !mcp_json.contains("root-admin-token"),
+            "ambient env token must not be written into mcp_config.json: {mcp_json}"
+        );
+        assert!(
+            !mcp_json.contains("agent-api-key"),
+            "bearer_token_file secret must not be written inline into mcp_config.json: {mcp_json}"
+        );
+        let hooks_json = std::fs::read_to_string(&hooks).unwrap();
+        assert!(
+            !hooks_json.contains("root-admin-token"),
+            "ambient env token must not leak into hooks.json: {hooks_json}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_token_path_in(data.path())).unwrap(),
+            "agent-api-key",
+            "autowire must persist the bearer_token_file credential, not the ambient env token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_header_path_in(data.path())).unwrap(),
+            "Authorization: Bearer agent-api-key\n",
+            "autowire must persist auth-header from bearer_token_file, not the ambient env token"
+        );
+    }
+
+    /// #2763 edge: when `AI_MEMORY_SERVER_URL` also comes from the launch
+    /// environment, the env URL and env token are one pair. Swapping in the
+    /// token file would persist a credential for a server it was not issued
+    /// for, so auto-wiring keeps the env token.
+    #[test]
+    fn autowire_keeps_the_env_token_when_the_env_also_names_the_server() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let token_file = home.path().join("agentes.token");
+        std::fs::write(&token_file, "agent-api-key\n").unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url = \"https://memory.example.invalid\"\n\n[auth]\nbearer_token_file = {:?}\n",
+                token_file.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("other-server-token")
+        .with_server_url_for_tests("https://other.example.invalid");
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+
+        let hooks = data.path().join("hooks.json");
+        let mcp = data.path().join("mcp_config.json");
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks.clone()),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_token_path_in(data.path())).unwrap(),
+            "other-server-token",
+            "the env server URL keeps its env token"
+        );
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_header_path_in(data.path())).unwrap(),
+            "Authorization: Bearer other-server-token\n"
+        );
+        let hooks_json = std::fs::read_to_string(&hooks).unwrap();
+        assert!(
+            hooks_json.contains("https://other.example.invalid"),
+            "{hooks_json}"
+        );
+        let mcp_json = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            !mcp_json.contains("agent-api-key"),
+            "the token file must not be paired with the env server: {mcp_json}"
+        );
+    }
+
+    #[test]
+    fn autowire_without_bearer_token_file_still_wires_env_token_control() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "server_url = \"https://memory.example.invalid\"\n",
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("inline-env-token");
+        let config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+
+        let hooks = data.path().join("hooks.json");
+        let mcp = data.path().join("mcp_config.json");
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(crate::config::hook_auth_token_path_in(data.path())).unwrap(),
+            "inline-env-token"
+        );
+        assert!(std::fs::read_to_string(&mcp).unwrap().contains("ai-memory"));
+    }
+
+    /// An existing `mcp-bridge --no-session-id` entry (for example written on
+    /// the host under `[auth].bearer_token_file`) must not be downgraded to a
+    /// static HTTP entry carrying an inline env token when auto-wiring runs
+    /// with `AI_MEMORY_SERVER_URL` + `AI_MEMORY_AUTH_TOKEN` (or inside an
+    /// ephemeral jail private home).
+    #[test]
+    fn autowire_preserves_existing_mcp_bridge_when_env_token_would_downgrade_to_http() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mcp = data.path().join("mcp_config.json");
+        let hooks = data.path().join("hooks.json");
+        // Use a platform-absolute binary path so `is_bridge_command` matches on
+        // Windows as well as Unix (a POSIX `/usr/local/bin/...` path is not
+        // `Path::is_absolute()` on Windows).
+        let bridge_exe = home.path().join("bin").join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        let existing_bridge = serde_json::json!({
+            "mcpServers": {
+                "ai-memory": {
+                    "command": bridge_exe.to_string_lossy(),
+                    "args": [
+                        "mcp-bridge",
+                        "--no-session-id",
+                        "--server-url",
+                        "https://memory.example.invalid/mcp"
+                    ],
+                    "timeout": 5000
+                }
+            }
+        });
+        let before = serde_json::to_string_pretty(&existing_bridge).unwrap();
+        std::fs::write(&mcp, &before).unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_auth_token_for_tests("jail-aim-token")
+        .with_server_url_for_tests("https://memory.example.invalid");
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        let after = std::fs::read_to_string(&mcp).unwrap();
+        assert_eq!(
+            after, before,
+            "autowire must keep the existing mcp-bridge entry instead of rewriting it: {after}"
+        );
+        assert!(
+            !after.contains("jail-aim-token"),
+            "env token must not be written inline over an existing mcp-bridge entry: {after}"
+        );
+        assert!(
+            !after.contains("serverUrl"),
+            "existing mcp-bridge must not be downgraded to static HTTP: {after}"
+        );
+    }
+
+    #[test]
+    fn wiring_is_pending_on_the_host_until_this_versions_sentinel_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )]);
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+        let cwd = home.path().join("repo");
+        assert!(wiring_pending_on_host(
+            &config,
+            ManagedHarness::Antigravity,
+            &cwd
+        ));
+        let env = crate::commands::run::EffectiveChildEnv::from_runtime(&config.runtime_env);
+        let targets = wire_targets_with_env(
+            &config,
+            ManagedHarness::Antigravity,
+            &WireOverrides::default(),
+            &[],
+            &env,
+            &cwd,
+        )
+        .unwrap();
+        write_sentinel(&targets.sentinel);
+        assert!(!wiring_pending_on_host(
+            &config,
+            ManagedHarness::Antigravity,
+            &cwd
+        ));
+    }
+
+    /// Control for [`autowire_preserves_existing_mcp_bridge_when_env_token_would_downgrade_to_http`]:
+    /// an anonymous install (no token file, no env token) renders no inline
+    /// secret, so the version-keyed re-wire must still repair a stale bridge
+    /// entry (moved binary, changed server URL).
+    #[test]
+    fn autowire_refreshes_existing_mcp_bridge_on_anonymous_install() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let mcp = data.path().join("mcp_config.json");
+        let hooks = data.path().join("hooks.json");
+        let old_bridge_exe = home.path().join("old-bin").join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        let existing_bridge = serde_json::json!({
+            "mcpServers": {
+                "ai-memory": {
+                    "command": old_bridge_exe.to_string_lossy(),
+                    "args": [
+                        "mcp-bridge",
+                        "--no-session-id",
+                        "--server-url",
+                        "https://old.memory.example.invalid/mcp"
+                    ],
+                    "timeout": 5000
+                }
+            }
+        });
+        std::fs::write(
+            &mcp,
+            serde_json::to_string_pretty(&existing_bridge).unwrap(),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )])
+        .with_server_url_for_tests("https://new.memory.example.invalid");
+        let config =
+            Config::load_with_runtime_env(None, Some(data.path().to_path_buf()), runtime_env)
+                .unwrap();
+
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        let after = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            after.contains("https://new.memory.example.invalid/mcp"),
+            "anonymous install must still refresh a stale bridge entry: {after}"
+        );
+        assert!(
+            !after.contains("old.memory.example.invalid"),
+            "stale bridge URL must be replaced: {after}"
+        );
+    }
+
+    /// Control for [`autowire_preserves_existing_mcp_bridge_when_env_token_would_downgrade_to_http`]:
+    /// when `[auth].bearer_token_file` is configured, auto-wiring still emits
+    /// `mcp-bridge --no-session-id` without an inline token, so an upgrade or
+    /// URL change refreshes the existing bridge entry normally.
+    #[test]
+    fn autowire_refreshes_existing_mcp_bridge_when_bearer_token_file_is_configured() {
+        let home = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let token_file = home.path().join("root.token");
+        std::fs::write(&token_file, "root-file-token\n").unwrap();
+        let config_path = data.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "server_url = \"https://new.memory.example.invalid\"\n\n[auth]\nbearer_token_file = {:?}\n",
+                token_file.display().to_string()
+            ),
+        )
+        .unwrap();
+
+        let mcp = data.path().join("mcp_config.json");
+        let hooks = data.path().join("hooks.json");
+        let old_bridge_exe = home.path().join("old-bin").join(if cfg!(windows) {
+            "ai-memory.exe"
+        } else {
+            "ai-memory"
+        });
+        let existing_bridge = serde_json::json!({
+            "mcpServers": {
+                "ai-memory": {
+                    "command": old_bridge_exe.to_string_lossy(),
+                    "args": [
+                        "mcp-bridge",
+                        "--no-session-id",
+                        "--server-url",
+                        "https://old.memory.example.invalid/mcp"
+                    ],
+                    "timeout": 5000
+                }
+            }
+        });
+        std::fs::write(
+            &mcp,
+            serde_json::to_string_pretty(&existing_bridge).unwrap(),
+        )
+        .unwrap();
+
+        let runtime_env = crate::config::RuntimeEnv::with_process_env_for_tests(&[(
+            "HOME",
+            home.path().to_str().unwrap(),
+        )]);
+        let mut config = Config::load_with_runtime_env(
+            Some(&config_path),
+            Some(data.path().to_path_buf()),
+            runtime_env,
+        )
+        .unwrap();
+        // Pin the URL on the loaded config so an ambient `AI_MEMORY_SERVER_URL`
+        // in the test runner's shell does not override the fixture's URL.
+        config.server_url = "https://new.memory.example.invalid".into();
+
+        let overrides = WireOverrides {
+            hooks_dir: Some(repo_hooks()),
+            hooks_config_file: Some(hooks),
+            mcp_config_file: Some(mcp.clone()),
+            ..WireOverrides::default()
+        };
+        ensure_wired_with(
+            &config,
+            ManagedHarness::Antigravity,
+            &overrides,
+            &[],
+            data.path(),
+        );
+
+        let after = std::fs::read_to_string(&mcp).unwrap();
+        assert!(
+            after.contains("mcp-bridge") && after.contains("--no-session-id"),
+            "refreshed entry must stay on mcp-bridge: {after}"
+        );
+        assert!(
+            after.contains("https://new.memory.example.invalid/mcp"),
+            "token-file auto-wiring must still refresh the bridge URL on upgrade: {after}"
+        );
+        assert!(
+            !after.contains("root-file-token"),
+            "bearer_token_file secret must never be written into mcp_config.json: {after}"
+        );
     }
 }

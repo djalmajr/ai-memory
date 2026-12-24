@@ -129,7 +129,7 @@ fn run_value_flags() -> Vec<String> {
 #[derive(Debug, Parser)]
 #[command(name = "ai-memory", version, about, long_about = None)]
 pub struct Cli {
-    /// Language for human output (en or pt-BR).
+    /// Language for human output (en, pt-BR or es-AR).
     #[arg(long, global = true)]
     pub language: Option<ai_memory_core::i18n::Language>,
     /// Override the data directory.
@@ -160,6 +160,8 @@ pub enum Command {
     Setup(SetupArgs),
     /// Print runtime status (counts, paths, version).
     Status(StatusArgs),
+    /// Probe the server's lightweight liveness endpoint for container checks.
+    Healthcheck(HealthcheckArgs),
     /// List every workspace/project pair the server knows about (plain,
     /// scriptable output — the read-only equivalent of hitting
     /// `GET /api/v1/projects` directly, falling back to `GET /admin/projects`
@@ -195,8 +197,9 @@ pub enum Command {
     Resume(ResumeArgs),
     /// List open cross-agent handoffs so a stale one can be cancelled by id.
     Handoffs(HandoffsArgs),
-    /// Send, list, pop, or cancel cross-project agent messages (a directed,
-    /// claim-once mailbox between two projects — see `docs/agent-messaging.md`).
+    /// Send, list, pop, cancel, or purge cross-project agent messages (a
+    /// directed, claim-once mailbox between two projects — see
+    /// `docs/agent-messaging.md`).
     Message(MessageArgs),
     /// List recent managed workstreams selectable from the current checkout.
     Workstreams(WorkstreamsArgs),
@@ -267,7 +270,7 @@ pub enum Command {
     /// Snapshot AI agent configurations, skills, and plugins into a portable archive.
     #[command(name = "backup-agents")]
     BackupAgents(BackupAgentsArgs),
-    /// Export one project's wiki as an OKF v0.2 bundle tarball.
+    /// Export one project's wiki as an OKF v0.3 bundle tarball.
     ExportOkf(ExportOkfArgs),
     /// Restore a backup tarball into the data directory.
     Restore(RestoreArgs),
@@ -317,6 +320,8 @@ pub enum Command {
     ForgetSweep(ForgetSweepArgs),
     /// Run the M8 lint pass (stale / duplicates + optional LLM contradiction).
     Lint(LintArgs),
+    /// Match changed git files against memory pages that reference them in `source_files`.
+    CheckDiff(CheckDiffArgs),
     /// Run the rule-based curator report.
     Curator(CuratorArgs),
     /// Run a read-only auto-improvement telemetry report.
@@ -407,6 +412,8 @@ pub enum Command {
     /// Remove ai-memory's wiring (hooks, MCP, instructions, and default-root
     /// managed skills) from all detected agents. Dry-run unless `--apply`.
     Uninstall(UninstallArgs),
+    /// Disconnect standalone wiring in one exclusive relocated Claude profile.
+    DisconnectProfile(DisconnectProfileArgs),
     /// Upgrade a GitHub-release native install: download the matching
     /// release asset, verify its `.sha256`, atomically replace this
     /// binary (and sibling `hooks/` when present), then re-stage hooks
@@ -637,6 +644,12 @@ pub enum RunHarnessChoice {
     /// Google Gemini CLI (`gemini`).
     #[value(name = "gemini", alias = "gemini-cli")]
     Gemini,
+    /// Qwen Code (`qwen`).
+    #[value(name = "qwen", alias = "qwen-code", alias = "qwencode")]
+    Qwen,
+    /// JetBrains Junie CLI (`junie`).
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
 }
 
 /// Parses the `run` harness positional, additionally wildcarding every
@@ -811,7 +824,7 @@ pub struct HandoffsArgs {
     /// Maximum handoffs to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=500))]
     pub limit: u16,
-    /// Emit JSON instead of the human listing.
+    /// Emit the handoff list or expiration report as JSON.
     #[arg(long)]
     pub json: bool,
     /// Expire every open handoff in the scope instead of listing them.
@@ -853,6 +866,8 @@ pub enum MessageCommand {
     Pop(MessagePopArgs),
     /// Retract still-pending messages this project has sent.
     Cancel(MessageCancelArgs),
+    /// Delete claimed and cancelled messages older than a number of days (a preview unless `--confirm`).
+    Purge(MessagePurgeArgs),
 }
 
 /// Arguments for `message send`.
@@ -873,6 +888,21 @@ pub struct MessageSendArgs {
     /// Supporting evidence. Required by the server for `--nature measured`.
     #[arg(long)]
     pub evidence: Option<String>,
+    /// What the sender expects of the recipient. Omitted leaves the message unclassified.
+    #[arg(long, value_parser = ["action_requested", "information"])]
+    pub intent: Option<String>,
+    /// Only this session of the recipient project may collect the message.
+    #[arg(long)]
+    pub to_session: Option<String>,
+    /// Only a client declaring this environment label may collect the message (routing, not identity).
+    #[arg(long)]
+    pub to_environment: Option<String>,
+    /// Stop delivering the message after this instant (RFC 3339 or YYYY-MM-DD).
+    #[arg(long)]
+    pub expires_at: Option<String>,
+    /// Let every session of the recipient project collect the message once.
+    #[arg(long, conflicts_with = "to_session")]
+    pub broadcast: bool,
     /// Message body. Omitted reads the full body from stdin.
     pub body: Option<String>,
     /// Sender workspace (defaults to the resolved scope).
@@ -901,6 +931,18 @@ pub struct MessageListArgs {
     /// Maximum messages to list.
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(1..=200))]
     pub limit: u16,
+    /// List only the inbox mail this harness and session could pop.
+    #[arg(long, conflicts_with = "outbox")]
+    pub claimable_only: bool,
+    /// With `--claimable-only`: the receiving harness (for example codex).
+    #[arg(long, requires = "claimable_only")]
+    pub agent: Option<String>,
+    /// With `--claimable-only`: your own session id.
+    #[arg(long, requires = "claimable_only")]
+    pub session: Option<String>,
+    /// With `--claimable-only`: the environment label you declare (defaults to `[messaging] environment`).
+    #[arg(long, requires = "claimable_only")]
+    pub environment: Option<String>,
     /// Emit JSON instead of the human listing.
     #[arg(long)]
     pub json: bool,
@@ -921,6 +963,12 @@ pub struct MessagePopArgs {
     /// Pop this specific message instead of the oldest pending one.
     #[arg(long)]
     pub id: Option<String>,
+    /// Receive mail addressed to this session (your own session id).
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Receive mail addressed to this environment label (defaults to `[messaging] environment`).
+    #[arg(long)]
+    pub environment: Option<String>,
     /// Emit JSON instead of the human rendering.
     #[arg(long)]
     pub json: bool,
@@ -943,6 +991,26 @@ pub struct MessageCancelArgs {
     #[arg(long, conflicts_with = "id")]
     pub all: bool,
     /// Emit JSON instead of a human confirmation.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `message purge`.
+#[derive(Debug, Args)]
+pub struct MessagePurgeArgs {
+    /// Purge messages claimed or cancelled at least this many days ago.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub older_than_days: u32,
+    /// Only purge messages sent from or to this workspace (default: every workspace).
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// With `--workspace`, only purge messages sent from or to this project.
+    #[arg(long, requires = "workspace")]
+    pub project: Option<String>,
+    /// Delete the messages. Without it the command only reports what it would delete.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Emit JSON instead of the human report.
     #[arg(long)]
     pub json: bool,
 }
@@ -2010,6 +2078,10 @@ pub enum InstallSkillsAgent {
     /// Tencent WorkBuddy's `.workbuddy/skills` directory.
     #[value(name = "workbuddy", alias = "work-buddy")]
     WorkBuddy,
+    /// JetBrains Junie CLI's `.junie/skills` (project) or `$JUNIE_HOME/skills`
+    /// (global, default `~/.junie/skills`) directory.
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
     /// Install into both Claude Code and `.agents` skill directories.
     Both,
 }
@@ -2095,9 +2167,10 @@ pub struct BootstrapArgs {
     /// of `**/*.rs` files).
     #[arg(long)]
     pub exclude_code: bool,
-    /// git-log time filter (passed through to `git log --since`).
-    /// Useful when a repo is years old and you only want recent
-    /// history (e.g. `--since "180 days ago"`). Default: no limit.
+    /// git-log time filter: "N days ago", "N weeks ago", "N months ago",
+    /// "N years ago" or YYYY-MM-DD; any other value is refused. Useful
+    /// when a repo is years old and you only want recent history (e.g.
+    /// `--since "180 days ago"`). Default: no limit.
     #[arg(long)]
     pub since: Option<String>,
     /// LLM-call dry run: collects sources, builds the prompt, and
@@ -2249,6 +2322,22 @@ pub struct StatusArgs {
     /// Emit the report as JSON instead of human-readable text.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for `healthcheck`.
+#[derive(Debug, Args)]
+pub struct HealthcheckArgs {
+    /// Probe this explicit remote base URL instead of the local bind address.
+    #[arg(long)]
+    pub url: Option<String>,
+    /// Maximum time to wait for `GET /healthz`, in milliseconds.
+    #[arg(
+        long,
+        env = "AI_MEMORY_HEALTHCHECK_TIMEOUT_MS",
+        default_value_t = 3_000,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    pub timeout_ms: u64,
 }
 
 /// Arguments for `list-projects`.
@@ -2476,6 +2565,9 @@ pub struct DeletePageArgs {
     /// (same heuristic write-page/read-page use).
     #[arg(long)]
     pub project: Option<String>,
+    /// Print the target and exit without deleting.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `reset`.
@@ -2560,6 +2652,11 @@ pub struct RestoreArgs {
     /// pre-verifier backup that already contains native API keys.
     #[arg(long)]
     pub accept_legacy_api_key_pepper: bool,
+    /// Restore from a boot-time pre-migration package, extracting `wiki/`,
+    /// `db/memory.sqlite`, `db/memory.sqlite-wal`, and `config.toml` while
+    /// skipping non-data entries from the full data-dir archive.
+    #[arg(long)]
+    pub pre_migration_package: bool,
 }
 
 /// Arguments for `restore-agents`.
@@ -2730,10 +2827,9 @@ pub enum AgentChoice {
     /// including after resuming an old native session. When the community
     /// memory-provider plugin is installed under `$HERMES_HOME/plugins`, only
     /// the tool events are wired, since the plugin owns the rest.
-    /// That `config.yaml` is NOT written: it is YAML the installer would
-    /// have to splice, and Hermes gates user hooks behind its own acceptance
-    /// prompt (`hooks_auto_accept`), so `install-hooks --agent hermes` prints
-    /// the ready-to-paste block.
+    /// Prints a ready-to-paste block by default. Use `--apply` to add
+    /// missing hooks to the profile's `config.yaml` with a backup.
+    /// Hermes still prompts for hook approval.
     #[value(alias = "hermes-agent")]
     Hermes,
     /// GitHub Copilot CLI — JSON-config lifecycle hooks in
@@ -2819,6 +2915,24 @@ pub enum AgentChoice {
     /// `~/.qoder/settings.json`. Qoder sends Claude Code-shaped JSON on stdin
     /// and consumes `SessionStart` additional context.
     Qoder,
+    /// MiniMax Code (`mcode`) — mcode reads hooks only from plugins, so
+    /// `--apply` writes a local `ai-memory` plugin under
+    /// `$MINIMAX_DATA_DIR/plugins` (default `~/.minimax/plugins/ai-memory`):
+    /// a `.claude-plugin/plugin.json` manifest and a Claude Code-shaped
+    /// `hooks/hooks.json`. mcode discovers and enables it on its own and
+    /// sends Claude Code-shaped payloads on stdin with a cleared
+    /// environment, so each entry runs ai-memory's native `hook` command
+    /// with the server, data dir and agent baked in; there is no script
+    /// bundle. SessionStart stdout carries the handoff, in the TUI, `exec`
+    /// and `mcode acp` alike.
+    #[value(name = "mcode", alias = "minimax-code")]
+    Mcode,
+    /// JetBrains Junie CLI (`junie`) — lifecycle hooks merged into the `hooks`
+    /// key of `$JUNIE_HOME/config.json` (default `~/.junie/config.json`). Junie
+    /// sends Claude Code-shaped JSON on stdin and delivers handoffs via
+    /// `UserPromptSubmit` (`hookSpecificOutput.additionalContext`).
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
 }
 
 impl AgentChoice {
@@ -2859,6 +2973,8 @@ impl AgentChoice {
             Self::Cline => AgentKind::Cline,
             Self::QwenCode => AgentKind::QwenCode,
             Self::Qoder => AgentKind::Qoder,
+            Self::Mcode => AgentKind::MinimaxCode,
+            Self::Junie => AgentKind::Junie,
         }
     }
 
@@ -2885,7 +3001,7 @@ impl AgentChoice {
             | Self::IbmBob
             | Self::Cline
             | Self::QwenCode => None,
-            Self::Qoder => None,
+            Self::Qoder | Self::Mcode | Self::Junie => None,
             _ => Some(self.kind().as_str()),
         }
     }
@@ -3010,6 +3126,41 @@ impl SchemaFlavor {
     }
 }
 
+/// Exposed MCP tool surface profile (`full` = all 27 tools, `core` = 12 daily tools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ToolProfileArg {
+    /// Default 27-tool MCP surface.
+    Full,
+    /// Compact 12-tool daily coding surface (`query`, `read_page`, `recent`, `write_page`, `patch_page`, `handoff_list`, `handoff_accept`, `feedback`, `message_list`, `message_pop`, `message_send`, `message_cancel`).
+    Core,
+}
+
+impl ToolProfileArg {
+    /// Query-parameter marker written into installed MCP URLs, or `None` for the default `full` surface.
+    #[must_use]
+    pub const fn marker(self) -> Option<&'static str> {
+        match self {
+            Self::Full => None,
+            Self::Core => Some("core"),
+        }
+    }
+
+    /// Convert to the runtime [`ai_memory_mcp::McpToolProfile`].
+    #[must_use]
+    pub const fn into_mcp(self) -> ai_memory_mcp::McpToolProfile {
+        match self {
+            Self::Full => ai_memory_mcp::McpToolProfile::Full,
+            Self::Core => ai_memory_mcp::McpToolProfile::Core,
+        }
+    }
+}
+
+impl From<ToolProfileArg> for ai_memory_mcp::McpToolProfile {
+    fn from(value: ToolProfileArg) -> Self {
+        value.into_mcp()
+    }
+}
+
 /// MCP client to render configuration for. Includes both the
 /// hook-capable agents (Claude Code / Codex / OpenCode — same MCP
 /// surface, also covered by `install-hooks`) and the MCP-only
@@ -3096,6 +3247,21 @@ pub enum McpClient {
     /// with `install-hooks --agent workbuddy` for lifecycle capture.
     #[value(name = "workbuddy", alias = "work-buddy")]
     WorkBuddy,
+    /// MiniMax Code (`mcode`) — `$MINIMAX_DATA_DIR/mcp.json` (default
+    /// `~/.minimax/mcp.json`), servers under the root `mcpServers` map with
+    /// `type: "http"` + `url` and an optional `headers` bearer, the shape
+    /// Claude Code uses. The TUI, `mcode exec` and `mcode acp` share the
+    /// file. Pair with `install-hooks --agent mcode` for lifecycle capture.
+    #[value(name = "mcode", alias = "minimax-code")]
+    Mcode,
+    /// JetBrains Junie CLI (`junie`) — user-level `$JUNIE_HOME/mcp/mcp.json`
+    /// (default `~/.junie/mcp/mcp.json`), servers under the root `mcpServers`
+    /// map with `url` + optional `headers` (no `type` field for HTTP, per
+    /// Junie's MCP configuration reference). Pair with
+    /// `install-hooks --agent junie` for lifecycle capture and
+    /// `UserPromptSubmit` handoff delivery.
+    #[value(name = "junie", alias = "junie-cli")]
+    Junie,
     /// GitHub Copilot CLI — `$COPILOT_HOME/mcp-config.json` (default
     /// `~/.copilot/mcp-config.json`), servers under the root `mcpServers` map
     /// with `type: "http"` + `url` + optional `headers` (#1040). Pair with
@@ -3163,8 +3329,8 @@ pub enum McpClient {
     #[value(alias = "deepseek-harness", alias = "deepseek_harness")]
     Dsh,
     /// Hermes Agent (Nous Research) — the `mcp_servers:` map of the Hermes
-    /// home's `config.yaml`. Print-only (--apply is refused): ai-memory has
-    /// no YAML editor for that file, which the operator also edits. The entry
+    /// home's `config.yaml`. Use `--apply` to add the missing entry with a
+    /// backup, or omit it to preview the YAML. The entry
     /// is a stdio `ai-memory mcp-bridge --no-session-id`, so it carries no
     /// token. Lifecycle capture is installed separately with `install-hooks
     /// --agent hermes`.
@@ -3208,6 +3374,8 @@ pub enum LlmProviderChoice {
     Gemini,
     /// Google Gemini through Vertex AI (Google Cloud billing, `gcloud` credentials).
     Vertex,
+    /// Amazon Bedrock Converse API (`AWS_BEARER_TOKEN_BEDROCK` + `AWS_REGION`).
+    Bedrock,
     /// OpenAI-compatible local (Ollama, vLLM, LM Studio).
     OpenaiCompat,
     /// OpenAI ChatGPT/Codex OAuth backend.
@@ -3279,6 +3447,29 @@ pub struct LintArgs {
     /// then from the current directory's name.
     #[arg(long)]
     pub project: Option<String>,
+    /// Git repository checkout to inspect for `source_files` drift (defaults to discovering from the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+}
+
+/// Arguments for `check-diff`.
+#[derive(Debug, Args)]
+pub struct CheckDiffArgs {
+    /// Git revision or range (`A..B` or `A...B`). Defaults to uncommitted changes against `HEAD`, falling back to `HEAD~1..HEAD`.
+    #[arg(long, value_name = "REV")]
+    pub base: Option<String>,
+    /// Git repository checkout to inspect (defaults to discovering from the current directory).
+    #[arg(long, value_name = "DIR")]
+    pub repo: Option<PathBuf>,
+    /// Workspace name. Defaults to the nearest `.ai-memory.toml` marker's `workspace`, else `default`.
+    #[arg(long)]
+    pub workspace: Option<String>,
+    /// Project name. When omitted, taken from the nearest `.ai-memory.toml` marker's `project`, then from the git remote, then from the current directory's name.
+    #[arg(long)]
+    pub project: Option<String>,
+    /// Emit only machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `curator`.
@@ -3661,9 +3852,10 @@ pub struct InstallHooksArgs {
     #[arg(long, value_enum)]
     pub project_strategy: Option<ProjectStrategyArg>,
     /// Capture a sanitized excerpt of the assistant's final turn through the
-    /// native Stop hook. Supported for Claude Code, Codex and OpenCode 2 on a
-    /// native platform; the server must also set `capture_assistant = true`.
-    /// A bare re-apply preserves an existing opt-in. Default off.
+    /// native Stop hook. Supported for Claude Code, Codex, OpenCode 2,
+    /// Antigravity CLI, Junie, OMP, and Pi on a native platform. The server must also set
+    /// `capture_assistant = true`. A bare re-apply preserves an existing
+    /// opt-in. Default off.
     #[arg(long)]
     pub capture_assistant: bool,
     /// Persist the capture failure mode for this install (#446). Under
@@ -3742,6 +3934,9 @@ pub struct InstallMcpArgs {
     /// wants `gemini`. Kimi Code and Kiro already get theirs; this overrides.
     #[arg(long, value_enum)]
     pub flavor: Option<SchemaFlavor>,
+    /// Pin the MCP tool surface in the installed entry (`core` exposes the 12-tool daily profile and refuses other tools at `tools/call`; `full` keeps all 27 tools).
+    #[arg(long = "tool-profile", value_enum)]
+    pub tool_profile: Option<ToolProfileArg>,
     /// Reference the token by the `AI_MEMORY_AUTH_TOKEN` variable name
     /// instead of embedding it (Codex `bearer_token_env_var`, Prime Agent
     /// `bearerTokenEnvVar`). Set by the installer, never a flag: it is how an
@@ -3792,6 +3987,9 @@ pub struct McpBridgeArgs {
     /// is explicit.
     #[arg(long, value_enum)]
     pub channel: Option<BridgeChannel>,
+    /// Restrict the bridged MCP tool surface (`core` appends `profile=core` upstream and enforces the 12-tool allowlist locally; `full` keeps all 27 tools).
+    #[arg(long = "profile", alias = "tool-profile", value_enum)]
+    pub profile: Option<ToolProfileArg>,
 }
 
 /// A push channel the bridge may declare and emit (#1942).
@@ -3949,6 +4147,9 @@ pub struct ServeArgs {
     /// credentials + wildcard). Empty = same-origin only.
     #[arg(long = "cors-allow-origin")]
     pub cors_allow_origin: Vec<String>,
+    /// Restrict the server-wide MCP tool surface (`core` exposes only the 12-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it).
+    #[arg(long = "mcp-tool-profile", value_enum)]
+    pub mcp_tool_profile: Option<ToolProfileArg>,
 }
 
 /// Arguments for `write-page`.
@@ -3985,6 +4186,11 @@ pub struct WritePageArgs {
     /// `pre-push hook`), which keeps it out of the session-start digest.
     #[arg(long = "enforced-by")]
     pub enforced_by: Option<String>,
+    /// Repeatable: reviewed text to keep from redaction in this write only.
+    /// Works like a `[sanitize].allowlist` entry; a value that keeps no
+    /// redaction fails the write.
+    #[arg(long = "allow-text")]
+    pub allow_text: Vec<String>,
     /// Workspace name (auto-created if absent).
     #[arg(long)]
     pub workspace: Option<String>,
@@ -5596,6 +5802,27 @@ mod tests {
     }
 
     #[test]
+    fn mcode_install_hooks_and_mcp_parse_with_both_aliases() {
+        for alias in ["mcode", "minimax-code"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::Mcode);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::MinimaxCode);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::Mcode);
+        }
+    }
+
+    #[test]
     fn qoder_install_hooks_and_mcp_parse() {
         let hooks =
             Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", "qoder"]).unwrap();
@@ -5611,6 +5838,41 @@ mod tests {
             panic!("expected install-mcp");
         };
         assert_eq!(args.client, McpClient::Qoder);
+    }
+
+    #[test]
+    fn junie_install_hooks_mcp_skills_and_run_parse_with_both_aliases() {
+        for alias in ["junie", "junie-cli"] {
+            let hooks = Cli::try_parse_from(["ai-memory", "install-hooks", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallHooks(args) = hooks.command else {
+                panic!("expected install-hooks");
+            };
+            assert_eq!(args.agent, AgentChoice::Junie);
+            assert_eq!(args.agent.kind(), ai_memory_core::AgentKind::Junie);
+            assert_eq!(args.agent.script_hook_subdir(), None);
+
+            let mcp = Cli::try_parse_from(["ai-memory", "install-mcp", "--client", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallMcp(args) = mcp.command else {
+                panic!("expected install-mcp");
+            };
+            assert_eq!(args.client, McpClient::Junie);
+
+            let skills = Cli::try_parse_from(["ai-memory", "install-skills", "--agent", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::InstallSkills(args) = skills.command else {
+                panic!("expected install-skills");
+            };
+            assert_eq!(args.agent, InstallSkillsAgent::Junie);
+
+            let run = Cli::try_parse_from(["ai-memory", "run", alias])
+                .unwrap_or_else(|error| panic!("{alias}: {error}"));
+            let Command::Run(args) = run.command else {
+                panic!("expected run");
+            };
+            assert_eq!(args.harness, Some(RunHarnessChoice::Junie));
+        }
     }
 
     #[test]
@@ -6338,4 +6600,80 @@ mod tests {
             "--from and --page-id must not both be accepted"
         );
     }
+
+    #[test]
+    fn mcp_tool_profile_flags_parse_and_reject_unknown_values() {
+        let cli = Cli::try_parse_from(["ai-memory", "install-mcp", "--tool-profile", "core"])
+            .expect("install-mcp --tool-profile core");
+        let Command::InstallMcp(install_args) = cli.command else {
+            panic!("expected install-mcp");
+        };
+        assert_eq!(install_args.tool_profile, Some(ToolProfileArg::Core));
+        assert_eq!(install_args.tool_profile.unwrap().marker(), Some("core"));
+        assert_eq!(
+            ai_memory_mcp::McpToolProfile::from(install_args.tool_profile.unwrap()),
+            ai_memory_mcp::McpToolProfile::Core
+        );
+
+        let cli_full = Cli::try_parse_from(["ai-memory", "install-mcp", "--tool-profile", "full"])
+            .expect("install-mcp --tool-profile full");
+        let Command::InstallMcp(full_args) = cli_full.command else {
+            panic!("expected install-mcp");
+        };
+        assert_eq!(full_args.tool_profile, Some(ToolProfileArg::Full));
+        assert_eq!(full_args.tool_profile.unwrap().marker(), None);
+
+        for flag in ["--profile", "--tool-profile"] {
+            let cli_bridge = Cli::try_parse_from(["ai-memory", "mcp-bridge", flag, "core"])
+                .unwrap_or_else(|e| panic!("{flag}: {e}"));
+            let Command::McpBridge(bridge_args) = cli_bridge.command else {
+                panic!("expected mcp-bridge");
+            };
+            assert_eq!(bridge_args.profile, Some(ToolProfileArg::Core));
+        }
+
+        let cli_serve = Cli::try_parse_from(["ai-memory", "serve", "--mcp-tool-profile", "core"])
+            .expect("serve --mcp-tool-profile core");
+        let Command::Serve(serve_args) = cli_serve.command else {
+            panic!("expected serve");
+        };
+        assert_eq!(serve_args.mcp_tool_profile, Some(ToolProfileArg::Core));
+
+        for invalid in [
+            vec!["ai-memory", "install-mcp", "--tool-profile", "light"],
+            vec!["ai-memory", "mcp-bridge", "--profile", "unknown"],
+            vec!["ai-memory", "serve", "--mcp-tool-profile", "bogus"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&invalid).is_err(),
+                "{invalid:?} must be rejected by clap"
+            );
+        }
+    }
+}
+
+/// Arguments for a scoped, offline profile disconnect.
+#[derive(Debug, Args)]
+pub struct DisconnectProfileArgs {
+    /// Agent whose relocated profile is selected.
+    #[arg(long, value_parser = ["claude-code"])]
+    pub agent: String,
+    /// Absolute exclusive CLAUDE_CONFIG_DIR; no home or environment fallback.
+    #[arg(long)]
+    pub config_dir: std::path::PathBuf,
+    /// MCP endpoint installed in this profile.
+    #[arg(long, default_value = "http://127.0.0.1:49374/mcp")]
+    pub mcp_url: String,
+    /// Emit the versioned machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+    /// Apply the confirmed preview; otherwise inspect without writing.
+    #[arg(long, requires_all = ["yes", "expected_plan_digest"])]
+    pub apply: bool,
+    /// Confirm removal of persisted wiring for future sessions.
+    #[arg(long, requires = "apply")]
+    pub yes: bool,
+    /// Digest returned by the preview; changed profiles are refused.
+    #[arg(long, requires = "apply")]
+    pub expected_plan_digest: Option<String>,
 }

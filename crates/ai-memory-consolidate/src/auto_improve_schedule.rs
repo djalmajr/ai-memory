@@ -165,6 +165,22 @@ pub async fn run_auto_improve_scheduler_tick(
     llms: &LlmProviders,
     settings: &ScheduledAutoImproveSettings,
 ) -> Result<ScheduledAutoImproveTickOutcome> {
+    run_auto_improve_scheduler_tick_until(reader, writer, wiki, llms, settings, || false).await
+}
+
+/// Like [`run_auto_improve_scheduler_tick`], stopping cooperatively between
+/// scopes and candidate sessions when `is_cancelled()` returns `true`.
+///
+/// # Errors
+/// Fails only when the scope list itself cannot be read.
+pub async fn run_auto_improve_scheduler_tick_until(
+    reader: &ReaderPool,
+    writer: &WriterHandle,
+    wiki: &Wiki,
+    llms: &LlmProviders,
+    settings: &ScheduledAutoImproveSettings,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<ScheduledAutoImproveTickOutcome> {
     let scopes = reader.list_all_scopes().await?;
     let mut outcome = ScheduledAutoImproveTickOutcome {
         scopes: scopes.len(),
@@ -172,6 +188,9 @@ pub async fn run_auto_improve_scheduler_tick(
     };
 
     for scope in scopes {
+        if is_cancelled() {
+            break;
+        }
         if let Err(e) = writer
             .ensure_auto_improve_scheduler_state(scope.workspace_id, scope.project_id)
             .await
@@ -340,6 +359,9 @@ pub async fn run_auto_improve_scheduler_tick(
 
         outcome.scopes_with_candidates += 1;
         for candidate in candidates {
+            if is_cancelled() {
+                break;
+            }
             let claimed = match ctx
                 .writer
                 .claim_auto_improve_scheduler_session(
@@ -1226,6 +1248,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1777,6 +1800,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1809,6 +1833,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -1952,6 +1977,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -2128,6 +2154,7 @@ mod tests {
                 .writer
                 .begin_session(NewSession {
                     origin: None,
+                    lineage: None,
                     occurred_at: None,
                     id: session_id,
                     workspace_id: ws,
@@ -2241,6 +2268,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2327,8 +2355,6 @@ mod tests {
         }
     }
 
-    const COLLIDING_PATH: &str = "procedures/release.md";
-
     /// Proposes one `_rules/` page and one `gotchas/` page in the same run,
     /// so the approval-prefix decision is exercised on both sides of the
     /// match in a single execution.
@@ -2413,6 +2439,8 @@ mod tests {
         }
     }
 
+    const COLLIDING_PATH: &str = "procedures/release.md";
+
     /// Open a stale session in `proj` and let the abandoned-session sweep
     /// close it: the session ends with no page and the sweep's claim parked
     /// (exhausted attempts, the sweep's marker error). Returns the session.
@@ -2435,6 +2463,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2487,6 +2516,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2645,11 +2675,10 @@ mod tests {
         assert_eq!(tick.skipped_proposals[0].target_path, COLLIDING_PATH);
     }
 
-    /// One execution, two proposals, `require_approval = false` and
-    /// `require_approval_prefixes = ["_rules/"]`: the `_rules/` proposal stays
-    /// pending and its page is never written, the `gotchas/` proposal is
-    /// applied. The prefixes are recorded in the run metadata next to
-    /// `require_approval`.
+    /// One execution, two proposals under `_rules/` and one `gotchas/`:
+    /// require_approval is off, so only the prefix-matching ones stay pending
+    /// and their pages are never written. The prefixes are recorded in the
+    /// run metadata next to `require_approval`.
     #[tokio::test]
     async fn auto_improve_scheduler_holds_prefix_matching_proposal_and_applies_the_rest() {
         let tmp = TempDir::new().unwrap();
@@ -2667,12 +2696,10 @@ mod tests {
             .get_or_create_project(ws, "proj", None)
             .await
             .unwrap();
-        // The page the patch proposal targets.
         wiki.write_page(ai_memory_wiki::WritePageRequest {
-            trust_class: None,
             workspace_id: ws,
             project_id: proj,
-            path: ai_memory_core::PagePath::new("_rules/existing.md").unwrap(),
+            path: PagePath::new("_rules/existing.md").unwrap(),
             frontmatter: serde_json::json!({"kind": "rule"}),
             body: "# Existing rule\n\nBase text.\n\n## Scope\n\nApplies here.\n".into(),
             tier: ai_memory_core::Tier::Working,
@@ -2680,8 +2707,9 @@ mod tests {
             title: Some("Existing rule".into()),
             admission_ctx: None,
             author_id: None,
-            actor: ai_memory_core::ActorContext::anonymous(),
+            actor: ActorContext::anonymous(),
             evidence: Vec::new(),
+            trust_class: None,
         })
         .await
         .unwrap();
@@ -2695,8 +2723,6 @@ mod tests {
 
         let settings = ScheduledAutoImproveSettings {
             review: AutoImproveReviewConfig {
-                // The fixture session is short and small; the preflight gates
-                // are not what this test is about.
                 min_observations: 3,
                 min_session_duration_secs: 0,
                 ..AutoImproveReviewConfig::default()
@@ -2744,6 +2770,10 @@ mod tests {
             "a patch to a prefix-matching page stays pending too"
         );
         assert_eq!(
+            by_path.get("gotchas/y.md"),
+            Some(&ai_memory_store::AutoImproveProposalStatus::Approved)
+        );
+        assert_eq!(
             store
                 .reader
                 .page_body_by_ids(ws, proj, "_rules/existing.md")
@@ -2753,11 +2783,6 @@ mod tests {
             Some(base_body.body),
             "a held patch must not write its target page"
         );
-        assert_eq!(
-            by_path.get("gotchas/y.md"),
-            Some(&ai_memory_store::AutoImproveProposalStatus::Approved)
-        );
-
         assert!(
             store
                 .reader
@@ -2781,11 +2806,7 @@ mod tests {
         let config_json: String = db
             .query_row(
                 "SELECT config_json FROM auto_improve_runs WHERE id = ?1 AND workspace_id = ?2 AND project_id = ?3",
-                rusqlite::params![
-                    run.run_id.as_bytes(),
-                    ws.as_bytes(),
-                    proj.as_bytes()
-                ],
+                rusqlite::params![run.run_id.as_bytes(), ws.as_bytes(), proj.as_bytes()],
                 |row| row.get(0),
             )
             .unwrap();
@@ -2797,9 +2818,8 @@ mod tests {
         );
     }
 
-    /// Fail closed at the scheduler decision point: a stored proposal whose
-    /// detail cannot be read (missing row, or unreadable table) is held
-    /// pending, never approved.
+    /// Fail closed at the scheduler decision point: a missing row or an
+    /// unreadable table holds the proposal pending, never approves it.
     #[tokio::test]
     async fn auto_improve_scheduler_holds_a_proposal_whose_detail_is_unreadable() {
         let tmp = TempDir::new().unwrap();
@@ -2816,16 +2836,12 @@ mod tests {
             .unwrap();
         let prefixes = vec!["_rules/".to_string()];
 
-        // Missing row: a fresh id stages nothing, so the read finds no
-        // stored path to decide on.
-        let missing = ai_memory_core::AutoImproveProposalId::new();
+        let missing = AutoImproveProposalId::new();
         assert!(
             held_by_require_approval_prefixes(&store.reader, ws, proj, missing, &prefixes).await,
             "an unreadable detail must hold the proposal"
         );
 
-        // Unreadable table: rename it through a direct connection so the
-        // reader pool's query fails, restore it before asserting.
         let conn = rusqlite::Connection::open(store.db_path()).unwrap();
         conn.execute_batch(
             "ALTER TABLE auto_improve_proposals RENAME TO auto_improve_proposals_broken",

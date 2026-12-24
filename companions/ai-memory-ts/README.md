@@ -146,11 +146,13 @@ scope. Arguments are the server's wire names in camelCase
 | `status` | `memory_status` |
 | `handoffs.begin` | `memory_handoff_begin` |
 | `handoffs.list` | `memory_handoff_list` |
+| `handoffs.history` | `memory_handoff_list` |
 | `handoffs.accept` | `memory_handoff_accept` |
 | `handoffs.cancel` | `memory_handoff_cancel` |
 | `recent` | `memory_recent` |
 | `messages.send` | `memory_message_send` |
 | `messages.list` | `memory_message_list` |
+| `messages.receipt` | `memory_message_list` |
 | `messages.pop` | `memory_message_pop` |
 | `messages.cancel` | `memory_message_cancel` |
 | `briefing` | `memory_briefing` |
@@ -169,6 +171,12 @@ scope. Arguments are the server's wire names in camelCase
 | `api.handoffs` | `GET /api/v1/workspaces/{w}/projects/{p}/handoffs` |
 | `api.sessions` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions` |
 | `api.observations` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions/{id}/observations` |
+| `api.searchExplain` | `GET` or `POST /api/v1/search/explain` |
+| `api.usage` | `GET /api/v1/workspaces/{w}/projects/{p}/usage` |
+| `api.sessionUsage` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions/{id}/usage` |
+| `api.retrievals` | `GET /api/v1/workspaces/{w}/projects/{p}/sessions/{id}/retrievals` |
+| `api.workstreams` | `GET /api/v1/workstreams` |
+| `api.pendingCounts` | `GET /api/v1/inbox/pending-counts` |
 | `AdminClient.checkpoints` | `GET /admin/checkpoints` |
 | `AdminClient.restorePage` | `POST /admin/restore-page` |
 | `AdminClient.purgeSession` | `POST /admin/purge-session` |
@@ -176,8 +184,8 @@ scope. Arguments are the server's wire names in camelCase
 
 Not wrapped (call them with `callTool`):
 
-- `memory_consolidate`: maintenance job that needs the server's LLM; use callTool
-- `memory_lint`: maintenance job that needs the server's LLM; use callTool
+- `memory_consolidate`: session consolidation maintenance job (rule-based or server LLM); use callTool
+- `memory_lint`: wiki health audit (staleness, grounding, code_stale, and optional LLM checks); use callTool
 - `memory_auto_improve`: maintenance job that needs the server's LLM; use callTool
 - `memory_forget_sweep`: changes retention for a whole project; use callTool
 - `memory_install_self_routing`: writes coding-agent instruction files; specific to harnesses

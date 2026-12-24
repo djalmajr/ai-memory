@@ -21,7 +21,7 @@ use crate::state::WebState;
 use crate::transcription::TranscriptionService;
 
 /// Every way the route says no. The codes are a public contract
-/// (`docs/frontend-api.md` §4.14).
+/// (`docs/frontend-api.md` §4.18).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     NotConfigured,

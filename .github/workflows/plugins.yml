@@ -46,8 +46,10 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Pinned harness CLIs: a new release is adopted deliberately, after its
-  # plugin behaviour is re-checked.
-  CLAUDE_CODE_VERSION: "2.1.296"
+  # plugin behaviour is re-checked. 2.1.296 predates the `Interrupt` hook
+  # event (2.1.335), so `claude plugin validate --strict` rejected the
+  # plugin's entry for it as an unknown event.
+  CLAUDE_CODE_VERSION: "2.1.337"
   CODEX_VERSION: "0.162.1"
 
 permissions:
@@ -65,7 +67,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Install the pinned Claude Code CLI
@@ -106,7 +108,7 @@ jobs:
           persist-credentials: false
       # Installs what rust-toolchain.toml names, with the rustup the runner ships.
       - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --locked --bin ai-memory
@@ -118,14 +120,14 @@ jobs:
           target/debug/ai-memory render-plugins --out .
           git status --porcelain -- plugins .claude-plugin .agents
           test -z "$(git status --porcelain -- plugins .claude-plugin .agents)"
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
       - name: Install the pinned Claude Code and Codex CLIs
         run: |
           npm install --global --no-fund --no-audit \
             "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" "@openai/codex@${CODEX_VERSION}"
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
       - name: Claude Code plugin hooks fire into a scratch server

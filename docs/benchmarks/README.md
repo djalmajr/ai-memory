@@ -13,6 +13,18 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 
 | date | dataset | mode | overall hit@5 | file |
 |---|---|---|---|---|
+| **2026-12-23** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.1 release)** | **0.953** | [longmemeval-s-3.8.1-release.md](longmemeval-s-3.8.1-release.md) |
+| **2026-12-23** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.1 release)** | **0.943** | [longmemeval-s-3.8.1-release.md](longmemeval-s-3.8.1-release.md) |
+| **2026-12-22** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.8.0 release)** | **0.953** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
+| **2026-12-22** | LongMemEval-S (v1) | **local embeddings + observation stream (3.8.0 release)** | **0.943** | [longmemeval-s-3.8.0-release.md](longmemeval-s-3.8.0-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.7 release)** | **0.953** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.7 release)** | **0.940** | [longmemeval-s-3.7.7-release.md](longmemeval-s-3.7.7-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.6 release)** | **0.953** | [longmemeval-s-3.7.6-release.md](longmemeval-s-3.7.6-release.md) |
+| **2026-12-21** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.6 release)** | **0.940** | [longmemeval-s-3.7.6-release.md](longmemeval-s-3.7.6-release.md) |
+| **2026-12-12** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.5 release)** | **0.953** | [longmemeval-s-3.7.5-release.md](longmemeval-s-3.7.5-release.md) |
+| **2026-12-12** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.5 release)** | **0.943** | [longmemeval-s-3.7.5-release.md](longmemeval-s-3.7.5-release.md) |
+| **2026-12-02** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.7.0 release)** | **0.953** | [longmemeval-s-3.7.0-release.md](longmemeval-s-3.7.0-release.md) |
+| **2026-12-02** | LongMemEval-S (v1) | **local embeddings + observation stream (3.7.0 release)** | **0.945** | [longmemeval-s-3.7.0-release.md](longmemeval-s-3.7.0-release.md) |
 | **2026-11-18** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.5.0 release)** | **0.953** | [longmemeval-s-3.5.0-release.md](longmemeval-s-3.5.0-release.md) |
 | **2026-11-18** | LongMemEval-S (v1) | **local embeddings + observation stream (3.5.0 release)** | **0.940** | [longmemeval-s-3.5.0-release.md](longmemeval-s-3.5.0-release.md) |
 | **2026-11-06** | LongMemEval-S (v1) | **zero-llm FTS + observation stream (3.4.3 release)** | **0.951** | [longmemeval-s-3.4.3-release.md](longmemeval-s-3.4.3-release.md) |
@@ -48,6 +60,27 @@ cargo run --release -p ai-memory-eval -- retrieval --fetch
 | 2026-09-01 | LongMemEval-S (v1) | local embeddings (2.0 default, prior) | 0.823 | [longmemeval-s-2026-09-01-local.md](longmemeval-s-2026-09-01-local.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm, stopword-filtered FTS (prior) | 0.668 | [longmemeval-s-2026-09-01-fts.md](longmemeval-s-2026-09-01-fts.md) |
 | 2026-09-01 | LongMemEval-S (v1) | zero-llm (pre-2.0 FTS) | 0.617 | [longmemeval-s-2026-09-01.md](longmemeval-s-2026-09-01.md) |
+
+The 3.8.0 minor-release run matched 3.7.7's FTS numbers in every slice. Local
+`hit@5` moved from 0.940 to 0.943 and local `hit@1` from 0.755 to 0.766; local
+query p95 rose from 312 to 354 ms, tracked for 3.9 in #3143. See the
+[3.8.0 release report](longmemeval-s-3.8.0-release.md).
+
+The 3.7.7 patch-release run matched 3.7.6's FTS numbers in every slice. Local
+`hit@5` stayed at 0.940 and local `hit@1` moved from 0.757 to 0.755, within
+run-to-run variance. See the
+[3.7.7 release report](longmemeval-s-3.7.7-release.md).
+
+The 3.7.6 patch-release run matched 3.7.5's FTS numbers in every slice. Local
+`hit@5` moved from 0.943 to 0.940 and local `hit@1` from 0.753 to 0.757, both
+within run-to-run variance. See the
+[3.7.6 release report](longmemeval-s-3.7.6-release.md).
+
+The 3.7.5 patch-release run matched 3.7.0's FTS numbers in every slice. Local
+`hit@5` moved from 0.945 to 0.943 within its run-to-run variance, and local
+`hit@1` from 0.766 to 0.753, back at the 3.5.0 value; the harness now replays
+each haystack session once per question, so the ingested corpus differs
+slightly. See the [3.7.5 release report](longmemeval-s-3.7.5-release.md).
 
 The 3.4.0 minor-release run matched 3.3.3's FTS numbers overall and in every
 slice, and local `hit@5` moved from 0.943 to 0.940 within its run-to-run
@@ -134,7 +167,8 @@ release-candidate code, comparing the stream off and on with the same build
 0.662 → 0.951 (hit@1 0.511 → 0.857, hit@10 0.687 → 0.972; 139 questions
 gained, 3 lost) and local embeddings 0.800 → 0.945 (hit@1 0.543 → 0.766; 72
 gained, 4 lost). Context tokens for the top five hits rose 3.8% (FTS) and
-17.0% (local). Against the last published release numbers (2.4/2.6: 0.666 FTS,
+17.0% (local); these were prorated from the all-hits total, while reports from
+3.8 on measure the first five hits directly. Against the last published release numbers (2.4/2.6: 0.666 FTS,
 0.815 local), that is +0.285 and +0.130, and every slice improved. The
 stream-off local baseline (0.800 against 0.815) is tracked in
 [#1263](https://github.com/akitaonrails/ai-memory/issues/1263). These numbers come from
@@ -226,7 +260,12 @@ baseline-vs-baseline determinism check is clean (all accuracy/token deltas `0.00
   does not block the release: the numbers are published and an issue opens
   for the next release to decide whether it is a regression. To see which
   questions moved, run `ai-memory-eval retrieval-compare` on the two runs'
-  saved reports ([evals/README.md](../../evals/README.md)).
+  saved reports ([evals/README.md](../../evals/README.md)); when both saved
+  reports include `recall_all_at`, `retrieval-compare` pairs `recall-all@k`
+  columns (`base recall-all`, `cand recall-all`, `Δ recall-all`, `all +/−`)
+  alongside `hit@k` and fractional `recall@k` and lists multi-session
+  completion flips (`0.0 <-> 1.0`) even when a question's first hit stayed at
+  the same cutoff.
 - **Pre-registration.** Before the release-candidate run, write down in the
   release's tracking issue what the run is meant to show: the question, the
   slices that matter for the change, and the expected direction for each.

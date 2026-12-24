@@ -74,7 +74,10 @@ JSON
 
 Check JSON-RPC `error` and `result.isError` even on HTTP 200. Tool payloads are
 JSON encoded inside `result.content[].text`. A page write returns `page_id` and
-`path`; a query returns `hits`.
+`path` (plus an optional `similar_existing_pages` array of up to three
+`{page_id, path, title, rank}` matches in the same project when creating a new
+durable page that overlaps existing ones, so callers can merge or call
+`memory_patch_page` instead of keeping near-duplicates); a query returns `hits`.
 
 ai-memory's own tools report a failure as a JSON-RPC `error` with a code and
 message, for example `-32602` for invalid parameters or `-32603` when an
@@ -125,6 +128,25 @@ Exact `memory_read_page` and `memory_write_page` calls can select an existing
 destination by stable id with `workspace` + `project_id`. This is mutually
 exclusive with `project` and `scope`; it never creates a name-only project.
 
+On a 3.8 server, both page-write tools also accept a top-level `cwd`, the
+same checkout lookup `memory_handoff_begin` uses. It applies only when the
+call names no destination: a directory inside a checkout registered with the
+server sends the write to that project instead of the active project. The
+matched project is authorized like a named one, so a caller without write
+access to it is refused and nothing falls back to another project. If the
+directory matches different project scopes, the call fails before writing.
+If it matches none (for example, a remote checkout with no stored
+`repo_path`), `memory_write_page` uses its usual active-project resolution,
+while `memory_write_pages_batch` refuses and writes nothing: a bulk import
+never lands in the active project, which may be stale. A batch with neither a
+destination nor a `cwd` is refused as before. An explicit destination always
+takes precedence over `cwd`.
+
+`cwd` only catches writes that name no project. Static MCP clients still pass
+`workspace` and `project` on every project-scoped call, as the routing rules
+require; an older server ignores an unknown `cwd` and writes to its active
+project.
+
 Bulk importers can use `memory_write_pages_batch` for 1-100 page versions in
 one existing destination. Every entry must set exactly one of `create_only`
 or `expected_page_id`. The server refuses duplicate paths, bodies over 1 MiB,
@@ -166,6 +188,24 @@ It has no deletion feed or snapshot across calls. Reconcile removals separately
 and account for concurrent updates in a local cache. Endpoint details and
 errors are in [frontend-api.md](frontend-api.md).
 
+### Read source-file links
+
+```http
+GET /api/v1/source-files?workspace=demo&project=app
+```
+
+Returns a JSON array of `{path, title, tier, kind, source_files: [{path, commit}]}`
+for every latest unexpired page in `workspace/project` whose frontmatter
+declares `source_files`. Both `workspace` and `project` are required (no-create,
+fail-closed on missing or partial scope, filtered by the caller's read grant).
+Client tools such as `ai-memory lint` and `ai-memory check-diff` compare the
+returned paths and commits against a local git checkout without granting the
+server access to repository files.
+
+Use `ai-memory check-diff --base main...HEAD` to find memory pages linked to
+changes since the branch diverged from `main`. A two-dot range such as
+`main..HEAD` compares the two endpoint trees directly.
+
 ## Lifecycle from code
 
 Deleting, restoring and purging memory goes through two surfaces. A page
@@ -180,8 +220,17 @@ any caller the server's auth lets in.
 | Restore a deleted or overwritten page | `POST /admin/restore-page` with `{workspace, project, path, rev}` or `{workspace, project, path, page_id}` | `rev` is any git revision that still holds the page: the delete's `pre_checkpoint`, or `<checkpoint>~1` when `pre_checkpoint` is `null` because the tree was already clean. `page_id` selects a retained SQLite version already belonging to that exact project/path, including source history preserved by `merge-project`. Exactly one source is required. Writes that version back as the latest page and reindexes it. |
 | Find a revision | `GET /admin/checkpoints?limit=N` | Recent checkpoints (up to 100) with `oid` and `summary`. A delete's summary is `memory_delete_page: <path>`. |
 | Purge one session | `POST /admin/purge-session` with `{workspace, project, session_id, confirm}` | Irreversible. Optional `dry_run` and `compact`. |
+| Backfill missing session summaries | `POST /admin/sessions/backfill-summaries` with `{ended_before_days, limit?, after?, workspace?, project?, confirm?}` | Bounded oldest-first batch; preview by default, `confirm: true` writes. `next_cursor` continues past a full batch; `workspace` and `project` must be paired. |
 | Purge a whole project | `POST /admin/purge-project` with `{workspace, project, confirm}` | Irreversible. Optional `dry_run`, `compact`, and `force` (purge despite a live managed-workstream lease). |
 | Read superseded versions | MCP `memory_query` with `include_superseded=true` | Older versions are labelled `superseded: true`. A delete removes them along with the current version. |
+
+`POST /admin/compact` with `{"confirm": true}` rebuilds the FTS indexes and
+`VACUUM`s, replying 200 with the byte counts. Add `"background": true` to get
+202 with a running job instead of waiting for the `VACUUM`; `GET
+/admin/compact` then reports the current or last job (`idle`, `running`,
+`succeeded`, `failed`) from process memory. The two POST forms share one slot
+and answer 409 with the running job while a compaction is in progress. See
+[deploy.md](deploy.md#reclaiming-disk-space) for the proxy-timeout case.
 
 Both purge routes refuse with 400 unless `confirm` is `true`, and `dry_run`
 wins over `confirm`: a body with both set only previews the counts. `confirm`
@@ -201,3 +250,51 @@ one. To recover a page, take the revision from the delete response or from
 `/admin/checkpoints`, then call `/admin/restore-page` as root.
 [lifecycle-ops.md](lifecycle-ops.md) covers what each purge deletes, the
 matching CLI commands, and the cross-project side effects.
+
+## Hookless desktop harnesses (`external-conversation`)
+
+Desktop chat harnesses without lifecycle hooks (such as OpenBot) can still
+capture sessions and prepare cross-harness handoffs without adding
+product-specific SQLite readers to core (`docs/companion-crates.md`). Pair MCP
+retrieval inside the harness with a small periodic timer (`systemd --user` or
+`launchd`) that extracts the active session's JSON envelope and pipes it into
+[`ai-memory-importer`](../companions/ai-memory-importer/README.md#generic-external-conversations):
+
+```bash
+openbot-to-envelope | AI_MEMORY_AUTH_TOKEN=... \
+  ai-memory-importer external-conversation --file - \
+  --workspace default --apply \
+  --manifest-out ~/.local/state/openbot-sync/manifest.json
+```
+
+- `--file -` reads up to 2 MiB (and up to 1,000 messages, delivered in ordered
+  `/hook/batch` chunks of up to 256 events with `session-end` last) from
+  standard input while still requiring `--manifest-out <path>` with `--apply`.
+- Optional RFC 3339 `started_at`, `ended_at`, and per-message `occurred_at`
+  fields are validated before any network write and forwarded as `occurred_at`
+  in the hook payloads.
+- An optional per-message `author` (one line, at most 128 bytes) names the
+  participant who wrote the message. It is scrubbed like the content and
+  stored as an `<author>: ` prefix on the message text; it is display text,
+  never an ai-memory user or a page's `author_id`. Messages without it import
+  exactly as before.
+- Event `ingest_key`s hash `(session_id, index, role, sanitized_content)`
+  without `occurred_at` or `ended_at`. A message's `<author>: ` prefix is part
+  of that hashed content, so adding, changing or removing an author on an
+  existing message gives it a new key and a timer re-import stores it again.
+  The importer sends `ingest_retain=1`, so the server retains each event's key
+  for the imported session's lifetime rather than sweeping it on the ordinary
+  30-day key TTL. A timer may replay
+  the full envelope indefinitely: unchanged turns stay deduplicated and only
+  genuinely new turns are written. Keys written by an importer built before
+  this change are upgraded to retained in place the first time the current
+  importer re-imports, so an upgrade does not re-duplicate the transcript.
+- While the prefix keys are retained, new messages trigger `ReEnd`, which
+  refreshes the session summary and supersedes the prior unclaimed auto-handoff.
+  Pass `--no-handoff` (`auto_handoff=0`) when importing historical archives that
+  should not leave an open baton.
+- Each `ReEnd` on a session with LLM consolidation enabled requeues
+  consolidation of the whole session, so a timer that re-imports a growing
+  conversation pays for consolidation on every run. Pass `--no-consolidate`
+  (`consolidate=0`) on the timer to capture content without consolidating, then
+  run once without the flag to consolidate the final transcript.

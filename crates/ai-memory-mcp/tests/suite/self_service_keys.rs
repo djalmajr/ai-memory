@@ -595,6 +595,41 @@ async fn self_service_keys_refuse_a_disabled_user() {
     assert_eq!(issue(&h, &h.bob, "bob").await.0, StatusCode::OK);
 }
 
+/// Disabling a user drops their sessions, which alone would refuse the calls
+/// above. The middleware also refuses a disabled user whose session is still
+/// live, so a session that outlives the disable cannot mint or change a key.
+#[tokio::test]
+async fn self_service_keys_refuse_a_disabled_user_whose_session_is_still_live() {
+    let h = harness().await;
+    assert_eq!(issue(&h, &h.alice, "before").await.0, StatusCode::OK);
+    let id = active_keys(&h, h.alice.user).await[0].id.to_string();
+    let set_disabled_at = |value: Option<i64>| {
+        rusqlite::Connection::open(h.store.db_path())
+            .unwrap()
+            .execute(
+                "UPDATE users SET disabled_at = ?1 WHERE id = ?2",
+                rusqlite::params![value, h.alice.user.as_bytes()],
+            )
+            .unwrap()
+    };
+    assert_eq!(set_disabled_at(Some(1)), 1);
+
+    assert_eq!(
+        issue(&h, &h.alice, "after").await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        update(&h, &h.alice, &id, "after", true).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(credential(&h, &id).await.label, "before");
+    assert_eq!(active_keys(&h, h.alice.user).await.len(), 1);
+
+    // Control: the same session works again once the user is enabled.
+    assert_eq!(set_disabled_at(None), 1);
+    assert_eq!(issue(&h, &h.alice, "after").await.0, StatusCode::OK);
+}
+
 #[tokio::test]
 async fn self_service_keys_revoking_an_unknown_or_revoked_id_is_not_found() {
     let h = harness().await;

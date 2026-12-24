@@ -39,6 +39,7 @@ mod project_authz;
 mod project_coordinates;
 pub mod query_signals;
 mod reader;
+mod relink;
 mod retrieval_tuning;
 mod scope;
 mod session_consolidation;
@@ -48,6 +49,7 @@ mod workstream;
 mod writer;
 
 pub use fts_query::{FtsStopwords, prepare_fts5_query};
+pub use relink::{LinkExtractor, LinkRepairBatch, LinkRepairCursor};
 
 pub use api_credentials::{AuthenticatedApiUser, generate_api_key, preview_for as api_key_preview};
 pub use auto_improve::{
@@ -83,12 +85,12 @@ pub use ops::{
     DeleteWorkspaceSummary, EmbedOutcome, EmbeddingWrite, EntityBackfillSummary,
     HookSessionAdmission, IdentityResolution, IdleEndAction, IdleEndCandidate, IdleEndResult,
     IngestObservationOutcome, LifecycleOnlyEndOutcome, MAX_PENDING_INBOX_MESSAGES,
-    MergeProjectPage, MergeProjectSummary, MoveSessionSummary, MoveSummary,
-    ObservationPruneOutcome, OkfMigratedPage, PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition,
-    PageWindowBackfillSummary, PagesMode, ProjectAliasWriteResolution, PurgeMode,
-    PurgeSessionSummary, PurgeSummary, ReorgSummary, RepairSessionTimesSummary,
-    RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason, SkippedSessionTimes,
-    StaleAfterRepair, backfill_entity_index, backfill_page_windows,
+    MergeProjectPage, MergeProjectSummary, MessagePurgeProject, MessagePurgeScope,
+    MessagePurgeSummary, MoveSessionSummary, MoveSummary, ObservationPruneOutcome, OkfMigratedPage,
+    PAGE_WINDOW_BACKFILL_BATCH, PagePrecondition, PageWindowBackfillSummary, PagesMode,
+    ProjectAliasWriteResolution, PurgeMode, PurgeSessionSummary, PurgeSummary, ReorgSummary,
+    RepairSessionTimesSummary, RepairedSessionTimes, SessionTimesCandidate, SessionTimesSkipReason,
+    SkippedSessionTimes, StaleAfterRepair, backfill_entity_index, backfill_page_windows,
     backfill_page_windows_in_batches, purge_session, record_embed_failure,
 };
 pub use profile::{
@@ -112,32 +114,35 @@ pub use reader::{
     BriefingSnapshot, ClientActivity, ContaminationFinding, ContaminationReport,
     ContaminationSummary, ContradictionEdge, CrossProjectEdge, DecayCandidate, DecayTombstone,
     DerivedIndexStatus, EmbeddingTripleCount, FTS_HIGHLIGHT_END, FTS_HIGHLIGHT_START,
-    FeedbackFinding, FileSessionRef, GraphVia, HealthDetail, HealthPage, HybridSearch,
-    HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry, InterruptedSessionCandidate,
-    LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary, ObservationHit, ObservationOrder,
+    FeedbackFinding, FileSessionRef, GraphVia, HandoffListPage, HealthDetail, HealthPage,
+    HybridSearch, HybridSearchOutcome, IdleOpenSession, InboxCount, InboxEntry,
+    InterruptedSessionCandidate, LinkGraph, LinkGraphEdge, LinkGraphNode, LintSummary,
+    MANAGED_RUN_LEASE_CANDIDATES_MAX, ManagedRunLeaseState, ObservationHit, ObservationOrder,
     ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
     OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
     PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
-    PageVersion, PageVersionBody, PageVersions, ProjectCoordinateCollisionReason,
-    ProjectCoordinateDiagnostic, ProjectCoordinateStatus, ProjectSummary, RELATED_WALK_MAX_DEPTH,
-    RELATED_WALK_MAX_NODES, ReadableProjects, ReaderPool, RecentSession, ReindexTargetStatus,
-    RelatedNode, RelatedPage, RrfContributions, SESSION_LINE_TITLE_CHARS,
-    SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow, SearchExplain, SessionActivity,
-    SessionConsolidationQueue, SessionConsolidationSummary, SessionDependentRows,
+    PageVersion, PageVersionBody, PageVersions, PageWithSourceFiles,
+    ProjectCoordinateCollisionReason, ProjectCoordinateDiagnostic, ProjectCoordinateStatus,
+    ProjectSummary, RELATED_WALK_MAX_DEPTH, RELATED_WALK_MAX_NODES, ReadableProjects, ReaderPool,
+    RecentSession, ReindexTargetStatus, RelatedNode, RelatedPage, RrfContributions,
+    SESSION_LINE_TITLE_CHARS, SUBSTANTIVE_OBSERVATION_KIND_SQL, ScopeRow, SearchExplain,
+    SessionActivity, SessionConsolidationQueue, SessionConsolidationSummary, SessionDependentRows,
     SessionEndDisposition, SessionKindSummary, SessionLine, SessionObservationSnapshot,
     SessionPromptTitles, SessionSummary, SessionSummaryBackfillCandidate, SessionToolTitles,
-    SessionUsageView, SettledPage, StatusCounts, StorageStatus, StoredEmbedding, StoredPageBody,
-    StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport, VectorQuery,
-    WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary, f32_vec_to_bytes,
-    highlighted_snippet_html, plain_snippet, project_name_fold_key,
+    SessionUsageView, SettledPage, SimilarPageHint, StatusCounts, StorageStatus, StoredEmbedding,
+    StoredPageBody, StreamTimings, TokenCallOrder, TokenCallQuery, TokenCallView, TokenUsageReport,
+    UngroundedPage, VectorQuery, WikiFileFingerprintRow, WorkspaceScopeRow, WorkspaceSummary,
+    f32_vec_to_bytes, highlighted_snippet_html, plain_snippet, project_name_fold_key,
 };
-pub use retrieval_criteria::{MAX_RESULT_LIMIT, RetrievalCriteria};
+pub use retrieval_criteria::{
+    MAX_QUERY_SCOPES, MAX_RESULT_LIMIT, ParsedExtraScopes, RetrievalCriteria, parse_extra_scopes,
+};
 pub use retrieval_history::{
     DEFAULT_RETRIEVAL_HISTORY_RETENTION, NewRetrievalHistory, NewRetrievalHistoryHit,
     RETRIEVAL_HISTORY_QUERY_MAX_CHARS, RetrievalHistoryHitRow, RetrievalHistoryPage,
     RetrievalHistoryRow,
 };
-pub use retrieval_tuning::{RetrievalTuning, is_session_recall_query};
+pub use retrieval_tuning::{DEFAULT_TOOL_RESULT_WEIGHT, RetrievalTuning, is_session_recall_query};
 pub use scope::{
     PRIVATE_PROFILE_NEEDS_USER, ResolvedScope, ResolvedWriteScope, ScopeName, ScopeResolutionError,
     ScopeResolver, ScopeSource, WORKSPACE_PROJECT_PAIR_REQUIRED, authorize_scope_for,
@@ -146,8 +151,8 @@ pub use scope::{
     create_profile_scope_for_caller, lookup_existing_scope, lookup_existing_scope_guarded,
     lookup_existing_scope_guarded_for_caller, lookup_existing_workspace, lookup_global_scope,
     lookup_profile_scope, lookup_project_id_guarded, lookup_project_id_guarded_for_caller,
-    resolve_many_existing_scopes, resolve_many_existing_scopes_guarded,
-    resolve_many_existing_scopes_guarded_for_caller,
+    resolve_extra_read_scopes_for_caller, resolve_many_existing_scopes,
+    resolve_many_existing_scopes_guarded, resolve_many_existing_scopes_guarded_for_caller,
 };
 pub use session_consolidation::{
     ResummaryPolicy, SESSION_CONSOLIDATION_MAX_ATTEMPTS, SessionConsolidationJob, SessionReadMark,
@@ -160,13 +165,14 @@ pub use users::{
 pub use web_sessions::{LiveWebSession, WebSession, hash_session_secret};
 pub use workstream::{
     FinishWorkstreamRun, FinishedWorkstreamRun, LegacyWorkstreamFingerprints,
-    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedRunAuthority,
-    ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink, ManagedSessionBoundary,
-    NativeSessionHolder, OperationalWorkstreamSummary, PrepareWorkstreamRun, PreparedWorkstreamRun,
-    RenameWorkstream, RenamedWorkstream, StoredManagedRunStatus, StoredWorkstreamSummary,
+    LinkManagedRunSessionInScope, LinkOrAdoptManagedRunSession, ManagedLaunchScope,
+    ManagedRunAuthority, ManagedRunContext, ManagedRunHookIdentity, ManagedRunSessionLink,
+    ManagedSessionBoundary, NativeSessionHolder, OperationalWorkstreamSummary, PollAttachedSession,
+    PrepareWorkstreamRun, PreparedWorkstreamRun, RenameWorkstream, RenamedWorkstream,
+    RenewedAttachLease, StoredManagedRunStatus, StoredWorkstreamSummary,
     WorkstreamOperationalStatus, WorkstreamSelection, WorkstreamSelector,
 };
-pub use writer::{StartupContextAcceptance, WriterHandle};
+pub use writer::{HookIngestOptions, LinkRepairSummary, StartupContextAcceptance, WriterHandle};
 
 /// Filename used inside the data dir's `db/` subdirectory.
 pub const DB_FILENAME: &str = "memory.sqlite";
@@ -237,10 +243,14 @@ impl Store {
             }
             Err(error) => return Err(error.into()),
         }
-        // Read-only and without CREATE: this check must not manufacture the
-        // evidence that distinguishes a snapshot from a fresh database.
+        // Open read-write WITHOUT SQLITE_OPEN_CREATE: a pre-migration package
+        // can carry an uncheckpointed `-wal` sidecar without `-shm`, and
+        // SQLite's `SQLITE_OPEN_READ_ONLY` refuses to recover a WAL without
+        // `-shm`. Opening read-write without CREATE lets SQLite recover the
+        // WAL and rebuild `-shm` while still never creating an absent file or
+        // manufacturing migration history.
         let conn =
-            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let has_history: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master \
              WHERE type = 'table' AND name = 'refinery_schema_history')",
@@ -293,8 +303,9 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "OFF")?;
         migrations::run(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "analysis_limit", 400)?;
-        conn.execute_batch("PRAGMA optimize;")?;
+        // A fresh connection has no query history. Include tables that grew
+        // since their last analysis when SQLite checks which statistics to refresh.
+        ops::optimize_planner_stats(&conn)?;
 
         // One-shot, idempotent entity-index backfill (docs/temporal.md).
         // Populates entities/entity_page_links from existing frontmatter
@@ -353,6 +364,9 @@ impl Store {
             );
         }
 
+        // After the startup backfills, so only the writer's own commands
+        // are logged for bare-link re-resolution (#2954).
+        relink::install_presence_log(&conn)?;
         let writer = WriterHandle::spawn(conn);
         let reader = ReaderPool::new(&db_path, READER_POOL_SOFT_CAP)?;
         Ok(Self {
@@ -451,6 +465,156 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reopening_refreshes_observation_statistics_after_growth() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "planner-stats").await;
+        aged_open_session(&store, ws, proj, 1, 1).await;
+        store.close().await;
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.execute_batch(
+            "ANALYZE observations;
+             WITH RECURSIVE copies(n) AS (
+                 VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 256
+             )
+             INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+             SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+             FROM observations CROSS JOIN copies;",
+        )
+        .unwrap();
+        let stale: i64 = conn.query_row(estimate_sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(stale, 1);
+        drop(conn);
+
+        let reopened = Store::open(tmp.path()).unwrap();
+        let estimate: i64 = reopened
+            .reader
+            .with_conn(|conn| Ok(conn.query_row(estimate_sql, [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert!(
+            estimate > stale,
+            "observation count still estimated at {estimate}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_store_refreshes_planner_statistics_across_open_reader_pool() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let (ws, proj) = open_managed_scope(&store, "live-planner-stats").await;
+        aged_open_session(&store, ws, proj, 1, 1).await;
+
+        let estimate_sql = "SELECT CAST(stat AS INTEGER) FROM sqlite_stat1 \
+                            WHERE idx = 'idx_observations_project'";
+        let plan_sql = "EXPLAIN QUERY PLAN \
+                        SELECT COUNT(*) FROM observations_fts \
+                        CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
+                        WHERE observations_fts MATCH 'obs'";
+
+        // Snapshot statistics at 1 observation while `store` stays live.
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute_batch("ANALYZE observations;").unwrap();
+        }
+
+        // Use a 1-slot reader pool alongside `store.reader` so we deterministically
+        // hit the exact same pooled read-only connection before and after growth.
+        let single_reader = ReaderPool::new(store.db_path(), 1).unwrap();
+        let explain = |conn: &Connection| -> StoreResult<Vec<String>> {
+            let mut stmt = conn.prepare(plan_sql)?;
+            let details = stmt
+                .query_map([], |row| row.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(details)
+        };
+
+        let (stale_est, stale_plan) = store
+            .reader
+            .with_conn(move |conn| {
+                let est: i64 = conn.query_row(estimate_sql, [], |r| r.get(0))?;
+                Ok((est, explain(conn)?))
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale_est, 1);
+        assert!(
+            stale_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN observations")),
+            "expected stale 1-row stats to plan an observations scan, got {stale_plan:?}"
+        );
+
+        let initial_single_plan = single_reader.with_conn(explain).await.unwrap();
+        assert!(
+            initial_single_plan
+                .iter()
+                .any(|detail| detail.contains("SCAN observations")),
+            "expected pooled reader to cache stale 1-row stats, got {initial_single_plan:?}"
+        );
+
+        // Grow `observations` 512x while `store` and `single_reader` remain open.
+        {
+            let conn = Connection::open(store.db_path()).unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE copies(n) AS (
+                     VALUES (1) UNION ALL SELECT n + 1 FROM copies WHERE n < 512
+                 )
+                 INSERT INTO observations (id, session_id, workspace_id, project_id, kind, title, body, created_at)
+                 SELECT randomblob(16), session_id, workspace_id, project_id, kind, title, body, created_at
+                 FROM observations CROSS JOIN copies;",
+            )
+            .unwrap();
+        }
+
+        // Refreshing `sqlite_stat1` on the writer alone leaves an already-open
+        // pooled read-only connection planning with its cached stale statistics.
+        store.writer.optimize_planner_stats().await.unwrap();
+        let before_pool_refresh = single_reader.with_conn(explain).await.unwrap();
+        assert!(
+            before_pool_refresh
+                .iter()
+                .any(|detail| detail.contains("SCAN observations")),
+            "open read-only connection should retain cached stale stats until recycled: {before_pool_refresh:?}"
+        );
+
+        // Bumping the reader pool generation recycles pooled connections so both
+        // pools immediately plan with the refreshed `sqlite_stat1` without restart.
+        single_reader.refresh_planner_stats();
+        store.reader.refresh_planner_stats();
+
+        let after_single_plan = single_reader.with_conn(explain).await.unwrap();
+        assert!(
+            after_single_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH observations USING INTEGER PRIMARY KEY")),
+            "recycled pooled reader must switch to rowid lookup, got {after_single_plan:?}"
+        );
+
+        let (fresh_est, fresh_plan) = store
+            .reader
+            .with_conn(move |conn| {
+                let est: i64 = conn.query_row(estimate_sql, [], |r| r.get(0))?;
+                Ok((est, explain(conn)?))
+            })
+            .await
+            .unwrap();
+        assert!(
+            fresh_est > stale_est,
+            "observation count still estimated at {fresh_est}"
+        );
+        assert!(
+            fresh_plan
+                .iter()
+                .any(|detail| detail.contains("SEARCH observations USING INTEGER PRIMARY KEY")),
+            "store.reader must switch to rowid lookup without restart, got {fresh_plan:?}"
+        );
+    }
+
     #[test]
     fn open_snapshot_migrates_a_snapshot_from_the_first_schema() {
         let tmp = TempDir::new().unwrap();
@@ -469,6 +633,76 @@ mod tests {
             })
             .unwrap();
         assert!(applied > 1, "the historical snapshot must still migrate");
+    }
+
+    #[tokio::test]
+    async fn open_snapshot_recovers_uncheckpointed_wal_without_shm() {
+        let src = TempDir::new().unwrap();
+        let src_store = Store::open(src.path()).unwrap();
+        let ws = src_store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = src_store
+            .writer
+            .get_or_create_project(ws, "wal-test", None)
+            .await
+            .unwrap();
+        drop(src_store);
+
+        // Open a direct WAL connection with autocheckpoint disabled so a new
+        // committed row lives exclusively in `-wal`, never in the main DB file.
+        let src_db = src.path().join("db").join(DB_FILENAME);
+        let writer = Connection::open(&src_db).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer
+            .execute(
+                "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'wal-only-ws', '2026-01-01T00:00:00Z')",
+                params![WorkspaceId::new().as_bytes()],
+            )
+            .unwrap();
+
+        let src_wal = src.path().join("db").join("memory.sqlite-wal");
+        assert!(
+            std::fs::metadata(&src_wal).unwrap().len() > 0,
+            "WAL file must contain the uncheckpointed transaction"
+        );
+
+        // Copy only the main DB and `-wal` (deliberately omitting `-shm`),
+        // matching what `restore --pre-migration-package` extracts.
+        let snap = TempDir::new().unwrap();
+        std::fs::create_dir(snap.path().join("db")).unwrap();
+        std::fs::copy(&src_db, snap.path().join("db").join(DB_FILENAME)).unwrap();
+        std::fs::copy(&src_wal, snap.path().join("db").join("memory.sqlite-wal")).unwrap();
+        drop(writer);
+
+        assert!(!snap.path().join("db").join("memory.sqlite-shm").exists());
+
+        let restored = Store::open_snapshot(snap.path())
+            .expect("open_snapshot must recover uncheckpointed -wal without -shm");
+        assert!(
+            restored
+                .reader
+                .list_projects_with_stats(None)
+                .await
+                .unwrap()
+                .iter()
+                .any(|p| p.project_id == proj.to_string()),
+            "pre-existing rows must also survive"
+        );
+        drop(restored);
+
+        let verify_conn = Connection::open(snap.path().join("db").join(DB_FILENAME)).unwrap();
+        let wal_only_exists: bool = verify_conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name = 'wal-only-ws')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(wal_only_exists, "WAL-only row must survive open_snapshot");
     }
 
     fn sample_page(ws: WorkspaceId, proj: ProjectId, path: &str, body: &str) -> NewPage {
@@ -1056,6 +1290,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -1644,6 +1879,26 @@ mod tests {
             .auto_improve_telemetry_aggregate(ws, proj, 0, 1)
             .await
             .unwrap();
+        // The seven learning proposals tie, so the first path wins alphabetically.
+        assert_eq!(aggregate.top_targets.len(), 7);
+        assert_eq!(top_one.top_targets.len(), 1);
+        assert_eq!(top_one.top_targets[0].key, "notes/approved.md");
+        assert_eq!(
+            top_one.proposals_by_status.len(),
+            aggregate.proposals_by_status.len()
+        );
+
+        let top_zero = store
+            .reader
+            .auto_improve_telemetry_aggregate(ws, proj, 0, 0)
+            .await
+            .unwrap();
+        assert!(top_zero.top_targets.is_empty());
+        assert_eq!(
+            top_zero.proposals_by_kind.len(),
+            aggregate.proposals_by_kind.len()
+        );
+
         assert_eq!(top_one.rejections_by_reason.len(), 1);
         assert_eq!(
             top_one.eval_gate_rejections, 4,
@@ -2030,6 +2285,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -2428,6 +2684,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -3070,6 +3327,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -3937,6 +4195,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4002,6 +4261,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4075,6 +4335,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4174,6 +4435,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -4420,6 +4682,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -4467,6 +4730,7 @@ mod tests {
                 cwd: None,
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4579,6 +4843,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4723,6 +4988,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -4926,6 +5192,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5079,6 +5346,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5112,6 +5380,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5189,6 +5458,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5266,6 +5536,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5295,6 +5566,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5340,6 +5612,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5389,6 +5662,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -5455,6 +5729,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5548,6 +5823,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -5622,7 +5898,6 @@ mod tests {
         };
         assert_eq!(prune().await.unwrap().deleted, 0);
 
-        let started = std::time::Instant::now();
         let selected = store
             .reader
             .session_summary_backfill_candidates(now - 30 * day, 200, None, None)
@@ -5632,7 +5907,6 @@ mod tests {
         let candidate = &selected[0];
         assert_eq!(candidate.session_id, sid);
         let page = backfill_test_page(ws, proj, sid);
-        let bytes = page.body.len();
         let result = store
             .writer
             .backfill_session_summary(candidate.clone(), Some(page))
@@ -5641,10 +5915,6 @@ mod tests {
         let ConditionalUpsert::Upserted(page_id) = result else {
             panic!("expected summary page")
         };
-        eprintln!(
-            "backfill store sample: {:?}, {bytes} body bytes",
-            started.elapsed()
-        );
         let (actual, watermark, ended): (Vec<u8>, i64, i64) = db.query_row(
             "SELECT summary_page_id, ended_observation_count, ended_at FROM sessions WHERE id = ?1",
             [sid.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -5661,6 +5931,85 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn summary_backfill_watermark_keeps_a_resumed_session_consolidatable() {
+        let (_tmp, store, ws, proj, cutoff, sessions) = backfill_fixture(1).await;
+        let sid = sessions[0];
+        let candidates = store
+            .reader
+            .session_summary_backfill_candidates(cutoff, 200, Some((ws, proj)), None)
+            .await
+            .unwrap();
+        let generation = candidates[0].observation_count;
+        assert!(apply_backfill_test_page(&store, &candidates[0]).await);
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(sid, ws, proj, AgentKind::OpenCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::AlreadyEnded,
+            "the backfill must not reopen the session"
+        );
+
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: Some(cutoff + 1_000),
+                    session_id: sid,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "Resumed prompt".into(),
+                    body: "New work after the backfill.".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &Sanitizer::builtin(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .reader
+                .session_end_disposition(sid, ws, proj, AgentKind::OpenCode)
+                .await
+                .unwrap(),
+            SessionEndDisposition::ReEndWithNewWork,
+            "the backfilled watermark must still tell a resumed generation apart"
+        );
+        store.writer.end_session(sid, None).await.unwrap();
+        assert!(
+            store
+                .writer
+                .enqueue_session_consolidation(ws, proj, sid)
+                .await
+                .unwrap(),
+            "resumed work must get its own consolidation job"
+        );
+        let db = Connection::open(store.db_path()).unwrap();
+        let jobs: Vec<i64> = db
+            .prepare("SELECT generation FROM session_consolidation_jobs WHERE session_id = ?1")
+            .unwrap()
+            .query_map([sid.as_bytes()], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(jobs, vec![generation + 1]);
+        assert!(
+            !store
+                .writer
+                .enqueue_session_consolidation(ws, proj, sid)
+                .await
+                .unwrap(),
+            "the same generation must not queue twice"
         );
     }
 
@@ -6201,6 +6550,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6310,6 +6660,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6414,6 +6765,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6476,6 +6828,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6618,6 +6971,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -6706,6 +7060,7 @@ mod tests {
                     cwd: None,
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -6859,6 +7214,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             })
             .await
             .unwrap();
@@ -7311,13 +7667,10 @@ mod tests {
         );
     }
 
-    /// The `/web` namespace route asks this before it loads a listing, so an
-    /// unmatched path costs one indexed probe instead of a full project read.
-    /// The answer has to respect the scope, the TTL and `LIKE`
-    /// metacharacters in a path, and a foreign project or workspace must not
-    /// be able to satisfy it.
+    /// Namespace reads stay in scope, hide expired pages, and treat
+    /// wildcard characters in directory names as ordinary path characters.
     #[tokio::test]
-    async fn prefix_probe_is_scoped_ttl_aware_and_escapes_like() {
+    async fn namespace_reads_are_scoped_ttl_aware_and_literal() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let ws = store
@@ -7348,10 +7701,17 @@ mod tests {
         let now = jiff::Timestamp::now().as_second();
         for (workspace, project, path) in [
             (ws, scratch, "notes/a.md"),
+            (ws, scratch, "notes/nested/report.md"),
             (ws, scratch, "notes_deep/b.md"),
             (ws, scratch, "notesX2026/z.md"),
+            (ws, scratch, "Notes/case.md"),
+            (ws, scratch, "notes0/sibling.md"),
+            (ws, scratch, "café_%/literal.md"),
+            (ws, scratch, "caféXY/sibling.md"),
             (ws, other, "sibling/c.md"),
+            (ws, other, "notes/sibling-project.md"),
             (elsewhere, elsewhere_scratch, "solo/d.md"),
+            (elsewhere, elsewhere_scratch, "notes/sibling-workspace.md"),
         ] {
             store
                 .writer
@@ -7362,35 +7722,44 @@ mod tests {
         let mut expired = sample_page(ws, scratch, "stale/e.md", "body");
         expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
         store.writer.upsert_page(expired).await.unwrap();
+        let mut expired = sample_page(ws, scratch, "notes/expired.md", "body");
+        expired.expires_at = Some(jiff::Timestamp::from_second(now - 60).unwrap());
+        store.writer.upsert_page(expired).await.unwrap();
 
-        let probe = |project: &'static str, prefix: &'static str| {
+        let list = |namespace: &'static str| {
             store
                 .reader
-                .has_unexpired_page_under_prefix("default", project, prefix)
+                .list_unexpired_namespace_pages("default", "scratch", namespace)
         };
-        // Control: the namespace the route is about to list.
-        assert!(
-            probe("scratch", "notes/").await.unwrap(),
-            "notes/ holds a live page"
+        let paths =
+            |rows: Vec<PageSummary>| rows.into_iter().map(|row| row.path).collect::<Vec<_>>();
+        assert_eq!(
+            paths(list("notes").await.unwrap()),
+            ["notes/a.md", "notes/nested/report.md"]
         );
-        // An unmatched path answers without a listing.
-        assert!(!probe("scratch", "missing/").await.unwrap());
-        // A namespace whose only page expired is not a namespace.
-        assert!(!probe("scratch", "stale/").await.unwrap());
-        // A sibling namespace answers for itself, not for `notes/`.
-        assert!(probe("scratch", "notes_deep/").await.unwrap());
-        // `_` is a LIKE wildcard, so an unescaped pattern would treat
-        // `notes_2026/` as a match for `notesX2026/z.md`.
-        assert!(
-            !probe("scratch", "notes_2026/").await.unwrap(),
-            "the underscore in a namespace name is a literal, not a wildcard"
+        assert_eq!(paths(list("café_%").await.unwrap()), ["café_%/literal.md"]);
+        // A sibling namespace answers for itself, not for `notes`.
+        assert_eq!(
+            paths(list("notes_deep").await.unwrap()),
+            ["notes_deep/b.md"]
         );
-        // Another project's namespace does not answer for this one, and the
-        // owning project still does.
-        assert!(!probe("scratch", "sibling/").await.unwrap());
-        assert!(probe("other", "sibling/").await.unwrap());
-        // Same project name, different workspace.
-        assert!(!probe("scratch", "solo/").await.unwrap());
+        // `_` would be a LIKE wildcard; the range read treats it literally, so
+        // `notes_2026` does not match `notesX2026/z.md`.
+        assert!(list("notes_2026").await.unwrap().is_empty());
+        // The owning project still sees its namespace.
+        assert_eq!(
+            paths(
+                store
+                    .reader
+                    .list_unexpired_namespace_pages("default", "other", "sibling")
+                    .await
+                    .unwrap()
+            ),
+            ["sibling/c.md"]
+        );
+        for empty in ["missing", "stale", "sibling", "solo"] {
+            assert!(list(empty).await.unwrap().is_empty(), "{empty}");
+        }
     }
 
     #[tokio::test]
@@ -7516,7 +7885,7 @@ mod tests {
         assert_eq!(
             store
                 .reader
-                .page_meta_by_id(session_id)
+                .page_meta_by_id(session_id, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -7526,7 +7895,7 @@ mod tests {
         assert_eq!(
             store
                 .reader
-                .page_meta_by_path("concepts/concept.md")
+                .page_meta_by_path("concepts/concept.md", None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -8856,6 +9225,7 @@ mod tests {
             run_id: run.run_id,
             agent: AgentKind::Codex,
             cwd: Some("/repo".into()),
+            resolved_cwd: None,
             native_session_id: "native-session".into(),
             owner_user: None,
             session_start: true,
@@ -8884,6 +9254,7 @@ mod tests {
                     run_id: run.run_id,
                     agent: AgentKind::Codex,
                     cwd: Some("/repo".into()),
+                    resolved_cwd: None,
                     native_session_id: "native-session".into(),
                     owner_user: None,
                     session_start: true,
@@ -9533,6 +9904,7 @@ mod tests {
                     cwd: Some(cwd.into()),
                     actor_user: None,
                     origin: None,
+                    lineage: None,
                 })
                 .await
                 .unwrap();
@@ -11740,6 +12112,61 @@ mod tests {
         assert_eq!(derived.latest_pages_missing_embeddings, 1, "{derived:?}");
         let derived = store.reader.derived_index_status().await.unwrap();
         assert_eq!(derived.latest_pages_missing_embeddings, 0, "{derived:?}");
+    }
+
+    /// A vector on a superseded page version is history vector search never
+    /// reads. Each triple reports its latest-page rows apart from all stored
+    /// rows, so a health check can warn only about vectors a re-embed would
+    /// replace (#3019).
+    #[tokio::test]
+    async fn embedding_triples_count_latest_page_rows_apart() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "s", None)
+            .await
+            .unwrap();
+        let db = rusqlite::Connection::open(tmp.path().join("db").join("memory.sqlite")).unwrap();
+        let embed_latest = |path: &str, provider: &str, model: &str| {
+            db.execute(
+                "INSERT INTO page_embeddings (page_id, vector, provider, model, dim, created_at) \
+                 SELECT id, ?2, ?3, ?4, 8, 0 FROM pages WHERE path = ?1 AND is_latest = 1",
+                rusqlite::params![path, crate::f32_vec_to_bytes(&[0.5f32; 8]), provider, model],
+            )
+            .unwrap();
+        };
+
+        // Version 1 embedded under the old model, then superseded by
+        // version 2, which carries the configured model's vector.
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/a.md", "v1"))
+            .await
+            .unwrap();
+        embed_latest("notes/a.md", "old", "old-model");
+        store
+            .writer
+            .upsert_page(sample_page(ws, proj, "notes/a.md", "v2"))
+            .await
+            .unwrap();
+        embed_latest("notes/a.md", "new", "new-model");
+
+        let derived = store.reader.derived_index_status().await.unwrap();
+        let by_model = |model: &str| {
+            derived
+                .embedding_triples
+                .iter()
+                .find(|t| t.model == model)
+                .map(|t| (t.count, t.latest_count))
+        };
+        assert_eq!(by_model("old-model"), Some((1, 0)), "{derived:?}");
+        assert_eq!(by_model("new-model"), Some((1, 1)), "{derived:?}");
     }
 
     /// Typed edges surface in the derived status by relation.

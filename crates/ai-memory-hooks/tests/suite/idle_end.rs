@@ -128,6 +128,7 @@ async fn begin(
             actor_user,
             occurred_at: Some(at),
             origin: None,
+            lineage: None,
         })
         .await
         .unwrap();
@@ -471,6 +472,71 @@ async fn idle_tick_lifecycle_only_ends_without_page_or_job_and_creates_no_handof
             .is_none()
     );
     assert_eq!(open_handoffs(&store, ws, proj).await, 0);
+}
+
+#[tokio::test]
+async fn idle_tick_leaves_sessions_that_resumed_after_selection_open() {
+    let (_tmp, store, wiki, state) = harness().await;
+    let (ws, proj) = (state.workspace_id, state.project_id);
+    let now = now_us();
+    let prompt = begin(&store, ws, proj, now - 5 * HOUR_US, None).await;
+    let boundary = begin(&store, ws, proj, now - 5 * HOUR_US, None).await;
+    let idle = begin(&store, ws, proj, now - 5 * HOUR_US, None).await;
+    let sessions = store
+        .reader
+        .idle_open_sessions(now - 2 * HOUR_US, IDLE_END_BATCH)
+        .await
+        .unwrap();
+    assert_eq!(sessions.len(), 3);
+
+    // The digest will already include this prompt, so a count taken at
+    // digest time cannot tell that the session resumed after selection.
+    observe(&state, prompt, ObservationKind::UserPrompt, now, "resume").await;
+    observe(
+        &state,
+        boundary,
+        ObservationKind::SessionStart,
+        now,
+        "restart",
+    )
+    .await;
+    let outcome = run_idle_end_tick(&IdleEndTickInput {
+        writer: &store.writer,
+        reader: &store.reader,
+        wiki: &wiki,
+        sessions,
+        now_us: now + 1,
+        consolidate_on_session_end: true,
+        has_consolidator: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        (outcome.ended, outcome.lifecycle_only, outcome.skipped),
+        (0, 1, 2)
+    );
+    for sid in [prompt, boundary] {
+        assert!(matches!(
+            disposition(&store, ws, proj, sid).await,
+            SessionEndDisposition::Open
+        ));
+    }
+    assert!(matches!(
+        disposition(&store, ws, proj, idle).await,
+        SessionEndDisposition::AlreadyEnded
+    ));
+    let audit = idle_end_audit(&store).await;
+    assert_eq!(audit.len(), 1);
+    assert!(audit[0].detail.contains(&idle.to_string()));
+    let check_at = now_us();
+    assert!(
+        store
+            .writer
+            .claim_session_consolidation(check_at + 1_000, check_at - 1_000)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

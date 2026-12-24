@@ -304,6 +304,17 @@ naming them would only add two more paths to substitute. `bind` comes from that
 config, defaulting to `127.0.0.1:49374`. Re-render and reload the plist if you
 move the binary.
 
+The packaged LaunchAgent requests a soft limit of 65,536 open files for the
+server. A busy server can exhaust the 256 descriptors it otherwise inherits
+on some Macs and log `Too many open files (os error 24)` (#2936). This setting
+leaves the hard limit and other jobs unchanged.
+
+Replacing the binary alone leaves an older plist in place. Re-running
+`ai-memory setup` rewrites a LaunchAgent that differs from the packaged one
+and restarts it. For an agent installed with the commands above, run
+`launchctl bootout gui/$(id -u)/com.github.akitaonrails.ai-memory` before
+rendering and bootstrapping the updated plist. Keep any custom settings.
+
 Verify it came up:
 
 ```bash
@@ -325,15 +336,21 @@ there and not under launchd.
 
 The server keeps answering when this happens: it runs those reads off its
 request threads with a 2-second limit. Events from a directory it cannot read
-are dropped, and `stderr.log` shows
-`inspecting cwd "<path>" did not finish within 2s` for each one. At most four
-of those reads wait at a time, and a blocked directory holds only one of them
-however many events come from it. While four different directories are
-blocked, events from a project the server has not seen yet can be dropped too,
-with the same line naming their own directory; projects it already knows keep
-working. If your
-agents work in one of those places, give the binary the plist runs Full Disk
-Access, then restart the agent:
+are dropped, `stderr.log` logs
+`inspecting cwd "<path>" did not finish within 2s` on the blocked read, and
+repeat bursts for that directory fail fast during a 10-second cooldown. At most
+four reads run at once, and all checkouts on one external volume or privacy-protected
+folder — including local symlinks into it — share one slot so three slots stay
+open for ordinary repositories. If all four slots are held by separate blocked
+mounts, an uncached checkout that cannot start logs
+`inspecting cwd "<path>" could not start within 2s (probes in flight: ...)`
+naming the stuck paths; projects the server already knows keep working. Automated
+runners that want to suppress native hook capture per process without changing
+global hooks can launch the harness with `AI_MEMORY_CAPTURE_OWNER=external` (see
+[`docs/external-lifecycle.md`](external-lifecycle.md#choose-one-capture-path-before-launching)).
+If your
+agents work in one of those places and should be captured, give the binary the
+plist runs Full Disk Access, then restart the agent:
 
 ```bash
 # The binary the LaunchAgent runs:

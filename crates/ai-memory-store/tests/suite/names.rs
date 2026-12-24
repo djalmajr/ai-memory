@@ -422,6 +422,7 @@ async fn projects_match_by_their_own_name_and_the_workspace() {
             actor_user: None,
             cwd: None,
             origin: Default::default(),
+            lineage: None,
         })
         .await
         .unwrap();
@@ -552,6 +553,17 @@ async fn words_typed_together_are_found_after_the_rest() {
     assert_eq!(
         f.project_names("lojaest").await,
         ["casa/nova-lojaest", "casa/loja-estoque"]
+    );
+    // So are the pages of those projects, even an older one.
+    assert_eq!(
+        f.page_paths("lojaest").await,
+        ["d.md", "a.md", "liga/projeto.md", "c.md", "b.md"]
+    );
+    // The workspace alone is enough to find a project.
+    f.project("central-tecnologia", "painel").await;
+    assert_eq!(
+        f.project_names("centraltec").await,
+        ["central-tecnologia/painel"]
     );
     assert_eq!(f.page_paths("lojaestoq alvo").await, ["c.md"]);
     // Not across the names of the project and the page.

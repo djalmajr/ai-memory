@@ -48,12 +48,11 @@ pub async fn run(config: &Config, args: RecentArgs) -> Result<()> {
     let hits: Vec<Hit> = get_json(&ep, "/admin/recent", &query).await?;
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
+        let json = serde_json::to_string_pretty(&hits)?;
+        crate::terminal::write_stdout(format_args!("{json}\n"))?;
     } else {
-        print!(
-            "{}",
-            render_text(&config.i18n, &hits, jiff::Timestamp::now())
-        );
+        let text = render_text(&config.i18n, &hits, jiff::Timestamp::now());
+        crate::terminal::write_stdout(format_args!("{text}"))?;
     }
     Ok(())
 }
@@ -105,7 +104,7 @@ fn age_label(
     now: jiff::Timestamp,
 ) -> Option<String> {
     let then: jiff::Timestamp = updated_at.parse().ok()?;
-    Some(i18n.age((now - then).get_seconds()))
+    Some(i18n.age((now - then).as_secs()))
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@ use ai_memory_core::agent_backup::{
     AGENT_BACKUP_SCHEMA_VERSION, AgentAssetScope, AgentBackupEntry, AgentBackupManifest,
 };
 use ai_memory_core::ids::AgentKind;
+use ai_memory_core::lower_hex;
 use anyhow::{Context as _, Result, anyhow, bail};
 use flate2::read::GzDecoder;
 use sha2::{Digest as _, Sha256};
@@ -16,16 +17,15 @@ use tar::Archive;
 use tracing::info;
 
 use crate::cli::{AgentBackupScope, McpClient, RestoreAgentsArgs};
-use crate::commands::backup_agents::matches_agent_filter;
+use crate::commands::backup_agents::{
+    MAX_ARCHIVE_ENTRIES, MAX_ASSET_BYTES, MAX_MANIFEST_BYTES, checked_archive_payload_size,
+    matches_agent_filter,
+};
 use crate::commands::path_util::{
     agent_config_home, claude_config_dir, devin_user_config_dir_in, home_dir,
 };
 use crate::config::Config;
 
-const MAX_ARCHIVE_ENTRIES: usize = 20_000;
-const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_ASSET_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_TAR_PADDING_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
@@ -89,7 +89,7 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         );
     }
 
-    let claude_override = claude_config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"));
+    let claude_override = claude_config_dir(config.runtime_env.var_os("CLAUDE_CONFIG_DIR"));
     let codex_override = agent_config_home(config.runtime_env.var_os("CODEX_HOME"));
     let copilot_override = agent_config_home(std::env::var_os("COPILOT_HOME"));
     // Only Windows moves Devin's user config, to %APPDATA%\devin; elsewhere
@@ -98,7 +98,14 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         devin_user_config_dir_in(config.runtime_env.var_os("APPDATA"), None, cfg!(windows));
     let gemini_override = agent_config_home(config.runtime_env.var_os("GEMINI_CLI_HOME"));
     let grok_override = agent_config_home(config.runtime_env.var_os("GROK_HOME"));
+    let junie_override = agent_config_home(config.runtime_env.var_os("JUNIE_HOME"));
     let kiro_override = agent_config_home(config.runtime_env.var_os("KIRO_HOME"));
+    let qwen_override = agent_config_home(config.runtime_env.var_os("QWEN_HOME"));
+    let mcode_override = agent_config_home(
+        config
+            .runtime_env
+            .var_os(crate::commands::install_mcp::MINIMAX_DATA_DIR_ENV),
+    );
     let overrides = TargetOverrides {
         claude: claude_override.as_deref(),
         codex: codex_override.as_deref(),
@@ -106,7 +113,10 @@ pub fn run(config: &Config, args: RestoreAgentsArgs) -> Result<()> {
         devin: devin_override.as_deref(),
         gemini: gemini_override.as_deref(),
         grok: grok_override.as_deref(),
+        junie: junie_override.as_deref(),
         kiro: kiro_override.as_deref(),
+        qwen: qwen_override.as_deref(),
+        mcode: mcode_override.as_deref(),
     };
     let mut archive_paths = HashSet::with_capacity(manifest.entries.len());
     let mut target_paths = HashSet::with_capacity(manifest.entries.len());
@@ -313,10 +323,7 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
         if size > limit {
             bail!("archive entry {:?} exceeds the {} byte limit", path, limit);
         }
-        total_bytes = total_bytes
-            .checked_add(size)
-            .filter(|total| *total <= MAX_ARCHIVE_BYTES)
-            .ok_or_else(|| anyhow!("archive expands beyond the {MAX_ARCHIVE_BYTES} byte limit"))?;
+        total_bytes = checked_archive_payload_size(total_bytes, size)?;
 
         if path == "manifest.json" {
             if manifest_bytes.is_some() {
@@ -359,7 +366,7 @@ fn stage_archive(src: &Path, staging: &Path) -> Result<(Vec<u8>, HashMap<String,
             StagedAsset {
                 path: staged_path,
                 size,
-                sha256: format!("{:x}", hasher.finalize()),
+                sha256: lower_hex(hasher.finalize()),
             },
         );
     }
@@ -397,8 +404,14 @@ struct TargetOverrides<'a> {
     gemini: Option<&'a Path>,
     /// `GROK_HOME`.
     grok: Option<&'a Path>,
+    /// `JUNIE_HOME`.
+    junie: Option<&'a Path>,
     /// `KIRO_HOME`.
     kiro: Option<&'a Path>,
+    /// `QWEN_HOME`.
+    qwen: Option<&'a Path>,
+    /// `MINIMAX_DATA_DIR`.
+    mcode: Option<&'a Path>,
 }
 
 fn resolve_target(
@@ -444,9 +457,13 @@ fn resolve_target(
     }
     if entry.agent == AgentKind::ClaudeCode
         && let Some(custom_dir) = overrides.claude
-        && let Some(relative) = entry.target_relative.strip_prefix(".claude/")
     {
-        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+        if entry.target_relative == ".claude.json" {
+            return Ok((custom_dir.to_path_buf(), custom_dir.join(".claude.json")));
+        }
+        if let Some(relative) = entry.target_relative.strip_prefix(".claude/") {
+            return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+        }
     }
     if entry.agent == AgentKind::Codex
         && let Some(custom_dir) = overrides.codex
@@ -481,9 +498,27 @@ fn resolve_target(
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
+    if entry.agent == AgentKind::Junie
+        && let Some(custom_dir) = overrides.junie
+        && let Some(relative) = entry.target_relative.strip_prefix(".junie/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
     if entry.agent == AgentKind::KiroCli
         && let Some(custom_dir) = overrides.kiro
         && let Some(relative) = entry.target_relative.strip_prefix(".kiro/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::QwenCode
+        && let Some(custom_dir) = overrides.qwen
+        && let Some(relative) = entry.target_relative.strip_prefix(".qwen/")
+    {
+        return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
+    }
+    if entry.agent == AgentKind::MinimaxCode
+        && let Some(custom_dir) = overrides.mcode
+        && let Some(relative) = entry.target_relative.strip_prefix(".minimax/")
     {
         return Ok((custom_dir.to_path_buf(), custom_dir.join(relative)));
     }
@@ -539,7 +574,7 @@ fn hash_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(lower_hex(hasher.finalize()))
 }
 
 #[derive(Debug, Default)]
@@ -812,6 +847,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".kimi-code/skills/",
                 ".qwen/",
                 ".qoder/",
+                ".minimax/",
+                ".junie/",
                 ".copilot/skills/",
             ];
             let allowed = matches!(
@@ -837,6 +874,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".vscode/mcp.json",
                 ".cursor/mcp.json",
                 ".grok/config.toml",
+                ".junie/AGENTS.md",
+                ".junie/mcp/mcp.json",
             ];
             const PREFIXES: &[&str] = &[
                 ".claude/skills/",
@@ -846,6 +885,8 @@ fn validate_target_relative(scope: AgentAssetScope, rel_path: &str) -> Result<()
                 ".devin/skills/",
                 ".grok/skills/",
                 ".github/skills/",
+                ".junie/skills/",
+                ".junie/rules/",
             ];
             let allowed = EXACT.contains(&rel_path)
                 || PREFIXES.iter().any(|prefix| rel_path.starts_with(prefix));
@@ -965,7 +1006,10 @@ mod tests {
                 devin,
                 gemini: None,
                 grok: None,
+                junie: None,
                 kiro: None,
+                qwen: None,
+                mcode: None,
             };
             resolve_target(&entry(scope, target_relative), home, cwd, overrides).unwrap()
         };

@@ -67,10 +67,16 @@ o [diagnóstico](diagnostics.md) e verifique o executável do cliente, a URL e a
 O painel mostra o uso para respostas individuais de modelos e totais por sessão
 e tipo de agente. Atualize o cliente nativo do Claude Code ou Codex e reinstale seus
 hooks como acima para habilitar a captura. Não há uma chave separada de tokens no painel.
-O servidor registra relatórios conforme eles chegam; a sessão não precisa terminar.
+O servidor registra relatórios conforme eles chegam; a sessão não precisa terminar. As respostas de
+uma sessão do Claude Code incluem as de seus subagentes, que o Claude Code mantém em transcrições
+próprias ao lado da sessão e entrega na resposta seguinte da conversa principal.
 O Pi também relata totais cumulativos de sessão por meio de sua extensão gerada
-atualizada, mas não registros de respostas individuais. Veja
-[limites de captura e contabilização do Pi](usage.md#investigar-o-uso-de-tokens-no-painel)
+atualizada, mas não registros de respostas individuais. O OpenCode 2 relata o uso medido de
+respostas indexado pelo ID nativo da mensagem em seu plugin gerado atualizado, e o Antigravity CLI
+relata totais cumulativos da sessão por meio do seu observador `statusLine`
+(preservando qualquer comando `statusLine` pré-existente do usuário) ou da
+transcrição da conversa quando `statusLine` não é executada (como em `agy acp`). Veja
+[detalhes de captura e contabilização](usage.md#investigar-o-uso-de-tokens-no-painel)
 para configuração, histórico incluído e comportamento de bifurcação (fork).
 
 O formulário de uso de tokens filtra o livro-razão de respostas autorizado completo no
@@ -107,6 +113,22 @@ vários hooks antes que todas as respostas apareçam. Sinais de contexto amplo, 
 acima da média são dicas de investigação, não falhas confirmadas ou
 custos monetários. Veja [uso do painel](usage.md#investigar-o-uso-de-tokens-no-painel).
 
+A tabela Sessions do agente exibe o nome da thread ao lado do ID curto quando disponível,
+e as páginas geradas da wiki em `sessions/<id>.md` preferem esse nome do escopo
+para seu título e cabeçalho `# ` inicial tanto na síntese por regras quanto na
+consolidação de sessão por LLM, permitindo encontrar a sessão pelo nome exibido
+no cliente na busca de memória. No fim de um turno, o hook nativo do Codex
+verifica os últimos 64 KiB do seu índice de sessões em busca do nome mais
+recente da thread. Outros adaptadores podem enviar
+`"_ai_memory_session_name": {"name": "Fix webhook retries", "updated_at": "2026-01-02T12:00:00Z"}`
+em um evento existente com o timestamp RFC 3339 original; nomes omitidos ou
+revisões mais antigas mantêm o rótulo armazenado, enquanto uma revisão mais nova
+atualiza também o título de uma página `sessions/<id>.md` já gerada preservando
+o texto compilado por LLM e as citações, sem alterar páginas curadas pelo agente
+(`consolidated_by: "agent"`). Sessões sem nome explícito mantêm as regras
+baseadas nos prompts, e mover a sessão para outro projeto ou espaço de trabalho
+limpa o rótulo do escopo anterior.
+
 ## Temas e navegação responsiva
 
 Escolha "Light", "Dark" ou "System" no cabeçalho. O navegador salva sua
@@ -121,6 +143,35 @@ a aba selecionada para compartilhamento, recarregamentos e avançar/voltar do na
 Home ou End enquanto focado nas abas para navegar pelo teclado. "Inbox" e
 "Link graph" abrem suas próprias páginas. As abas quebram linha no celular sem ocultar
 destinos fora da tela.
+
+## Diagramas Mermaid nas páginas da wiki
+
+Abra uma página existente no navegador integrado ou adicione um bloco
+`mermaid` à página. Este exemplo desenha um fluxograma.
+
+```mermaid
+flowchart LR
+  Agent --> Memory
+  Memory --> SQLite
+  Memory --> Wiki
+```
+
+O servidor gera imagens estáticas localmente com `mermaid-rs-renderer`.
+A visualização funciona sem JavaScript, serviços externos ou migração.
+Expanda **Ver código Mermaid** para copiar o código. O download da página
+preserva o Markdown original.
+
+O navegador aceita um subconjunto da sintaxe Mermaid para fluxogramas e
+diagramas de sequência, classes e estados. Blocos
+incompatíveis, erros de sintaxe detectados, estilos personalizados, diretivas de inicialização e
+nós clicáveis aparecem como código. Diagramas com texto fora do ASCII (letras
+acentuadas, por exemplo) também aparecem como código, porque medir esse texto
+faria o renderizador ler as fontes do sistema e gravar um cache de fontes a
+cada visualização. Isso também acontece quando as duas
+vagas de renderização estão ocupadas. Cada página tenta desenhar até oito
+diagramas. Cada um pode ter até 8 KiB de código, 128 linhas, 32 caracteres
+`&`, 64 nós, 96 arestas e 12 subgrafos. O SVG pode ter até 8192 pixels
+em cada eixo e 256 KiB.
 
 ## Caixa de entrada de agentes e mensagens direcionadas
 
@@ -189,8 +240,9 @@ não é evidência de um processo em execução. Veja [handoffs e recuperação]
 ## Sessões gerenciadas e workstreams
 
 Inicie um harness compatível com `ai-memory run <harness>` para habilitar sessões
-gerenciadas para essa inicialização. Inicializações diretas continuam não gerenciadas; essa configuração não
-altera o modo global.
+gerenciadas para essa inicialização. Inicializações diretas continuam não gerenciadas, a menos que o
+marcador do repositório opte por anexar inicializações diretas do Claude Code com `[workstream]
+attach_direct_launches = true` em `.ai-memory.toml`.
 Use as opções documentadas de retomada e perfil de inicialização para configurações
 específicas de conta. O root pode inspecionar metadados gravados de ciclo de vida em "Workstreams".
 
@@ -216,7 +268,7 @@ renomeia o projeto.
 
 Links de resultado de busca carregam a consulta, filtros, limite de resultados e o modo do projeto ou
 global. "Recompute explanation" executa o mesmo classificador autorizado sob demanda
-e mostra as classificações de streams, contribuições RRF, autoridade e reclassificação opcional
+e mostra as classificações de streams, contribuições RRF, autoridade, `trust_weight` e reclassificação opcional
 ao lado da página. Pode entrar em contato com provedores configurados de embeddings ou reclassificação. O
 resultado é um novo cálculo, não um snapshot da busca original.
 A busca entre projetos relata seu stream somente FTS, e uma URL de página direta não tem
@@ -247,8 +299,16 @@ Para recuperação semântica e reclassificação opcional de candidatos, config
 provedor de embeddings, o modelo e as credenciais descritos em
 [provedores de LLM](llm-providers.md) e na [referência de configuração](ARCHITECTURE.md#configuração-configtoml).
 A disponibilidade e os padrões dependem da configuração do provedor e do build.
+Para reclassificação cross-encoder local sem chave de API nem saída de dados, defina
+`reranker = "local"` (`AI_MEMORY_RERANKER=local`, apelido `hs-rerank-1`), que executa o
+`hindsight-ai/hs-rerank-1` fixado por SHA-256 em CPU e produz pontuações calibradas em `[0, 1]`
+compatíveis com `min_relevance`.
 A reclassificação por LLM é uma opção ativada separadamente por meio de `AI_MEMORY_RERANKER=llm` e exige
 um provedor de LLM compatível e configurado.
+`AI_MEMORY_RERANKER=decisions-choice` usa o OpenAI Decisions diretamente com `OPENAI_API_KEY` e um `llm_model` explícito, sem provedor generativo; suas probabilidades são relativas ao conjunto de candidatos, então deixe `min_relevance` indefinido.
+Uma tabela `[rerank_endpoint]` faz a chamada passar por um gateway nomeado, só com a credencial que a tabela nomeia.
+`AI_MEMORY_RERANKER=gemini-decisions` chama a Gemini Decisions API do Google (`POST /v1beta/decisions`, `gemini-decision-1`) com `GEMINI_API_KEY` ou `GOOGLE_API_KEY` (ou um gateway explícito `[rerank_endpoint]`), sem provedor generativo; suas pontuações `score` normalizadas em `[0, 1]` por candidato funcionam com `min_relevance`.
+`AI_MEMORY_RERANKER=rerank-api` envia uma requisição `/rerank` no formato da Cohere (Cohere, Jina, vLLM, OpenRouter) à URL, ao modelo e com a credencial que `[rerank_endpoint]` nomeia; suas pontuações normalizadas em `[0, 1]` funcionam com `min_relevance`.
 
 Verifique: use explicações de consultas e diagnósticos para inspecionar os streams ativos
 de classificação. Mantenha provedor/modelo/dimensão alinhados com os embeddings armazenados; vetores
@@ -279,6 +339,8 @@ e filtros prévios podem adiar o trabalho. Para exigir revisão humana:
 ```toml
 [auto_improve]
 require_approval = true
+# Ou retenha apenas os prefixos correspondentes enquanto aprova o restante:
+# require_approval_prefixes = ["_rules/"]
 ```
 
 Para interromper a revisão agendada mantendo as operações manuais:

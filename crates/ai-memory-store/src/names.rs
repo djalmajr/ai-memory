@@ -12,7 +12,6 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 
-use ai_memory_core::UserId;
 use rusqlite::{Connection, params, params_from_iter};
 use serde::Serialize;
 
@@ -218,8 +217,9 @@ impl ReaderPool {
         &self,
         query: NameQuery,
         limit: usize,
-        viewer: Option<UserId>,
+        viewer: impl Into<crate::ScopeCaller>,
     ) -> StoreResult<NameMatches> {
+        let viewer = viewer.into();
         self.read_names(move |conn| {
             // One snapshot, so the pages are read under the grants just checked.
             let snapshot = conn.unchecked_transaction()?;
@@ -248,7 +248,7 @@ fn find_names(
     conn: &Connection,
     query: &NameQuery,
     limit: usize,
-    viewer: Option<UserId>,
+    viewer: crate::ScopeCaller,
 ) -> StoreResult<NameMatches> {
     let scopes = readable_scopes(conn, query, viewer)?;
     let expired = expired_pages(conn)?;
@@ -380,7 +380,7 @@ fn page_group(
 fn readable_scopes(
     conn: &Connection,
     query: &NameQuery,
-    viewer: Option<UserId>,
+    viewer: crate::ScopeCaller,
 ) -> StoreResult<Vec<Scope>> {
     let (visible, bound) = readable_repository_filter("p.id", viewer, 1);
     let mut stmt = conn.prepare_cached(&format!(
@@ -531,6 +531,7 @@ mod tests {
         // A short word counts when it is whole.
         assert!(joins_words("troca de fornecedor", "trocadeforn"));
         assert!(!joins_words("troca dentro", "trocadexx"));
+        assert!(!joins_words("ligacao entre", "ligaliga"));
         // The first start that fits is not always the one that leads to the end.
         assert!(joins_words("conta contagem mensal", "contagemmen"));
         assert!(joins_words("abc abcabd xyz", "abcabdx"));

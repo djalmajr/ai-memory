@@ -11,7 +11,7 @@
 
 | | What you can do | What you can't do |
 |---|---|---|
-| `/api/v1/*` | Browse workspaces, projects, pages; read full page markdown + frontmatter + back-links; list a page's stored versions and diff two of them; search (global FTS5, or scoped through `memory_query`'s hybrid ranker, single or multi-project); read the cross-project and in-project link graphs; aggregate "overview" snapshots; drill into stale / duplicate / orphan pages; list a project's sessions and read one session's raw observations. | Write, delete, rename, lint, consolidate, run sweeps, manage handoffs. The `/api/v1` surface is **read-only by construction**: the handlers contain zero writer calls, and `crates/ai-memory-web/clippy.toml` forbids the `Wiki` write and destructive methods anywhere in the crate, so adding one fails `cargo clippy -D warnings`. Writes still go through `/admin/*` (used by the CLI) or MCP tools. |
+| `/api/v1/*` | Browse workspaces, projects, pages; read full page markdown + frontmatter + back-links; list a page's stored versions and diff two of them; search (global FTS5, or scoped through `memory_query`'s hybrid ranker with pre-rank filters, single or multi-project); read the cross-project and in-project link graphs; list pages declaring `source_files` repository links; aggregate "overview" snapshots; drill into stale / duplicate / orphan pages; list a project's sessions and read one session's raw observations. | Write, delete, rename, lint, consolidate, run sweeps, manage handoffs. The `/api/v1` surface is **read-only by construction**: the handlers contain zero writer calls, and `crates/ai-memory-web/clippy.toml` forbids the `Wiki` write and destructive methods anywhere in the crate, so adding one fails `cargo clippy -D warnings`. Writes still go through `/admin/*` (used by the CLI) or MCP tools. |
 | `--web-ui-dir` | Host any SPA at `/web` (or `--web-slug`), same-origin with the API, behind the same auth. The default built-in `/web` browser stays the fallback when the flag is absent. | Host the SPA on a *different* origin without a reverse proxy. Use same-origin hosting or configure CORS deliberately (see §9). |
 
 ## 2. Auth model
@@ -24,8 +24,10 @@ uses `Cache-Control: no-store`, and contains no message body or subject.
 Notification links open `/web/inbox?workspace=...&project=...&state=pending`.
 The optional `state` filter (`pending`, `claimed`, `cancelled`, or empty for
 all) is applied before history pagination, and unknown states are refused.
-Received mail defaults to `pending` when `state` is omitted, and an empty
-`state=` shows all history. Sent mail defaults to all states.
+Received mail defaults to `pending` when `state` is omitted. In either mailbox,
+the pending filter excludes expired messages before pagination. An empty
+`state=` shows all history, including expired messages until the next forget
+sweep removes them. Sent mail defaults to all states.
 
 Project and session HTML views accept `calls_q` (a literal model, harness or
 response substring, at most 256 characters), `calls_sort=tokens|recent`,
@@ -66,8 +68,9 @@ The builtin wiki also serves `GET {web_slug}/w/{workspace}/{project}/h/{*path}`
 `GET {web_slug}/w/{workspace}/{project}/s/{session_id}` (a session's
 observations in capture order, a page at a time, through the same readers,
 visibility rule and caps as §4.11 and §4.12; `offset`, `limit` clamped
-`1..=200`, default `50`, and `at` to jump to the page holding a 1-based
-position). Both follow the same per-project read rule as the page view.
+`1..=200`, default `50`, `at` to jump to the page holding a 1-based
+position, and `body_max_chars` clamped `200..=16384`, default `4000`, as in
+§4.12; a page that cut a body short links to itself at `16384`). Both follow the same per-project read rule as the page view.
 The builtin wiki also serves `GET {web_slug}/graph` (the HTML twin of
 §4.9: a circular SVG of projects plus a table of page-level edges) and
 `GET {web_slug}/w/{workspace}/{project}/graph` (the HTML twin of §4.9.1).
@@ -79,15 +82,17 @@ Basic credential sees each proposal's `ai-memory pending-writes` commands in
 place of the buttons, since its posts would be refused. The root-only
 `GET {web_slug}/health` page follows the same gate: hook counters (accepted,
 shed, 429), writer queue, the spool and recovery journal under the server's
-data directory, the consolidation queue, embedder and provider state, and the
+data directory, the consolidation queue, embedder and provider state (including
+live `llm_scheduler` slot counts and a bounded 50-entry content-free
+`recent_runs` ring when LLM traffic is configured or recorded), and the
 failing server-side checks with their fix commands. It is HTML only, answers
 `Cache-Control: private, no-store`, and shows counts, timestamps and configured
-labels, never provider error text or page content.
+labels, never provider error text, scope names, or page content.
 `GET {web_slug}/search?q=…&workspace=…&project=…&explain=1` is the project
 search: the same hybrid ranker and per-project read rule as a scoped
 `/api/v1/search` (§4.5), and with `explain=1` a recall trace (per-hit stream
-ranks, raw scores, RRF contributions, fused score, authority, intent boost,
-rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
+ranks, raw scores, RRF contributions, fused score, authority, `trust_weight`,
+intent boost, rerank score, plus per-stream timings). `limit` clamps to `1..=100`, default
 `20`; without a scope it is the cross-project FTS5 search (default `50`), whose
 trace is the FTS time alone. Start
 with:
@@ -143,10 +148,13 @@ with one of these statuses:
 
 | Status | When |
 |---|---|
-| `400 Bad Request` | invalid query params, malformed input, partial scope (workspace without project or vice versa), too many scopes in `POST /search` (>25), empty `q`, malformed session id, unknown observation `kinds` or `order`. |
+| `400 Bad Request` | invalid query params, malformed input, partial scope (workspace without project or vice versa), too many scopes in `POST /search` (>25), malformed session id, unknown observation `kinds` or `order`. |
 | `401 Unauthorized` | human session or machine Bearer is missing, expired, revoked, or invalid. |
 | `403 Forbidden` | Host header not in allowlist; cookie mutation lacks valid CSRF; password change is pending; or the authenticated authority lacks the requested capability. |
 | `404 Not Found` | workspace, project, or page doesn't exist; page file missing on disk; or a session id that is not visible in that project for the caller. |
+| `413 Payload Too Large` | The JSON request body exceeds the configured body limit. |
+| `415 Unsupported Media Type` | A JSON request is missing a JSON content type. |
+| `422 Unprocessable Entity` | The JSON is well formed but a field has the wrong type. |
 | `429 Too Many Requests` | login/recovery rate limit or bounded password-KDF queue is saturated. |
 | `500 Internal Server Error` | reader pool / SQLite failure. Body is always a fixed generic error; the underlying cause is logged server-side rather than returned, so it cannot leak paths or configuration to a browser. |
 
@@ -205,6 +213,11 @@ GET /api/v1/projects?workspace=NAME   # projects in one workspace
 twin row can carry another project's old name), and the admin project
 operations accept the id where the name is ambiguous. A restricted project's
 row, id included, is hidden from a caller without a grant.
+
+Every route below that takes `{project}` in its path also accepts the names
+MCP tools accept for it: the canonical path-style name derived from its git
+identity, or its legacy basename when that names one project. Each route
+then answers for that project exactly as it does for its stored name.
 
 Rows are ordered newest first by `last_activity`: the latest observation,
 session start, or latest unexpired page update. A project with none of these
@@ -284,6 +297,7 @@ JSON body for multi-scope.
 ```http
 GET /api/v1/search?q=karpathy&limit=20                                # global
 GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory     # one project
+GET /api/v1/search?q=karpathy&workspace=default&project=ai-memory&kind=decision&path_prefix=decisions/
 ```
 
 ```http
@@ -296,6 +310,10 @@ Content-Type: application/json
     { "workspace": "default", "project": "ai-memory" },
     { "workspace": "default", "project": "shared-notes" }
   ],
+  "kind": "decision",
+  "tier": "semantic",
+  "path_prefix": "decisions/",
+  "tag": "adr",
   "limit": 20
 }
 ```
@@ -318,7 +336,7 @@ Content-Type: application/json
 
 Rules:
 
-- `q` is required and non-empty (400 otherwise).
+- A blank or omitted `q` validates and authorizes the requested scope first, then returns `200 []`.
 - `limit` is clamped to `1..=100`. Default `10`.
 - Partial scope is **rejected** with `400` (passing only `workspace` or
   only `project` to keep scoping unambiguous).
@@ -328,8 +346,10 @@ Rules:
   narrow the candidate set **before** ranking, on both forms. They require
   an explicit project or scope: a global request that sets one is `400`.
   `tier` is one of `working`, `episodic`, `semantic` or `procedural`
-  (case-insensitive; anything else is `400`). `kind`, `path_prefix` and
-  `tag` are trimmed, and an empty value means no filter.
+  (case-insensitive; anything else is `400`). `kind` and `tag` are
+  trimmed. `path_prefix` is literal, as in `memory_query` and
+  `memory_recent`: `reports/weekly ` keeps its trailing space. An empty or
+  all-blank value of any of them means no filter.
 - `snippet` contains FTS5 HTML markers (`<mark>…</mark>`) around the
   matched terms.
 - A **global** search (no scope) is FTS5 over every project the caller may
@@ -337,11 +357,55 @@ Rules:
 - A **scoped** search (`workspace`+`project`, or `scopes`) runs the hybrid
   ranker `memory_query` uses for a project: FTS5, entity, vector (when the
   server has an embedder), graph and observation streams fused by RRF, the
-  bounded authority adjustment, and the optional reranker. The same query
-  returns the same order as `memory_query`; `rank` is the negated,
+  bounded authority adjustment (including default `trust_weight` demotion on
+  `tool_result` pages via `[retrieval] tool_result_weight = 0.85`), and the
+  optional reranker (`local` `hs-rerank-1`, `llm`, `decisions-choice`,
+  `gemini-decisions`, or `rerank-api`). The
+  same query returns the same order as `memory_query`; `rank` is the negated,
   authority-adjusted fused score. Several `scopes` merge by best rank per
   page.
 - `rank`: **lower is better** in both modes.
+
+#### Search with the recall trace
+
+```http
+GET  /api/v1/search/explain?q=karpathy&workspace=default&project=ai-memory
+POST /api/v1/search/explain
+```
+
+This route takes the same request, scope rules, filters and ranking as
+`/api/v1/search` and adds the trace the `/web/search?explain=1` page shows.
+Its response is an object rather than a bare array:
+
+```json
+{
+  "hits": [
+    {
+      "workspace": "default",
+      "project": "ai-memory",
+      "path": "concepts/karpathy-wiki.md",
+      "title": "Karpathy LLM Wiki pattern",
+      "kind": "concept",
+      "snippet": "Andrej <mark>Karpathy</mark>'s LLM wiki design …",
+      "rank": -0.032,
+      "explain": {
+        "fts_rank": 1, "fts_score": -8.4, "entity_rank": 2,
+        "rrf": { "fts": 0.0164, "vector": 0.0, "graph": 0.0, "entity": 0.0161 },
+        "fused": 0.0325
+      }
+    }
+  ],
+  "streams_active": ["fts", "entity", "graph", "observation"],
+  "timings": { "fts_ms": 0.4, "entity_ms": 0.2, "graph_ms": 0.1, "observation_ms": 0.3 }
+}
+```
+
+`explain` carries the per-stream ranks and scores of `memory_query`'s
+`explain=true` (`SearchExplain`) and is present only on a scoped search. A
+global search is FTS5-only, so it reports `streams_active: ["fts"]`, an
+`fts_ms` timing and no per-hit `explain`. A blank `q` returns
+`{"hits": [], "streams_active": [], "timings": null}` after the scope checks.
+The plain `/api/v1/search` response is unchanged.
 
 ### 4.5.1 Names
 
@@ -529,6 +593,7 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
     {
       "id": "01930…",
       "agent": "claude-code",
+      "from_session_id": "5f0c…",
       "at": "2026-07-28T12:00:00Z",
       "state": "accepted",
       "summary": "…",
@@ -538,11 +603,19 @@ floor, not a live tier. `owner` / `accepted_by` carry the qualified storage key
       "files_touched": [],
       "owner": "user:alice",
       "accepted_by": "user:alice",
+      "accepted_by_agent": "codex",
+      "accepted_by_session": "9a71…",
       "accepted_at": "2026-07-28T13:00:00Z"
     }
   ]
 }
 ```
+
+Each row also carries the session ids (#2733): `from_session_id` is the session
+that wrote the handoff and `accepted_by_session` the session that claimed it,
+each the canonical UUID and `null` when none was recorded (never filled in from
+the agent, operator, cwd or time). `accepted_by_agent` is the harness that
+claimed it; `accepted_by` stays the operator.
 
 Bundles what a frontend usually needs on its home view in one round-trip.
 
@@ -642,6 +715,40 @@ as the page list applies.
   ]
 }
 ```
+
+### 4.9.2 Source-file linked pages
+
+```http
+GET /api/v1/source-files?workspace={workspace}&project={project}
+```
+
+Latest unexpired pages in `{workspace}/{project}` whose frontmatter declares at
+least one valid `source_files` entry (`{ path, commit }`), ordered by `path`
+ascending. Used by `ai-memory check-diff` to match changed git files against
+linked `_rules/`, `decisions/`, `gotchas/`, and other durable pages.
+
+Both `workspace` and `project` are required (trimmed; omitting either returns
+`400`). Enforces the guarded no-create `ProjectAccess::Read` lookup and
+`readable_repository_filter` (`404` / `403` for an unknown or restricted
+project without a grant) and sets `Cache-Control: private, no-store`.
+
+**Response:** a bare JSON array, `[PageWithSourceFiles, …]`
+
+```json
+[
+  {
+    "path": "decisions/0014-storage.md",
+    "title": "Storage",
+    "tier": "semantic",
+    "kind": "decision",
+    "source_files": [
+      { "path": "crates/ai-memory-store/src/writer.rs", "commit": "d0b3749" }
+    ]
+  }
+]
+```
+
+`kind` carries the page's explicit frontmatter `kind`, or `null` when omitted.
 
 ### 4.10 Browser tab icon
 
@@ -844,7 +951,167 @@ Bodies are untrusted page text; render them escaped.
 `author` is omitted for an unattributed write. `status` is `same`, `changed`
 or `too_large`; `from` is `null` when `to` replaced nothing at this path.
 
-### 4.14 Assistant transcription
+### 4.14 Token usage
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/usage?calls_sort=recent&calls_offset=50
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/usage
+```
+
+These return the project page's Tokens tab and the session page's usage panel
+as JSON: coverage totals and one page of up to 50 measured responses. The filters are
+the dashboard's: `calls_q` (literal substring of response id, model or
+harness, at most 256 characters), `calls_sort` (`tokens`, the default, or
+`recent`), `calls_signal` (`all` or `signals`), `calls_offset`, `calls_model`,
+`calls_agent` (an `AgentKind` wire name), `calls_session` (a session id),
+`calls_from` / `calls_until` (RFC 3339 or `YYYY-MM-DD[THH:MM[:SS]]`, UTC,
+`from` before `until`), `calls_turn` and `calls_tool`. An invalid value is
+`400`.
+
+Sessions are owner-filtered like §4.11: a user sees their own and shared
+sessions' responses, root sees every operator's. The session route first
+applies the same visibility predicate as §4.12, so a session that left
+nothing in the project, or belongs to another operator, is `404`. Never
+cached (`no-store`).
+
+```json
+{
+  "workspace": "default",
+  "project": "app",
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "call_count": 12,
+  "input": 48210, "output": 9120, "cache_read": 310000, "cache_write": 21000,
+  "matching_calls": 12,
+  "matching_tokens": 388330,
+  "offset": 0,
+  "page_size": 50,
+  "calls": [
+    {
+      "call_id": "resp_01",
+      "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+      "agent": "codex",
+      "model": "gpt-5",
+      "input": 1200, "output": 900, "cache_read": 104000, "cache_write": 0,
+      "total": 106100,
+      "observed_at": "2026-12-18T10:02:11.000Z",
+      "response_at": null,
+      "turn_id": "turn-7",
+      "response_id": null,
+      "signal": "large_context",
+      "tools": [{ "id": "call_9", "name": "shell", "relation": "requested", "is_error": null }]
+    }
+  ]
+}
+```
+
+`session_id` at the top level is present only on the session route. `signal`
+is the dashboard's Signal column: `above_3x_average` (more than three times
+the mean response, once five or more are measured), `large_context` (100,000
+context tokens or more), `long_output` (20,000 output tokens or more), or
+`null`. Tool entries carry names and ids only, never tool input or output.
+
+### 4.15 Session retrievals
+
+```http
+GET /api/v1/workspaces/{workspace}/projects/{project}/sessions/{session_id}/retrievals?offset=0&limit=25
+```
+
+The session's opt-in retrieval history (`[retrieval] record_history`), newest first,
+as `/web/w/{workspace}/{project}/s/{id}/retrievals` shows it. The session
+visibility gate is the one in §4.12 (`404` for a session another operator
+owns or that never touched this project). `limit` clamped `1..=200`, default
+`25`; an offset past the end returns an empty `records` list with the real
+`total`. Recorded query text was scrubbed on capture and is still untrusted.
+Never cached (`no-store`).
+
+```json
+{
+  "session_id": "0198f0a2-3c4d-7e5f-8a9b-0c1d2e3f4a5b",
+  "total": 1,
+  "offset": 0,
+  "limit": 25,
+  "records": [
+    {
+      "id": "0198f0b1-…",
+      "created_at": "2026-12-18T10:05:00Z",
+      "query": "token rotation",
+      "scope_kind": "project",
+      "source": "fts,entity",
+      "result_limit": 10,
+      "min_relevance": null,
+      "filters": null,
+      "duration_us": 4200,
+      "result_count": 1,
+      "notice": null,
+      "hits": [
+        { "position": 0, "page_path": "notes/rotation.md", "page_version": null, "relevance": 0.73, "explanation": null }
+      ]
+    }
+  ]
+}
+```
+
+### 4.16 Managed workstreams (root only)
+
+```http
+GET /api/v1/workstreams?page=1
+```
+
+The `/web/workstreams` overview: managed workstreams across every scope,
+100 per page, live and interrupted work first. It crosses scopes, so it is
+root-only once the server distinguishes operators (`401` for anonymous,
+`403` for any other caller); a single-operator install is admitted. Rows
+carry lifecycle state only, never checkout paths, fingerprints, lease owners,
+native session ids or transcript text. Never cached (`no-store`).
+
+```json
+{
+  "page": 1,
+  "has_next": false,
+  "workstreams": [
+    {
+      "workstream_id": "0198…",
+      "workspace": "default",
+      "project": "app",
+      "name": "billing refactor",
+      "status": "active",
+      "latest_run_id": "0198…",
+      "latest_agent": "codex",
+      "event_count": 42,
+      "linked_harnesses": ["codex", "claude-code"],
+      "last_active_at": "2026-12-18T10:00:00Z",
+      "latest_started_at": "2026-12-18T09:00:00Z",
+      "latest_ended_at": null
+    }
+  ]
+}
+```
+
+`status` is `active`, `interrupted`, `completed` or `empty`.
+
+### 4.17 Pending inbox counts
+
+```http
+GET /api/v1/inbox/pending-counts
+```
+
+Pending agent messages per project the caller may read, most pending first.
+The navigation badge (`/web/inbox/notifications`) lists the top five; this
+lists every project. Counts and names only, never a subject or body. Never
+cached (`no-store`).
+
+```json
+{
+  "pending": 3,
+  "project_count": 2,
+  "projects": [
+    { "workspace": "default", "project": "app", "pending": 2 },
+    { "workspace": "default", "project": "docs", "pending": 1 }
+  ]
+}
+```
+
+### 4.18 Assistant transcription
 
 ```
 POST /api/v1/assistant/transcribe
@@ -889,7 +1156,7 @@ Errors carry a stable `code` beside `error`:
 `code`. The speech service's own message is never returned or logged. Closing
 the connection cancels the call.
 
-### 4.15 Assistant mentions
+### 4.19 Assistant mentions
 
 ```
 POST /api/v1/assistant/turn
@@ -937,7 +1204,7 @@ ignores the list.
 A mention passes the same read check as any tool call. One that does not exist and
 one the person may not read get the same answer, and the turn goes on without it.
 
-### 4.16 Assistant images
+### 4.20 Assistant images
 
 ```
 POST /api/v1/assistant/turn
@@ -1023,10 +1290,10 @@ with more than 64 KiB of text gets a `400` with `error` and no `code`.
 - **Cache-Control + ETag.** Every `/api/v1` read is grant-filtered (#708):
   what it returns depends on who is signed in, so none of them may be served
   from the browser's own cache to a later viewer at the same URL. The list,
-  graph and recent reads (workspaces, projects, pages, graph, recent) and the
-  actor-scoped briefing, overview, handoff-list, session-list, session
-  observation and page-history reads all use `Cache-Control: private,
-  no-store`. The single-page read carries a SHA-256 `ETag` and uses
+  graph, source-files and recent reads (workspaces, projects, pages, graph,
+  source-files, recent) and the actor-scoped briefing, overview, handoff-list,
+  session-list, session observation and page-history reads all use
+  `Cache-Control: private, no-store`. The single-page read carries a SHA-256 `ETag` and uses
   `Cache-Control: private, no-cache`: the browser keeps the body but must
   revalidate with `If-None-Match` every time. The endpoint accepts weak tags,
   tag lists and `*`. The server checks access before evaluating the
@@ -1199,6 +1466,7 @@ Read these:
 | | Location |
 |---|---|
 | Route registration + handler bodies | `crates/ai-memory-web/src/routes/api.rs` |
+| Dashboard JSON (usage, retrievals, workstreams, inbox counts) | `crates/ai-memory-web/src/routes/api_dashboard.rs` |
 | Response structs (`PageHit`, `WorkspaceSummary`, `BriefingSnapshot`, `HealthPage`, `SessionSummary`, `ObservationRecord`, …) | `crates/ai-memory-store/src/reader.rs` |
 | Session listing + per-session observation readers (`sessions_for_scope`, `session_summary_scoped`, `session_observations_scoped`) | `crates/ai-memory-store/src/reader.rs` |
 | Page-history readers (`page_versions`, `page_version_body`) and the bounded diff | `crates/ai-memory-store/src/reader.rs`, `crates/ai-memory-web/src/diff.rs` |

@@ -44,7 +44,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --locked --release -p ai-memory-cli --features "${AI_MEMORY_FEATURES}" \
  && cp target/release/ai-memory /usr/local/bin/ai-memory
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime-base
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime-base
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \
@@ -75,7 +75,7 @@ ENV AI_MEMORY_IN_CONTAINER=1
 WORKDIR /data
 EXPOSE 49374
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD ["/usr/local/bin/ai-memory", "status"]
+    CMD ["/usr/local/bin/ai-memory", "healthcheck", "--timeout-ms", "3000"]
 # Reap orphaned grandchildren of helper processes while forwarding shutdown
 # signals to the server (which handles SIGTERM and SIGINT itself).
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ai-memory"]

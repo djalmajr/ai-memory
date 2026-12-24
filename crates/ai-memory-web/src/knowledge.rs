@@ -4,9 +4,11 @@ use crate::{
     templates::{HitTrace, encode_segment, page_href, session_href},
 };
 use ai_memory_core::{OwnerFilter, Tier};
-use ai_memory_store::{PageFilter, PageMeta, PageProvenance};
+use ai_memory_store::{PageFilter, PageMeta, PageProvenance, ScopeCaller};
 use axum::http::StatusCode;
 use std::sync::Arc;
+
+pub(crate) const MAX_RECALL_CONTEXT_FIELD_BYTES: usize = 2_000;
 
 #[derive(Default, serde::Deserialize)]
 pub(crate) struct KnowledgeQuery {
@@ -70,14 +72,13 @@ pub(crate) async fn view(
     meta: &PageMeta,
     workspace: &str,
     project: &str,
-    caller: ai_memory_store::ScopeCaller,
+    caller: ScopeCaller,
     owner: (OwnerFilter, &mut crate::routes::api::RequestReadCache),
     q: &KnowledgeQuery,
 ) -> Result<KnowledgeView, StatusCode> {
     let (owner, cache) = owner;
     let bad = StatusCode::BAD_REQUEST;
-    if caller == ai_memory_store::ScopeCaller::ProxyUser && q.recall_global.as_deref() == Some("1")
-    {
+    if caller == ScopeCaller::ProxyUser && q.recall_global.as_deref() == Some("1") {
         return Err(StatusCode::FORBIDDEN);
     }
     if [
@@ -88,8 +89,10 @@ pub(crate) async fn view(
         &q.recall_global,
     ]
     .iter()
-    .any(|v| v.as_ref().is_some_and(|s| s.len() > 2000))
-    {
+    .any(|v| {
+        v.as_ref()
+            .is_some_and(|s| s.len() > MAX_RECALL_CONTEXT_FIELD_BYTES)
+    }) {
         return Err(bad);
     }
     let offset = q
@@ -123,14 +126,14 @@ pub(crate) async fn view(
         tier,
         ..PageFilter::default()
     };
-    let provenance = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+    let provenance = if caller == ScopeCaller::ProxyUser {
         state
             .reader
             .page_provenance_all_disagreements(
                 meta.workspace_id,
                 meta.project_id,
                 meta.path.clone(),
-                caller.user_id(),
+                caller,
                 owner.clone(),
                 offset,
             )
@@ -142,7 +145,7 @@ pub(crate) async fn view(
                 meta.workspace_id,
                 meta.project_id,
                 meta.path.clone(),
-                caller.user_id(),
+                caller,
                 owner.clone(),
                 offset,
             )
@@ -157,7 +160,7 @@ pub(crate) async fn view(
     } = provenance
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    let (disagreements, disagreement_count) = if caller == ai_memory_store::ScopeCaller::ProxyUser {
+    let (disagreements, disagreement_count) = if caller == ScopeCaller::ProxyUser {
         let mut visible = Vec::with_capacity(disagreements.len());
         for disagreement in disagreements {
             match crate::routes::api::caller_can_read(
@@ -205,7 +208,7 @@ pub(crate) async fn view(
         if global {
             let hits = state
                 .reader
-                .search_pages_with_meta(query.clone(), limit + 1, None, caller.user_id(), filter)
+                .search_pages_with_meta(query.clone(), limit + 1, None, caller, filter)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             recall_note=match hits.iter().take(limit).position(|h|h.id==page_id){Some(i)=>format!("Recomputed now: cross-project FTS-only retrieval, position {}. This stream has no hybrid RRF explanation.",i+1),None=>"Recomputed now: this page is outside the current result window. It may have changed or expired.".into()};

@@ -14,6 +14,16 @@ self-contained: SQLite is bundled via `rusqlite`'s `bundled` feature, and
 `libgit2` is vendored via `git2`'s `vendored-libgit2` feature. No system
 libraries need installing beyond a standard C toolchain.
 
+## Codex project instructions
+
+The repository's `.codex/config.toml` sets `project_doc_max_bytes = 65536`
+so Codex can load the full `AGENTS.md`, which exceeds its default 32 KiB
+budget. Codex loads project configuration only for trusted projects; see
+[Codex configuration](https://developers.openai.com/codex/config-basic/).
+This setting applies to this checkout and keeps `AGENTS.md` as the canonical
+instruction file. The `agents_md_chains_fit_the_codex_project_doc_budget` test
+fails when the instructions Codex loads in any directory outgrow that budget.
+
 ## Commit attribution
 
 GitHub associates commits with accounts through the author email stored in
@@ -61,6 +71,12 @@ If `cargo-deny` or `cargo-audit` are not installed:
 cargo install cargo-deny cargo-audit
 ```
 
+If CLI integration tests fail with `could not locate hooks directory` and
+your `CARGO_TARGET_DIR` is outside the checkout, run `cargo tf --target-dir target`
+from the repository root. The CLI looks for the checkout's `hooks/` bundle
+relative to the built executable. This override puts the binary back under
+`target/debug/` for that command only. The same flag works with `cargo test`.
+
 ### The everyday loop
 
 ```bash
@@ -81,9 +97,10 @@ Install the hook once per clone with `scripts/install-git-hooks.sh` (from Git
 Bash on Windows). It can run from the main checkout or a linked worktree;
 both use the shared repository hook directory. Reinstallation replaces
 ai-memory's managed block in place, preserving surrounding user commands and
-their order. If `core.hooksPath` is set, the installer stops before writing;
-integrate the block through your existing hook manager instead. Incomplete or
-duplicate managed markers also stop installation and leave the hook unchanged.
+their order in Bash and POSIX shell hooks. If `core.hooksPath` is set, the
+installer stops before writing. Integrate the block through your existing
+hook manager instead. Incomplete or duplicate managed markers also stop
+installation and leave the hook unchanged.
 Bypass it on a work-in-progress branch with `git push --no-verify`.
 
 The managed test block clears Git's repository environment and disables global
@@ -206,9 +223,9 @@ than the following major release.
 - **Pick the base branch from that impact.** A fix targets `main`. A new
   capability (flag, subcommand, MCP tool, config key, agent harness,
   provider, companion) targets the standing feature branch, currently
-  `release/3.7`. A fix to code that exists only on the feature branch
+  `release/3.9`. A fix to code that exists only on the feature branch
   targets that branch too.
 - **Check what already landed first.** Before opening a PR, look for the
-  issue's closing commit and search `git log origin/main origin/release/3.7`
+  issue's closing commit and search `git log origin/main origin/release/3.9`
   for the feature or fix. A closed issue usually means the work shipped;
   a PR that redoes it gets closed, however good it is.

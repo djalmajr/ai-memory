@@ -145,7 +145,7 @@ pub(super) struct Accepted {
 }
 
 /// Every way a request with images is refused. The codes are a public contract
-/// (`docs/frontend-api.md` §4.16).
+/// (`docs/frontend-api.md` §4.20).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ImageRefusal {
     /// Images are off, or the provider takes none.

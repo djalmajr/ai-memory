@@ -12,6 +12,7 @@ mod pending;
 mod recall_trace;
 mod retrievals;
 mod routes;
+mod source_files;
 mod transcribe;
 mod workstreams;
 
@@ -21,6 +22,8 @@ mod management;
 mod assistant;
 mod assistant_images;
 mod contextual;
+
+mod dashboard_api;
 
 mod design_tokens;
 

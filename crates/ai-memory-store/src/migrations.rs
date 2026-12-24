@@ -28,6 +28,11 @@ const FORK_CHUNK_PROGRESS_V84: u32 = 84;
 /// original V116 recorded the same name with TEXT scope columns and no
 /// foreign keys; the repair below only rewrites that exact history row.
 const V116_VERSION: i32 = 116;
+/// Version and name the fork gave its mailbox cursor indexes. Upstream 3.8
+/// ships another V117, so the indexes left the numbered set
+/// ([`create_cursor_indexes`]).
+const FORK_V117_VERSION: i32 = 117;
+const FORK_V117_NAME: &str = "agent_message_cursor_indexes";
 
 /// refinery 0.10 reports `Migration::version()` as signed
 /// (`SchemaVersion` = `i32`) where 0.8 returned `u32`; the values are the
@@ -58,11 +63,96 @@ pub fn run(conn: &mut rusqlite::Connection) -> StoreResult<()> {
     repair_fork_chunk_progress_rows(conn)?;
     forget_fork_v84_history_row(conn)?;
     repair_fork_v116_checksum(conn)?;
-    migrations::runner()
+    let forgotten = forget_fork_v117_history_row(conn)?;
+    let outcome = migrations::runner()
         .set_abort_divergent(true)
         .set_abort_missing(true)
         .run(conn)
-        .map_err(classify_run_error)?;
+        .map_err(classify_run_error);
+    if let (Err(_), Some(applied_on)) = (&outcome, &forgotten) {
+        restore_fork_v117_history_row(conn, applied_on)?;
+    }
+    outcome?;
+    create_cursor_indexes(conn)
+}
+
+/// The checksum refinery recorded for the fork's V117, recomputed from the SQL
+/// that build shipped.
+fn fork_v117_checksum() -> String {
+    checksum_for_sql(
+        FORK_V117_VERSION,
+        FORK_V117_NAME,
+        include_str!("testdata/V117__agent_message_cursor_indexes.sql"),
+    )
+    .to_string()
+}
+
+/// Delete the history row of the fork's V117, so the runner applies upstream's
+/// V117 and everything after it. The row must match the fork's by version, name
+/// and checksum; any other V117 row is left for the runner to judge. The
+/// indexes that migration built stay, and [`create_cursor_indexes`] keeps them.
+///
+/// Returns the deleted row's `applied_on`, for [`restore_fork_v117_history_row`].
+/// A process that dies in between leaves a V116 store with the two indexes,
+/// which the next boot migrates like any other.
+fn forget_fork_v117_history_row(conn: &rusqlite::Connection) -> StoreResult<Option<String>> {
+    let has_history: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'refinery_schema_history')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_history {
+        return Ok(None);
+    }
+    let applied_on = conn
+        .query_row(
+            "DELETE FROM refinery_schema_history \
+             WHERE version = ?1 AND name = ?2 AND checksum = ?3 RETURNING applied_on",
+            rusqlite::params![FORK_V117_VERSION, FORK_V117_NAME, fork_v117_checksum()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if applied_on.is_some() {
+        tracing::info!(
+            version = FORK_V117_VERSION,
+            "forgot fork agent_message_cursor_indexes migration history row"
+        );
+    }
+    Ok(applied_on)
+}
+
+/// Put the fork's V117 row back when the runner refused the store or failed
+/// before it recorded upstream's V117: a store this binary cannot open keeps
+/// the history it came with.
+fn restore_fork_v117_history_row(conn: &rusqlite::Connection, applied_on: &str) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+         SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS \
+             (SELECT 1 FROM refinery_schema_history WHERE version = ?1)",
+        rusqlite::params![
+            FORK_V117_VERSION,
+            FORK_V117_NAME,
+            applied_on,
+            fork_v117_checksum()
+        ],
+    )?;
+    Ok(())
+}
+
+/// Create the two mailbox cursor indexes, whose key order lets a cursor seek a
+/// `(created_at, id)` range instead of reading every message of the project.
+///
+/// They are not a numbered migration: upstream owns the next numbers, and
+/// refinery refuses a number below the last one applied. Every boot runs this
+/// after the migrations; it does nothing once the indexes exist.
+fn create_cursor_indexes(conn: &rusqlite::Connection) -> StoreResult<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_agent_messages_inbox_cursor \
+             ON agent_messages(to_workspace_id, to_project_id, created_at, id); \
+         CREATE INDEX IF NOT EXISTS idx_agent_messages_outbox_cursor \
+             ON agent_messages(from_workspace_id, from_project_id, created_at, id);",
+    )?;
     Ok(())
 }
 
@@ -243,7 +333,7 @@ fn forget_fork_v84_history_row(conn: &rusqlite::Connection) -> StoreResult<()> {
 /// byte-identical to a fresh store's — copy only the rows whose workspace,
 /// project and session all still exist, drop the backup and update the
 /// history row's checksum to the embedded one. The row itself is kept: an
-/// upstream V117 must find it. Every other checksum stays untouched and the
+/// later migrations must find it. Every other checksum stays untouched and the
 /// runner decides, like today. A failure at any step leaves the store
 /// exactly as it was. No row content is logged — counts only.
 fn repair_fork_v116_checksum(conn: &mut rusqlite::Connection) -> StoreResult<()> {
@@ -425,19 +515,13 @@ fn embedded_checksum(version: i32) -> StoreResult<u64> {
 }
 
 /// Highest schema version baked into this binary (the max embedded migration).
-fn max_supported_version() -> StoreResult<u32> {
-    // The ceiling is computed in i32 and converted once, at the u32
-    // boundary; embedded versions are non-negative, so the conversion
-    // errors only if corruption ever reached the embedded set. The
-    // `unwrap_or(0)` is the empty-set default (no embedded migrations),
-    // not a refused conversion.
-    let max_version = migrations::runner()
+fn max_supported_version() -> i32 {
+    migrations::runner()
         .get_migrations()
         .iter()
-        .map(|migration| migration.version())
+        .map(refinery::Migration::version)
         .max()
-        .unwrap_or(0);
-    version_u32(max_version)
+        .unwrap_or(0)
 }
 
 /// Where a store's schema sits relative to this binary's embedded
@@ -445,9 +529,9 @@ fn max_supported_version() -> StoreResult<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SchemaStatus {
     /// Highest version recorded in the store's applied-migration history.
-    pub current: u32,
+    pub current: i32,
     /// Highest version embedded in this binary.
-    pub target: u32,
+    pub target: i32,
 }
 
 impl SchemaStatus {
@@ -493,7 +577,7 @@ pub fn schema_status(data_dir: &Path) -> StoreResult<Option<SchemaStatus>> {
     if !has_history {
         return Ok(None);
     }
-    let current: u32 = conn.query_row(
+    let current: i32 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM refinery_schema_history",
         [],
         |row| row.get(0),
@@ -505,7 +589,7 @@ pub fn schema_status(data_dir: &Path) -> StoreResult<Option<SchemaStatus>> {
     }
     Ok(Some(SchemaStatus {
         current,
-        target: max_supported_version()?,
+        target: max_supported_version(),
     }))
 }
 
@@ -519,16 +603,15 @@ fn classify_run_error(err: refinery::Error) -> StoreError {
         if migration.applied_on().is_none() {
             return StoreError::MigrationHistoryGap { missing: identity };
         }
-        let supported = match max_supported_version() {
-            Ok(supported) => supported,
-            Err(error) => return error,
-        };
-        // Exact i32 comparison: `supported` is the embedded ceiling (small,
-        // non-negative, so `as i32` is lossless); `migration.version()`
-        // comes from the store history and may be negative or corrupt — a
-        // negative stays a rejection, never a version read as ahead of the
-        // ceiling.
-        if migration.version() > supported as i32 {
+        // `migration.version()` comes from the store history and may be
+        // negative or corrupt: a negative stays a rejection, never a version
+        // read as ahead of the ceiling.
+        let supported = max_supported_version();
+        if migration.version() > supported {
+            let supported = match version_u32(supported) {
+                Ok(supported) => supported,
+                Err(error) => return error,
+            };
             return StoreError::DataSchemaAhead {
                 applied: identity,
                 supported,
@@ -662,18 +745,394 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 117);
+        assert_eq!(version, 129);
         run(&mut conn).unwrap();
     }
 
+    /// V117 adds the per-project `started_at` index used by round-robin
+    /// `session_consolidation::claim_next`.
     #[test]
-    fn v117_creates_both_message_cursor_indexes() {
+    fn v117_adds_session_consolidation_project_started_index_over_v116() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 116).unwrap();
+        let before: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' \
+                   AND name = 'idx_session_consolidation_jobs_project_started'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(before, 0);
+        run(&mut conn).unwrap();
+        let after: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' \
+                   AND name = 'idx_session_consolidation_jobs_project_started'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after, 1);
+    }
+
+    #[test]
+    fn v118_indexes_ended_sessions_for_summary_backfill_on_upgrade() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 117).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at,ended_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1,2);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let seek = "SELECT id FROM sessions
+                    WHERE summary_page_id IS NULL AND ended_at < 10
+                      AND (ended_at, id) > (2, X'')
+                    ORDER BY ended_at, id LIMIT 200";
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {seek}"))
+            .unwrap()
+            .query_map([], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_sessions_summary_backfill_ended")),
+            "{plan:?}"
+        );
+        let id: Vec<u8> = conn.query_row(seek, [], |row| row.get(0)).unwrap();
+        assert_eq!(id, [0; 16]);
+    }
+
+    /// V119 adds `cancelled_at` without touching existing mail: a message
+    /// cancelled before the upgrade keeps no cancellation time, so `message
+    /// purge` falls back to its `created_at` (#2694).
+    #[test]
+    fn v119_adds_cancelled_at_and_leaves_existing_messages_unstamped() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','cancelled',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, created_at, cancelled_at): (String, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT state, created_at, cancelled_at FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), created_at, cancelled_at),
+            ("cancelled", 5, None)
+        );
+    }
+
+    /// V120 adds `to_session_id` without addressing existing mail: a message
+    /// queued before the upgrade keeps NULL, so it stays claimable by any
+    /// session exactly as before (#2745), and the session inbox index exists.
+    #[test]
+    fn v120_leaves_existing_messages_unaddressed_and_indexes_the_session_inbox() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 119).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,to_agent)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'codex');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let (state, to_agent, to_session): (String, Option<String>, Option<Vec<u8>>) = conn
+            .query_row(
+                "SELECT state, to_agent, to_session_id FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), to_agent.as_deref(), to_session),
+            ("pending", Some("codex"), None)
+        );
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'idx_messages_session_inbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1);
+    }
+
+    /// V124 adds `expires_at` without expiring existing mail: a message queued
+    /// before the upgrade keeps NULL and stays pending (#2857).
+    #[test]
+    fn v124_leaves_existing_messages_without_expiry() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 123).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (state, expires_at): (String, Option<i64>) = conn
+            .query_row("SELECT state, expires_at FROM agent_messages", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((state.as_str(), expires_at), ("pending", None));
+    }
+
+    /// V127 adds `intent` without classifying existing mail: a message queued
+    /// before the upgrade reads NULL (unclassified), and the CHECK refuses a
+    /// value outside the two declared intents (#2986).
+    #[test]
+    fn v127_leaves_existing_messages_unclassified_and_checks_intent() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 126).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,nature)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'reported');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (state, nature, intent): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT state, nature, intent FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), nature.as_deref(), intent),
+            ("pending", Some("reported"), None)
+        );
+        for (value, accepted) in [
+            ("action_requested", true),
+            ("information", true),
+            ("urgent", false),
+        ] {
+            let result = conn.execute(
+                "UPDATE agent_messages SET intent = ?1",
+                rusqlite::params![value],
+            );
+            assert_eq!(result.is_ok(), accepted, "{value}");
+        }
+    }
+
+    /// V129 leaves every existing baton open with an unrecorded origin: NULL,
+    /// neither "named" nor "guessed", so an upgrade claims nothing (#2620).
+    #[test]
+    fn v129_leaves_existing_handoffs_open_with_an_unrecorded_origin() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 128).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_agent,summary,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex','old','open',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let row: (String, Option<bool>) = conn
+            .query_row("SELECT state, scope_inferred FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("open".into(), None));
+        assert!(
+            conn.execute("UPDATE handoffs SET scope_inferred = 2", [])
+                .is_err()
+        );
+    }
+
+    /// V128 adds `to_environment` without addressing existing mail: a message
+    /// queued before the upgrade keeps NULL and stays claimable as before,
+    /// and the CHECK refuses a label outside the documented grammar (#3008).
+    #[test]
+    fn v128_leaves_existing_messages_unaddressed_and_checks_the_label() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 127).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at,to_agent)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5,'codex');",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (state, to_agent, to_environment): (String, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT state, to_agent, to_environment FROM agent_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (state.as_str(), to_agent.as_deref(), to_environment),
+            ("pending", Some("codex"), None)
+        );
+        let long = "a".repeat(65);
+        for (value, accepted) in [
+            ("laptop", true),
+            ("ci-runner-2.eu_x", true),
+            ("Laptop", false),
+            ("-lead", false),
+            ("", false),
+            ("has space", false),
+            (long.as_str(), false),
+        ] {
+            let result = conn.execute(
+                "UPDATE agent_messages SET to_environment = ?1",
+                rusqlite::params![value],
+            );
+            assert_eq!(result.is_ok(), accepted, "{value:?}");
+        }
+    }
+
+    /// V125 leaves existing mail claim-once: a message queued before the
+    /// upgrade reads `broadcast = 0`, and the receipt table cascades from its
+    /// message and its session (#2855).
+    #[test]
+    fn v125_keeps_existing_messages_claim_once_and_cascades_receipts() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 124).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent,
+                     to_workspace_id,to_project_id,body,state,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other',
+                     zeroblob(16),zeroblob(16),'old','pending',5);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let broadcast: i64 = conn
+            .query_row("SELECT broadcast FROM agent_messages", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(broadcast, 0);
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "INSERT INTO sessions(id,workspace_id,project_id,agent_kind,started_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'codex',1);
+             INSERT INTO agent_message_receipts(message_id,session_id,claimed_at,claimed_by_agent)
+                 VALUES(zeroblob(16),zeroblob(16),6,'codex');
+             DELETE FROM agent_messages;",
+        )
+        .unwrap();
+        let receipts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_message_receipts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(receipts, 0, "a receipt leaves with its message");
+    }
+
+    /// V121 (#2702) adds a nullable `lineage` to sessions and handoffs. An
+    /// install upgraded with an open automatic handoff keeps the row as it
+    /// was, with a NULL lineage: the lineage of every session that never set
+    /// `AI_MEMORY_LINEAGE`, so its delivery is unchanged.
+    #[test]
+    fn v121_adds_null_lineage_to_existing_sessions_and_handoffs() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'upgrade',1);
+             INSERT INTO sessions(id,workspace_id,project_id,agent_kind,cwd,started_at,ended_at)
+                 VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'claude-code','/repo',1,2);
+             INSERT INTO handoffs(id,workspace_id,project_id,from_session_id,from_agent,cwd,
+                                  summary,open_questions,next_steps,files_touched,state,
+                                  created_at,manual)
+                 VALUES(x'00000000000000000000000000000001',zeroblob(16),zeroblob(16),
+                        zeroblob(16),'claude-code','/repo','before the upgrade','[]','[]','[]',
+                        'open',3,0);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+        let (session_lineage, handoff): (Option<String>, (Option<String>, String, String)) = (
+            conn.query_row("SELECT lineage FROM sessions", [], |row| row.get(0))
+                .unwrap(),
+            conn.query_row("SELECT lineage, summary, state FROM handoffs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap(),
+        );
+        assert_eq!(session_lineage, None);
+        assert_eq!(
+            handoff,
+            (None, "before the upgrade".to_owned(), "open".to_owned())
+        );
+    }
+
+    #[test]
+    fn v122_adds_nullable_project_extra_scopes_preserving_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 118).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'upgrade',1);
+             INSERT INTO projects(id,workspace_id,name,created_at)
+                 VALUES(zeroblob(16),zeroblob(16),'pre_v122',1);",
+        )
+        .unwrap();
+        run(&mut conn).unwrap();
+
+        let extra_scopes: Option<String> = conn
+            .query_row(
+                "SELECT extra_scopes FROM projects WHERE name = 'pre_v122'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            extra_scopes, None,
+            "rows written before V122 must default to NULL extra_scopes"
+        );
+    }
+
+    #[test]
+    fn a_new_store_gets_both_message_cursor_indexes() {
         let mut conn = Connection::open_in_memory().unwrap();
         run(&mut conn).unwrap();
-        conn.execute_batch(include_str!(
-            "../migrations/V117__agent_message_cursor_indexes.sql"
-        ))
-        .expect("V117 must be idempotent");
+        run(&mut conn).expect("creating the indexes again must do nothing");
         let columns = |index: &str| -> Vec<String> {
             conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
                 .unwrap()
@@ -692,6 +1151,205 @@ mod tests {
             columns("idx_agent_messages_outbox_cursor"),
             ["from_workspace_id", "from_project_id", "created_at", "id"]
         );
+    }
+
+    const FORK_V117_SQL: &str = include_str!("testdata/V117__agent_message_cursor_indexes.sql");
+    /// What fork builds recorded for that SQL.
+    const FORK_V117_RECORDED_CHECKSUM: &str = "6893475209848582399";
+    const SEEK_INDEXES: [&str; 3] = [
+        "idx_agent_messages_inbox_cursor",
+        "idx_agent_messages_outbox_cursor",
+        "idx_session_consolidation_jobs_project_started",
+    ];
+
+    /// Bring `conn` to what the last fork build before upstream 3.8 left: every
+    /// migration up to V116, then the fork's own V117.
+    fn migrate_like_the_fork(conn: &mut Connection) {
+        run_to(conn, 116).unwrap();
+        conn.execute_batch(FORK_V117_SQL).unwrap();
+        insert_v117_row(
+            conn,
+            "agent_message_cursor_indexes",
+            FORK_V117_RECORDED_CHECKSUM,
+        );
+    }
+
+    fn insert_v117_row(conn: &Connection, name: &str, checksum: &str) {
+        conn.execute(
+            "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
+             VALUES (117, ?1, '2026-12-21T20:00:00Z', ?2)",
+            params![name, checksum],
+        )
+        .unwrap();
+    }
+
+    fn assert_cursor_plans(conn: &Connection, case: &str) {
+        use ai_memory_core::MessageBox;
+        let plan = |sql: String| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let binds = vec![rusqlite::types::Null; stmt.parameter_count()];
+            stmt.query_map(rusqlite::params_from_iter(binds), |row| row.get(3))
+                .unwrap()
+                .collect::<Result<Vec<String>, _>>()
+                .unwrap()
+                .join("\n")
+        };
+        for (what, sql, index, seek) in [
+            (
+                "inbox batch",
+                crate::reader::inbox_senders_sql("", 50, true),
+                "idx_agent_messages_inbox_cursor",
+                "(to_workspace_id=? AND to_project_id=? AND (created_at,id)>(?,?))",
+            ),
+            (
+                "inbox history",
+                crate::dashboard::history_sql(MessageBox::Inbox, true),
+                "idx_agent_messages_inbox_cursor",
+                "(to_workspace_id=? AND to_project_id=? AND (created_at,id)<(?,?))",
+            ),
+            (
+                "outbox history",
+                crate::dashboard::history_sql(MessageBox::Outbox, true),
+                "idx_agent_messages_outbox_cursor",
+                "(from_workspace_id=? AND from_project_id=? AND (created_at,id)<(?,?))",
+            ),
+        ] {
+            let plan = plan(sql);
+            assert!(
+                plan.contains(&format!("USING INDEX {index} {seek}")),
+                "{case}, {what}: {plan}"
+            );
+        }
+    }
+
+    /// A store the fork wrote opens through `Store::open`, reaches the newest
+    /// migration with each index there once, keeps its mail, and opening it
+    /// again changes nothing.
+    #[test]
+    fn a_fork_store_with_its_own_v117_opens_and_reaches_the_newest_migration() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(tmp.path().join("db")).unwrap();
+        let path = tmp.path().join("db").join(crate::DB_FILENAME);
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrate_like_the_fork(&mut conn);
+            conn.execute_batch(
+                "INSERT INTO workspaces(id,name,created_at) VALUES(zeroblob(16),'w',1);\
+                 INSERT INTO projects(id,workspace_id,name,created_at) \
+                     VALUES(zeroblob(16),zeroblob(16),'p',1);\
+                 INSERT INTO agent_messages(id,from_workspace_id,from_project_id,from_agent, \
+                     to_workspace_id,to_project_id,body,state,created_at) \
+                     VALUES(zeroblob(16),zeroblob(16),zeroblob(16),'other', \
+                            zeroblob(16),zeroblob(16),'kept','pending',1);",
+            )
+            .unwrap();
+        }
+        let open = || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async { crate::Store::open(tmp.path()).unwrap().close().await });
+        };
+
+        open();
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(applied_versions(&conn), (1..=129).collect::<Vec<i64>>());
+        assert_eq!(history_row(&conn, 117), embedded_name_and_checksum(117));
+        for index in SEEK_INDEXES {
+            assert_eq!(schema_object_count(&conn, "index", index), 1, "{index}");
+        }
+        assert_cursor_plans(&conn, "fork store");
+        let mail = || -> String {
+            conn.query_row("SELECT body FROM agent_messages", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(mail(), "kept");
+        let schema = || -> Vec<(String, Option<String>)> {
+            conn.prepare("SELECT name, sql FROM sqlite_master ORDER BY name")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let before = (history_snapshot(&conn), schema());
+
+        open();
+        assert_eq!((history_snapshot(&conn), schema()), before);
+        assert_eq!(mail(), "kept");
+    }
+
+    /// A new store and one upstream 3.8.1 wrote, which never had the cursor
+    /// indexes, both end up with the three indexes and seek with them.
+    #[test]
+    fn new_and_upstream_stores_get_the_cursor_indexes() {
+        let mut new = Connection::open_in_memory().unwrap();
+        run(&mut new).unwrap();
+        let mut upstream = Connection::open_in_memory().unwrap();
+        run_to(&mut upstream, 129).unwrap();
+        assert_eq!(
+            schema_object_count(&upstream, "index", SEEK_INDEXES[0]),
+            0,
+            "control: the numbered migrations do not create them"
+        );
+        let history = history_snapshot(&upstream);
+        run(&mut upstream).unwrap();
+        assert_eq!(history_snapshot(&upstream), history);
+        for (case, conn) in [("new store", &new), ("upstream store", &upstream)] {
+            for index in SEEK_INDEXES {
+                assert_eq!(
+                    schema_object_count(conn, "index", index),
+                    1,
+                    "{case} {index}"
+                );
+            }
+            assert_cursor_plans(conn, case);
+        }
+    }
+
+    /// Only the exact row is forgotten. Our name with another checksum, or
+    /// another name with our checksum, stays and the runner refuses it.
+    #[test]
+    fn any_other_v117_row_is_left_for_the_runner() {
+        for (name, checksum) in [
+            ("agent_message_cursor_indexes", "0"),
+            ("another_index", FORK_V117_RECORDED_CHECKSUM),
+        ] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            run_to(&mut conn, 116).unwrap();
+            insert_v117_row(&conn, name, checksum);
+            let before = history_snapshot(&conn);
+            assert_divergent(run(&mut conn), name);
+            assert_eq!(history_snapshot(&conn), before, "{name} {checksum}");
+        }
+    }
+
+    /// A store refused for another reason keeps the fork's row, and the error
+    /// names that reason, not V117.
+    #[test]
+    fn a_refused_store_keeps_the_fork_v117_row() {
+        let mut ahead = Connection::open_in_memory().unwrap();
+        migrate_like_the_fork(&mut ahead);
+        insert_history_row(&ahead, 9_999, "future_feature");
+        let mut divergent = Connection::open_in_memory().unwrap();
+        migrate_like_the_fork(&mut divergent);
+        divergent
+            .execute(
+                "UPDATE refinery_schema_history SET checksum = '1' WHERE version = 50",
+                [],
+            )
+            .unwrap();
+
+        let before = history_snapshot(&ahead);
+        match run(&mut ahead) {
+            Err(StoreError::DataSchemaAhead { applied, .. }) => {
+                assert!(applied.contains("V9999"), "{applied}");
+            }
+            other => panic!("expected DataSchemaAhead, got {other:?}"),
+        }
+        assert_eq!(history_snapshot(&ahead), before);
+
+        let before = history_snapshot(&divergent);
+        assert_divergent(run(&mut divergent), "V50");
+        assert_eq!(history_snapshot(&divergent), before);
     }
 
     fn v116_schema_snapshot(conn: &Connection) -> Vec<(String, String)> {
@@ -961,8 +1619,13 @@ mod tests {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         let fresh = fresh_v116_store();
 
-        run(&mut conn)
-            .expect("the repair must let the original V116 store open with foreign keys on");
+        repair_fork_v116_checksum(&mut conn)
+            .expect("the repair must rebuild the original V116 table with foreign keys on");
+        // The numbered migrations after V116 rebuild `sessions`, which would
+        // cascade into the checkpoints, so `Store::open` runs them with foreign
+        // keys off. Only the repair is exercised with them on.
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run(&mut conn).unwrap();
         run(&mut conn).unwrap();
 
         assert_repaired_v116_store(&mut conn, &fresh, "foreign keys ON");
@@ -1129,7 +1792,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, 117);
+        assert_eq!(version, max_supported_version());
     }
 
     #[test]
@@ -1339,7 +2002,7 @@ mod tests {
         // whose version sits above the embedded ceiling. refinery stores
         // `applied_on` as RFC3339 and `checksum` as a u64 string, and parses
         // both eagerly, so the row must be well-formed.
-        let future = max_supported_version().unwrap() + 100;
+        let future = max_supported_version() + 100;
         conn.execute(
             "INSERT INTO refinery_schema_history (version, name, applied_on, checksum) \
              VALUES (?1, ?2, ?3, ?4)",
@@ -1352,7 +2015,7 @@ mod tests {
             StoreError::DataSchemaAhead { applied, supported } => {
                 assert!(applied.contains(&format!("V{future}")), "applied={applied}");
                 assert!(applied.contains("future_feature"), "applied={applied}");
-                assert_eq!(supported, max_supported_version().unwrap());
+                assert_eq!(i32::try_from(supported).unwrap(), max_supported_version());
             }
             other => panic!("expected DataSchemaAhead, got: {other:?}"),
         }
@@ -1445,10 +2108,7 @@ mod tests {
         run(&mut conn).unwrap();
         let applied = applied_versions(&conn);
         assert!(applied.contains(&65) && applied.contains(&66));
-        assert_eq!(
-            applied.last(),
-            Some(&i64::from(max_supported_version().unwrap()))
-        );
+        assert_eq!(applied.last(), Some(&i64::from(max_supported_version())));
     }
 
     /// The rendered message must drop refinery's misleading phrasing and carry
@@ -1537,7 +2197,7 @@ mod tests {
         let applied = applied_versions(&conn);
         assert_eq!(
             applied.last(),
-            Some(&i64::from(max_supported_version().unwrap())),
+            Some(&i64::from(max_supported_version())),
             "re-run must reach the embedded ceiling: {applied:?}"
         );
         assert!(applied.contains(&31) && applied.contains(&32));
@@ -1953,6 +2613,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2013,6 +2674,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2087,6 +2749,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2161,6 +2824,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2230,6 +2894,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2332,6 +2997,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2406,6 +3072,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2496,6 +3163,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2619,6 +3287,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2742,6 +3411,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2850,6 +3520,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -2960,6 +3631,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3052,6 +3724,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3204,12 +3877,299 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
 
         for name in [
             "idx_sessions_open_owner",
+            "sessions_ws_proj_pairing_ai",
+            "sessions_clear_display_name_on_scope_change",
+            "auto_improve_scheduler_claims_session_pairing_ai",
+            "session_consolidation_jobs_session_pairing_ai",
+        ] {
+            let kind = if name.starts_with("idx_") {
+                "index"
+            } else {
+                "trigger"
+            };
+            assert_eq!(schema_object_count(&conn, kind, name), 1, "missing {name}");
+        }
+    }
+
+    /// V123 expands the persisted session kind again, for MiniMax Code, without
+    /// losing the session graph, the V108 `origin` and V121 `lineage` columns,
+    /// or the rows that reference it.
+    #[test]
+    fn v122_to_v123_preserves_sessions_and_accepts_mcode() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 122).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let workspace_id = crate::ops::get_or_create_workspace(&mut conn, "default").unwrap();
+        let project_id =
+            crate::ops::get_or_create_project(&mut conn, &workspace_id, "project", None).unwrap();
+        let existing = SessionId::new();
+        conn.execute(
+            "INSERT INTO sessions \
+             (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_at, \
+              ended_observation_count, actor_user, display_name, display_name_updated_ns, \
+              origin, lineage) \
+             VALUES (?1, ?2, ?3, 'qoder', '/repo', 1, 2, 7, 'user:alice', 'named', 99, \
+                     'automation', 'conv-1')",
+            params![
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+        // V122 cannot store a MiniMax Code session yet.
+        assert!(
+            conn.execute(
+                "INSERT INTO sessions \
+                 (id, workspace_id, project_id, agent_kind, started_at) \
+                 VALUES (?1, ?2, ?3, 'mcode', 1)",
+                params![
+                    SessionId::new().as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+            )
+            .is_err(),
+            "the V122 CHECK must reject mcode"
+        );
+        conn.execute(
+            "INSERT INTO ingest_keys (project_id, key, seen_at, session_id, agent_kind) \
+             VALUES (?1, 'k1', 1, ?2, 'qoder')",
+            params![project_id.as_bytes(), existing.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO observations \
+             (id, session_id, workspace_id, project_id, kind, title, body, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'prompt', 'kept', 'kept body', 1)",
+            params![
+                uuid::Uuid::new_v4().as_bytes(),
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let preserved: (
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = conn
+            .query_row(
+                "SELECT agent_kind, cwd, ended_observation_count, actor_user, \
+                 display_name, display_name_updated_ns \
+                 FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            preserved,
+            (
+                "qoder".into(),
+                "/repo".into(),
+                7,
+                Some("user:alice".into()),
+                Some("named".into()),
+                Some(99)
+            )
+        );
+        let launch: (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT origin, lineage FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            launch,
+            (Some("automation".into()), Some("conv-1".into())),
+            "the V108 origin and V121 lineage survive the rebuild"
+        );
+        let observations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                params![existing.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observations, 1, "the session's observations survive");
+        for table in ["ingest_keys", "observations"] {
+            let dangling: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_foreign_key_check('{table}')"),
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(dangling, 0, "{table} must still reference sessions");
+        }
+
+        crate::ops::begin_session(
+            &mut conn,
+            &NewSession {
+                occurred_at: None,
+                id: SessionId::new(),
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::MinimaxCode,
+                cwd: Some("/repo".into()),
+                actor_user: Some("user:alice".into()),
+                origin: None,
+                lineage: None,
+            },
+        )
+        .unwrap();
+
+        for name in [
+            "idx_sessions_open_owner",
+            "idx_sessions_open_started",
+            "idx_sessions_summary_backfill_ended",
+            "sessions_ws_proj_pairing_ai",
+            "sessions_clear_display_name_on_scope_change",
+            "auto_improve_scheduler_claims_session_pairing_ai",
+            "session_consolidation_jobs_session_pairing_ai",
+        ] {
+            let kind = if name.starts_with("idx_") {
+                "index"
+            } else {
+                "trigger"
+            };
+            assert_eq!(schema_object_count(&conn, kind, name), 1, "missing {name}");
+        }
+    }
+
+    #[test]
+    fn v125_to_v126_preserves_sessions_and_accepts_junie() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_to(&mut conn, 125).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let workspace_id = ai_memory_core::WorkspaceId::new();
+        let project_id = ai_memory_core::ProjectId::new();
+        let existing = SessionId::new();
+        conn.execute(
+            "INSERT INTO workspaces (id, name, created_at) VALUES (?1, 'w', 1)",
+            params![workspace_id.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, 'p', 1)",
+            params![project_id.as_bytes(), workspace_id.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions \
+             (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_observation_count, display_name, origin, lineage) \
+             VALUES (?1, ?2, ?3, 'mcode', '/repo', 1, 0, 'prior', 'hook', 'lin-1')",
+            params![
+                existing.as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO sessions \
+                 (id, workspace_id, project_id, agent_kind, cwd, started_at, ended_observation_count) \
+                 VALUES (?1, ?2, ?3, 'junie', '/repo', 2, 0)",
+                params![
+                    SessionId::new().as_bytes(),
+                    workspace_id.as_bytes(),
+                    project_id.as_bytes(),
+                ],
+            )
+            .is_err(),
+            "the V125 CHECK must reject junie"
+        );
+        conn.execute(
+            "INSERT INTO observations \
+             (id, workspace_id, project_id, session_id, kind, title, body, created_at) \
+             VALUES (?1, ?2, ?3, ?4, 'user_prompt', 'hi', 'body', 1)",
+            params![
+                ai_memory_core::ObservationId::new().as_bytes(),
+                workspace_id.as_bytes(),
+                project_id.as_bytes(),
+                existing.as_bytes(),
+            ],
+        )
+        .unwrap();
+
+        conn.pragma_update(None, "foreign_keys", "OFF").unwrap();
+        run(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+
+        let (kind, origin, lineage, display_name): (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT agent_kind, origin, lineage, display_name FROM sessions WHERE id = ?1",
+                params![existing.as_bytes()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "mcode");
+        assert_eq!(origin.as_deref(), Some("hook"));
+        assert_eq!(lineage.as_deref(), Some("lin-1"));
+        assert_eq!(display_name.as_deref(), Some("prior"));
+
+        let obs_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM observations WHERE session_id = ?1",
+                params![existing.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(obs_count, 1);
+
+        crate::ops::begin_session(
+            &mut conn,
+            &NewSession {
+                occurred_at: None,
+                id: SessionId::new(),
+                workspace_id,
+                project_id,
+                agent_kind: AgentKind::Junie,
+                cwd: Some("/repo".into()),
+                actor_user: Some("user:alice".into()),
+                origin: None,
+                lineage: None,
+            },
+        )
+        .unwrap();
+
+        for name in [
+            "idx_sessions_open_owner",
+            "idx_sessions_open_started",
+            "idx_sessions_summary_backfill_ended",
             "sessions_ws_proj_pairing_ai",
             "sessions_clear_display_name_on_scope_change",
             "auto_improve_scheduler_claims_session_pairing_ai",
@@ -3245,6 +4205,7 @@ mod tests {
                 cwd: Some("/repo".into()),
                 actor_user: Some("user:alice".into()),
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -3699,7 +4660,7 @@ mod tests {
         );
         assert_eq!(
             applied_versions(&conn),
-            (1..=i64::from(max_supported_version().unwrap())).collect::<Vec<i64>>()
+            (1..=i64::from(max_supported_version())).collect::<Vec<i64>>()
         );
         assert_eq!(
             schema_object_count(&conn, "table", "api_credential_pepper_state"),
@@ -3796,7 +4757,7 @@ mod tests {
         run(&mut conn).expect("a store carrying the fork's V72 row must still open");
 
         let versions = applied_versions(&conn);
-        for version in 72..=i64::from(max_supported_version().unwrap()) {
+        for version in 72..=i64::from(max_supported_version()) {
             assert!(
                 versions.contains(&version),
                 "V{version} must be recorded: {versions:?}"
@@ -3841,7 +4802,7 @@ mod tests {
         run(&mut conn).expect("a store carrying the fork's V81 row must still open");
 
         let versions = applied_versions(&conn);
-        for version in 81..=i64::from(max_supported_version().unwrap()) {
+        for version in 81..=i64::from(max_supported_version()) {
             assert!(
                 versions.contains(&version),
                 "V{version} must be recorded: {versions:?}"
@@ -3867,6 +4828,7 @@ mod tests {
                     cwd: Some("/repo".into()),
                     actor_user: Some("user:alice".into()),
                     origin: None,
+                    lineage: None,
                 },
             )
             .unwrap_or_else(|e| panic!("{agent_kind:?} must be accepted: {e}"));
@@ -3944,7 +4906,7 @@ mod tests {
 
         assert_eq!(
             applied_versions(&conn),
-            (1..=i64::from(max_supported_version().unwrap())).collect::<Vec<i64>>()
+            (1..=i64::from(max_supported_version())).collect::<Vec<i64>>()
         );
         assert_fork_table_and_index(&conn);
         for version in [72, 81] {
@@ -3992,7 +4954,7 @@ mod tests {
 
         assert_eq!(
             applied_versions(&conn),
-            (1..=i64::from(max_supported_version().unwrap())).collect::<Vec<i64>>()
+            (1..=i64::from(max_supported_version())).collect::<Vec<i64>>()
         );
         assert_eq!(
             schema_object_count(&conn, "table", "api_credential_pepper_state"),
@@ -4095,6 +5057,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -4193,6 +5156,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -4331,7 +5295,7 @@ mod tests {
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         assert_eq!(
             applied_versions(&conn).last(),
-            Some(&i64::from(max_supported_version().unwrap()))
+            Some(&i64::from(max_supported_version()))
         );
         for table in V100_TABLES {
             assert_eq!(
@@ -4364,6 +5328,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -4421,56 +5386,6 @@ mod tests {
         assert!(plan.contains("idx_observations_file_path"), "{plan}");
     }
 
-    /// The boot-time pre-migration backup warning reads the schema version
-    /// without migrating: absent database and blank file report `None` (a
-    /// fresh install never warns), a current store reports nothing pending,
-    /// and a store stopped partway through the embedded migrations reports
-    /// the exact applied ceiling with the gap to the target.
-    #[test]
-    fn schema_status_reports_absent_fresh_and_old_stores_without_touching_them() {
-        // Absent database file.
-        let absent = tempfile::TempDir::new().unwrap();
-        assert!(
-            matches!(schema_status(absent.path()), Ok(None)),
-            "an absent database must report nothing to warn about"
-        );
-
-        // A file with no applied migration history: a blank database is a
-        // fresh install, and the read must not have created or grown it.
-        let blank_dir = tempfile::TempDir::new().unwrap();
-        let blank = blank_dir.path().join("db").join("memory.sqlite");
-        std::fs::create_dir_all(blank.parent().unwrap()).unwrap();
-        std::fs::write(&blank, b"").unwrap();
-        assert!(matches!(schema_status(blank_dir.path()), Ok(None)));
-        assert_eq!(std::fs::read(&blank).unwrap(), b"");
-
-        // A current store: every embedded migration applied, nothing pending.
-        let current_dir = tempfile::TempDir::new().unwrap();
-        let current = current_dir.path().join("db").join("memory.sqlite");
-        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
-        {
-            let mut conn = Connection::open(&current).unwrap();
-            run(&mut conn).unwrap();
-        }
-        let status = schema_status(current_dir.path()).unwrap().unwrap();
-        assert_eq!(status.current, max_supported_version().unwrap());
-        assert_eq!(status.target, max_supported_version().unwrap());
-        assert!(!status.has_pending_migrations());
-
-        // An older store: only part of the embedded migrations applied.
-        let old_dir = tempfile::TempDir::new().unwrap();
-        let old = old_dir.path().join("db").join("memory.sqlite");
-        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
-        {
-            let mut conn = Connection::open(&old).unwrap();
-            run_to(&mut conn, 50).unwrap();
-        }
-        let status = schema_status(old_dir.path()).unwrap().unwrap();
-        assert_eq!(status.current, 50);
-        assert!(status.has_pending_migrations());
-        assert!(status.current < status.target);
-    }
-
     /// A store written by the PREVIOUS driver — bundled SQLite 3.46.0
     /// (libsqlite3-sys 0.30.1), refinery 0.8.16, rusqlite 0.32.1, i.e. the
     /// 3.4.4 stack — must open under the upgraded driver (bundled SQLite
@@ -4512,7 +5427,7 @@ mod tests {
 
         // 2. The schema sits at the embedded maximum with nothing pending.
         let status = schema_status(data_dir.path()).unwrap().unwrap();
-        assert_eq!(status.current, max_supported_version().unwrap());
+        assert_eq!(status.current, max_supported_version());
         assert!(!status.has_pending_migrations());
 
         // 3. The synthetic page is readable and still FTS5-indexed by the
@@ -4601,6 +5516,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -4643,9 +5559,12 @@ mod tests {
             trust_class: None,
         };
         // What the older build wrote: the session citation alone.
-        let old_page =
-            crate::ops::upsert_page(&mut conn, &compiled("old", SourceObservations::Unrecorded))
-                .unwrap();
+        let old_page = crate::ops::upsert_page(
+            &mut conn,
+            &compiled("old", SourceObservations::Unrecorded),
+            crate::relink::NO_RELINK,
+        )
+        .unwrap();
 
         // A direct `run` caller must turn foreign keys off for the trailing
         // `sessions` rebuild, as `Store::open` does.
@@ -4666,6 +5585,7 @@ mod tests {
         let new_page = crate::ops::upsert_page(
             &mut conn,
             &compiled("new", SourceObservations::Listed(vec![observation_id])),
+            crate::relink::NO_RELINK,
         )
         .unwrap();
         let recorded: Vec<(Vec<u8>, Vec<u8>)> = conn
@@ -4751,7 +5671,7 @@ mod tests {
         );
         assert_eq!(
             applied_max(&fresh),
-            i32::try_from(max_supported_version().unwrap()).unwrap(),
+            max_supported_version(),
             "the fresh install is at the newest embedded migration"
         );
     }
@@ -4780,6 +5700,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -4819,6 +5740,7 @@ mod tests {
                 evidence: Vec::new(),
                 trust_class: None,
             },
+            crate::relink::NO_RELINK,
         )
         .unwrap();
 
@@ -4909,6 +5831,7 @@ mod tests {
                 cwd: None,
                 actor_user: None,
                 origin: None,
+                lineage: None,
             },
         )
         .unwrap();
@@ -4954,6 +5877,7 @@ mod tests {
                     evidence: Vec::new(),
                     trust_class: None,
                 },
+                crate::relink::NO_RELINK,
             )
             .unwrap();
         }
@@ -4997,5 +5921,55 @@ mod tests {
         for table in ["pages_cjk_fts", "observations_cjk_fts"] {
             assert_eq!(arabic_matches(&conn, table), 1, "{table} after V114");
         }
+    }
+
+    /// The boot-time pre-migration backup warning reads the schema version
+    /// without migrating: absent database and blank file report `None` (a
+    /// fresh install never warns), a current store reports nothing pending,
+    /// and a store stopped partway through the embedded migrations reports
+    /// the exact applied ceiling with the gap to the target.
+    #[test]
+    fn schema_status_reports_absent_fresh_and_old_stores_without_touching_them() {
+        // Absent database file.
+        let absent = tempfile::TempDir::new().unwrap();
+        assert!(
+            matches!(schema_status(absent.path()), Ok(None)),
+            "an absent database must report nothing to warn about"
+        );
+
+        // A file with no applied migration history: a blank database is a
+        // fresh install, and the read must not have created or grown it.
+        let blank_dir = tempfile::TempDir::new().unwrap();
+        let blank = blank_dir.path().join("db").join("memory.sqlite");
+        std::fs::create_dir_all(blank.parent().unwrap()).unwrap();
+        std::fs::write(&blank, b"").unwrap();
+        assert!(matches!(schema_status(blank_dir.path()), Ok(None)));
+        assert_eq!(std::fs::read(&blank).unwrap(), b"");
+
+        // A current store: every embedded migration applied, nothing pending.
+        let current_dir = tempfile::TempDir::new().unwrap();
+        let current = current_dir.path().join("db").join("memory.sqlite");
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        {
+            let mut conn = Connection::open(&current).unwrap();
+            run(&mut conn).unwrap();
+        }
+        let status = schema_status(current_dir.path()).unwrap().unwrap();
+        assert_eq!(status.current, max_supported_version());
+        assert_eq!(status.target, max_supported_version());
+        assert!(!status.has_pending_migrations());
+
+        // An older store: only part of the embedded migrations applied.
+        let old_dir = tempfile::TempDir::new().unwrap();
+        let old = old_dir.path().join("db").join("memory.sqlite");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        {
+            let mut conn = Connection::open(&old).unwrap();
+            run_to(&mut conn, 50).unwrap();
+        }
+        let status = schema_status(old_dir.path()).unwrap().unwrap();
+        assert_eq!(status.current, 50);
+        assert!(status.has_pending_migrations());
+        assert!(status.current < status.target);
     }
 }
