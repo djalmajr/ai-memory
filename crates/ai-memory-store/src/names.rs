@@ -533,6 +533,8 @@ mod tests {
         // The first start that fits is not always the one that leads to the end.
         assert!(joins_words("conta contagem mensal", "contagemmen"));
         assert!(joins_words("abc abcabd xyz", "abcabdx"));
+        // Nor is the longest: "cas" and "alt", not "casa".
+        assert!(joins_words("casa alta", "casalt"));
         // As long as it goes, and past it, without a panic.
         let long = format!("{} {}", "a".repeat(40), "b".repeat(40));
         let typed = |b: usize| format!("{}{}", "a".repeat(40), "b".repeat(b));
