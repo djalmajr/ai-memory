@@ -12,6 +12,16 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- A question to the web assistant can carry images, off by default. With
+  `assistant_images = true` (`AI_MEMORY_ASSISTANT_IMAGES`) and a provider that
+  accepts images, `GET /api/v1/assistant/status` reports the limits in `images`, and
+  each question of `POST /api/v1/assistant/turn` takes `images`
+  (`{"media_type", "data"}`): up to 4 PNG, JPEG or WebP in the request, each up to
+  1 MiB and 1568 px a side. The type and the size are read from the bytes, animations
+  are refused, and each refusal is a `400` with a `code`. The images go to the
+  provider in every model call of the turn, and nothing of them is stored or logged.
+  Text in an image is treated as data. A question only about an image is answered
+  without a search. Requests without images send the model what they did before. (#79)
 - The web assistant accepts projects and pages the person mentions with "@".
   Each question of `POST /api/v1/assistant/turn` takes up to 10 `mentions`
   (`{"workspace", "project", "path"?}`), and `GET /api/v1/assistant/status`
@@ -29,8 +39,8 @@ version in [`docs/changelog/`](docs/changelog/):
   request before any network call, and a fallback without image support is skipped.
   Each image counts as an estimated 3136 input tokens. The provider's answer to a
   request with images is never logged, and its errors keep only the status, the
-  reason ai-memory recognized and a plain error type and code. No route sends images
-  yet, and a request without them is unchanged. (#78)
+  reason ai-memory recognized and a plain error type and code. A request without
+  images is unchanged. (#78)
 - `serve --enable-page-management` (`AI_MEMORY_ENABLE_PAGE_MANAGEMENT`) serves
   only the `/management/v1` page routes to signed-in browser users, so a shared
   server can let people confirm the assistant's page proposals without exposing
@@ -270,13 +280,15 @@ version in [`docs/changelog/`](docs/changelog/):
   without having called a proposal tool, the turn asks it once for the proposal or for
   the reason there is none, and only where the person has a proposal tool to use. What
   the model says last counts: when it corrects itself and says that no change was asked
-  for, the answer speaks of none. The final answer is told how many cards the turn
+  for, the answer speaks of none, unless it had already tried a proposal: a refused one is
+  always told to the final answer. The final answer is told how many cards the turn
   showed; with none, it may not mention a card or something to confirm, and if the
   person's own question asks for a change it says that the change was not prepared. A
   decision to answer goes back to the model at most twice in a turn, whatever the
   reason, and only with 60 seconds of the turn left; the steps after it always leave 40
   seconds for the final answer. The answer keeps the sources of the decision given back
-  when the next one lists none, fails or takes too long. A proposal may name a page it
+  when the next one lists none, fails or takes too long, but an empty list given when it is
+  asked which pages answer leaves the answer without a source. A proposal may name a page it
   read by its full name, `workspace/project/path`, under the same permission checks, and
   a model that only repeats a proposal already sent ends the planning. The content still
   comes from the model, and nothing changes until the person confirms. (#77)

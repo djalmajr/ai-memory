@@ -675,6 +675,10 @@ pub struct Config {
     /// Optional language hint for the speech service, such as `pt`. Set with
     /// `AI_MEMORY_TRANSCRIPTION_LANGUAGE`.
     pub transcription_language: Option<String>,
+    /// Let a question to the web assistant carry images, when the provider
+    /// that answers accepts them. They go to that provider and are never
+    /// stored. Off by default. Set with `AI_MEMORY_ASSISTANT_IMAGES`.
+    pub assistant_images: bool,
     /// Optional embedding provider (`openai`, `voyage`, `google` / `gemini`,
     /// or `openai-compat`).
     pub embedding_provider: Option<String>,
@@ -1711,6 +1715,7 @@ impl Default for Config {
             transcription_max_bytes: DEFAULT_TRANSCRIPTION_MAX_BYTES,
             transcription_max_seconds: DEFAULT_TRANSCRIPTION_MAX_SECONDS,
             transcription_language: None,
+            assistant_images: false,
             embedding_provider: None,
             embedding_model: None,
             embedding_dim: None,
@@ -10081,6 +10086,18 @@ input_token_safety_margin = {margin}
         let config_path = tmp.path().join("config.toml");
         std::fs::write(&config_path, toml).unwrap();
         Config::load(Some(&config_path), Some(tmp.path().to_path_buf()))
+    }
+
+    #[test]
+    fn assistant_images_are_off_until_the_file_or_the_environment_turns_them_on() {
+        assert!(!load_with_toml("").unwrap().assistant_images);
+        let on = load_with_toml("assistant_images = true\n").unwrap();
+        assert!(on.assistant_images);
+        let error = load_with_toml("assistant_images = 'sometimes'\n").unwrap_err();
+        assert!(
+            format!("{error:#}").contains("assistant_images"),
+            "{error:#}"
+        );
     }
 
     #[test]

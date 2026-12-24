@@ -405,27 +405,38 @@ pub fn split_web_routers_with_metrics(
     ingest_metrics: Option<Arc<ai_memory_core::IngestMetrics>>,
     spec: WebMountSpec<'_>,
 ) -> Result<SplitWebRouters> {
-    split_web_routers_with_transcription(enable_web, reader, wiki, ingest_metrics, None, spec)
-}
-
-/// [`split_web_routers_with_metrics`] plus the operator's speech service.
-/// `None` leaves the assistant's transcription route unavailable.
-pub fn split_web_routers_with_transcription(
-    enable_web: bool,
-    reader: ReaderPool,
-    wiki: Wiki,
-    ingest_metrics: Option<Arc<ai_memory_core::IngestMetrics>>,
-    transcription: Option<Arc<crate::TranscriptionService>>,
-    spec: WebMountSpec<'_>,
-) -> Result<SplitWebRouters> {
-    let split = split_web_routers_unframed(
+    split_web_routers_with_assistant(
         enable_web,
         reader,
         wiki,
         ingest_metrics,
-        transcription,
+        AssistantInputs::default(),
         spec,
-    )?;
+    )
+}
+
+/// What a question to the assistant may be besides text. Everything is off by
+/// default.
+#[derive(Default)]
+pub struct AssistantInputs {
+    /// The operator's speech service. `None` leaves the transcription route
+    /// unavailable.
+    pub transcription: Option<Arc<crate::TranscriptionService>>,
+    /// Questions may carry images, when the provider accepts them.
+    pub images: bool,
+}
+
+/// [`split_web_routers_with_metrics`] plus the assistant's other inputs.
+pub fn split_web_routers_with_assistant(
+    enable_web: bool,
+    reader: ReaderPool,
+    wiki: Wiki,
+    ingest_metrics: Option<Arc<ai_memory_core::IngestMetrics>>,
+    assistant: AssistantInputs,
+    spec: WebMountSpec<'_>,
+) -> Result<SplitWebRouters> {
+    let split =
+        split_web_routers_unframed(enable_web, reader, wiki, ingest_metrics, assistant, spec)?;
     let layer = || axum::middleware::map_response(deny_framing);
     Ok(SplitWebRouters {
         public: split.public.layer(layer()),
@@ -440,7 +451,7 @@ fn split_web_routers_unframed(
     reader: ReaderPool,
     wiki: Wiki,
     ingest_metrics: Option<Arc<ai_memory_core::IngestMetrics>>,
-    transcription: Option<Arc<crate::TranscriptionService>>,
+    assistant: AssistantInputs,
     spec: WebMountSpec<'_>,
 ) -> Result<SplitWebRouters> {
     if !enable_web && !spec.enable_api {
@@ -454,11 +465,12 @@ fn split_web_routers_unframed(
     let mut state = crate::WebState::new(reader, wiki)
         .with_trusted_proxy_identity(spec.trusted_proxy_identity)
         .with_recall(spec.recall)
+        .with_assistant_images(assistant.images)
         .with_runtime(spec.runtime);
     if let Some(llm) = spec.llm {
         state = state.with_llm(llm);
     }
-    if let Some(transcription) = transcription {
+    if let Some(transcription) = assistant.transcription {
         state = state.with_transcription(transcription);
     }
     if let Some(health) = spec.health {

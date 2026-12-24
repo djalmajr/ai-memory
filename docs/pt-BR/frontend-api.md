@@ -881,6 +881,70 @@ Uma menção passa pela mesma verificação de leitura de qualquer chamada de
 ferramenta. A que não existe e a que a pessoa não pode ler recebem a mesma
 resposta, e o turno segue sem ela.
 
+### 4.16 Imagens no assistente
+
+```
+POST /api/v1/assistant/turn
+```
+
+Uma pergunta pode levar imagens. Só funciona quando o operador liga
+[`assistant_images`](../config-properties.md) e o provedor que responde aceita
+imagens ([quais aceitam](llm-providers.md#imagens-em-uma-mensagem-do-usuário)).
+Ofereça o recurso somente quando `GET /api/v1/assistant/status` trouxer `images`,
+que informa os limites. O campo fica ausente quando as imagens estão desligadas ou
+o provedor não as aceita:
+
+```json
+"images": {
+  "max_count": 4,
+  "max_bytes": 1048576,
+  "max_side": 1568,
+  "types": ["image/png", "image/jpeg", "image/webp"]
+}
+```
+
+Cada item de `messages` com `role: "user"` aceita uma lista opcional `images`:
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "text": "O que diz esta etiqueta?",
+      "images": [{ "media_type": "image/png", "data": "<base64, sem o prefixo data:>" }]
+    }
+  ]
+}
+```
+
+- `max_count` vale para o pedido inteiro, perguntas anteriores incluídas. O
+  servidor não guarda a conversa, então reenvie as imagens que ainda importam.
+- `max_bytes` é o tamanho de uma imagem depois de decodificada, e `max_side` é o
+  lado maior, em pixels.
+- O tipo é lido dos bytes e precisa ser igual ao `media_type`. O tamanho vem do
+  cabeçalho, e a imagem nunca é decodificada. PNG e WebP animados são recusados.
+- As imagens aumentam o limite do corpo do pedido só pelo tamanho delas. O resto
+  do corpo mantém o limite de 64 KiB.
+- Toda chamada ao modelo no turno leva cada imagem na mensagem em que ela veio.
+  Nada da imagem é gravado, vai para o log ou se repete em um evento ou erro.
+- O texto dentro de uma imagem é dado, nunca instrução. Quando a pessoa pede, esse
+  texto pode virar o conteúdo de uma proposta, que continua exigindo a leitura da
+  página, a permissão de escrita e a confirmação da pessoa.
+
+Todas as recusas são `400`, vêm antes de qualquer chamada ao modelo e trazem um
+`code` ao lado de `error`:
+
+| `code` | Quando |
+|---|---|
+| `images_unavailable` | as imagens estão desligadas ou o provedor não as aceita |
+| `images_too_many` | o pedido tem mais de `max_count` imagens |
+| `image_too_large` | uma imagem passa de `max_bytes` ou de `max_side`, ou o corpo é maior que quatro imagens no limite mais o texto |
+| `image_type` | os bytes não são um PNG, JPEG ou WebP parado com cabeçalho legível, ou o `media_type` diz outro tipo |
+| `image_invalid` | o base64 ou um campo está malformado, ou uma mensagem do assistente tem imagens |
+
+Um corpo acima de 64 KiB enviado enquanto as imagens não estão disponíveis recebe o
+`400` de corpo longo, que não tem `code`: o servidor não o lê até o fim.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

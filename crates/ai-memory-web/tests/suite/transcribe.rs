@@ -11,7 +11,7 @@ use ai_memory_llm::{Transcriber, TranscriptionConfig};
 use ai_memory_mcp::human_auth::{CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
 use ai_memory_mcp::require_dual_auth;
 use ai_memory_web::{
-    Recall, TranscriptionService, WebMountSpec, split_web_routers_with_transcription,
+    AssistantInputs, Recall, TranscriptionService, WebMountSpec, split_web_routers_with_assistant,
 };
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -192,12 +192,15 @@ fn mount(h: &Harness, transcription: Option<TranscriptionService>) -> Router {
         health: None,
         llm: None,
     };
-    split_web_routers_with_transcription(
+    split_web_routers_with_assistant(
         true,
         h.store.reader.clone(),
         h.wiki.clone(),
         None,
-        transcription.map(Arc::new),
+        AssistantInputs {
+            transcription: transcription.map(Arc::new),
+            images: false,
+        },
         spec,
     )
     .unwrap()
@@ -657,7 +660,7 @@ async fn a_closed_connection_cancels_the_call() {
 
 /// Renders every event, at every level, into one string.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<String>>);
+pub(super) struct Captured(pub(super) Arc<Mutex<String>>);
 
 struct Fields<'a>(&'a mut String);
 

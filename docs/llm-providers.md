@@ -650,8 +650,17 @@ route, its limits and its error codes are in
 
 ## Images in a user message
 
-The provider layer can carry PNG, JPEG and WebP images in a user message. No
-route sends any yet, so nothing changes on a running server.
+The provider layer can carry PNG, JPEG and WebP images in a user message. Only the
+web assistant sends them, and only when the operator allows it:
+
+```toml
+assistant_images = true     # or AI_MEMORY_ASSISTANT_IMAGES=true; default false
+```
+
+The limits and the refusals are in
+[the frontend API](frontend-api.md#416-assistant-images). When the provider that
+answers questions does not accept images, the server logs a warning at startup and
+the assistant does not offer them.
 
 | Provider | Images | Format sent |
 | --- | --- | --- |

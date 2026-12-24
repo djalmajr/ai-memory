@@ -40,6 +40,9 @@ pub struct WebState {
     /// The operator's speech service for `/api/v1/assistant/transcribe`.
     /// `None` (the default) reports transcription as unavailable.
     pub transcription: Option<Arc<crate::TranscriptionService>>,
+    /// The operator lets questions to the assistant carry images. They are
+    /// taken only while [`Self::llm`] accepts them too.
+    pub assistant_images: bool,
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
@@ -58,6 +61,7 @@ impl WebState {
             recall: Recall::default(),
             llm: None,
             transcription: None,
+            assistant_images: false,
             health: None,
         }
     }
@@ -100,6 +104,13 @@ impl WebState {
     #[must_use]
     pub fn with_transcription(mut self, transcription: Arc<crate::TranscriptionService>) -> Self {
         self.transcription = Some(transcription);
+        self
+    }
+
+    /// Let questions to the assistant carry images.
+    #[must_use]
+    pub fn with_assistant_images(mut self, assistant_images: bool) -> Self {
+        self.assistant_images = assistant_images;
         self
     }
 
