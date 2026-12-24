@@ -314,7 +314,8 @@ async fn the_status_reports_the_limits_and_keeps_its_other_fields() {
         json!({
             "available": false,
             "reason": "not_configured",
-            "transcription": {"available": true, "max_bytes": MAX_BYTES, "max_seconds": 90}
+            "transcription": {"available": true, "max_bytes": MAX_BYTES, "max_seconds": 90},
+            "mentions": true
         })
     );
     assert_eq!(speech.calls(), 0);

@@ -804,7 +804,8 @@ ao lado de `available` e `reason`, que descrevem o modelo de chat:
 {
   "available": true,
   "reason": "ok",
-  "transcription": { "available": true, "max_bytes": 8388608, "max_seconds": 120 }
+  "transcription": { "available": true, "max_bytes": 8388608, "max_seconds": 120 },
+  "mentions": true
 }
 ```
 
@@ -828,6 +829,57 @@ Os erros trazem um `code` estável ao lado de `error`:
 `401` e `403` vêm das verificações compartilhadas de login e CSRF e não têm
 `code`. A mensagem do próprio serviço de fala nunca é devolvida nem registrada em
 log. Fechar a conexão cancela a chamada.
+
+### 4.15 Menções no assistente
+
+```
+POST /api/v1/assistant/turn
+```
+
+Uma pergunta pode dizer de quais projetos e páginas trata, em geral escolhidos com
+"@". Cada item de `messages` com `role: "user"` aceita uma lista opcional
+`mentions`:
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "text": "compare @appliance com @Contrato da API",
+      "mentions": [
+        { "workspace": "default", "project": "appliance" },
+        { "workspace": "default", "project": "skedly", "path": "notes/api-contract.md" }
+      ]
+    }
+  ],
+  "scope": { "workspace": "default", "project": "skedly" }
+}
+```
+
+Sem `path` o item é um projeto; com `path`, uma página. Uma mensagem aceita no
+máximo 10 menções; acima disso a resposta é `400`. Ofereça o "@" somente quando
+`GET /api/v1/assistant/status` trouxer `"mentions": true`; um servidor sem o campo
+ignora a lista.
+
+- **Páginas** são lidas antes do primeiro passo do modelo. Cada uma é um evento
+  `step` de `read_page` e pode aparecer em `citations`. Muitas páginas longas
+  dividem 60.000 caracteres, e o modelo é avisado de que a página cortada foi lida
+  em parte.
+- **Projetos** limitam `search` e `recent`: sem um projeto próprio, essas
+  ferramentas cobrem os projetos mencionados e nenhum outro, mesmo quando nada é
+  encontrado. O modelo ainda pode indicar outro projeto ou pedir todos.
+- **`scope`** continua a ser "aqui" e "este projeto". É também o destino de uma
+  proposta que não nomeia projeto. Em um turno com `scope`, uma proposta de página
+  também pode ter como alvo um projeto mencionado na última pergunta em que a
+  pessoa tenha escrita. Mencionar uma página permite propor mudança somente nela:
+  em nenhuma outra página do projeto dela, e sem criá-la quando não existe.
+  Operações de administrador ficam no projeto do `scope`.
+- **Perguntas anteriores** mantêm suas menções no histórico enviado ao modelo.
+  Envie-as em todo turno. Só as da última pergunta guiam o turno.
+
+Uma menção passa pela mesma verificação de leitura de qualquer chamada de
+ferramenta. A que não existe e a que a pessoa não pode ler recebem a mesma
+resposta, e o turno segue sem ela.
 
 ## 5. Limites e paginação
 
