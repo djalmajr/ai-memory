@@ -5,11 +5,16 @@
 //! pixels, and the containers are walked only to find an animation. No refusal
 //! repeats what was sent.
 
+use std::borrow::Cow;
+use std::marker::PhantomData;
+
 use ai_memory_llm::{ChatImage, ImageMediaType};
+use axum::http::StatusCode;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::value::RawValue;
 
 /// Images one request may carry, all its questions together.
 pub(super) const MAX_COUNT: usize = 4;
@@ -48,43 +53,95 @@ impl ImageStatus {
     }
 }
 
-/// The `images` of one message, as sent and not checked yet. It takes any JSON,
-/// so a malformed value gets its own refusal, and `Debug` never shows it.
+/// The first `N` items of a JSON list and how many it has. The rest is skipped
+/// without being kept, so a short text cannot make the server build a large
+/// list.
+#[derive(Debug)]
+pub(super) struct FirstOf<T, const N: usize> {
+    pub(super) items: Vec<T>,
+    pub(super) count: usize,
+}
+
+impl<T, const N: usize> Default for FirstOf<T, N> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            count: 0,
+        }
+    }
+}
+
+impl<'de, T: Deserialize<'de>, const N: usize> Deserialize<'de> for FirstOf<T, N> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct List<T, const N: usize>(PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>, const N: usize> Visitor<'de> for List<T, N> {
+            type Value = FirstOf<T, N>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+                let mut first = FirstOf::default();
+                while first.items.len() < N {
+                    let Some(item) = list.next_element()? else {
+                        break;
+                    };
+                    first.items.push(item);
+                }
+                first.count = first.items.len();
+                while list.next_element::<IgnoredAny>()?.is_some() {
+                    first.count += 1;
+                }
+                Ok(first)
+            }
+        }
+
+        deserializer.deserialize_seq(List(PhantomData))
+    }
+}
+
+/// The `images` of one message, as sent and not read yet: a piece of the body.
+/// It takes any JSON, so a malformed value gets its own refusal, and `Debug`
+/// never shows it. `null` is the same as leaving the field out.
 #[derive(Default, Deserialize)]
 #[serde(transparent)]
-pub(super) struct SentImages(Value);
+pub(super) struct SentImages<'a>(#[serde(borrow)] Option<&'a RawValue>);
 
-impl std::fmt::Debug for SentImages {
+impl std::fmt::Debug for SentImages<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("SentImages(..)")
     }
 }
 
-impl SentImages {
-    /// Whether the message brings anything in the field. `null` and an empty
-    /// list are the same as leaving it out.
-    pub(super) fn any(&self) -> bool {
-        !(self.0.is_null() || self.0.as_array().is_some_and(Vec::is_empty))
-    }
+/// The images of one message, each still a piece of the body.
+pub(super) type ImageList<'a> = FirstOf<&'a RawValue, MAX_COUNT>;
 
-    /// Characters of the image data, which the limit of the text leaves out.
-    pub(super) fn data_chars(&self) -> usize {
-        self.0
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|image| image.get("data")?.as_str())
-            .map(str::len)
-            .sum()
+impl<'a> SentImages<'a> {
+    pub(super) fn list(&self) -> Result<ImageList<'a>, ImageRefusal> {
+        self.0.map_or_else(
+            || Ok(FirstOf::default()),
+            |list| serde_json::from_str(list.get()).map_err(|_| ImageRefusal::Invalid),
+        )
     }
+}
 
-    fn list(&self) -> Result<&[Value], ImageRefusal> {
-        match &self.0 {
-            Value::Null => Ok(&[]),
-            Value::Array(images) => Ok(images),
-            _ => Err(ImageRefusal::Invalid),
-        }
-    }
+/// The two fields of an image. Any other, such as its name, is skipped.
+#[derive(Deserialize)]
+struct SentImage<'a> {
+    #[serde(borrow)]
+    media_type: Cow<'a, str>,
+    #[serde(borrow)]
+    data: Cow<'a, str>,
+}
+
+/// The images of a request, decoded.
+pub(super) struct Accepted {
+    /// Those of each message.
+    pub(super) images: Vec<Vec<ChatImage>>,
+    /// Characters their data had, which the limit of the text leaves out.
+    pub(super) data_chars: usize,
 }
 
 /// Every way a request with images is refused. The codes are a public contract
@@ -99,6 +156,10 @@ pub(super) enum ImageRefusal {
     Invalid,
     /// An assistant message carries images.
     NotAQuestion,
+    /// Every place to read a large body is taken, or this person has one.
+    Busy,
+    /// The body took too long to arrive.
+    TimedOut,
 }
 
 impl ImageRefusal {
@@ -109,6 +170,17 @@ impl ImageRefusal {
             Self::TooLarge => "image_too_large",
             Self::Type => "image_type",
             Self::Invalid | Self::NotAQuestion => "image_invalid",
+            Self::Busy => "images_busy",
+            Self::TimedOut => "images_timeout",
+        }
+    }
+
+    /// A body that took too long is not a 408: Chromium repeats by itself a
+    /// POST that gets one on a connection already used.
+    pub(super) const fn status(self) -> StatusCode {
+        match self {
+            Self::Busy => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::BAD_REQUEST,
         }
     }
 
@@ -126,6 +198,11 @@ impl ImageRefusal {
                               without a prefix"
                 .to_owned(),
             Self::NotAQuestion => "only a user message can carry images".to_owned(),
+            Self::Busy => {
+                "the server is reading other questions with images; try again in a moment"
+                    .to_owned()
+            }
+            Self::TimedOut => "the question with images took too long to arrive".to_owned(),
         }
     }
 }
@@ -134,39 +211,49 @@ impl ImageRefusal {
 /// for each message, and decode them. `accepted` says whether this server takes
 /// images at all. The cheap refusals come before any decoding.
 pub(super) fn accept(
-    messages: &[(bool, &SentImages)],
+    messages: &[(bool, &SentImages<'_>)],
     accepted: bool,
-) -> Result<Vec<Vec<ChatImage>>, ImageRefusal> {
-    if !messages.iter().any(|(_, images)| images.any()) {
-        return Ok(vec![Vec::new(); messages.len()]);
-    }
-    if !accepted {
+) -> Result<Accepted, ImageRefusal> {
+    let lists: Vec<_> = messages.iter().map(|(_, images)| images.list()).collect();
+    // What is not a list is something too. An empty list is not.
+    let any = |list: &Result<ImageList<'_>, _>| list.as_ref().map_or(true, |list| list.count > 0);
+    if !accepted && lists.iter().any(any) {
         return Err(ImageRefusal::Unavailable);
     }
-    if messages
+    if lists
         .iter()
-        .any(|(person, images)| !person && images.any())
+        .zip(messages)
+        .any(|(list, (person, _))| !person && any(list))
     {
         return Err(ImageRefusal::NotAQuestion);
     }
-    let lists = messages
-        .iter()
-        .map(|(_, images)| images.list())
-        .collect::<Result<Vec<_>, _>>()?;
-    if lists.iter().map(|list| list.len()).sum::<usize>() > MAX_COUNT {
+    let lists = lists.into_iter().collect::<Result<Vec<_>, _>>()?;
+    if lists.iter().map(|list| list.count).sum::<usize>() > MAX_COUNT {
         return Err(ImageRefusal::TooMany);
     }
-    lists
+    let mut data_chars = 0;
+    let images = lists
         .into_iter()
-        .map(|list| list.iter().map(accept_one).collect())
-        .collect()
+        .map(|list| {
+            let images = list.items.into_iter();
+            images
+                .map(|image| {
+                    // A list of two texts would pass for the two fields.
+                    let object = Some(image.get()).filter(|image| image.starts_with('{'));
+                    let image: SentImage<'_> = object
+                        .and_then(|image| serde_json::from_str(image).ok())
+                        .ok_or(ImageRefusal::Invalid)?;
+                    data_chars += image.data.len();
+                    accept_one(&image)
+                })
+                .collect()
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(Accepted { images, data_chars })
 }
 
-fn accept_one(image: &Value) -> Result<ChatImage, ImageRefusal> {
-    let field = |name| image.get(name).and_then(Value::as_str);
-    let (Some(declared), Some(data)) = (field("media_type"), field("data")) else {
-        return Err(ImageRefusal::Invalid);
-    };
+fn accept_one(image: &SentImage<'_>) -> Result<ChatImage, ImageRefusal> {
+    let data = image.data.as_ref();
     if data.is_empty() {
         return Err(ImageRefusal::Invalid);
     }
@@ -178,7 +265,7 @@ fn accept_one(image: &Value) -> Result<ChatImage, ImageRefusal> {
         return Err(ImageRefusal::TooLarge);
     }
     let (media_type, width, height) = inspect(&bytes).ok_or(ImageRefusal::Type)?;
-    if media_type.as_str() != declared {
+    if media_type.as_str() != image.media_type {
         return Err(ImageRefusal::Type);
     }
     if width.max(height) > MAX_SIDE {

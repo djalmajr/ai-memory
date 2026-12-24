@@ -133,9 +133,9 @@ pub(super) async fn transcribe_handler(
     super::api::with_no_store(response)
 }
 
-/// Who the per-person limit counts. Callers the server cannot tell apart
+/// Who a per-person limit counts. Callers the server cannot tell apart
 /// share one slot.
-fn person_key(
+pub(super) fn person_key(
     viewer: Option<Extension<AuthorizedViewer>>,
     actor: Option<Extension<ActorContext>>,
 ) -> String {
@@ -162,7 +162,7 @@ async fn transcribe(
     if declared_length(req.headers()).is_some_and(|length| length > service.max_bytes as u64) {
         return Err(Refusal::TooLarge);
     }
-    let _slot = service.try_slot(person).ok_or(Refusal::Busy)?;
+    let _slot = service.slots.try_take(person).ok_or(Refusal::Busy)?;
     let mut log = CallLog {
         bytes: 0,
         called_at: None,
@@ -219,7 +219,7 @@ fn names_accepted_audio(headers: &HeaderMap) -> bool {
         .is_some()
 }
 
-fn declared_length(headers: &HeaderMap) -> Option<u64> {
+pub(super) fn declared_length(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)?
         .to_str()

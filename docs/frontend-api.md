@@ -935,8 +935,8 @@ Each item of `messages` with `role: "user"` takes an optional `images` list:
   it, that text can become the content of a proposal, which still needs the page
   to be read, the person's write access and their confirmation.
 
-All refusals are `400`, come before any model call, and carry a `code` beside
-`error`:
+All refusals of an image come before any model call and carry a `code` beside `error`. They are
+`400`, except `images_busy`:
 
 | `code` | When |
 |---|---|
@@ -945,9 +945,18 @@ All refusals are `400`, come before any model call, and carry a `code` beside
 | `image_too_large` | an image is above `max_bytes` or `max_side`, or the body is larger than four images at the limit and the text |
 | `image_type` | the bytes are not a still PNG, JPEG or WebP with a readable header, or `media_type` names another type |
 | `image_invalid` | the base64 or a field is malformed, or an assistant message has images |
+| `images_busy` | `429` with `Retry-After`, in seconds: the server is already reading two bodies over 64 KiB, or one from this person |
+| `images_timeout` | a body over 64 KiB took more than 30 seconds to arrive |
 
-A body over 64 KiB sent while images are unavailable gets the `400` of a long
-body, which has no `code`: the server does not read it to the end.
+Only a body over 64 KiB takes one of those places, and it gives the place back
+before the first model call. A smaller question is never refused for lack of one.
+A body refused with `images_busy` is not read to the end, so a client may see the
+connection close while it still sends.
+
+While images are unavailable, any body over 64 KiB, images included, gets a `400`
+with the code `body_too_large` instead of `images_unavailable`: the server does not
+read it to the end. The code appears only then. While images are available, a body
+with more than 64 KiB of text gets a `400` with `error` and no `code`.
 
 ## 5. Limits and pagination
 

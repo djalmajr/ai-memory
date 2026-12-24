@@ -18,10 +18,14 @@ version in [`docs/changelog/`](docs/changelog/):
   each question of `POST /api/v1/assistant/turn` takes `images`
   (`{"media_type", "data"}`): up to 4 PNG, JPEG or WebP in the request, each up to
   1 MiB and 1568 px a side. The type and the size are read from the bytes, animations
-  are refused, and each refusal is a `400` with a `code`. The images go to the
-  provider in every model call of the turn, and nothing of them is stored or logged.
-  Text in an image is treated as data. A question only about an image is answered
-  without a search. Requests without images send the model what they did before. (#79)
+  are refused, and each refusal has a `code`. The server reads two bodies over 64 KiB
+  at a time, one for each person: another gets `429` (`images_busy`) with
+  `Retry-After`, and one that takes more than 30 seconds to arrive gets a `400`
+  (`images_timeout`). While images are unavailable, the `400` of a body over 64 KiB
+  has the code `body_too_large`. The images go to the provider in every model call of
+  the turn, and nothing of them is stored or logged. Text in an image is treated as
+  data. A question only about an image is answered without a search. Requests without
+  images send the model what they did before. (#79)
 - The web assistant accepts projects and pages the person mentions with "@".
   Each question of `POST /api/v1/assistant/turn` takes up to 10 `mentions`
   (`{"workspace", "project", "path"?}`), and `GET /api/v1/assistant/status`
@@ -287,11 +291,12 @@ version in [`docs/changelog/`](docs/changelog/):
   decision to answer goes back to the model at most twice in a turn, whatever the
   reason, and only with 60 seconds of the turn left; the steps after it always leave 40
   seconds for the final answer. The answer keeps the sources of the decision given back
-  when the next one lists none, fails or takes too long, but an empty list given when it is
-  asked which pages answer leaves the answer without a source. A proposal may name a page it
-  read by its full name, `workspace/project/path`, under the same permission checks, and
-  a model that only repeats a proposal already sent ends the planning. The content still
-  comes from the model, and nothing changes until the person confirms. (#77)
+  when the next one lists none, fails or takes too long, but an empty list in the first
+  decision after it is asked which pages answer leaves the answer without a source. A
+  proposal may name a page it read by its full name, `workspace/project/path`, under the
+  same permission checks, and a model that only repeats a proposal already sent ends the
+  planning. The content still comes from the model, and nothing changes until the person
+  confirms. (#77)
 - Fixed the web assistant not finding a page that says the same thing in other
   words. Its search across projects compared words only; with an embedder
   configured it now also compares meaning, in one query over the pages the person

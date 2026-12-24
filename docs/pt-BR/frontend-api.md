@@ -931,8 +931,8 @@ Cada item de `messages` com `role: "user"` aceita uma lista opcional `images`:
   texto pode virar o conteúdo de uma proposta, que continua exigindo a leitura da
   página, a permissão de escrita e a confirmação da pessoa.
 
-Todas as recusas são `400`, vêm antes de qualquer chamada ao modelo e trazem um
-`code` ao lado de `error`:
+Todas as recusas de imagem vêm antes de qualquer chamada ao modelo e trazem um `code`
+ao lado de `error`. São `400`, menos `images_busy`:
 
 | `code` | Quando |
 |---|---|
@@ -941,9 +941,19 @@ Todas as recusas são `400`, vêm antes de qualquer chamada ao modelo e trazem u
 | `image_too_large` | uma imagem passa de `max_bytes` ou de `max_side`, ou o corpo é maior que quatro imagens no limite mais o texto |
 | `image_type` | os bytes não são um PNG, JPEG ou WebP parado com cabeçalho legível, ou o `media_type` diz outro tipo |
 | `image_invalid` | o base64 ou um campo está malformado, ou uma mensagem do assistente tem imagens |
+| `images_busy` | `429` com `Retry-After`, em segundos: o servidor já está lendo dois corpos acima de 64 KiB, ou um desta pessoa |
+| `images_timeout` | um corpo acima de 64 KiB levou mais de 30 segundos para chegar |
 
-Um corpo acima de 64 KiB enviado enquanto as imagens não estão disponíveis recebe o
-`400` de corpo longo, que não tem `code`: o servidor não o lê até o fim.
+Só um corpo acima de 64 KiB ocupa uma dessas vagas, e ele a devolve antes da
+primeira chamada ao modelo. Uma pergunta menor nunca é recusada por falta de vaga.
+O corpo recusado com `images_busy` não é lido até o fim, então o cliente pode ver a
+conexão fechar enquanto ainda envia.
+
+Enquanto as imagens não estão disponíveis, qualquer corpo acima de 64 KiB, com
+imagens ou não, recebe `400` com o código `body_too_large` em vez de
+`images_unavailable`: o servidor não o lê até o fim. O código só sai nesse caso. Com
+as imagens disponíveis, um corpo com mais de 64 KiB de texto recebe `400` com `error`
+e sem `code`.
 
 ## 5. Limites e paginação
 

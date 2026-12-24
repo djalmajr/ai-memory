@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use ai_memory_llm::{ChatImage, ChatRequest, ImageMediaType, LlmProvider};
 use ai_memory_mcp::human_auth::{CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
@@ -14,7 +15,9 @@ use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 use tower::ServiceExt;
 
 use super::assistant::{
@@ -22,7 +25,7 @@ use super::assistant::{
     at_project, decided, draft_page, harness, parse_sse, read_draft, sent_back_with, tool,
 };
 use super::transcribe::Captured;
-use crate::{AssistantInputs, Recall, WebMountSpec, split_web_routers_with_assistant};
+use crate::{AssistantInputs, Recall, WebMountSpec, WebState, split_web_routers_with_assistant};
 
 const PNG: &[u8] = include_bytes!("../fixtures/images/still.png");
 const MIB: usize = 1024 * 1024;
@@ -248,6 +251,13 @@ async fn what_is_not_a_still_image_of_an_accepted_type_is_refused() {
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#;
     // A second frame header right before the scan.
     let scan = position(jpeg, &[0xFF, 0xDA]);
+    // Real files with one field changed to what decoders commonly refuse: a
+    // lossless JPEG frame, a WebP picture that is no key frame, and a lossless
+    // WebP of a version that does not exist.
+    let lossless = fixture!("lossless.webp");
+    let stream = position(lossless, b"VP8L") + 8;
+    let version = lossless[stream + 4] | 0b0010_0000;
+    let key = position(lossy, &[0x9D, 0x01, 0x2A]) - 3;
     let two_frames = [&jpeg[..scan], &jpeg[frame..frame + 19], &jpeg[scan..]].concat();
     for (name, bytes) in [
         ("gif", fixture!("still.gif").to_vec()),
@@ -268,6 +278,15 @@ async fn what_is_not_a_still_image_of_an_accepted_type_is_refused() {
         ("png with an edited size", patched(PNG, 16, &[0, 0, 0, 1])),
         ("jpeg without a height", patched(jpeg, frame + 5, &[0, 0])),
         ("jpeg with two sizes", two_frames),
+        ("lossless jpeg", patched(jpeg, frame, &[0xFF, 0xC3])),
+        (
+            "webp without a key frame",
+            patched(lossy, key, &[lossy[key] | 1]),
+        ),
+        (
+            "lossless webp of another version",
+            patched(lossless, stream + 4, &[version]),
+        ),
         // A canvas of 1 x 30 around a picture of 40 x 30.
         ("webp with two sizes", patched(extended, 24, &[0, 0, 0])),
         ("webp without a width", patched(lossy, 26, &[0, 0])),
@@ -323,6 +342,7 @@ async fn a_malformed_field_is_an_invalid_image() {
             json!([{"media_type": 1, "data": data}]),
         ),
         ("text in the list", json!([data])),
+        ("the fields as a list", json!([["image/png", data]])),
         ("null in the list", json!([null])),
         (
             "one object",
@@ -423,7 +443,7 @@ async fn images_do_not_raise_the_ceiling_of_the_text() {
         let (status, text) = send(&router, sent).await;
         assert_eq!(status == StatusCode::OK, fits, "{text}");
         if !fits {
-            assert!(text.contains("request body exceeds 65536 bytes"), "{text}");
+            assert_too_long(&(status, text), images);
             assert_eq!(fake.call_count(), 0);
         }
     }
@@ -444,11 +464,16 @@ async fn images_are_unavailable_when_off_or_when_the_provider_takes_none() {
             let body: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(body["code"], "images_unavailable");
         }
-        // The body keeps the ceiling of today.
-        let big = question("?", vec![image("image/png", &png_of(MIB))]);
-        let (status, text) = send(&router, request(Some(&h.alice), body_of(None, &[big]))).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(text.contains("request body exceeds 65536 bytes"), "{text}");
+        // The body keeps the ceiling of a text question, and is read no further.
+        for sent in [
+            large(),
+            body_of(None, &vec![question(&"a".repeat(8_000), vec![]); 9]),
+        ] {
+            let (body, taken) = counted(sent);
+            let answer = send(&router, request(Some(&h.alice), body)).await;
+            assert_too_long(&answer, false);
+            assert!(taken.load(Ordering::SeqCst) <= 96 * 1024);
+        }
         assert_eq!(fake.call_count(), 0);
     }
 }
@@ -501,9 +526,8 @@ async fn a_large_body_is_read_only_for_who_is_signed_in() {
     // the ceiling of a text question.
     let (body, taken) = counted(big.clone());
     let bare = unprotected(&h, Some(fake.clone()), true);
-    let (status, text) = send(&bare, request(None, body)).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-    assert!(text.contains("request body exceeds 65536 bytes"), "{text}");
+    let answer = send(&bare, request(None, body)).await;
+    assert_too_long(&answer, true);
     assert!(taken.load(Ordering::SeqCst) <= 96 * 1024);
     assert_eq!(fake.call_count(), 0);
 
@@ -511,6 +535,265 @@ async fn a_large_body_is_read_only_for_who_is_signed_in() {
     let (status, _) = send(&protected, request(Some(&h.alice), body)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(taken.load(Ordering::SeqCst), size);
+}
+
+/// A body with one image at the limit, far above the ceiling of a text question.
+fn large() -> Vec<u8> {
+    body_of(
+        None,
+        &[question("?", vec![image("image/png", &png_of(MIB))])],
+    )
+}
+
+/// `sent`, and then nothing: the upload stalls. The flag says that the server
+/// took all of it and waits for more.
+fn stalled(sent: Vec<u8>) -> (Body, Arc<AtomicUsize>) {
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let flag = Arc::clone(&waiting);
+    let first = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from(sent))]);
+    let rest = futures_util::stream::poll_fn(move |_| {
+        flag.store(1, Ordering::SeqCst);
+        std::task::Poll::Pending
+    });
+    (Body::from_stream(first.chain(rest)), waiting)
+}
+
+async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let wait = async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(20), wait).await;
+    waited.unwrap_or_else(|_| panic!("{what}"));
+}
+
+type Upload = tokio::task::JoinHandle<(StatusCode, String)>;
+
+/// A large upload of `session` that the server holds, half received.
+async fn held(router: &Router, session: &Session) -> Upload {
+    let (body, waiting) = stalled(large()[..MIB].to_vec());
+    let (router, request) = (router.clone(), request(Some(session), body));
+    let upload = tokio::spawn(async move { send(&router, request).await });
+    wait_until("the upload was not read", || {
+        waiting.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    upload
+}
+
+fn assert_code(answer: &(StatusCode, String), status: StatusCode, code: &str) {
+    assert_eq!(answer.0, status, "{}", answer.1);
+    let body: Value = serde_json::from_str(&answer.1).unwrap();
+    assert_eq!(body["code"], code);
+    assert!(body["error"].is_string());
+}
+
+/// The refusal of a body whose text is over 64 KiB. Its code says that the
+/// server takes no images, so one that does leaves it out.
+fn assert_too_long(answer: &(StatusCode, String), takes_images: bool) {
+    assert_eq!(answer.0, StatusCode::BAD_REQUEST);
+    let body: Value = serde_json::from_str(&answer.1).unwrap();
+    let mut expected = json!({"error": "request body exceeds 65536 bytes"});
+    if !takes_images {
+        expected["code"] = json!("body_too_large");
+    }
+    assert_eq!(body, expected);
+}
+
+/// A person reads one large body at a time and the server two. The one refused
+/// is not read, a text question never needs a place, and an upload that is cut
+/// gives its place back.
+#[tokio::test]
+async fn large_bodies_wait_for_no_place_and_text_needs_none() {
+    let h = harness(vec![], true).await;
+    let fake = seeing(vec![about_images(true)]);
+    let router = mount(&h, Some(fake.clone()), true);
+    let first = held(&router, &h.alice).await;
+    // A place of the server is free, so only the limit of a person refuses.
+    let again = send(&router, request(Some(&h.alice), large())).await;
+    assert_code(&again, StatusCode::TOO_MANY_REQUESTS, "images_busy");
+    let second = held(&router, &h.walt).await;
+    // A third person, with and without a declared length.
+    for declared in [true, false] {
+        let (body, taken) = counted(large());
+        let mut refused = request(Some(&h.root), body);
+        if declared {
+            let length = large().len().into();
+            refused.headers_mut().insert(header::CONTENT_LENGTH, length);
+        }
+        let response = router.clone().oneshot(refused).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "2");
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        // What tells a large body apart without a length is its first 64 KiB.
+        let most = if declared { 0 } else { 96 * 1024 };
+        assert!(taken.load(Ordering::SeqCst) <= most, "declared={declared}");
+    }
+    assert_eq!(fake.call_count(), 0);
+
+    // Every place is taken, by this person too: text and a small image pass.
+    for images in [vec![], vec![png()]] {
+        let body = body_of(None, &[question("hello", images)]);
+        let (status, text) = send(&router, request(Some(&h.alice), body)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+    }
+
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let (status, text) = send(&router, request(Some(&h.root), large())).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, _) = send(&router, request(Some(&h.alice), large())).await;
+    assert_eq!(status, StatusCode::OK);
+    second.abort();
+}
+
+/// Each way out of a large body gives the place back: whoever comes next, the
+/// same person, is served.
+#[tokio::test]
+async fn a_refused_large_body_gives_its_place_back() {
+    let h = harness(vec![], true).await;
+    let router = mount(&h, Some(seeing(vec![about_images(true)])), true);
+    let of = |images: Vec<Value>| body_of(None, &[question("?", images)]);
+    let heavy = || image("image/png", &png_of(MIB));
+    let mut cut = large();
+    cut.pop();
+    for (body, code) in [
+        (cut, None),
+        (of(vec![heavy(), json!({})]), Some("image_invalid")),
+        (
+            of(vec![image("image/jpeg", &png_of(MIB))]),
+            Some("image_type"),
+        ),
+        (
+            of(vec![image("image/png", &png_of(MIB + 1))]),
+            Some("image_too_large"),
+        ),
+        (
+            of(vec![image("image/png", &png_of(6 * MIB))]),
+            Some("image_too_large"),
+        ),
+        (of(vec![json!([]); 100_000]), Some("images_too_many")),
+    ] {
+        let (status, text) = send(&router, request(Some(&h.alice), body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        let refused: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(refused.get("code").and_then(Value::as_str), code, "{text}");
+    }
+    let (status, text) = send(&router, request(Some(&h.alice), large())).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+/// A body over what four images and the text take is not read to its end, and
+/// not at all when it says its length.
+#[tokio::test]
+async fn a_body_over_the_ceiling_is_not_read_whole() {
+    let h = harness(vec![], true).await;
+    let router = mount(&h, Some(seeing(vec![about_images(true)])), true);
+    let whole = 12 * MIB;
+    for (declared, most) in [(false, 6 * MIB), (true, 0)] {
+        let (body, taken) = counted(vec![b' '; whole]);
+        let mut long = request(Some(&h.alice), body);
+        if declared {
+            long.headers_mut()
+                .insert(header::CONTENT_LENGTH, whole.into());
+        }
+        let answer = send(&router, long).await;
+        assert_code(&answer, StatusCode::BAD_REQUEST, "image_too_large");
+        let taken = taken.load(Ordering::SeqCst);
+        assert!(taken <= most, "declared={declared}: {taken}");
+    }
+}
+
+/// The place is for the upload, not for the turn: it is free while the model
+/// still works on the first question.
+#[tokio::test]
+async fn the_place_is_given_back_before_the_model_is_called() {
+    let h = harness(vec![], true).await;
+    let (gate, wait) = tokio::sync::mpsc::channel(1);
+    let slow = seeing(vec![about_images(true)]);
+    slow.pause_on_call(1, wait);
+    let router = mount(&h, Some(slow.clone()), true);
+    let (one, question) = (router.clone(), request(Some(&h.alice), large()));
+    let first = tokio::spawn(async move { send(&one, question).await });
+    wait_until("the model was not called", || slow.call_count() == 1).await;
+    let (status, text) = send(&router, request(Some(&h.alice), large())).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(!first.is_finished());
+    gate.send(()).await.unwrap();
+    assert_eq!(first.await.unwrap().0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_large_body_that_stalls_ends_at_the_deadline() {
+    let h = harness(vec![], true).await;
+    let fake = seeing(vec![about_images(true)]);
+    let mut state = WebState::new(h.store.reader.clone(), h.wiki.clone())
+        .with_llm(fake.clone())
+        .with_assistant_images(true);
+    assert_eq!(state.image_upload_limit, Duration::from_secs(30));
+    state.image_upload_limit = Duration::from_millis(300);
+    let router = Router::new()
+        .nest("/api/v1", crate::routes::build_api(Arc::new(state)))
+        .layer(axum::middleware::from_fn_with_state(
+            h.auth.clone(),
+            require_dual_auth,
+        ));
+    let (body, _) = stalled(large()[..MIB].to_vec());
+    let answer = tokio::time::timeout(
+        Duration::from_secs(20),
+        send(&router, request(Some(&h.alice), body)),
+    )
+    .await
+    .expect("the stalled upload was let go");
+    assert_code(&answer, StatusCode::BAD_REQUEST, "images_timeout");
+    assert_eq!(fake.call_count(), 0);
+    let (status, text) = send(&router, request(Some(&h.alice), large())).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+/// Over a real socket, as a closed tab does it.
+#[tokio::test]
+async fn a_closed_connection_gives_the_place_back() {
+    let h = harness(vec![], true).await;
+    let router = mount(&h, Some(seeing(vec![about_images(true)])), true);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = router.clone();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, served).await;
+    });
+    let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let body = large();
+    let head = format!(
+        "POST {TURN} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\n\
+         Cookie: {SESSION_COOKIE}={}; {CSRF_COOKIE}={csrf}\r\n{CSRF_HEADER}: {csrf}\r\n\r\n",
+        body.len(),
+        h.alice.session,
+        csrf = h.alice.csrf,
+    );
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&body[..MIB]).await.unwrap();
+    // One byte more than a place needs, so a probe that gets one is refused
+    // for its content.
+    let probe = || request(Some(&h.alice), vec![b'x'; 64 * 1024 + 1]);
+    let busy = async |wanted: bool| {
+        let wait = async {
+            while (send(&router, probe()).await.0 == StatusCode::TOO_MANY_REQUESTS) != wanted {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait).await
+    };
+    busy(true).await.expect("the upload took no place");
+    drop(client);
+    busy(false)
+        .await
+        .expect("the closed connection kept its place");
+    server.abort();
 }
 
 /// Every call of the turn has each image in the message it came in: the steps,

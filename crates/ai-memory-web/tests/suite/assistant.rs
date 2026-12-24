@@ -110,7 +110,7 @@ impl FakeLlm {
     }
 
     /// Pause the Nth structured call (1-based) until `gate` fires.
-    fn pause_on_call(&self, call: usize, gate: tokio::sync::mpsc::Receiver<()>) {
+    pub(super) fn pause_on_call(&self, call: usize, gate: tokio::sync::mpsc::Receiver<()>) {
         *self.barrier.lock().unwrap() = Some((call, gate));
     }
 
@@ -11568,6 +11568,50 @@ async fn an_empty_list_is_an_answer_to_which_pages_answer() {
         let (cited, _) = asked_for_the_sixth(then).await;
         assert_eq!(cited, expected, "{case}");
     }
+}
+
+/// Only the first decision after the question answers it. The sources it gives
+/// stand when it goes back for something missing and the next one lists none.
+#[tokio::test]
+async fn an_empty_list_after_the_answer_to_which_pages_answer_keeps_the_source() {
+    let lacking = |path: &str| {
+        let mut step = decided_from(false, &[path]);
+        step["missing"] = json!(["who wrote it"]);
+        step
+    };
+    let look = || tool("search", json!({"query": "zebra"}));
+    // Six pages, five of them read by the engine.
+    let script = vec![lacking("found/one.md"), look(), decided(false)];
+    let (cited, fake) = asked_for_the_sixth(script).await;
+    assert_eq!(sent_back_with(&fake, "this is still missing"), 1);
+    assert_eq!(cited, ["found/one.md"]);
+
+    // One page, which the model had named as missing.
+    let h = harness(vec![], true).await;
+    let page = "found/zebra.md";
+    seed_page(&h.wiki, h.ws, h.drafts, page, "zebra text").await;
+    let mut first = decided(false);
+    first["missing"] = json!([page]);
+    let listing = tool("recent", json!({"folder": "found"}));
+    let script = vec![listing, first, lacking(page), look(), decided(false)];
+    let (cited, _, fake) = sources_turn(&h, "what about it?", script).await;
+    assert_eq!(sent_back_with(&fake, "read just now"), 1);
+    assert_eq!(sent_back_with(&fake, "this is still missing"), 1);
+    assert_eq!(cited, [page]);
+}
+
+/// The call that proposes nothing has no list of sources, so it says nothing
+/// about them.
+#[tokio::test]
+async fn proposing_nothing_does_not_answer_which_pages_answer() {
+    let (cited, _) = asked_for_the_sixth(vec![as_a_step(no_change_asked())]).await;
+    assert_eq!(cited, ["found/six.md"]);
+    // Nor does it leave the question open for a later empty list.
+    let mut change = as_a_step(no_change_asked());
+    change["args"]["asks_for_change"] = json!(true);
+    let (cited, fake) = asked_for_the_sixth(vec![change, decided(false)]).await;
+    assert_eq!(fake.call_count(), 4, "the empty list was asked for");
+    assert_eq!(cited, ["found/six.md"]);
 }
 
 /// The steps may end before the model says which pages answer. Its earlier

@@ -60,7 +60,7 @@ use ai_memory_store::{
 use axum::Json;
 use axum::body::Body;
 use axum::extract::{Extension, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
@@ -68,7 +68,8 @@ use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 
 use super::answer_guard::{AnswerGuard, FakeBlock};
-use super::assistant_images::{self, ImageRefusal, ImageStatus, SentImages};
+use super::assistant_images::{self, Accepted, FirstOf, ImageRefusal, ImageStatus, SentImages};
+use crate::slots::Slot;
 use crate::state::WebState;
 
 /// Upper bound on the turn body without its image data; over it the request is
@@ -203,15 +204,15 @@ struct TranscriptionStatus {
 /// One conversation message from the tab. The engine keeps no history: the
 /// whole conversation arrives on every turn.
 #[derive(Debug, Deserialize)]
-struct TurnMessage {
+struct TurnMessage<'a> {
     role: TurnRole,
     text: String,
     /// What the person picked with "@" in a question. Ignored on an answer.
     #[serde(default)]
-    mentions: Option<Vec<TurnMention>>,
+    mentions: Option<FirstOf<TurnMention, MAX_MENTIONS>>,
     /// What the person attached to a question.
-    #[serde(default)]
-    images: SentImages,
+    #[serde(borrow, default)]
+    images: SentImages<'a>,
 }
 
 /// One "@" of a question: a page when it has a `path`, a project otherwise.
@@ -265,8 +266,9 @@ struct TurnScope {
 }
 
 #[derive(Debug, Deserialize)]
-struct TurnRequest {
-    messages: Vec<TurnMessage>,
+struct TurnRequest<'a> {
+    #[serde(borrow)]
+    messages: FirstOf<TurnMessage<'a>, MAX_TURN_MESSAGES>,
     #[serde(default)]
     scope: Option<TurnScope>,
 }
@@ -1308,40 +1310,20 @@ pub(super) async fn turn_handler(
     // and never read the body. A request no such layer let through has no level,
     // and gets the ceiling of a text question.
     let accepts_images = accepts_images(&state);
-    let with_images = accepts_images && auth.is_some();
-    let max_bytes = if with_images {
-        MAX_TURN_BODY_BYTES + assistant_images::MAX_BODY_BYTES
+    let body = if accepts_images && auth.is_some() {
+        let person = super::transcribe::person_key(viewer, actor.clone());
+        read_body_with_images(&state, person, req).await
     } else {
-        MAX_TURN_BODY_BYTES
+        let read = axum::body::to_bytes(req.into_body(), MAX_TURN_BODY_BYTES).await;
+        read.map(|bytes| (bytes.into(), None))
+            .map_err(|_| TurnRefusal::TooLong { accepts_images })
     };
-    let bytes = match axum::body::to_bytes(req.into_body(), max_bytes).await {
-        Ok(bytes) => bytes,
-        // Only images make a body that long.
-        Err(_) if with_images => return image_refused(ImageRefusal::TooLarge),
-        Err(_) => return body_too_long(),
-    };
-    let request = match parse_turn_request(&bytes) {
+    // The place of a large body is given back with it, before the turn starts.
+    let request = body.and_then(|(bytes, _slot)| CheckedRequest::from_body(&bytes, accepts_images));
+    let request = match request {
         Ok(request) => request,
-        Err(message) => {
-            tracing::warn!(%message, "assistant turn refused");
-            return super::api::json_error(StatusCode::BAD_REQUEST, message);
-        }
+        Err(refusal) => return refusal.into_response(),
     };
-    let sent: Vec<(bool, &SentImages)> = request
-        .messages
-        .iter()
-        .map(|message| (message.role == TurnRole::User, &message.images))
-        .collect();
-    let images = match assistant_images::accept(&sent, accepts_images) {
-        Ok(images) => images,
-        Err(refusal) => return image_refused(refusal),
-    };
-    // The higher ceiling is for the images alone: the text keeps its own.
-    let image_chars: usize = sent.iter().map(|(_, images)| images.data_chars()).sum();
-    if bytes.len().saturating_sub(image_chars) > MAX_TURN_BODY_BYTES {
-        return body_too_long();
-    }
-    drop(bytes);
     let session_owner = super::api::session_owner_filter_for(actor.clone(), auth);
     let owner = super::api::owner_filter_for(actor.clone());
     let level = auth.map(|Extension(level)| level);
@@ -1375,7 +1357,12 @@ pub(super) async fn turn_handler(
     // The scope's grant is checked before the LLM is touched, with the same
     // functions and the same 404/403 answers `/api/v1` gives today — now
     // under `caller`, so a proxy bearer is gated like the routes are.
-    let scope = match request.scope {
+    let CheckedRequest {
+        mut conversation,
+        mentions,
+        scope,
+    } = request;
+    let scope = match scope {
         Some(scope) => {
             match lookup_existing_scope_guarded_for_caller(
                 &state.reader,
@@ -1425,18 +1412,6 @@ pub(super) async fn turn_handler(
         }
         None => None,
     };
-    let (mut conversation, mentions): (Vec<ChatMessage>, Vec<Vec<TurnMention>>) = request
-        .messages
-        .into_iter()
-        .zip(images)
-        .map(|(message, images)| match message.role {
-            TurnRole::User => (
-                ChatMessage::user(message.text).with_images(images),
-                distinct_mentions(&message.mentions.unwrap_or_default()),
-            ),
-            TurnRole::Assistant => (ChatMessage::assistant(message.text), Vec::new()),
-        })
-        .unzip();
     // The proposal catalog follows the person's grant in the scoped project,
     // computed once at the start of the turn so the prompt never offers a
     // tool the write check would refuse. Fail closed: anything but a clear
@@ -1511,13 +1486,50 @@ pub(super) async fn turn_handler(
     super::api::with_no_store(Sse::new(stream).into_response())
 }
 
-/// The refusal of a body whose text is over [`MAX_TURN_BODY_BYTES`].
-fn body_too_long() -> Response {
-    super::api::json_error(
-        StatusCode::BAD_REQUEST,
-        format!("request body exceeds {MAX_TURN_BODY_BYTES} bytes"),
-    )
+/// Every way a turn is refused for what its body has.
+enum TurnRefusal {
+    /// The text is over [`MAX_TURN_BODY_BYTES`]. Only a server that takes no
+    /// images gives this a code: the interface reads it as that.
+    TooLong {
+        accepts_images: bool,
+    },
+    /// The upload broke off.
+    Unreadable,
+    Request(String),
+    Images(ImageRefusal),
 }
+
+impl From<ImageRefusal> for TurnRefusal {
+    fn from(refusal: ImageRefusal) -> Self {
+        Self::Images(refusal)
+    }
+}
+
+impl IntoResponse for TurnRefusal {
+    fn into_response(self) -> Response {
+        let message = match self {
+            Self::Images(refusal) => return image_refused(refusal),
+            Self::TooLong { accepts_images } => {
+                let error = format!("request body exceeds {MAX_TURN_BODY_BYTES} bytes");
+                if accepts_images {
+                    return super::api::json_error(StatusCode::BAD_REQUEST, error);
+                }
+                let body = serde_json::json!({ "error": error, "code": "body_too_large" });
+                return (StatusCode::BAD_REQUEST, Json(body)).into_response();
+            }
+            Self::Unreadable => "the request body could not be read".to_owned(),
+            Self::Request(message) => {
+                tracing::warn!(%message, "assistant turn refused");
+                message
+            }
+        };
+        super::api::json_error(StatusCode::BAD_REQUEST, message)
+    }
+}
+
+/// Seconds after which a client refused for lack of a place may try again. A
+/// place is held only while one body arrives and is checked.
+const IMAGES_RETRY_AFTER_SECS: u64 = 2;
 
 /// The refusal of a request for its images, with the code the interface
 /// translates. The log gets the code alone.
@@ -1525,7 +1537,71 @@ fn image_refused(refusal: ImageRefusal) -> Response {
     let code = refusal.code();
     tracing::warn!(code, "assistant turn refused for its images");
     let body = serde_json::json!({ "error": refusal.message(), "code": code });
-    super::api::with_no_store((StatusCode::BAD_REQUEST, Json(body)).into_response())
+    let mut response = (refusal.status(), Json(body)).into_response();
+    if refusal == ImageRefusal::Busy {
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, IMAGES_RETRY_AFTER_SECS.into());
+    }
+    super::api::with_no_store(response)
+}
+
+/// Read the body of a request that may carry images. Up to the ceiling of a
+/// text question it is read like any other. More than that takes a place first,
+/// which bounds how many large bodies are in memory, and has a deadline, so
+/// that a stalled upload does not keep the place.
+async fn read_body_with_images(
+    state: &WebState,
+    person: String,
+    req: Request<Body>,
+) -> Result<(Vec<u8>, Option<Slot>), TurnRefusal> {
+    const MAX_BYTES: usize = MAX_TURN_BODY_BYTES + assistant_images::MAX_BODY_BYTES;
+    let declared = super::transcribe::declared_length(req.headers()).unwrap_or(0);
+    // Only images make a body that long.
+    if declared > MAX_BYTES as u64 {
+        return Err(ImageRefusal::TooLarge.into());
+    }
+    let mut chunks = req.into_body().into_data_stream();
+    let mut read = Vec::new();
+    let mut over = None;
+    if declared <= MAX_TURN_BODY_BYTES as u64 {
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| TurnRefusal::Unreadable)?;
+            if read.len() + chunk.len() > MAX_TURN_BODY_BYTES {
+                over = Some(chunk);
+                break;
+            }
+            read.extend_from_slice(&chunk);
+        }
+        if over.is_none() {
+            return Ok((read, None));
+        }
+    }
+    let slot = state.image_uploads.try_take(person);
+    let slot = slot.ok_or(ImageRefusal::Busy)?;
+    // At once, so that growing does not copy it.
+    read.reserve_exact(MAX_BYTES - read.len());
+    let rest = async {
+        let mut next = over.map(Ok);
+        loop {
+            let chunk = match next.take() {
+                Some(chunk) => chunk,
+                None => match chunks.next().await {
+                    Some(chunk) => chunk,
+                    None => return Ok::<_, TurnRefusal>(()),
+                },
+            };
+            let chunk = chunk.map_err(|_| TurnRefusal::Unreadable)?;
+            if read.len() + chunk.len() > MAX_BYTES {
+                return Err(ImageRefusal::TooLarge.into());
+            }
+            read.extend_from_slice(&chunk);
+        }
+    };
+    tokio::time::timeout(state.image_upload_limit, rest)
+        .await
+        .unwrap_or(Err(ImageRefusal::TimedOut.into()))?;
+    Ok((read, Some(slot)))
 }
 
 fn have_images(conversation: &[ChatMessage]) -> bool {
@@ -1991,13 +2067,17 @@ impl Planning<'_> {
                     citations,
                 } => {
                     self.change_asked = asks_for_change.or(self.change_asked);
+                    let proposes_nothing = why_not_proposed.is_some();
                     if let Some(reason) = why_not_proposed {
                         self.declined = true;
                         self.why_not_proposed = reason;
                     }
                     // Asked which pages answer, the model may say that none
-                    // does: that empty list is its answer, and stands.
-                    if !citations.is_empty() || std::mem::take(&mut self.asks_for_sources) {
+                    // does: that empty list is its answer, and stands. Only the
+                    // first decision after the question answers it, and the call
+                    // that proposes nothing has no list to answer it with.
+                    let asked = std::mem::take(&mut self.asks_for_sources);
+                    if !citations.is_empty() || asked && !proposes_nothing {
                         self.cited = citations;
                     }
                     let citations = self.cited.clone();
@@ -6317,38 +6397,76 @@ fn block_status(block: &str) -> &str {
 // Request validation
 // ---------------------------------------------------------------------------
 
+/// What a turn takes from its body, which it does not keep.
+struct CheckedRequest {
+    conversation: Vec<ChatMessage>,
+    /// Those of each message.
+    mentions: Vec<Vec<TurnMention>>,
+    scope: Option<TurnScope>,
+}
+
+impl CheckedRequest {
+    fn from_body(bytes: &[u8], accepts_images: bool) -> Result<Self, TurnRefusal> {
+        let request = parse_turn_request(bytes).map_err(TurnRefusal::Request)?;
+        let messages = request.messages.items;
+        let sent: Vec<(bool, &SentImages<'_>)> = messages
+            .iter()
+            .map(|message| (message.role == TurnRole::User, &message.images))
+            .collect();
+        let Accepted { images, data_chars } = assistant_images::accept(&sent, accepts_images)?;
+        // The higher ceiling is for the images alone: the text keeps its own.
+        if bytes.len().saturating_sub(data_chars) > MAX_TURN_BODY_BYTES {
+            return Err(TurnRefusal::TooLong { accepts_images });
+        }
+        let (conversation, mentions) = messages
+            .into_iter()
+            .zip(images)
+            .map(|(message, images)| match message.role {
+                TurnRole::User => (
+                    ChatMessage::user(message.text).with_images(images),
+                    distinct_mentions(&message.mentions.unwrap_or_default().items),
+                ),
+                TurnRole::Assistant => (ChatMessage::assistant(message.text), Vec::new()),
+            })
+            .unzip();
+        Ok(Self {
+            conversation,
+            mentions,
+            scope: request.scope,
+        })
+    }
+}
+
 /// Parse and validate the turn body. Everything here answers 400 without
 /// touching the LLM.
-fn parse_turn_request(bytes: &[u8]) -> Result<TurnRequest, String> {
-    let request: TurnRequest = serde_json::from_slice(bytes).map_err(|_| {
+fn parse_turn_request(bytes: &[u8]) -> Result<TurnRequest<'_>, String> {
+    let request: TurnRequest<'_> = serde_json::from_slice(bytes).map_err(|_| {
         "invalid request body: expected JSON with `messages` and optional `scope`".to_string()
     })?;
-    if request.messages.is_empty() {
-        return Err("messages must not be empty".to_string());
-    }
-    if request.messages.len() > MAX_TURN_MESSAGES {
+    let FirstOf { items, count } = &request.messages;
+    if *count > MAX_TURN_MESSAGES {
         return Err(format!(
-            "at most {MAX_TURN_MESSAGES} messages per turn, got {}",
-            request.messages.len()
+            "at most {MAX_TURN_MESSAGES} messages per turn, got {count}"
         ));
     }
-    for (index, message) in request.messages.iter().enumerate() {
+    for (index, message) in items.iter().enumerate() {
         if message.text.chars().count() > MAX_TURN_TEXT_CHARS {
             return Err(format!(
                 "message {index} exceeds {MAX_TURN_TEXT_CHARS} characters"
             ));
         }
-        let mentions = message.mentions.as_ref().map_or(0, Vec::len);
+        let mentions = message.mentions.as_ref().map_or(0, |sent| sent.count);
         if mentions > MAX_MENTIONS {
             return Err(format!(
                 "message {index} has {mentions} mentions, at most {MAX_MENTIONS} are accepted"
             ));
         }
     }
-    if request.messages.last().map(|message| message.role) != Some(TurnRole::User) {
-        return Err("the last message must be from the user".to_string());
+    match items.last().map(|message| message.role) {
+        None => Err("messages must not be empty".to_string()),
+        Some(TurnRole::Assistant) => Err("the last message must be from the user".to_string()),
+        Some(TurnRole::User) => Ok(request),
     }
-    Ok(request)
 }
 
 // ---------------------------------------------------------------------------
@@ -6646,6 +6764,34 @@ mod tests {
         assert!(parse_turn_request(ok.as_bytes()).is_ok());
         let exact = body(vec![msg("user", &"x".repeat(MAX_TURN_TEXT_CHARS))]);
         assert!(parse_turn_request(exact.as_bytes()).is_ok());
+    }
+
+    /// The lists of a body stop being kept at their limit, and are counted whole.
+    #[test]
+    fn what_passes_a_limit_of_the_body_is_counted_and_not_kept() {
+        let list = |item: &str, count: usize| vec![item; count].join(",");
+        let message = |rest: &str| format!(r#"{{"role":"user","text":"a"{rest}}}"#);
+        let mention = r#"{"workspace":"w","project":"p"}"#;
+        for (kept, sent) in [(3, 3), (4, 4), (4, 5), (4, 900)] {
+            let images = list(r#"{"":[0]}"#, sent);
+            let body = format!(
+                r#"{{"messages":[{}]}}"#,
+                message(&format!(r#","images":[{images}]"#))
+            );
+            let request = parse_turn_request(body.as_bytes()).unwrap();
+            let images = request.messages.items[0].images.list().unwrap();
+            assert_eq!((images.items.len(), images.count), (kept, sent));
+        }
+        let sent = format!("[{}]", list(&message(""), 900));
+        let messages: FirstOf<TurnMessage<'_>, MAX_TURN_MESSAGES> =
+            serde_json::from_str(&sent).unwrap();
+        assert_eq!((messages.items.len(), messages.count), (40, 900));
+        let mentions: FirstOf<TurnMention, MAX_MENTIONS> =
+            serde_json::from_str(&format!("[{}]", list(mention, 900))).unwrap();
+        assert_eq!((mentions.items.len(), mentions.count), (10, 900));
+        let many = format!(r#"{{"messages":[{}]}}"#, list(&message(""), 900));
+        let refusal = parse_turn_request(many.as_bytes()).unwrap_err();
+        assert_eq!(refusal, "at most 40 messages per turn, got 900");
     }
 
     #[test]

@@ -21,7 +21,7 @@ ai-memory-wiki.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 # The shared answer-citation module carries the LLM structured-output schema
 # type (`JsonSchema`); the workspace already pins schemars for the LLM crate.
 schemars.workspace = true

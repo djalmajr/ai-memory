@@ -62,6 +62,7 @@ pub mod mount;
 mod operations;
 pub mod recall;
 mod routes;
+mod slots;
 mod state;
 mod templates;
 pub mod transcription;
