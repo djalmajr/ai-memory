@@ -536,7 +536,7 @@ async fn words_typed_together_are_found_after_the_rest() {
     let f = Fixture::new();
     let scope = ("casa", "loja-estoque");
     f.page(scope, "a.md", "Ligação entre projetos", 9).await;
-    f.page(scope, "b.md", "Ligaproje antigo", 1).await;
+    f.page(scope, "b.md", "O antigo ligaproje", 1).await;
     f.page(scope, "liga/projeto.md", "Outro nome", 8).await;
     f.page(scope, "c.md", "Alvo da ligação", 7).await;
     assert_eq!(
@@ -548,10 +548,10 @@ async fn words_typed_together_are_found_after_the_rest() {
     assert!(f.page_paths("ligaproje nada").await.is_empty());
 
     // A project is found too, after the ones found word by word.
-    f.page(("casa", "lojaest"), "d.md", "D", 1).await;
+    f.page(("casa", "nova-lojaest"), "d.md", "D", 1).await;
     assert_eq!(
         f.project_names("lojaest").await,
-        ["casa/lojaest", "casa/loja-estoque"]
+        ["casa/nova-lojaest", "casa/loja-estoque"]
     );
     assert_eq!(f.page_paths("lojaestoq alvo").await, ["c.md"]);
     // Not across the names of the project and the page.
