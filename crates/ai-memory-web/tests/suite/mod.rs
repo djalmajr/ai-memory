@@ -18,6 +18,7 @@ mod workstreams;
 mod management;
 
 mod assistant;
+mod assistant_images;
 mod contextual;
 
 mod design_tokens;

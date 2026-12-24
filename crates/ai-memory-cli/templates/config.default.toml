@@ -144,6 +144,15 @@ log_level = "info"
 # `AI_MEMORY_TRANSCRIPTION_MAX_SECONDS`.
 # transcription_max_seconds = 120
 
+# --- Images in a question to the web assistant ----------------------------
+# Off by default. Set to true to let a person attach up to 4 PNG, JPEG or WebP
+# images, of 1 MiB and 1568 pixels a side at most, to a question. It works only
+# while the first provider that answers questions accepts images (`openai`,
+# `openai-compat` or `anthropic`), and the model has to understand them. The
+# images are sent to that provider and never stored. Env equivalent:
+# `AI_MEMORY_ASSISTANT_IMAGES`.
+# assistant_images = false
+
 # --- LLM provider (consolidation, auto-improve, reranker) -----------------
 # With no global or per-task provider, session pages are written heuristically
 # and search needs no provider. A task profile can enable its own LLM features

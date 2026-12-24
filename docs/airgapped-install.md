@@ -41,6 +41,8 @@ unless the files are pre-seeded.
   default; see `DATA_HANDLING.md`.
 - **`transcription_base_url`**, off by default: recordings made in the web
   assistant go to that URL.
+- **`assistant_images`**, off by default: images attached to a question in the web
+  assistant go to the LLM provider.
 
 ## Local embeddings without a network dependency
 

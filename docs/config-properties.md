@@ -41,6 +41,7 @@ Defaults that come from a named constant or from another crate say so in the Def
 | `transcription_max_bytes` | `8388608` (8 MiB) | `AI_MEMORY_TRANSCRIPTION_MAX_BYTES` | Largest recording the server accepts. Accepted range 1 to 26214400 (25 MiB). |
 | `transcription_max_seconds` | `120` | `AI_MEMORY_TRANSCRIPTION_MAX_SECONDS` | Longest recording the interface lets a person make. The server reports it and does not measure the audio. Must be at least 1. |
 | `transcription_language` | unset | `AI_MEMORY_TRANSCRIPTION_LANGUAGE` | Language hint passed to the speech service, such as `pt`. |
+| `assistant_images` | `false` | `AI_MEMORY_ASSISTANT_IMAGES` | Let a question to the web assistant carry up to 4 PNG, JPEG or WebP images. They work only while the provider that answers accepts images, go to that provider, and are never stored. |
 | `llm_provider` | unset | `AI_MEMORY_LLM_PROVIDER` | LLM provider: `anthropic`, `openai`, `gemini`, `openai-compat`, `openai-oauth`, `anthropic-oauth`, `codex`, `copilot`, `opencode`, `cursor` or `vertex`. |
 | `llm_model` | unset | `AI_MEMORY_LLM_MODEL` | Model override for the LLM provider; required explicitly by `decisions-choice`. |
 | `llm_base_url` | unset | `AI_MEMORY_LLM_BASE_URL` | Endpoint override for the LLM provider. Required for `openai-compat`; `decisions-choice` accepts only the canonical OpenAI origin or credential-free HTTP loopback IP origins. |

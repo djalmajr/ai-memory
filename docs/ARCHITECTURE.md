@@ -1766,6 +1766,8 @@ AI_MEMORY_TRANSCRIPTION_API_KEY optional bearer key of the speech service
 AI_MEMORY_TRANSCRIPTION_MAX_BYTES largest recording (default 8 MiB, at most 25 MiB)
 AI_MEMORY_TRANSCRIPTION_MAX_SECONDS longest recording the interface allows (default 120)
 AI_MEMORY_TRANSCRIPTION_LANGUAGE optional language hint
+AI_MEMORY_ASSISTANT_IMAGES let a question to the web assistant carry images, when the
+                           provider accepts them (default false)
 COPILOT_GITHUB_TOKEN       optional GitHub token for copilot
 AI_MEMORY_CODEX_EXECUTABLE optional Codex executable; defaults to codex on PATH
 AI_MEMORY_CURSOR_AGENT     optional Cursor Agent CLI executable for cursor; defaults to agent on PATH

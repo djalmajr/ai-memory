@@ -29,8 +29,8 @@ use ai_memory_store::{
     ReaderPool, Store, TokenPepper, WriterHandle, hash_session_secret, hash_token,
 };
 use ai_memory_web::{
-    HtmlAuthRedirectConfig, TranscriptionService, WebMountSpec, html_auth_redirect_mw,
-    normalize_prefix, split_web_routers_with_transcription, web_base_href,
+    AssistantInputs, HtmlAuthRedirectConfig, TranscriptionService, WebMountSpec,
+    html_auth_redirect_mw, normalize_prefix, split_web_routers_with_assistant, web_base_href,
 };
 use ai_memory_wiki::{WatcherHandle, Wiki, WikiError, WikiResult, migrations, run_wiki_migrations};
 use anyhow::{Context, Result};
@@ -1915,6 +1915,16 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
     // The assistant turn's model: the same `QueryAnswer` workload provider
     // `memory_query(answer=true)` uses.
     let assistant_llm = llm_providers.get(LlmWorkload::QueryAnswer).cloned();
+    if config.assistant_images
+        && !assistant_llm
+            .as_ref()
+            .is_some_and(|llm| llm.supports_images())
+    {
+        tracing::warn!(
+            "assistant_images is on, but the provider that answers questions does not accept \
+             images, so the web assistant does not offer them"
+        );
+    }
     // Share the tool router's last-activity clock with the B3 dream scheduler so
     // it can tell an idle box from a busy one and cancel a run on the operator's
     // return.
@@ -2358,12 +2368,15 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 );
             }
             let base_href = web_base_href(configured_base_path, &args.web_slug);
-            let web = split_web_routers_with_transcription(
+            let web = split_web_routers_with_assistant(
                 args.enable_web,
                 store.reader.clone(),
                 wiki.clone(),
                 Some(ingest_metrics.clone()),
-                transcription_service(config)?,
+                AssistantInputs {
+                    transcription: transcription_service(config)?,
+                    images: config.assistant_images,
+                },
                 WebMountSpec {
                     enable_api: args.enable_api,
                     web_ui_dir: args.web_ui_dir.as_deref(),

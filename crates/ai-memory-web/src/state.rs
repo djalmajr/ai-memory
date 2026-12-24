@@ -5,12 +5,19 @@
 //! `State<Arc<WebState>>` extractor stays free of clone-heavy code.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ai_memory_store::ReaderPool;
 use ai_memory_wiki::Wiki;
 
 use crate::health::HealthSources;
 use crate::recall::Recall;
+use crate::slots::Slots;
+
+/// Questions with images one server reads and checks at a time.
+const IMAGE_UPLOADS: usize = 2;
+/// How long the body of one of them may take to arrive.
+const IMAGE_UPLOAD_LIMIT: Duration = Duration::from_secs(30);
 
 /// Shared state for every web route. Construct once via
 /// [`crate::router`].
@@ -40,6 +47,13 @@ pub struct WebState {
     /// The operator's speech service for `/api/v1/assistant/transcribe`.
     /// `None` (the default) reports transcription as unavailable.
     pub transcription: Option<Arc<crate::TranscriptionService>>,
+    /// The operator lets questions to the assistant carry images. They are
+    /// taken only while [`Self::llm`] accepts them too.
+    pub assistant_images: bool,
+    /// What bounds the bodies of those questions held in memory.
+    pub(crate) image_uploads: Slots,
+    /// See [`IMAGE_UPLOAD_LIMIT`].
+    pub(crate) image_upload_limit: Duration,
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
@@ -58,6 +72,9 @@ impl WebState {
             recall: Recall::default(),
             llm: None,
             transcription: None,
+            assistant_images: false,
+            image_uploads: Slots::new(IMAGE_UPLOADS),
+            image_upload_limit: IMAGE_UPLOAD_LIMIT,
             health: None,
         }
     }
@@ -100,6 +117,13 @@ impl WebState {
     #[must_use]
     pub fn with_transcription(mut self, transcription: Arc<crate::TranscriptionService>) -> Self {
         self.transcription = Some(transcription);
+        self
+    }
+
+    /// Let questions to the assistant carry images.
+    #[must_use]
+    pub fn with_assistant_images(mut self, assistant_images: bool) -> Self {
+        self.assistant_images = assistant_images;
         self
     }
 

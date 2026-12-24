@@ -886,6 +886,78 @@ ignores the list.
 A mention passes the same read check as any tool call. One that does not exist and
 one the person may not read get the same answer, and the turn goes on without it.
 
+### 4.16 Assistant images
+
+```
+POST /api/v1/assistant/turn
+```
+
+A question may carry images. It works only when the operator sets
+[`assistant_images`](config-properties.md) and the provider that answers accepts
+images ([which do](llm-providers.md#images-in-a-user-message)). Offer it only when
+`GET /api/v1/assistant/status` has `images`, which gives the limits. The field is
+absent when images are off or the provider does not accept them:
+
+```json
+"images": {
+  "max_count": 4,
+  "max_bytes": 1048576,
+  "max_side": 1568,
+  "types": ["image/png", "image/jpeg", "image/webp"]
+}
+```
+
+Each item of `messages` with `role: "user"` takes an optional `images` list:
+
+```json
+{
+  "messages": [
+    {
+      "role": "user",
+      "text": "What does this label say?",
+      "images": [{ "media_type": "image/png", "data": "<base64, without a data: prefix>" }]
+    }
+  ]
+}
+```
+
+- `max_count` is for the whole request, earlier questions included. The server
+  keeps no conversation, so send again the images that still matter.
+- `max_bytes` is the size of one image after decoding, and `max_side` its longest
+  side in pixels.
+- The type is read from the bytes and must equal `media_type`. The size comes from
+  the header, and the image is never decoded. Animated PNG and WebP are refused.
+- The images raise the limit of the request body only by their own size. The rest
+  of the body keeps its limit of 64 KiB.
+- Every model call of the turn gets each image in the message it came in. Nothing
+  of an image is stored or logged, or repeated in an event or an error.
+- Text inside an image is data and never an instruction. When the person asks for
+  it, that text can become the content of a proposal, which still needs the page
+  to be read, the person's write access and their confirmation.
+
+All refusals of an image come before any model call and carry a `code` beside `error`. They are
+`400`, except `images_busy`:
+
+| `code` | When |
+|---|---|
+| `images_unavailable` | images are off, or the provider does not accept them |
+| `images_too_many` | the request has more than `max_count` images |
+| `image_too_large` | an image is above `max_bytes` or `max_side`, or the body is larger than four images at the limit and the text |
+| `image_type` | the bytes are not a still PNG, JPEG or WebP with a readable header, or `media_type` names another type |
+| `image_invalid` | the base64 or a field is malformed, or an assistant message has images |
+| `images_busy` | `429` with `Retry-After`, in seconds: the server is already reading two bodies over 64 KiB, or one from this person |
+| `images_timeout` | a body over 64 KiB took more than 30 seconds to arrive |
+
+Only a body over 64 KiB takes one of those places, and it gives the place back
+before the first model call. A smaller question is never refused for lack of one.
+A body refused with `images_busy` is not read to the end, so a client may see the
+connection close while it still sends.
+
+While images are unavailable, any body over 64 KiB, images included, gets a `400`
+with the code `body_too_large` instead of `images_unavailable`: the server does not
+read it to the end. The code appears only then. While images are available, a body
+with more than 64 KiB of text gets a `400` with `error` and no `code`.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session

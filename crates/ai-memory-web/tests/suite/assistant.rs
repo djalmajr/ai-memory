@@ -39,10 +39,10 @@ pub(super) const ROOT_BEARER: &str = "root-bearer";
 /// The trusted-proxy bearer the deployment's identity proxy presents; the
 /// actor headers carry the asserted identity (F1).
 pub(super) const PROXY_BEARER: &str = "proxy-bearer";
-const TOPIC: &str = "notes/topic.md";
+pub(super) const TOPIC: &str = "notes/topic.md";
 /// The proposal playground: restricted, Alice reads it, Walt writes it.
-const DRAFTS: &str = "drafts";
-const DRAFTS_PAGE: &str = "notes/draft.md";
+pub(super) const DRAFTS: &str = "drafts";
+pub(super) const DRAFTS_PAGE: &str = "notes/draft.md";
 const NEEDLE: &str = "The widget subsystem stores its needle in notes/topic.md.";
 const SECRET_MARKER: &str = "SECRET-MARKER-9f3a";
 
@@ -58,10 +58,14 @@ pub(super) struct Session {
 /// growing the conversation without bound.
 const FAKE_CALL_BUDGET: usize = 20;
 
-struct FakeLlm {
+pub(super) struct FakeLlm {
     calls: Arc<AtomicUsize>,
     responses: Mutex<Vec<Value>>,
     requests: Arc<Mutex<Vec<ChatRequest>>>,
+    /// The schema of each structured request, in order.
+    schemas: Mutex<Vec<Value>>,
+    /// Whether it says that it takes images.
+    images: AtomicBool,
     /// Text pieces (or scripted failures) the final-phase stream yields.
     deltas: Mutex<Vec<Result<String, ()>>>,
     /// What the second and later final-phase streams yield, in order.
@@ -80,11 +84,13 @@ struct FakeLlm {
 }
 
 impl FakeLlm {
-    fn new(responses: Vec<Value>) -> Arc<Self> {
+    pub(super) fn new(responses: Vec<Value>) -> Arc<Self> {
         Arc::new(Self {
             calls: Arc::new(AtomicUsize::new(0)),
             responses: Mutex::new(responses),
             requests: Arc::new(Mutex::new(Vec::new())),
+            schemas: Mutex::default(),
+            images: AtomicBool::new(false),
             deltas: Mutex::new(vec![Ok("done".to_string())]),
             later_deltas: Mutex::default(),
             stream_requests: Arc::new(Mutex::new(Vec::new())),
@@ -95,17 +101,25 @@ impl FakeLlm {
         })
     }
 
+    pub(super) fn accept_images(&self) {
+        self.images.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn schemas(&self) -> Vec<Value> {
+        self.schemas.lock().unwrap().clone()
+    }
+
     /// Pause the Nth structured call (1-based) until `gate` fires.
-    fn pause_on_call(&self, call: usize, gate: tokio::sync::mpsc::Receiver<()>) {
+    pub(super) fn pause_on_call(&self, call: usize, gate: tokio::sync::mpsc::Receiver<()>) {
         *self.barrier.lock().unwrap() = Some((call, gate));
     }
 
-    fn call_count(&self) -> usize {
+    pub(super) fn call_count(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
 
     /// Every structured request the fake received, in order.
-    fn recorded_requests(&self) -> Vec<ChatRequest> {
+    pub(super) fn recorded_requests(&self) -> Vec<ChatRequest> {
         self.requests.lock().unwrap().clone()
     }
 
@@ -115,7 +129,7 @@ impl FakeLlm {
     }
 
     /// Script one final-phase stream per entry.
-    fn set_streams(&self, streams: Vec<Vec<String>>) {
+    pub(super) fn set_streams(&self, streams: Vec<Vec<String>>) {
         let mut streams: std::collections::VecDeque<_> = streams.into();
         self.set_deltas(streams.pop_front().unwrap());
         *self.later_deltas.lock().unwrap() = streams;
@@ -127,7 +141,7 @@ impl FakeLlm {
     }
 
     /// Every final-phase request the fake received, in order.
-    fn stream_recorded_requests(&self) -> Vec<ChatRequest> {
+    pub(super) fn stream_recorded_requests(&self) -> Vec<ChatRequest> {
         self.stream_requests.lock().unwrap().clone()
     }
 
@@ -208,6 +222,10 @@ impl LlmProvider for FakeLlm {
         "fake-1"
     }
 
+    fn supports_images(&self) -> bool {
+        self.images.load(Ordering::SeqCst)
+    }
+
     async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
         Err(ai_memory_llm::LlmError::Serde(
             "plain completion is not part of the turn loop".into(),
@@ -217,8 +235,9 @@ impl LlmProvider for FakeLlm {
     async fn complete_structured_raw(
         &self,
         request: ChatRequest,
-        _schema: Value,
+        schema: Value,
     ) -> LlmResult<Value> {
+        self.schemas.lock().unwrap().push(schema);
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call >= FAKE_CALL_BUDGET {
             return Err(ai_memory_llm::LlmError::Serde(format!(
@@ -330,6 +349,13 @@ pub(super) struct Harness {
     ws: WorkspaceId,
     scratch: ProjectId,
     drafts: ProjectId,
+}
+
+impl Harness {
+    /// Where the store and the wiki live.
+    pub(super) fn data_dir(&self) -> &std::path::Path {
+        self._tmp.path()
+    }
 }
 
 pub(super) async fn harness(responses: Vec<Value>, with_llm: bool) -> Harness {
@@ -807,7 +833,7 @@ async fn search_as_proxy(h: &Harness, uri: &str) -> (StatusCode, String) {
 
 /// Parse an SSE body into `(event, data)` pairs; `data` is the parsed JSON
 /// when present. Comment lines (keep-alives) are ignored.
-fn parse_sse(text: &str) -> Vec<(String, Option<Value>)> {
+pub(super) fn parse_sse(text: &str) -> Vec<(String, Option<Value>)> {
     let mut events = Vec::new();
     let mut current_event = String::new();
     let mut current_data: Option<String> = None;
@@ -827,11 +853,11 @@ fn parse_sse(text: &str) -> Vec<(String, Option<Value>)> {
     events
 }
 
-fn tool(tool_name: &str, args: Value) -> Value {
+pub(super) fn tool(tool_name: &str, args: Value) -> Value {
     json!({"kind": "tool", "tool": tool_name, "args": args})
 }
 
-fn answer(text: &str, citations: Vec<&str>) -> Value {
+pub(super) fn answer(text: &str, citations: Vec<&str>) -> Value {
     json!({"kind": "answer", "answer": text, "citations": citations})
 }
 
@@ -1854,7 +1880,7 @@ async fn probe_idle_client_close_drops_provider_stream() {
 
 /// The drafts page as it stands: version id + body. A proposal turn must
 /// leave both exactly this.
-async fn draft_page(h: &Harness) -> Option<(String, String)> {
+pub(super) async fn draft_page(h: &Harness) -> Option<(String, String)> {
     let meta = h
         .store
         .reader
@@ -9729,7 +9755,7 @@ async fn not_finding_is_never_told_as_absence() {
 // Mentions: the projects and pages the person picked with "@"
 // ---------------------------------------------------------------------------
 
-fn at_project(project: &str) -> Value {
+pub(super) fn at_project(project: &str) -> Value {
     json!({"workspace": "default", "project": project})
 }
 
@@ -10966,7 +10992,7 @@ async fn the_prompts_of_a_mention_do_not_contradict_themselves() {
 // ---------------------------------------------------------------------------
 
 /// The decision to answer, saying whether the person asked for a change.
-fn decided(asks_for_change: bool) -> Value {
+pub(super) fn decided(asks_for_change: bool) -> Value {
     json!({
         "kind": "answer",
         "missing": [],
@@ -10981,11 +11007,11 @@ fn declined(reason: &str) -> Value {
     json!({"missing": [], "tool": "nothing_to_propose", "args": {"reason": reason}})
 }
 
-fn read_draft() -> Value {
+pub(super) fn read_draft() -> Value {
     tool("read_page", json!({"path": DRAFTS_PAGE}))
 }
 
-fn add_line(path: &str, project: Option<&str>) -> Value {
+pub(super) fn add_line(path: &str, project: Option<&str>) -> Value {
     let edits = json!([{"op": "append", "target": "end_of_page", "content": "one more line"}]);
     tool(
         "propose_patch_page",
@@ -11017,7 +11043,7 @@ async fn change_turn(
 }
 
 /// How many times the model was sent back with a text that has `words`.
-fn sent_back_with(fake: &FakeLlm, words: &str) -> usize {
+pub(super) fn sent_back_with(fake: &FakeLlm, words: &str) -> usize {
     let requests = fake.recorded_requests();
     let messages = &requests.last().unwrap().messages;
     messages
@@ -11027,7 +11053,7 @@ fn sent_back_with(fake: &FakeLlm, words: &str) -> usize {
 }
 
 const OWES_A_PROPOSAL: &str = "you have not proposed it";
-const OWES_A_SEARCH: &str = "nothing was searched or read";
+pub(super) const OWES_A_SEARCH: &str = "nothing was searched or read";
 
 /// The system prompt and the last message of the one final phase.
 fn final_ask(fake: &FakeLlm) -> (String, String) {
@@ -11462,16 +11488,142 @@ async fn nothing_to_propose_is_understood_after_a_refused_proposal() {
     assert_eq!(sent_back_with(&fake, "Your last proposal was refused"), 1);
     assert_told_of_no_card(&fake, true);
 
-    // And when no change was asked for, nothing presses for one, nor tells the
-    // final phase of the one refused.
+    // And when no change was asked for, nothing presses for one. The final phase
+    // still has the refusal, and judges by the person's own words.
     let script = [start(), vec![as_a_step(no_change_asked())]].concat();
     let (_, steps, fake) = sources_turn(&h, "is a line missing?", script).await;
     assert_eq!(steps.len(), 2, "{steps:?}");
     assert_eq!(fake.call_count(), 4);
     assert_eq!(sent_back_with(&fake, "Your last proposal was refused"), 0);
-    assert_told_of_no_card(&fake, false);
+    assert_told_of_no_card(&fake, true);
     let sent = final_messages(&fake);
-    assert!(!sent.contains("tool=\"propose_"), "{sent}");
+    assert!(sent.contains("tool=\"propose_patch_page\""), "{sent}");
+}
+
+/// A proposal that was refused is told in the answer whatever the model says
+/// last, also when another change of the same turn did get its card.
+#[tokio::test]
+async fn a_refused_proposal_is_told_whatever_the_model_says_last() {
+    let h = harness(vec![], true).await;
+    let new_page = tool(
+        "propose_write_page",
+        json!({"path": "notes/new.md", "content": "x", "summary": "s"}),
+    );
+    let listing = tool("recent", json!({"folder": "notes"}));
+    for (first, cards) in [(listing, 0), (new_page, 1)] {
+        for last in [true, false] {
+            let unread = add_line(DRAFTS_PAGE, None);
+            let script = vec![first.clone(), unread, decided(last), decided(last)];
+            let (got, fake) = change_turn(&h, &h.walt, "add a line", script).await;
+            let case = format!("{cards} cards, last said {last}");
+            assert_eq!(got.len(), cards, "{case}");
+            // Pressed for a correction only while the request stands.
+            let pressed = sent_back_with(&fake, "Your last proposal was refused");
+            assert_eq!(pressed, usize::from(last), "{case}");
+            let sent = final_messages(&fake);
+            let refused = "tool=\"propose_patch_page\" status=\"error\"";
+            assert!(sent.contains(refused), "{case}: {sent}");
+            let (_, ask) = final_ask(&fake);
+            assert!(ask.contains("it was not prepared"), "{case}: {ask}");
+        }
+    }
+
+    // A turn that tried none is not told to judge that.
+    let script = vec![read_draft(), decided(false)];
+    let (_, fake) = change_turn(&h, &h.walt, "what does it say?", script).await;
+    assert_told_of_no_card(&fake, false);
+}
+
+/// Six pages known from a listing. The first decision cites the sixth and lacks
+/// the other five, which are all the engine reads before it asks which answer.
+async fn asked_for_the_sixth(then: Vec<Value>) -> (Vec<String>, Arc<FakeLlm>) {
+    let h = harness(vec![], true).await;
+    let page = |name: &str| format!("found/{name}.md");
+    for name in ["one", "two", "three", "four", "five", "six"] {
+        seed_page(&h.wiki, h.ws, h.drafts, &page(name), name).await;
+    }
+    let mut first = decided_from(false, &["found/six.md"]);
+    first["missing"] = json!(["one", "two", "three", "four", "five"].map(page));
+    let listing = tool("recent", json!({"folder": "found"}));
+    let script = [vec![listing, first], then].concat();
+    let (cited, _, fake) = sources_turn(&h, "what?", script).await;
+    assert_eq!(sent_back_with(&fake, "read just now"), 1);
+    (cited, fake)
+}
+
+/// Asked which pages answer, the model may say that none does. Only that takes
+/// the earlier source away: a step that fails says nothing about it.
+#[tokio::test]
+async fn an_empty_list_is_an_answer_to_which_pages_answer() {
+    let six = || tool("read_page", json!({"path": "found/six.md"}));
+    for (then, expected) in [
+        (vec![six(), decided(false)], vec![]),
+        (
+            vec![six(), decided_from(false, &["found/one.md"])],
+            vec!["found/one.md"],
+        ),
+        (vec![six(), failed_step()], vec!["found/six.md"]),
+    ] {
+        let case = format!("{then:?}");
+        let (cited, _) = asked_for_the_sixth(then).await;
+        assert_eq!(cited, expected, "{case}");
+    }
+}
+
+/// Only the first decision after the question answers it. The sources it gives
+/// stand when it goes back for something missing and the next one lists none.
+#[tokio::test]
+async fn an_empty_list_after_the_answer_to_which_pages_answer_keeps_the_source() {
+    let lacking = |path: &str| {
+        let mut step = decided_from(false, &[path]);
+        step["missing"] = json!(["who wrote it"]);
+        step
+    };
+    let look = || tool("search", json!({"query": "zebra"}));
+    // Six pages, five of them read by the engine.
+    let script = vec![lacking("found/one.md"), look(), decided(false)];
+    let (cited, fake) = asked_for_the_sixth(script).await;
+    assert_eq!(sent_back_with(&fake, "this is still missing"), 1);
+    assert_eq!(cited, ["found/one.md"]);
+
+    // One page, which the model had named as missing.
+    let h = harness(vec![], true).await;
+    let page = "found/zebra.md";
+    seed_page(&h.wiki, h.ws, h.drafts, page, "zebra text").await;
+    let mut first = decided(false);
+    first["missing"] = json!([page]);
+    let listing = tool("recent", json!({"folder": "found"}));
+    let script = vec![listing, first, lacking(page), look(), decided(false)];
+    let (cited, _, fake) = sources_turn(&h, "what about it?", script).await;
+    assert_eq!(sent_back_with(&fake, "read just now"), 1);
+    assert_eq!(sent_back_with(&fake, "this is still missing"), 1);
+    assert_eq!(cited, [page]);
+}
+
+/// The call that proposes nothing has no list of sources, so it says nothing
+/// about them.
+#[tokio::test]
+async fn proposing_nothing_does_not_answer_which_pages_answer() {
+    let (cited, _) = asked_for_the_sixth(vec![as_a_step(no_change_asked())]).await;
+    assert_eq!(cited, ["found/six.md"]);
+    // Nor does it leave the question open for a later empty list.
+    let mut change = as_a_step(no_change_asked());
+    change["args"]["asks_for_change"] = json!(true);
+    let (cited, fake) = asked_for_the_sixth(vec![change, decided(false)]).await;
+    assert_eq!(fake.call_count(), 4, "the empty list was asked for");
+    assert_eq!(cited, ["found/six.md"]);
+}
+
+/// The steps may end before the model says which pages answer. Its earlier
+/// source stands, and the pages it never cited do not become sources.
+#[tokio::test]
+async fn the_step_limit_keeps_the_source_cited_before_the_question() {
+    let six = tool("read_page", json!({"path": "found/six.md"}));
+    let other = tool("search", json!({"query": "zebra"}));
+    let (cited, fake) = asked_for_the_sixth(vec![six, other]).await;
+    let (_, ask) = final_ask(&fake);
+    assert!(ask.contains("ran out of steps"), "{ask}");
+    assert_eq!(cited, ["found/six.md"]);
 }
 
 /// The results name a page `workspace/project/path`, and the model copies it.

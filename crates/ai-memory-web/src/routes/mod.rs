@@ -62,6 +62,7 @@ mod agents;
 mod answer_guard;
 pub(crate) mod api;
 mod assistant;
+mod assistant_images;
 mod documentation;
 mod graph;
 mod health;

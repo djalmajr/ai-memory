@@ -579,7 +579,16 @@ estão nas [propriedades de configuração](../config-properties.md).
 ## Imagens em uma mensagem do usuário
 
 A camada de provedores consegue levar imagens PNG, JPEG e WebP em uma mensagem do
-usuário. Nenhuma rota as envia ainda, então nada muda em um servidor em uso.
+usuário. Só o assistente web as envia, e só quando o operador permite:
+
+```toml
+assistant_images = true     # ou AI_MEMORY_ASSISTANT_IMAGES=true; padrão false
+```
+
+Os limites e as recusas estão na
+[API de frontend](frontend-api.md#416-imagens-no-assistente). Quando o provedor que
+responde às perguntas não aceita imagens, o servidor registra um aviso ao iniciar e
+o assistente não as oferece.
 
 | Provedor | Imagens | Formato enviado |
 | --- | --- | --- |
