@@ -10,12 +10,13 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::error::{LlmError, LlmResult};
+use crate::images::{Base64Data, ensure_images_accepted, hide_image_data};
 use crate::openai_compat::{first_json_object, strip_reasoning_blocks};
 use crate::provider::LlmProvider;
 use crate::response::{provider_error, response_json_limited};
 use crate::types::{
-    ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort, StructuredResponse,
-    Usage,
+    ChatMessage, ChatRequest, ChatResponse, ExtraHeaders, LlmOperationId, ReasoningEffort,
+    StructuredResponse, Usage,
 };
 
 /// Default Anthropic API base.
@@ -192,7 +193,54 @@ enum AnthropicThinking {
 #[derive(Debug, Serialize)]
 struct AnthropicMsg<'a> {
     role: &'a str,
-    content: &'a str,
+    content: AnthropicInput<'a>,
+}
+
+/// A message's `content`: a plain string, or blocks when it has images.
+/// Images go before the text, as the documentation recommends:
+/// <https://platform.claude.com/docs/en/build-with-claude/vision>
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum AnthropicInput<'a> {
+    Text(&'a str),
+    Blocks(Vec<AnthropicInputBlock<'a>>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicInputBlock<'a> {
+    Image { source: AnthropicImageSource<'a> },
+    Text { text: &'a str },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum AnthropicImageSource<'a> {
+    Base64 {
+        media_type: &'static str,
+        data: Base64Data<'a>,
+    },
+}
+
+impl<'a> AnthropicInput<'a> {
+    fn of(message: &'a ChatMessage) -> Self {
+        if message.images.is_empty() {
+            return Self::Text(&message.content);
+        }
+        let images = message
+            .images
+            .iter()
+            .map(|image| AnthropicInputBlock::Image {
+                source: AnthropicImageSource::Base64 {
+                    media_type: image.media_type().as_str(),
+                    data: Base64Data(image),
+                },
+            });
+        let text = (!message.content.trim().is_empty()).then_some(AnthropicInputBlock::Text {
+            text: &message.content,
+        });
+        Self::Blocks(images.chain(text).collect())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -264,6 +312,10 @@ impl LlmProvider for AnthropicProvider {
         &self.model
     }
 
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
         self.complete_with_operation_id(request, LlmOperationId::new())
             .await
@@ -274,8 +326,12 @@ impl LlmProvider for AnthropicProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let body = self.build_request(&request, None);
-        let response: AnthropicResponse = self.post(&body, operation_id).await?;
+        let response: AnthropicResponse = self
+            .post(&body, operation_id)
+            .await
+            .map_err(|error| hide_image_data(error, request.has_images()))?;
         let text = response
             .content
             .iter()
@@ -319,9 +375,13 @@ impl LlmProvider for AnthropicProvider {
         schema: serde_json::Value,
         operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         let operation_id = operation_id.unwrap_or_default();
         let body = self.build_request(&request, Some(schema));
-        let response: AnthropicResponse = self.post(&body, operation_id).await?;
+        let response: AnthropicResponse = self
+            .post(&body, operation_id)
+            .await
+            .map_err(|error| hide_image_data(error, request.has_images()))?;
         // A `max_tokens` stop on the structured path means the model ran out
         // of output budget part-way through the answer, so a `tool_use`
         // block's `input` is whatever JSON had been produced by then. The
@@ -388,7 +448,7 @@ impl AnthropicProvider {
             .iter()
             .map(|m| AnthropicMsg {
                 role: m.role.as_str(),
-                content: &m.content,
+                content: AnthropicInput::of(m),
             })
             .collect();
         let forced = self.forces_result_tool();

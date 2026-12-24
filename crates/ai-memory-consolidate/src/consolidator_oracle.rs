@@ -79,6 +79,7 @@ pub(crate) fn oracle_single_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: buf,
+            images: Vec::new(),
         }],
         max_tokens: budgets.max_output_tokens,
         temperature: Some(0.2),
@@ -228,6 +229,7 @@ pub(crate) fn oracle_batch_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: buf,
+            images: Vec::new(),
         }],
         max_tokens: budgets.max_output_tokens,
         temperature: Some(0.2),

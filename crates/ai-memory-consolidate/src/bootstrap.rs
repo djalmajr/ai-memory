@@ -1598,6 +1598,7 @@ fn build_chunk_request(
         messages: vec![ChatMessage {
             role: Role::User,
             content: buf,
+            images: Vec::new(),
         }],
         max_tokens,
         temperature: Some(0.2),

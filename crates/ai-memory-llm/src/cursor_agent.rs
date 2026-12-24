@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::CursorAuth;
 use crate::error::{LlmError, LlmResult};
+use crate::images::ensure_images_accepted;
 use crate::provider::LlmProvider;
 use crate::types::{ChatRequest, ChatResponse, Role};
 
@@ -249,6 +250,7 @@ impl LlmProvider for CursorAgentProvider {
     }
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let text = self.complete_text(&request, None).await?;
         Ok(ChatResponse {
             text,
@@ -262,6 +264,7 @@ impl LlmProvider for CursorAgentProvider {
         request: ChatRequest,
         schema: serde_json::Value,
     ) -> LlmResult<serde_json::Value> {
+        ensure_images_accepted(self, &request)?;
         let text = self.complete_text(&request, Some(&schema)).await?;
         parse_json_answer(&text)
     }

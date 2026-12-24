@@ -576,6 +576,32 @@ uma por pessoa. A rota, os limites e os códigos de erro estão na
 [API de frontend](frontend-api.md#414-transcrição-do-assistente); todas as chaves
 estão nas [propriedades de configuração](../config-properties.md).
 
+## Imagens em uma mensagem do usuário
+
+A camada de provedores consegue levar imagens PNG, JPEG e WebP em uma mensagem do
+usuário. Nenhuma rota as envia ainda, então nada muda em um servidor em uso.
+
+| Provedor | Imagens | Formato enviado |
+| --- | --- | --- |
+| `openai`, `openai-compat` | Sim | [parte `image_url`](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) com uma URL `data:` |
+| `anthropic`, `anthropic-oauth` | Sim | [bloco `image`](https://platform.claude.com/docs/en/build-with-claude/vision) com origem `base64` |
+| `gemini`, `vertex`, `openai-oauth`, `codex`, `copilot`, `opencode`, `cursor` | Não | Recusadas antes de qualquer chamada de rede |
+
+"Sim" quer dizer que o ai-memory consegue enviar a imagem, não que o modelo
+configurado consegue vê-la. Um modelo só de texto atrás do `openai-compat`
+responde com o próprio erro ou ignora a imagem. Em uma cadeia de fallback, quem
+decide é o provedor principal; veja
+[as regras da cadeia](llm-provider-fallback.md#pedidos-com-imagens).
+
+A imagem vai somente para o provedor configurado. Ela não é armazenada, e os dados
+de imagem que um provedor repete em um erro são trocados por `[image data]` antes
+de o erro chegar a um log, ao relatório de saúde ou a quem chamou. Cada imagem
+conta como 4784 tokens de entrada no `llm_max_input_tokens` e nas estimativas por
+carga de trabalho, qualquer que seja o tamanho: é o máximo que uma imagem custa em
+um modelo Claude de alta resolução, e cobre a maioria dos modelos da OpenAI para
+uma imagem de até 1568 px de lado. O `gpt-4o-mini` informa mais do que isso por
+imagem.
+
 ## Telemetria de carga de trabalho
 
 `ai-memory status --json` (a resposta protegida por root de `GET /admin/status`)
@@ -593,8 +619,8 @@ reinicialização, incluindo uma por mudança de configuração, inicia um novo 
 fecha um segmento, e uma janela que abrange reinicializações soma seus segmentos.
 
 `estimated_input_tokens` e `estimated_output_tokens` usam uma estimativa deliberadamente
-grosseira de quatro caracteres por token para que chamadas estruturadas e normais permaneçam
-comparáveis. `reported_input_tokens` e `reported_output_tokens` contam apenas
+grosseira de quatro caracteres por token, mais 4784 tokens por imagem, para que chamadas
+estruturadas e normais permaneçam comparáveis. `reported_input_tokens` e `reported_output_tokens` contam apenas
 respostas para as quais o provedor forneceu o consumo (usage); `usage_reported_calls` exibe
 essa cobertura. Para saídas estruturadas, os contadores usam o consumo informado
 na resposta que forneceu o JSON decodificado. Um zero explícito conta como consumo

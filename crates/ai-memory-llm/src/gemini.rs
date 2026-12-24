@@ -22,6 +22,7 @@ use tracing::debug;
 use crate::auth::VertexAuth;
 use crate::error::{LlmError, LlmResult};
 use crate::google_auth::GoogleAdcTokenSource;
+use crate::images::ensure_images_accepted;
 use crate::provider::LlmProvider;
 use crate::response::{provider_error, response_json_limited};
 use crate::types::{
@@ -263,6 +264,7 @@ impl LlmProvider for GeminiProvider {
     }
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let body = self.build_request(&request, None);
         let response: GeminiResponse = self.post(&body).await?;
         Ok(self.to_chat_response(response))
@@ -285,6 +287,7 @@ impl LlmProvider for GeminiProvider {
         schema: serde_json::Value,
         _operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         let prepared = prepare_schema_for_gemini(schema)?;
         let body = self.build_request(&request, Some(prepared));
         let response: GeminiResponse = self.post(&body).await?;

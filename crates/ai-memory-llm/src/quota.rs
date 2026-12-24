@@ -74,6 +74,13 @@ pub(crate) fn is_quota_exhaustion(status: u16, body: &str) -> bool {
     if !(400..=599).contains(&status) || body.is_empty() {
         return false;
     }
+    // A gateway that could not read the quota says nothing about how much is
+    // left, whatever words its message uses.
+    if serde_json::from_str::<serde_json::Value>(body).is_ok_and(|value| {
+        value.pointer("/error/type").and_then(|kind| kind.as_str()) == Some("quota_unavailable")
+    }) {
+        return false;
+    }
     let lower = body.to_ascii_lowercase();
     if QUOTA_MARKERS.iter().any(|marker| lower.contains(marker)) {
         return true;

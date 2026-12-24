@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding::Embedder;
 use crate::error::{LlmError, LlmResult};
+use crate::images::{IMAGE_INPUT_TOKENS, ensure_images_accepted};
 use crate::provider::{DeltaStream, LlmProvider};
 use crate::routes::LlmProviders;
 use crate::types::{
@@ -733,7 +734,8 @@ fn estimate_request_tokens(request: &ChatRequest) -> u64 {
             .iter()
             .map(|message| message.content.chars().count())
             .sum::<usize>();
-    u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
+    let images = request.image_count().saturating_mul(IMAGE_INPUT_TOKENS);
+    u64::try_from(chars.div_ceil(4).saturating_add(images)).unwrap_or(u64::MAX)
 }
 
 fn estimate_text_tokens(text: &str) -> u64 {
@@ -786,7 +788,14 @@ impl LlmProvider for HealthRecordingLlmProvider {
         self.inner.model()
     }
 
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        // A refusal is about the request, so it does not count against the
+        // provider's health.
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_request_tokens(&request);
         let started = Instant::now();
         let result = self.inner.complete(request).await;
@@ -810,6 +819,7 @@ impl LlmProvider for HealthRecordingLlmProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_request_tokens(&request);
         let started = Instant::now();
         let workload = operation_id.workload();
@@ -832,6 +842,7 @@ impl LlmProvider for HealthRecordingLlmProvider {
         // Record the call like `complete` does. Output tokens are unknown
         // until the deltas are consumed and the wire carries no usage, so
         // they are not counted for streams; latency is time-to-stream.
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_request_tokens(&request);
         let started = Instant::now();
         let result = self.inner.complete_stream(request).await;
@@ -875,6 +886,7 @@ impl LlmProvider for HealthRecordingLlmProvider {
         schema: serde_json::Value,
         operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_structured_input_tokens(&request, &schema);
         let started = Instant::now();
         let workload = operation_id

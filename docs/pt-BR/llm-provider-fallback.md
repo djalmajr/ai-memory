@@ -168,6 +168,14 @@ ambas.
 | 400 / 401 / 403 / 404 / 422 sem sinal de crédito ou cota | Não | Geralmente configuração de requisição, funcionalidade, modelo ou credencial. |
 | esquema / formato de resposta / erro de desserialização | Não | A mesma entrada falharia determinísticamente de novo. |
 
+Um 503 com `Retry-After` e tipo de erro `llm_capacity`, `llm_backend_capacity`,
+`llm_media_capacity`, `llm_session_capacity`, `llm_cold_prefill_capacity`,
+`llm_unavailable` ou `quota_unavailable` é uma recusa antes de qualquer modelo
+receber o pedido, que vai na hora para o próximo candidato. O mesmo vale para um
+desses tipos em um stream aberto com 200, antes de qualquer pedaço da resposta.
+`quota_unavailable` é uma falha ao consultar a cota, não cota esgotada, e recebe a
+pausa curta.
+
 A mesma regra cobre as trocas de credenciais à frente de um provedor: a
 troca de token do Copilot e a renovação de `openai-oauth`/OIDC. Um 429 ou 5xx
 desses endpoints de token é transitório, pois a concessão não foi rejeitada; qualquer
@@ -187,6 +195,14 @@ contendo rótulos de provedor/modelo e classes de erro, nunca corpos de resposta
 ou segredos. Um candidato ignorado porque seu circuito está aberto aparece como
 `provider/model: skipped (circuit open: quota-exhausted)` (ou `transient`), de
 modo que o erro diz por que um candidato não foi tentado.
+
+## Pedidos com imagens
+
+A cadeia aceita imagens quando o provedor principal aceita. Se ele não aceita, a
+cadeia recusa o pedido, mesmo com um fallback que poderia atendê-lo. Quando o
+principal falha e a cadeia avança, um fallback sem suporte a imagens é pulado: ele
+não é chamado, o circuito e a saúde dele não mudam, e o erro agregado não o cita. A
+imagem vai para o próximo fallback que aceita imagens.
 
 ## Exaustão de crédito e cota
 

@@ -13,6 +13,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::error::{LlmError, LlmResult};
+use crate::images::{IMAGE_INPUT_TOKENS, ensure_images_accepted};
 use crate::provider::{DeltaStream, LlmProvider};
 use crate::types::{ChatRequest, ChatResponse, LlmOperationId};
 
@@ -29,7 +30,8 @@ const MESSAGE_OVERHEAD_TOKENS: usize = 16;
 /// Count one chat request's input tokens with the exact formula the
 /// admission guard applies before every POST: a chat-framing reserve plus a
 /// per-message reserve, then the tokenizer's own count of the system prompt,
-/// every message body, and the serialized structured-output schema.
+/// every message body, and the serialized structured-output schema. Each
+/// attached image adds the fixed [`IMAGE_INPUT_TOKENS`].
 ///
 /// Extracted from [`AdmittedLlmProvider::count_input_tokens`] so off-guard
 /// consumers (the map-reduce consolidation planner) count requests with the
@@ -41,7 +43,8 @@ fn count_chat_tokens(
     schema: Option<&serde_json::Value>,
 ) -> LlmResult<usize> {
     let mut total = CHAT_OVERHEAD_TOKENS
-        .saturating_add(MESSAGE_OVERHEAD_TOKENS.saturating_mul(request.messages.len() + 1));
+        .saturating_add(MESSAGE_OVERHEAD_TOKENS.saturating_mul(request.messages.len() + 1))
+        .saturating_add(IMAGE_INPUT_TOKENS.saturating_mul(request.image_count()));
     if let Some(system) = &request.system {
         total = total.saturating_add(
             tokenizer
@@ -362,6 +365,7 @@ impl AdmittedLlmProvider {
         // A call refused here reaches no candidate: it must not inherit the
         // note of the call before it.
         crate::outage::note(false);
+        ensure_images_accepted(self, request)?;
         self.enforce_input_limit(request, schema)?;
         // Keep this permit across an ambiguous delivery's quarantine and
         // sole replay. The provider may still be decoding the first request;
@@ -472,6 +476,10 @@ impl LlmProvider for AdmittedLlmProvider {
 
     fn model(&self) -> &str {
         self.inner.model()
+    }
+
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
     }
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
@@ -1033,6 +1041,34 @@ mod tests {
 
     // Mutation captured: silently accepting a missing tokenizer would leave
     // the configured token ceiling unenforced after server startup.
+    /// The input limit counts 4784 tokens an image, whatever its size.
+    #[tokio::test]
+    async fn the_input_limit_counts_a_fixed_cost_per_image() {
+        use crate::images::{ChatImage, ImageMediaType};
+
+        let model = WordLevel::builder()
+            .vocab([("[UNK]".to_string(), 0)].into_iter().collect())
+            .unk_token("[UNK]".to_string())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(Whitespace));
+        let counter = ChatTokenCounter { tokenizer };
+        let count = |sizes: &[usize]| {
+            let images = sizes
+                .iter()
+                .map(|size| ChatImage::new(ImageMediaType::Png, vec![7u8; *size]))
+                .collect();
+            let mut request = ChatRequest::user_prompt("hi");
+            request.messages[0].images = images;
+            counter.count_request(&request, None).unwrap()
+        };
+        let text = count(&[]);
+        assert_eq!(count(&[1]), text + 4_784);
+        assert_eq!(count(&[1_000_000]), text + 4_784);
+        assert_eq!(count(&[1, 9]), text + 2 * 4_784);
+    }
+
     #[test]
     fn capped_provider_fails_startup_without_a_readable_tokenizer() {
         let inner = Arc::new(ScriptedProvider::new(vec![]));

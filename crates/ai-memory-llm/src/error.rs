@@ -37,11 +37,13 @@ pub enum LlmError {
 
     /// A 503 refused before delivery: its Retry-After and its typed body say
     /// that no backend took the request, for lack of room or of any backend.
+    /// The same typed error as the first event of a stream is one too.
     #[error("provider error 503: {body}")]
     Capacity {
         /// Bounded response body.
         body: String,
-        /// Retry-After delta seconds from the provider.
+        /// Retry-After delta seconds from the provider; 0 in a stream, whose
+        /// error events carry no header.
         retry_after_secs: u64,
     },
 
@@ -105,6 +107,11 @@ pub enum LlmError {
     /// Configured provider lacks the env var we need.
     #[error("provider not configured: {0}")]
     NotConfigured(String),
+
+    /// The request carries images that would not reach the model. Raised
+    /// before any network call; names only the provider and the model.
+    #[error("images not supported: {0}")]
+    ImagesUnsupported(String),
 
     /// Provider authentication failed or expired.
     #[error("auth: {0}")]
@@ -409,6 +416,7 @@ impl LlmError {
             Self::TruncatedResponse { .. } => "truncated-response",
             Self::EmptyContent { .. } => "empty-content",
             Self::NotConfigured(_) => "not-configured",
+            Self::ImagesUnsupported(_) => "images-unsupported",
             Self::Auth(_) => "auth",
             Self::CapacityBusy(_) => "capacity-busy",
             Self::Schema(_) => "schema",

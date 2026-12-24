@@ -283,6 +283,10 @@ impl LlmProvider for OpenAiCompatProvider {
         self.inner.model()
     }
 
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
         self.complete_with_operation_id(request, LlmOperationId::new())
             .await
