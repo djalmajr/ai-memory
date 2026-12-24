@@ -199,6 +199,11 @@ async fn capacity_requires_gateway_code_and_retry_after_on_the_wire() {
         (Some("1"), "llm_capacity", true),
         (Some("1"), "llm_backend_capacity", true),
         (Some("1"), "llm_unavailable", true),
+        (Some("1"), "llm_media_capacity", true),
+        (Some("1"), "llm_session_capacity", true),
+        (Some("1"), "llm_cold_prefill_capacity", true),
+        (Some("1"), "quota_unavailable", true),
+        (Some("1"), "token_metering_unavailable", false),
         (Some("1"), "generic_failure", false),
     ] {
         let server = MockServer::start().await;
@@ -220,6 +225,119 @@ async fn capacity_requires_gateway_code_and_retry_after_on_the_wire() {
         assert_eq!(error.is_fast_retryable(), capacity);
         assert_eq!(error.is_ambiguous_delivery(), !capacity);
     }
+}
+
+/// Stream `events` from the primary of a two-candidate chain; return the text or
+/// the error, whether the reserve was asked, and the primary's circuit reason.
+async fn stream_through_a_chain(
+    primary: ResponseTemplate,
+) -> (Result<String, LlmError>, bool, Option<String>) {
+    use futures_util::StreamExt as _;
+
+    let (first, second) = (MockServer::start().await, MockServer::start().await);
+    Mock::given(method("POST"))
+        .respond_with(primary)
+        .mount(&first)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"reserve\"}}]}\n\ndata: [DONE]\n\n",
+        ))
+        .mount(&second)
+        .await;
+    let candidate = |server: &MockServer, model: &'static str| {
+        let provider = compat_provider(server.uri(), model, 5);
+        Candidate::new("openai-compat", model, std::sync::Arc::new(provider))
+    };
+    let chain = FallbackLlmProvider::new(vec![
+        candidate(&first, "first"),
+        candidate(&second, "second"),
+    ]);
+    let result = match chain.complete_stream(ChatRequest::user_prompt("hi")).await {
+        Err(error) => Err(error),
+        Ok(mut stream) => {
+            let mut text = String::new();
+            loop {
+                match stream.next().await {
+                    Some(Ok(delta)) => text.push_str(&delta),
+                    Some(Err(error)) => break Err(error),
+                    None => break Ok(text),
+                }
+            }
+        }
+    };
+    let asked = !second.received_requests().await.unwrap().is_empty();
+    let reason = chain.candidate_health().remove(0).circuit_reason;
+    (result, asked, reason)
+}
+
+/// A refusal reaches the reserve at once and closes the primary for the short
+/// cooldown, never the quota one, whether it is a 503 or the first event of a
+/// stream that opened with 200.
+#[rstest::rstest]
+#[case("llm_capacity", "full")]
+#[case("llm_backend_capacity", "full")]
+#[case("llm_unavailable", "no backend")]
+#[case("llm_media_capacity", "full")]
+#[case("llm_session_capacity", "full")]
+#[case("llm_cold_prefill_capacity", "full")]
+// From any other type, this message means an exhausted quota.
+#[case("quota_unavailable", "could not check the monthly quota")]
+#[tokio::test]
+async fn a_refusal_before_delivery_streams_from_the_reserve(
+    #[case] kind: &str,
+    #[case] message: &str,
+) {
+    let error = serde_json::json!({"error": {"type": kind, "message": message}});
+    for primary in [
+        ResponseTemplate::new(503)
+            .insert_header("Retry-After", "1")
+            .set_body_json(&error),
+        ResponseTemplate::new(200).set_body_string(format!("data: {error}\n\n")),
+        ResponseTemplate::new(200)
+            .set_body_string(format!(": waiting\n\nevent: error\ndata: {error}\n\n")),
+    ] {
+        let (result, _, reason) = stream_through_a_chain(primary).await;
+        assert_eq!(result.unwrap(), "reserve");
+        assert_eq!(reason.as_deref(), Some("transient"));
+    }
+}
+
+/// Once a model has started, or for any other type, the request may have been
+/// delivered: the error stays with the caller and no other candidate is asked.
+#[rstest::rstest]
+#[case::role_then_data(
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+#[case::role_then_event(
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\nevent: error\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+#[case::text_then_data(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+#[case::text_then_event(
+    "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\nevent: error\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+// A chunk without choices does not take the start back.
+#[case::role_then_empty_choices_then_data(
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[]}\n\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+#[case::role_then_empty_choices_then_event(
+    "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"choices\":[]}\n\nevent: error\ndata: {\"error\":{\"type\":\"llm_media_capacity\"}}\n\n"
+)]
+#[case::metering_data("data: {\"error\":{\"type\":\"token_metering_unavailable\"}}\n\n")]
+#[case::metering_event(
+    "event: error\ndata: {\"error\":{\"type\":\"token_metering_unavailable\"}}\n\n"
+)]
+#[case::other_type("data: {\"error\":{\"type\":\"server_error\"}}\n\n")]
+#[case::bare_text("event: error\ndata: llm_media_capacity\n\n")]
+#[tokio::test]
+async fn a_stream_error_that_is_not_a_refusal_is_never_sent_to_the_reserve(#[case] events: &str) {
+    let primary = ResponseTemplate::new(200).set_body_string(events);
+    let (result, asked, reason) = stream_through_a_chain(primary).await;
+    assert_eq!(result.unwrap_err().class(), "provider");
+    assert!(!asked);
+    assert_eq!(reason, None);
 }
 
 // ---------------------------------------------------------------------------

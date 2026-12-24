@@ -648,6 +648,41 @@ route, its limits and its error codes are in
 [the frontend API](frontend-api.md#414-assistant-transcription); every key is in
 [the configuration properties](config-properties.md).
 
+## Images in a user message
+
+The provider layer can carry PNG, JPEG and WebP images in a user message. No
+route sends any yet, so nothing changes on a running server.
+
+| Provider | Images | Format sent |
+| --- | --- | --- |
+| `openai`, `openai-compat` | Yes | [`image_url` part](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) with a `data:` URL |
+| `anthropic`, `anthropic-oauth` | Yes | [`image` block](https://platform.claude.com/docs/en/build-with-claude/vision) with a `base64` source |
+| `gemini`, `vertex`, `openai-oauth`, `codex`, `copilot`, `opencode`, `cursor` | No | Refused before any network call |
+
+"Yes" means that ai-memory can send the image, not that the configured model can
+see it. A text-only model behind `openai-compat` answers with its own error, or
+ignores the image. In a fallback chain the primary decides; see
+[the chain's rules](llm-provider-fallback.md#requests-with-images).
+
+An image goes only to the configured provider, and it is not stored. A provider
+can repeat it in an answer, so the answer to a request with images is not logged
+at any level. An error of such a request does not show the provider's text in a
+log, in the health report or to the caller. It keeps:
+
+- the HTTP status;
+- `error.type` and `error.code`, when they are short lowercase identifiers such as
+  `invalid_request_error`, or a number equal to the status;
+- a fixed message, which also says when the account is out of credits or quota, or
+  when the endpoint rejected `response_format`.
+
+To see the provider's own message, look at the provider's or the gateway's log.
+
+Each image counts as 3136 input tokens in `llm_max_input_tokens` and in the
+workload estimates, whatever its size. This is an estimate: it is the most that an
+image of up to 1568 px a side costs on a Claude model, and a smaller image costs
+less. OpenAI models count in other ways. `gpt-4o-mini` reports several times more
+per image, so there the limit can let through a request that is too large.
+
 ## Workload telemetry
 
 `ai-memory status --json` (the root-protected `GET /admin/status` response)
@@ -667,8 +702,8 @@ restart, including one for a configuration change, starts a new value, so it
 closes a segment, and a window spanning restarts adds its segments.
 
 `estimated_input_tokens` and `estimated_output_tokens` use a deliberately
-coarse four-characters-per-token estimate so structured and plain calls remain
-comparable. `reported_input_tokens` and `reported_output_tokens` count only
+coarse four-characters-per-token estimate, plus 3136 tokens for each image, so
+structured and plain calls remain comparable. `reported_input_tokens` and `reported_output_tokens` count only
 responses for which the provider supplied usage; `usage_reported_calls` shows
 that coverage. For structured output, the counters use the token counts on
 the response that supplied the decoded JSON. An explicit zero counts as a

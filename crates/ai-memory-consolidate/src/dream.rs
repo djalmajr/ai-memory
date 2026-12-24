@@ -924,6 +924,7 @@ fn build_merge_request(member_bodies: &[(String, String)]) -> ChatRequest {
         messages: vec![ChatMessage {
             role: Role::User,
             content: prompt,
+            images: Vec::new(),
         }],
         max_tokens: DREAM_MAX_TOKENS,
         temperature: Some(0.1),

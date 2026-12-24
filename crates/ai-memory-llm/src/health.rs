@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::embedding::Embedder;
 use crate::error::{LlmError, LlmResult};
+use crate::images::{IMAGE_INPUT_TOKENS, ensure_images_accepted};
 use crate::provider::{DeltaStream, LlmProvider};
 use crate::routes::LlmProviders;
 use crate::types::{
@@ -733,7 +734,8 @@ fn estimate_request_tokens(request: &ChatRequest) -> u64 {
             .iter()
             .map(|message| message.content.chars().count())
             .sum::<usize>();
-    u64::try_from(chars.div_ceil(4)).unwrap_or(u64::MAX)
+    let images = request.image_count().saturating_mul(IMAGE_INPUT_TOKENS);
+    u64::try_from(chars.div_ceil(4).saturating_add(images)).unwrap_or(u64::MAX)
 }
 
 fn estimate_text_tokens(text: &str) -> u64 {
@@ -786,7 +788,14 @@ impl LlmProvider for HealthRecordingLlmProvider {
         self.inner.model()
     }
 
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        // A refusal is about the request, so it does not count against the
+        // provider's health.
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_request_tokens(&request);
         let started = Instant::now();
         let result = self.inner.complete(request).await;
@@ -810,6 +819,7 @@ impl LlmProvider for HealthRecordingLlmProvider {
         request: ChatRequest,
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_request_tokens(&request);
         let started = Instant::now();
         let workload = operation_id.workload();
@@ -832,6 +842,7 @@ impl LlmProvider for HealthRecordingLlmProvider {
         // Record the call like `complete` does. Output tokens are unknown
         // until the deltas are consumed and the wire carries no usage, so
         // they are not counted for streams; latency is time-to-stream.
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_request_tokens(&request);
         let started = Instant::now();
         let result = self.inner.complete_stream(request).await;
@@ -875,6 +886,7 @@ impl LlmProvider for HealthRecordingLlmProvider {
         schema: serde_json::Value,
         operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         let estimated_input = estimate_structured_input_tokens(&request, &schema);
         let started = Instant::now();
         let workload = operation_id
@@ -969,9 +981,17 @@ pub fn error_status_and_message(err: &LlmError) -> (Option<u16>, String) {
             e.status().map(|status| status.as_u16()),
             truncate_error_message(&e.to_string()),
         ),
-        LlmError::Provider { status, body, .. } => (Some(*status), truncate_error_message(body)),
+        // Any status but these two stands for a `Provider` failure.
+        LlmError::Provider { status, body, .. }
+        | LlmError::QuotaUnavailable {
+            status: status @ (..=428 | 430..),
+            body,
+            refused: false,
+            ..
+        } => (Some(*status), truncate_error_message(body)),
         LlmError::RateLimited { .. }
         | LlmError::Capacity { .. }
+        | LlmError::QuotaUnavailable { .. }
         | LlmError::AmbiguousRetryExhausted { .. } => (err.http_status(), err.class().to_string()),
         _ => (None, truncate_error_message(&err.to_string())),
     }
@@ -1693,6 +1713,29 @@ mod tests {
             json["llm_workloads_started_ms"],
             reset.llm_workloads_started_ms.unwrap()
         );
+    }
+
+    /// An unchecked quota is reported as the failure its status stands for: the
+    /// body for a `Provider` one, only the class for a refusal or a rate limit.
+    #[test]
+    fn an_unchecked_quota_shows_what_its_status_stands_for() {
+        for (status, refused, shown) in [
+            (400, false, "body"),
+            (503, false, "body"),
+            (503, true, "capacity"),
+            (429, false, "rate_limit"),
+        ] {
+            let error = LlmError::QuotaUnavailable {
+                status,
+                body: "body".into(),
+                retry_after: None,
+                refused,
+            };
+            assert_eq!(
+                error_status_and_message(&error),
+                (Some(status), shown.to_string())
+            );
+        }
     }
 
     #[test]

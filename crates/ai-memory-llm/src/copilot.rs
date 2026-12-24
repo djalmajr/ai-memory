@@ -20,6 +20,7 @@ use crate::embedding::{
     Embedder, OPENAI_EMBED_MAX_TOKENS, normalise, parse_openai_embedding_values, retry_delay,
 };
 use crate::error::{LlmError, LlmResult};
+use crate::images::ensure_images_accepted;
 use crate::openai::{
     STRUCTURED_OUTPUT_SCHEMA_NAME, enforce_strict_object_schemas, is_length_truncated,
 };
@@ -436,6 +437,7 @@ impl LlmProvider for CopilotProvider {
     }
 
     async fn complete(&self, request: ChatRequest) -> LlmResult<ChatResponse> {
+        ensure_images_accepted(self, &request)?;
         let token = self.state.current_token().await?;
         match self.endpoint(&token).await? {
             CopilotEndpoint::ChatCompletions => to_chat_response(
@@ -470,6 +472,7 @@ impl LlmProvider for CopilotProvider {
         mut schema: serde_json::Value,
         _operation_id: Option<LlmOperationId>,
     ) -> LlmResult<StructuredResponse> {
+        ensure_images_accepted(self, &request)?;
         enforce_strict_object_schemas(&mut schema);
         let token = self.state.current_token().await?;
         let (text, usage) = match self.endpoint(&token).await? {

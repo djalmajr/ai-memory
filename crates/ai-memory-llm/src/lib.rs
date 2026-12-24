@@ -92,6 +92,7 @@ pub mod gemini;
 pub mod google;
 pub mod google_auth;
 pub mod health;
+pub mod images;
 #[cfg(feature = "local-embeddings")]
 pub mod local;
 pub mod oidc;
@@ -151,6 +152,7 @@ pub use health::{
     ProviderHealthSnapshot, ProviderHealthStatus, ProviderRoleHealthSnapshot,
     error_status_and_message,
 };
+pub use images::{ChatImage, IMAGE_INPUT_TOKENS, ImageMediaType};
 #[cfg(feature = "local-embeddings")]
 pub use local::{
     DEFAULT_LOCAL_MODEL, LOCAL_DIM, LOCAL_MODEL, LOCAL_MODELS, LocalEmbedder, LocalModelSpec,

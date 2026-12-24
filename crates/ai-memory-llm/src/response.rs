@@ -4,6 +4,9 @@ use ai_memory_core::Sanitizer;
 use serde::de::DeserializeOwned;
 
 use crate::error::{LlmError, LlmResult};
+use crate::images::withheld_error_body;
+use crate::openai::{is_refusal_before_delivery, whole_seconds_rounded_up};
+use crate::quota::{is_quota_exhaustion, is_quota_unavailable};
 use crate::text::truncate_with_ellipsis;
 
 /// Generous cap for successful provider responses. Normal chat, structured
@@ -63,32 +66,133 @@ pub async fn provider_error_body(resp: reqwest::Response) -> String {
 /// beyond the bounded display prefix. The body is still read at most 1 MiB,
 /// scrubbed before parsing, and exposed at most 1 KiB.
 pub async fn provider_error(resp: reqwest::Response) -> LlmError {
-    let status = resp.status().as_u16();
-    let header_retry = resp
-        .headers()
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_delta_seconds);
-    match response_bytes_limited(resp, MAX_PROVIDER_ERROR_BYTES).await {
-        Ok(bytes) => {
-            let scrubbed = Sanitizer::builtin().scrub(&String::from_utf8_lossy(&bytes));
-            let retry_after = header_retry.or_else(|| google_retry_delay(&scrubbed));
-            LlmError::Provider {
+    let failure = ProviderFailure::read(resp).await;
+    LlmError::Provider {
+        status: failure.status,
+        body: failure.shown,
+        retry_after: failure.retry_after,
+    }
+}
+
+/// A failed response, with its whole scrubbed body still at hand to classify.
+pub(crate) struct ProviderFailure {
+    status: u16,
+    /// The whole body, at most 1 MiB.
+    full: String,
+    /// The part of `full` an error may show, at most 1 KiB.
+    shown: String,
+    retry_after: Option<Duration>,
+}
+
+impl ProviderFailure {
+    /// The error for a chat request: exhausted quota and `quota_unavailable`
+    /// are told apart on the whole body, and a request with images keeps none
+    /// of the provider's text.
+    pub(crate) fn into_error(self, had_images: bool) -> LlmError {
+        let quota_exhausted = self.is_quota_exhausted(had_images);
+        let Self {
+            status,
+            full,
+            shown,
+            retry_after,
+        } = self;
+        let body = if had_images {
+            withheld_error_body(status, &full)
+        } else {
+            shown
+        };
+        if !quota_exhausted && is_quota_unavailable(&full) {
+            return LlmError::QuotaUnavailable {
                 status,
-                body: truncate_with_ellipsis(&scrubbed, DISPLAY_ERROR_BYTES),
+                body,
                 retry_after,
-            }
+                refused: false,
+            };
         }
-        Err(LlmError::Provider { body, .. }) => LlmError::Provider {
+        LlmError::Provider {
             status,
             body,
-            retry_after: header_retry,
-        },
-        Err(error) => LlmError::Provider {
+            retry_after,
+        }
+    }
+
+    /// [`Self::into_error`] for the Chat Completions endpoint, which also types
+    /// a rate limit and a gateway's refusal before delivery.
+    pub(crate) fn into_chat_completions_error(self, had_images: bool) -> LlmError {
+        // Exhausted quota needs the quota cooldown, with no delayed
+        // rate-limit replay, even when the provider reports it as 429.
+        let quota_exhausted = self.is_quota_exhausted(had_images);
+        let refusal = self.status == 503
+            && self.retry_after.is_some()
+            && serde_json::from_str::<serde_json::Value>(&self.full)
+                .is_ok_and(|value| value.get("error").is_some_and(is_refusal_before_delivery));
+        match self.into_error(had_images) {
+            error if quota_exhausted => error,
+            LlmError::Provider {
+                status: 429,
+                body,
+                retry_after,
+            } => LlmError::RateLimited {
+                body,
+                retry_after_secs: retry_after.map(whole_seconds_rounded_up),
+            },
+            LlmError::Provider {
+                body,
+                retry_after: Some(retry_after),
+                ..
+            } if refusal => LlmError::Capacity {
+                body,
+                retry_after_secs: whole_seconds_rounded_up(retry_after),
+            },
+            LlmError::QuotaUnavailable {
+                status,
+                body,
+                retry_after,
+                ..
+            } => LlmError::QuotaUnavailable {
+                status,
+                body,
+                retry_after,
+                refused: refusal,
+            },
+            error => error,
+        }
+    }
+
+    /// Without images the shown part decides, as [`LlmError::failover_class`]
+    /// will read it again; the whole body can only overrule it with
+    /// `quota_unavailable`.
+    fn is_quota_exhausted(&self, had_images: bool) -> bool {
+        is_quota_exhaustion(self.status, &self.full)
+            && (had_images || is_quota_exhaustion(self.status, &self.shown))
+    }
+
+    pub(crate) async fn read(resp: reqwest::Response) -> Self {
+        let status = resp.status().as_u16();
+        let header_retry = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_delta_seconds);
+        let unread = |text: String| Self {
             status,
-            body: format!("<failed to read provider error body: {error}>"),
+            full: text.clone(),
+            shown: text,
             retry_after: header_retry,
-        },
+        };
+        match response_bytes_limited(resp, MAX_PROVIDER_ERROR_BYTES).await {
+            Ok(bytes) => {
+                let full = Sanitizer::builtin().scrub(&String::from_utf8_lossy(&bytes));
+                Self {
+                    status,
+                    shown: truncate_with_ellipsis(&full, DISPLAY_ERROR_BYTES),
+                    retry_after: header_retry.or_else(|| google_retry_delay(&full)),
+                    full,
+                }
+            }
+            Err(LlmError::Provider { body, .. }) => unread(body),
+            Err(error) => unread(format!("<failed to read provider error body: {error}>")),
+        }
     }
 }
 
