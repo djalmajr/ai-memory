@@ -999,6 +999,7 @@ impl Wiki {
         project_id: ProjectId,
         from_workspace: WorkspaceId,
         to_workspace: WorkspaceId,
+        author_id: Option<UserId>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<MoveSummary> {
         self.inspect_project_tree(from_workspace, project_id)?;
@@ -1042,7 +1043,7 @@ impl Wiki {
 
         match self
             .writer
-            .move_project_workspace(project_id, from_workspace, to_workspace)
+            .move_project_workspace_attributed(project_id, from_workspace, to_workspace, author_id)
             .await
         {
             Ok(summary) => {
@@ -1078,6 +1079,7 @@ impl Wiki {
         source_project: ProjectId,
         target_project: ProjectId,
         pages: Vec<MergeProjectFile>,
+        author_id: Option<UserId>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<ai_memory_store::MergeProjectSummary> {
         // A source row at the manifest path (written before #2882) would be
@@ -1174,11 +1176,12 @@ impl Wiki {
                 }
             }
             self.writer
-                .merge_project(
+                .merge_project_attributed(
                     workspace_id,
                     source_project,
                     target_project,
                     pages.iter().map(|page| page.store.clone()).collect(),
+                    author_id,
                     true,
                 )
                 .await
@@ -6513,7 +6516,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        wiki.merge_project(ws, source, target, files, None)
+        wiki.merge_project(ws, source, target, files, None, None)
             .await
             .unwrap();
         let graph = link_graph(&store, ws, target);
@@ -7088,10 +7091,11 @@ mod tests {
             "manifest creation must hold the mutation lock"
         );
         let move_wiki = wiki.clone();
-        let move_task =
-            tokio::spawn(
-                async move { move_wiki.move_project_workspace(proj, from, to, None).await },
-            );
+        let move_task = tokio::spawn(async move {
+            move_wiki
+                .move_project_workspace(proj, from, to, None, None)
+                .await
+        });
         finish_lock_test(write_release.wait()).await;
         let write_result =
             tokio::time::timeout(std::time::Duration::from_secs(5), write_task).await;
@@ -12050,6 +12054,7 @@ mod tests {
                     },
                     merged_markdown: None,
                 }],
+                None,
                 None,
             )
             .await;

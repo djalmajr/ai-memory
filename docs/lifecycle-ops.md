@@ -584,6 +584,13 @@ operation. Names may be replaced independently with `--from-project-id` and
 `--into-project-id`; each id is resolved inside `--workspace`, so an id from
 another workspace returns 404 and reaches no mutation.
 
+A confirmed merge writes one `merge_project` row to the audit log
+(`GET /admin/audit-log`), filed under the target. Its author is the signed-in
+user, and its `detail` keeps the `source_project` name and `source_project_id`,
+which no longer exist anywhere else. The rows of the pages it combined carry the
+same author. With the root key, or on a server without users, the author is
+empty. A dry run writes nothing.
+
 After `--confirm` the command also updates this client's own records, as
 `repair-split` does: the checkout link filed under the source's name moves to
 the target (a link the target already has wins), and every saved project
@@ -663,6 +670,16 @@ source project first and refuses with `422` before moving anything when the
 source workspace holds either; it also refuses `from` when it is `default`
 (#3074), while merging another workspace into `default` remains allowed. A
 workspace `_profile` remains movable with its workspace.
+
+Either strategy writes one `move_project` row to the audit log
+(`GET /admin/audit-log`) in the same transaction as the re-stamp or the purge.
+It is filed under the destination, its author is the signed-in user, and its
+`detail` keeps `source_project`, `source_project_id`, the name and id of both
+workspaces (`from_workspace`, `from_workspace_id`, `to_workspace`,
+`to_workspace_id`) and `moved_via`. A copy-purge also puts that author on the
+rows of the copied pages and on the source's `purge_project` row. With the root
+key, or on a server without users, the author is empty. `merge-workspace`
+records each project it moves the same way.
 
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:

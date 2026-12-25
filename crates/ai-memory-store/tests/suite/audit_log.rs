@@ -1,7 +1,7 @@
 //! Reader for the append-only `audit_log` table.
 
 use ai_memory_core::{NewPage, NewUser, PagePath, ProjectId, Tier, UserId, UserRole, WorkspaceId};
-use ai_memory_store::{AuditLogFilter, Store};
+use ai_memory_store::{AuditEvent, AuditLogFilter, Compaction, MergeProjectPage, PurgeMode, Store};
 
 async fn seed_page(
     store: &Store,
@@ -220,4 +220,303 @@ async fn list_audit_events_resolves_names_pages_and_clamps_limit() {
         "limit 10000 clamps to 200 but we have fewer rows"
     );
     assert!(clamped_high.len() <= 200);
+}
+
+async fn create_user(store: &Store, username: &str) -> UserId {
+    store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: username.to_string(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+}
+
+async fn workspace(store: &Store, name: &str) -> WorkspaceId {
+    store
+        .writer
+        .get_or_create_workspace(name.to_string())
+        .await
+        .unwrap()
+}
+
+async fn project(store: &Store, ws: WorkspaceId, name: &str) -> ProjectId {
+    store
+        .writer
+        .get_or_create_project(ws, name.to_string(), None)
+        .await
+        .unwrap()
+}
+
+async fn events(store: &Store, op: &str) -> Vec<AuditEvent> {
+    store
+        .reader
+        .list_audit_events(AuditLogFilter {
+            op: Some(op.to_string()),
+            ..AuditLogFilter::default()
+        })
+        .await
+        .unwrap()
+}
+
+fn detail(event: &AuditEvent) -> serde_json::Value {
+    serde_json::from_str(&event.detail).unwrap()
+}
+
+/// Two projects with a page at the same path, and the plan that combines them.
+/// The combined page claims `planned_author`, which the merge must not believe.
+async fn colliding_projects(
+    store: &Store,
+    planned_author: Option<UserId>,
+) -> (WorkspaceId, ProjectId, ProjectId, Vec<MergeProjectPage>) {
+    let ws = workspace(store, "default").await;
+    let source = project(store, ws, "old-name").await;
+    let target = project(store, ws, "kept").await;
+    let path = PagePath::new("notes/a.md").unwrap();
+    let new_page = |project_id, body: &str, author_id| NewPage {
+        workspace_id: ws,
+        project_id,
+        path: path.clone(),
+        title: "a".into(),
+        body: body.into(),
+        tier: Tier::Semantic,
+        frontmatter_json: serde_json::json!({}),
+        pinned: false,
+        links: Vec::new(),
+        author_id,
+        expires_at: None,
+        entities: Vec::new(),
+        evidence: Vec::new(),
+        trust_class: None,
+    };
+    let source_page_id = store
+        .writer
+        .upsert_page(new_page(source, "from source", None))
+        .await
+        .unwrap();
+    let target_page_id = store
+        .writer
+        .upsert_page(new_page(target, "from target", None))
+        .await
+        .unwrap();
+    let plan = vec![MergeProjectPage {
+        path: path.clone(),
+        source_page_id,
+        target_page_id: Some(target_page_id),
+        merged_page: Some(new_page(target, "both", planned_author)),
+    }];
+    (ws, source, target, plan)
+}
+
+/// A merge says who joined the projects, on its own row and on the row of the
+/// page it combined, and keeps the name that no longer exists anywhere else.
+#[tokio::test]
+async fn a_merge_records_who_did_it_and_the_project_that_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let alice = create_user(&store, "alice").await;
+    let mallory = create_user(&store, "mallory").await;
+    let (ws, source, target, plan) = colliding_projects(&store, Some(mallory)).await;
+
+    store
+        .writer
+        .merge_project_attributed(ws, source, target, plan.clone(), Some(alice), false)
+        .await
+        .unwrap();
+    assert!(
+        events(&store, "merge_project").await.is_empty(),
+        "a preview records nothing"
+    );
+    assert!(events(&store, "supersede_page").await.is_empty());
+
+    store
+        .writer
+        .merge_project_attributed(ws, source, target, plan, Some(alice), true)
+        .await
+        .unwrap();
+
+    let merges = events(&store, "merge_project").await;
+    assert_eq!(merges.len(), 1);
+    assert_eq!(merges[0].author_username.as_deref(), Some("alice"));
+    assert_eq!(merges[0].project.as_deref(), Some("kept"));
+    assert_eq!(
+        detail(&merges[0]),
+        serde_json::json!({
+            "source_project_id": source.to_string(),
+            "source_project": "old-name",
+        })
+    );
+    let combined = events(&store, "supersede_page").await;
+    assert_eq!(combined.len(), 1);
+    assert_eq!(
+        combined[0].author_username.as_deref(),
+        Some("alice"),
+        "the caller wins over the author the page plan claims"
+    );
+}
+
+#[tokio::test]
+async fn a_merge_without_a_user_records_no_author() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let mallory = create_user(&store, "mallory").await;
+    let (ws, source, target, plan) = colliding_projects(&store, Some(mallory)).await;
+
+    store
+        .writer
+        .merge_project(ws, source, target, plan, true)
+        .await
+        .unwrap();
+
+    for op in ["merge_project", "supersede_page"] {
+        let rows = events(&store, op).await;
+        assert_eq!(rows.len(), 1, "{op}");
+        assert_eq!(rows[0].author_username, None, "{op}");
+    }
+    assert_eq!(
+        detail(&events(&store, "merge_project").await[0])["source_project"],
+        "old-name"
+    );
+}
+
+/// Projects of one name in two workspaces: the ids in the row tell which one
+/// moved, and a refused move leaves no row.
+#[tokio::test]
+async fn a_move_records_who_did_it_and_both_workspaces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let alice = create_user(&store, "alice").await;
+    let (from, twin_ws, to) = (
+        workspace(&store, "from").await,
+        workspace(&store, "twin").await,
+        workspace(&store, "to").await,
+    );
+    let app = project(&store, from, "app").await;
+    let twin = project(&store, twin_ws, "app").await;
+    seed_page(&store, from, app, "notes/a.md", "a", None).await;
+
+    let moved = store
+        .writer
+        .move_project_workspace_attributed(app, from, to, Some(alice))
+        .await
+        .unwrap();
+    assert_eq!(
+        moved.audit_log_moved, 1,
+        "the move's own row is not history that moved"
+    );
+    store
+        .writer
+        .move_project_workspace_attributed(twin, twin_ws, to, Some(alice))
+        .await
+        .expect_err("the destination already holds an `app`");
+
+    let rows = events(&store, "move_project").await;
+    assert_eq!(rows.len(), 1, "a refused move records nothing");
+    assert_eq!(rows[0].author_username.as_deref(), Some("alice"));
+    assert_eq!(rows[0].workspace.as_deref(), Some("to"));
+    assert_eq!(rows[0].project.as_deref(), Some("app"));
+    assert_eq!(
+        detail(&rows[0]),
+        serde_json::json!({
+            "source_project_id": app.to_string(),
+            "source_project": "app",
+            "from_workspace_id": from.to_string(),
+            "from_workspace": "from",
+            "to_workspace_id": to.to_string(),
+            "to_workspace": "to",
+            "moved_via": "true-move",
+        })
+    );
+}
+
+/// The purge that ends a copy-purge move records the move as well; a plain
+/// purge does not, and neither invents an author.
+#[tokio::test]
+async fn only_the_purge_that_ends_a_move_records_a_move() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let alice = create_user(&store, "alice").await;
+    let (from, to) = (
+        workspace(&store, "from").await,
+        workspace(&store, "to").await,
+    );
+    let source = project(&store, from, "app").await;
+    let target = project(&store, to, "app").await;
+    let plain = project(&store, from, "plain").await;
+    let anonymous = project(&store, from, "anonymous").await;
+
+    store
+        .writer
+        .purge_project(
+            from,
+            plain,
+            "from/plain",
+            Some(alice),
+            false,
+            Compaction::Skip,
+            PurgeMode::Commit,
+        )
+        .await
+        .unwrap();
+    assert!(
+        events(&store, "move_project").await.is_empty(),
+        "a plain purge is not a move"
+    );
+
+    store
+        .writer
+        .purge_moved_project((from, source), (to, target), "from/app", Some(alice))
+        .await
+        .unwrap();
+    let rows = events(&store, "move_project").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].author_username.as_deref(), Some("alice"));
+    assert_eq!(rows[0].workspace.as_deref(), Some("to"));
+    let recorded = detail(&rows[0]);
+    assert_eq!(recorded["source_project_id"], source.to_string());
+    assert_eq!(recorded["source_project"], "app");
+    assert_eq!(recorded["from_workspace"], "from");
+    assert_eq!(recorded["to_workspace"], "to");
+    assert_eq!(recorded["moved_via"], "copy-purge");
+    assert_eq!(
+        events(&store, "purge_project").await[0]
+            .author_username
+            .as_deref(),
+        Some("alice")
+    );
+
+    store
+        .writer
+        .purge_moved_project((from, anonymous), (to, target), "from/anonymous", None)
+        .await
+        .unwrap();
+    for op in ["move_project", "purge_project"] {
+        assert_eq!(events(&store, op).await[0].author_username, None, "{op}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_without_a_user_records_no_author() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let (from, to) = (
+        workspace(&store, "from").await,
+        workspace(&store, "to").await,
+    );
+    let app = project(&store, from, "app").await;
+    store
+        .writer
+        .move_project_workspace(app, from, to)
+        .await
+        .unwrap();
+    let rows = events(&store, "move_project").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].author_username, None);
 }

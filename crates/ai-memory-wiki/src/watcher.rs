@@ -3696,7 +3696,7 @@ mod tests {
 
         // A workspace move preserves the page ID. The intervening pass must
         // break the old streak even though it sees the page in another scope.
-        wiki.move_project_workspace(proj, ws, other, None)
+        wiki.move_project_workspace(proj, ws, other, None, None)
             .await
             .unwrap();
         std::fs::write(proj_dir(&tmp, other, proj).join("note.md"), "same body").unwrap();
@@ -3713,7 +3713,7 @@ mod tests {
             Some(id)
         );
 
-        wiki.move_project_workspace(proj, other, ws, None)
+        wiki.move_project_workspace(proj, other, ws, None, None)
             .await
             .unwrap();
         std::fs::remove_file(proj_dir(&tmp, ws, proj).join("note.md")).unwrap();

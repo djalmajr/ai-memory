@@ -8731,6 +8731,57 @@ fn audit_with_detail(
     Ok(())
 }
 
+/// What a `move_project` audit row records.
+struct ProjectMove<'a> {
+    source_workspace: WorkspaceId,
+    source_project: ProjectId,
+    source_name: &'a str,
+    target_workspace: WorkspaceId,
+    target_project: ProjectId,
+    /// `true-move` or `copy-purge`, as `POST /admin/move-project` reports it.
+    moved_via: &'static str,
+}
+
+/// Record that a project changed workspace. The row is filed under the
+/// destination, where the project can still be found; the source's names and
+/// ids go in `detail`, because a copy-purge deletes the source project and its
+/// workspace may be deleted later.
+fn audit_project_move(
+    tx: &rusqlite::Transaction<'_>,
+    moved: &ProjectMove<'_>,
+    author_id: Option<ai_memory_core::UserId>,
+    at: i64,
+) -> StoreResult<()> {
+    let workspace_name = |id: &WorkspaceId| -> StoreResult<Option<String>> {
+        Ok(tx
+            .query_row(
+                "SELECT name FROM workspaces WHERE id = ?1",
+                params![id.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    };
+    let detail = serde_json::json!({
+        "source_project_id": moved.source_project.to_string(),
+        "source_project": moved.source_name,
+        "from_workspace_id": moved.source_workspace.to_string(),
+        "from_workspace": workspace_name(&moved.source_workspace)?,
+        "to_workspace_id": moved.target_workspace.to_string(),
+        "to_workspace": workspace_name(&moved.target_workspace)?,
+        "moved_via": moved.moved_via,
+    });
+    audit_with_detail(
+        tx,
+        "move_project",
+        Some(moved.target_workspace.as_bytes()),
+        Some(moved.target_project.as_bytes()),
+        None,
+        author_id.as_ref().map(ai_memory_core::UserId::as_bytes),
+        at,
+        &detail.to_string(),
+    )
+}
+
 /// `+workspace_id` keeps the planner off the primary key, whose usable prefix
 /// here is the workspace alone: every moved session would scan all of that
 /// workspace's checkpoints. The session index is left.
@@ -10551,6 +10602,10 @@ pub fn retain_consolidation_chunks(
 /// Returns [`StoreError::ManagedRunActive`] when a managed run's lease is
 /// still live and `force` is false, or [`StoreError`] if any SQL statement
 /// fails. The transaction is rolled back automatically on error.
+///
+/// `moved_to` names the scope the project's pages were copied to when this
+/// purge is the second half of a copy-purge move. The same transaction then
+/// also writes the `move_project` audit row [`move_project_workspace`] writes.
 #[allow(clippy::too_many_arguments)]
 pub fn purge_project(
     conn: &mut Connection,
@@ -10558,6 +10613,7 @@ pub fn purge_project(
     project_id: &ProjectId,
     workspace_project_label: &str,
     author_id: Option<ai_memory_core::UserId>,
+    moved_to: Option<(WorkspaceId, ProjectId)>,
     force: bool,
     compaction: Compaction,
     mode: PurgeMode,
@@ -10748,6 +10804,19 @@ pub fn purge_project(
         delete_retrieval_history_of_sessions(&tx, "project_id = ?1", &pid[..])?;
     }
 
+    // Read before the delete removes it, for the move's audit row below.
+    let moved: Option<(String, WorkspaceId, ProjectId)> = match moved_to {
+        Some((target_workspace, target_project)) => tx
+            .query_row(
+                "SELECT name FROM projects WHERE id = ?1 AND workspace_id = ?2",
+                rusqlite::params![&pid[..], workspace_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(|name| (name, target_workspace, target_project)),
+        None => None,
+    };
+
     // Cascade handles pages / sessions / observations / handoffs /
     // page_embeddings. The workspace row is intentionally left intact —
     // other projects may still live there.
@@ -10779,6 +10848,21 @@ pub fn purge_project(
         author_id.as_ref().map(ai_memory_core::UserId::as_bytes),
         Timestamp::now().as_microsecond(),
     )?;
+    if let Some((name, target_workspace, target_project)) = &moved {
+        audit_project_move(
+            &tx,
+            &ProjectMove {
+                source_workspace: *workspace_id,
+                source_project: *project_id,
+                source_name: name,
+                target_workspace: *target_workspace,
+                target_project: *target_project,
+                moved_via: "copy-purge",
+            },
+            author_id,
+            Timestamp::now().as_microsecond(),
+        )?;
+    }
 
     crate::relink::settle(&tx, relink)?;
     tx.commit()?;
@@ -11303,11 +11387,16 @@ pub struct MergeProjectSummary {
 /// The `_global` preferences scope and private profiles (`_profile.<user id>`)
 /// are refused with [`StoreError::InvalidProjectName`]; a workspace `_profile`
 /// remains movable (#3036).
+///
+/// The same transaction writes one `move_project` row to `audit_log`, with
+/// `author_id` as the operator (NULL when unauthenticated) and the project and
+/// both workspaces in `detail`.
 pub fn move_project_workspace(
     conn: &mut Connection,
     project_id: &ProjectId,
     from_workspace: &WorkspaceId,
     to_workspace: &WorkspaceId,
+    author_id: Option<ai_memory_core::UserId>,
 ) -> StoreResult<MoveSummary> {
     let tx = conn.transaction()?;
 
@@ -11475,6 +11564,21 @@ pub fn move_project_workspace(
         to_workspace,
     )?;
 
+    // After the re-stamp above, so the row is not counted as history moved.
+    audit_project_move(
+        &tx,
+        &ProjectMove {
+            source_workspace: *from_workspace,
+            source_project: *project_id,
+            source_name: &name,
+            target_workspace: *to_workspace,
+            target_project: *project_id,
+            moved_via: "true-move",
+        },
+        author_id,
+        Timestamp::now().as_microsecond(),
+    )?;
+
     tx.commit()?;
     Ok(MoveSummary {
         pages_moved,
@@ -11510,12 +11614,18 @@ pub fn move_project_workspace(
 ///
 /// Reserved scopes (`_global`, `_profile`, and `_profile.<user id>`) are
 /// refused as either source or target (#3034).
+///
+/// `author_id` is the operator recorded on the `merge_project` audit row, whose
+/// `detail` keeps the removed project's name and id, and on every combined page
+/// version. It overrides whatever author the page plan carries.
+#[allow(clippy::too_many_arguments)]
 pub fn merge_project(
     conn: &mut Connection,
     workspace_id: WorkspaceId,
     source_project: ProjectId,
     target_project: ProjectId,
     pages: &[MergeProjectPage],
+    author_id: Option<ai_memory_core::UserId>,
     commit: bool,
     relink: crate::relink::Relinker,
 ) -> StoreResult<MergeProjectSummary> {
@@ -11528,6 +11638,7 @@ pub fn merge_project(
     let ws = workspace_id.as_bytes();
     let src = source_project.as_bytes();
     let dst = target_project.as_bytes();
+    let mut source_name = String::new();
     for (id, label) in [(src, "source"), (dst, "target")] {
         let name: Option<String> = tx
             .query_row(
@@ -11545,6 +11656,9 @@ pub fn merge_project(
             return Err(StoreError::InvalidProjectName(format!(
                 "reserved scope '{name}' cannot be used as the {label} of a project merge"
             )));
+        }
+        if id == src {
+            source_name = name;
         }
     }
 
@@ -11913,6 +12027,7 @@ pub fn merge_project(
             // target's, so it must not inherit the target head's trust class
             // alone: it takes the less trusted of the two heads (#2164).
             let mut merged = merged.clone();
+            merged.author_id = author_id;
             if has_trust_class_column(&tx, "pages") {
                 let rank: Option<i64> = tx.query_row(
                     "SELECT MIN(CASE trust_class \
@@ -11963,9 +12078,14 @@ pub fn merge_project(
         Some(ws),
         Some(dst),
         None,
-        None,
+        author_id.as_ref().map(ai_memory_core::UserId::as_bytes),
         now,
-        &serde_json::json!({"source_project_id": source_project.to_string()}).to_string(),
+        // The delete below removes the only other place the name is stored.
+        &serde_json::json!({
+            "source_project_id": source_project.to_string(),
+            "source_project": source_name,
+        })
+        .to_string(),
     )?;
 
     // The repository identity routes a checkout's captures and managed runs
@@ -14193,6 +14313,7 @@ pub(crate) mod tests {
                     &proj,
                     "default/scratch",
                     None,
+                    None,
                     false,
                     Compaction::Skip,
                     PurgeMode::Commit,
@@ -14336,6 +14457,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -14388,6 +14510,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -14423,6 +14546,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Reclaim,
@@ -14460,6 +14584,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Preview,
@@ -14476,6 +14601,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -14540,6 +14666,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Preview,
@@ -14589,6 +14716,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             true, // force: a live managed run sits under this project
             Compaction::Skip,
@@ -14670,6 +14798,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Preview,
@@ -14699,6 +14828,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -14798,6 +14928,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Preview,
@@ -14825,6 +14956,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -14884,6 +15016,7 @@ pub(crate) mod tests {
             &proj,
             "foreign/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -14906,6 +15039,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -14950,6 +15084,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             true,
             Compaction::Reclaim,
@@ -21449,7 +21584,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let summary = move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+        let summary = move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws, None).unwrap();
         assert_eq!(summary.pages_moved, 1);
         assert_eq!(summary.sessions_moved, 1);
         assert_eq!(summary.observations_moved, 1);
@@ -21581,7 +21716,7 @@ pub(crate) mod tests {
         message(other, proj);
         message(proj, other);
 
-        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws, None).unwrap();
 
         let in_workspace = |table: &str, ws: &ai_memory_core::WorkspaceId| -> i64 {
             conn.query_row(
@@ -21638,7 +21773,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws, None).unwrap();
 
         let err = begin_session(&mut conn, &hook_session(purged, dst_ws, proj, None))
             .expect_err("the purge must survive the move");
@@ -21669,7 +21804,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        let err = move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws);
+        let err = move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws, None);
         assert!(err.is_err(), "name collision must fail the move");
 
         // Source rows untouched after rollback.
@@ -21694,7 +21829,7 @@ pub(crate) mod tests {
         end_session(&mut conn, &sid, None).unwrap();
         record_consolidation_chunk(&conn, &src_ws, &proj, &sid, "fp", "moved-extraction").unwrap();
 
-        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws, None).unwrap();
 
         let loaded = load_consolidation_chunks(&conn, &dst_ws, &proj, &sid).unwrap();
         assert_eq!(
@@ -21758,7 +21893,7 @@ pub(crate) mod tests {
             (other_global, other_ws, dst_ws),
             (private_profile, src_ws, dst_ws),
         ] {
-            let err = move_project_workspace(&mut conn, &project, &from, &to)
+            let err = move_project_workspace(&mut conn, &project, &from, &to, None)
                 .expect_err("reserved scope move must be refused");
             assert!(matches!(err, StoreError::InvalidProjectName(_)), "{err:?}");
         }
@@ -21776,7 +21911,7 @@ pub(crate) mod tests {
         assert_eq!(ws_of(&conn, &private_profile), src_ws.as_bytes().as_slice());
 
         // Control: a workspace `_profile` remains movable with its workspace.
-        move_project_workspace(&mut conn, &ws_profile, &src_ws, &dst_ws).unwrap();
+        move_project_workspace(&mut conn, &ws_profile, &src_ws, &dst_ws, None).unwrap();
         assert_eq!(ws_of(&conn, &ws_profile), dst_ws.as_bytes().as_slice());
     }
 
@@ -21880,7 +22015,7 @@ pub(crate) mod tests {
         assert_eq!(edge(&conn, &source_id, bare), Some(local_id));
         assert_eq!(edge(&conn, &source_id, dangling), Some(other_id));
 
-        move_project_workspace(&mut conn, &scratch, &default_ws, &moved_ws).unwrap();
+        move_project_workspace(&mut conn, &scratch, &default_ws, &moved_ws, None).unwrap();
 
         // The implicit edge rebinds to the destination workspace's infra; the
         // `other` edge, absent in `moved`, goes unresolved; explicit and bare
@@ -21948,7 +22083,7 @@ pub(crate) mod tests {
         assert_eq!(edge(&conn, "default"), Some(target_id));
         assert_eq!(edge(&conn, "moved"), None);
 
-        move_project_workspace(&mut conn, &movable, &default_ws, &moved_ws).unwrap();
+        move_project_workspace(&mut conn, &movable, &default_ws, &moved_ws, None).unwrap();
 
         assert_eq!(
             edge(&conn, "default"),
@@ -22046,6 +22181,7 @@ pub(crate) mod tests {
             source,
             target,
             &plan,
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22166,6 +22302,7 @@ pub(crate) mod tests {
             source,
             target,
             &plan,
+            None,
             false,
             crate::relink::NO_RELINK,
         )
@@ -22191,6 +22328,7 @@ pub(crate) mod tests {
             source,
             target,
             &plan,
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22273,6 +22411,7 @@ pub(crate) mod tests {
                 source,
                 target,
                 &[],
+                None,
                 true,
                 crate::relink::NO_RELINK
             ),
@@ -22305,6 +22444,7 @@ pub(crate) mod tests {
                 source,
                 target,
                 &collision_plan,
+                None,
                 true,
                 crate::relink::NO_RELINK
             ),
@@ -22320,6 +22460,7 @@ pub(crate) mod tests {
                 source,
                 foreign,
                 &[],
+                None,
                 true,
                 crate::relink::NO_RELINK
             ),
@@ -22379,6 +22520,7 @@ pub(crate) mod tests {
                             from,
                             into,
                             &[],
+                            None,
                             commit,
                             crate::relink::NO_RELINK,
                         )
@@ -22394,6 +22536,7 @@ pub(crate) mod tests {
             global,
             ws_profile,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22426,6 +22569,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22457,6 +22601,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22528,6 +22673,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22917,6 +23063,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             false,
             crate::relink::NO_RELINK,
         )
@@ -22933,6 +23080,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -22980,6 +23128,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -23867,6 +24016,7 @@ pub(crate) mod tests {
             &src_ws,
             &src_proj,
             "default/source",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -25457,6 +25607,7 @@ pub(crate) mod tests {
             remote,
             folder,
             &[],
+            None,
             false,
             crate::relink::NO_RELINK,
         )
@@ -25470,6 +25621,7 @@ pub(crate) mod tests {
             remote,
             folder,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -25510,6 +25662,7 @@ pub(crate) mod tests {
             remote,
             folder,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
@@ -25528,6 +25681,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -25774,6 +25928,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             Some(author),
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -25835,6 +25990,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             false,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -25878,6 +26034,7 @@ pub(crate) mod tests {
             &proj,
             "default/scratch",
             None,
+            None,
             true,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -25915,6 +26072,7 @@ pub(crate) mod tests {
             &ws,
             &proj,
             "default/scratch",
+            None,
             None,
             false,
             Compaction::Skip,
@@ -28293,6 +28451,7 @@ pub(crate) mod tests {
             &proj1a,
             "ws-1/proj-1a",
             None,
+            None,
             true,
             Compaction::Skip,
             PurgeMode::Commit,
@@ -28424,7 +28583,7 @@ pub(crate) mod tests {
             record_consolidation_chunk(&conn, &ws, &project, &session, fp, stage).unwrap();
         }
 
-        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws).unwrap();
+        move_project_workspace(&mut conn, &proj, &src_ws, &dst_ws, None).unwrap();
 
         assert_eq!(
             chunk_stages(&conn, dst_ws, proj, sid),
@@ -28471,6 +28630,7 @@ pub(crate) mod tests {
             source,
             target,
             &[],
+            None,
             true,
             crate::relink::NO_RELINK,
         )
