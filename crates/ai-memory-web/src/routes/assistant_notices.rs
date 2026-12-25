@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::assistant_operations::{self as operations, Permissions};
+use super::assistant_operations::{self as operations, Permissions, Side, Weight, which_stays};
 use crate::health::{CheckStatus, EmbedderIdentity, HealthSnapshot, ProcessState, checks};
 use crate::notices::NoticeSettings;
 use crate::state::WebState;
@@ -519,27 +519,20 @@ fn shared_name_notice(name: &str, namesakes: &[&SharedNameProject]) -> Notice {
     }
 }
 
-/// Which of two namesakes goes away, by the rule the assistant follows: the one
-/// of a repository stays, or else the one with more pages. Two repositories are
-/// not one project, and two that nothing tells apart are for the person to
-/// choose.
+/// Which of two namesakes goes away and which stays, by [`which_stays`].
 fn merge_of<'a>(
     namesakes: &[&'a SharedNameProject],
 ) -> Option<(&'a SharedNameProject, &'a SharedNameProject)> {
     let [one, other] = namesakes else {
         return None;
     };
-    let one_stays = match (one.has_identity, other.has_identity) {
-        (true, true) => return None,
-        (true, false) => true,
-        (false, true) => false,
-        (false, false) if one.pages == other.pages => return None,
-        (false, false) => one.pages > other.pages,
+    let weight = |of: &SharedNameProject| Weight {
+        has_identity: of.has_identity,
+        pages: of.pages,
     };
-    Some(if one_stays {
-        (other, one)
-    } else {
-        (one, other)
+    Some(match which_stays(weight(one), weight(other))?.0 {
+        Side::One => (other, one),
+        Side::Other => (one, other),
     })
 }
 
@@ -938,7 +931,7 @@ fn task_notices(
 }
 
 /// A name written by someone else, as a quoted text on one line.
-fn quoted(name: &str) -> String {
+pub(super) fn quoted(name: &str) -> String {
     Value::from(super::assistant::one_line(name)).to_string()
 }
 
@@ -964,18 +957,29 @@ pub(crate) fn in_plain_words(notice: &Notice) -> String {
         Severity::Suggestion => "suggestion",
     };
     let mut line = format!("- {weight}: {}", sentence(notice));
-    if let Some(Remedy { id, arguments }) = &notice.operation {
-        // The fence around the result escapes these three as markup, which would
-        // change a name in the call. Written like this it leaves them alone, and
-        // they read back as they were.
-        let call = json!({ "operation": id, "params": arguments })
-            .to_string()
-            .replace('&', "\\u0026")
-            .replace('<', "\\u003c")
-            .replace('>', "\\u003e");
-        line.push_str(&format!(" Fix: {call}"));
+    if let Some(remedy) = &notice.operation {
+        line.push_str(&fix(remedy));
     }
     line
+}
+
+/// What the model is told to do with a [`fix`]. Not in the JSON of each one: an
+/// example there would be copied with it.
+pub(super) const PROPOSE_A_FIX: &str = "to propose a `Fix`, call `propose_operation` with it as \
+         it is, and add `summary`: one sentence with the reason, in the language of the person";
+
+/// The end of a line for the model: the call that prepares an operation, ready
+/// to copy.
+pub(super) fn fix(Remedy { id, arguments }: &Remedy) -> String {
+    // The fence around the result escapes these three as markup, which would
+    // change a name in the call. Written like this it leaves them alone, and
+    // they read back as they were.
+    let call = json!({ "operation": id, "params": arguments })
+        .to_string()
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    format!(" Fix: {call}")
 }
 
 fn sentence(notice: &Notice) -> String {

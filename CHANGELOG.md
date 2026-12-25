@@ -37,7 +37,10 @@ version in [`docs/changelog/`](docs/changelog/):
   the id of a listed project, so the model can open each one and say how they differ.
   When another project the person may read has the same name in another workspace,
   the `target` of the proposal lists it in `same_name`, and without a workspace the
-  model asks which one is meant. (#83)
+  model asks which one is meant. Asked to join the two projects of one name, the model
+  gets the merge ready to propose: the project tied to a repository stays, or else the
+  one with more pages. The notice of a shared name recommends the same direction, and
+  the person's own choice comes first. (#83)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same

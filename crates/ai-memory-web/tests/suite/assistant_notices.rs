@@ -599,7 +599,7 @@ async fn a_name_of_two_projects_warns_and_one_in_two_workspaces_does_not() {
             .contains("renamed")
     );
 
-    // Two repositories are not one project: nothing to merge.
+    // With a repository each, the one with more pages stays.
     sql(
         &h,
         "UPDATE projects SET identity = 'github.com/beta/api', identity_source = 'git_remote' \
@@ -607,7 +607,14 @@ async fn a_name_of_two_projects_warns_and_one_in_two_workspaces_does_not() {
         params![plain_api.as_bytes()],
     );
     let repositories = one(&list(&plain(&h), &h.root).await, "shared_project_name");
-    assert_eq!(repositories["operation"], Value::Null);
+    assert_eq!(
+        repositories["operation"]["arguments"],
+        json!({
+            "workspace": "default",
+            "from": acme.to_string(),
+            "into": plain_api.to_string(),
+        })
+    );
 }
 
 #[tokio::test]

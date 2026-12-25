@@ -22,6 +22,40 @@ use serde_json::{Value, json};
 
 use crate::state::WebState;
 
+/// What decides which of two projects of one name stays.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Weight {
+    /// It is tied to a repository.
+    pub(crate) has_identity: bool,
+    /// Its unexpired latest pages.
+    pub(crate) pages: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    One,
+    Other,
+}
+
+/// Why one of two projects of one name stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Because {
+    Repository,
+    MorePages,
+}
+
+/// The one rule for the direction of a merge of two projects of one name, for
+/// the notice and for the refusal of the name: the one tied to a repository
+/// stays; when both or neither are, the one with more pages. Two that this does
+/// not tell apart are for the person to choose.
+pub(crate) fn which_stays(one: Weight, other: Weight) -> Option<(Side, Because)> {
+    let side = |one_stays| if one_stays { Side::One } else { Side::Other };
+    if one.has_identity != other.has_identity {
+        return Some((side(one.has_identity), Because::Repository));
+    }
+    (one.pages != other.pages).then(|| (side(one.pages > other.pages), Because::MorePages))
+}
+
 /// The part of the server an operation belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Group {
