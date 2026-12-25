@@ -44,6 +44,8 @@ impl Default for NoticeSettings {
 const MAX_DAYS: u32 = 3_650;
 /// Longest period of `provider_error_minutes`: a week.
 const MAX_MINUTES: u32 = 7 * 24 * 60;
+/// Most bytes `min_free_disk_bytes` takes: 1 PiB.
+const MAX_FREE_BYTES: u64 = 1 << 50;
 
 impl NoticeSettings {
     /// Refuse a period of zero or one that is surely a typing mistake.
@@ -76,6 +78,12 @@ impl NoticeSettings {
             return Err(format!(
                 "notices.min_free_disk_percent must be from 0 to 100; got {}",
                 self.min_free_disk_percent
+            ));
+        }
+        if self.min_free_disk_bytes > MAX_FREE_BYTES {
+            return Err(format!(
+                "notices.min_free_disk_bytes must be from 0 to {MAX_FREE_BYTES} (1 PiB); got {}",
+                self.min_free_disk_bytes
             ));
         }
         Ok(())

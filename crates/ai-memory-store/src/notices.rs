@@ -5,10 +5,10 @@
 //! project, and the caller keeps only what [`ReaderPool::projects_admitting`]
 //! returns, which asks the same choke point as every other project access.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 use ai_memory_core::{OwnerFilter, ProjectId, UserId, WorkspaceId};
-use rusqlite::{Connection, OptionalExtension, params, types::Value};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::project_authz::{
     ProjectAccess, ProjectPrincipal, ScopeCaller, authorize_project, resolve_project_authz,
@@ -42,20 +42,37 @@ pub struct FailedSummaries {
     pub oldest_at_us: Option<i64>,
     /// When the last of them failed (Unix microseconds).
     pub newest_at_us: Option<i64>,
+    /// When the last try of the newest failure began, also when that one was
+    /// made good since (Unix microseconds). Solving one does not change it.
+    pub last_try_us: Option<i64>,
 }
 
-/// Latest pages with no vector of the configured embedder.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Latest pages of one project with no vector of the configured embedder.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingEmbeddings {
+    /// The project.
+    pub project: NoticeProject,
     /// Pages with text and no vector, counted up to
     /// [`MISSING_EMBEDDINGS_COUNTED`].
     pub pages: u64,
     /// Of the latest pages, those whose last attempt failed and that have no
     /// vector at all.
     pub failed: u64,
+    /// The names of the project lead to it and to no other, so an operation
+    /// that takes names reaches it.
+    pub by_name: bool,
 }
 
-/// Things of one project that have waited since before a given time.
+/// How long something waits before it is late.
+#[derive(Debug, Clone, Copy)]
+pub struct Overdue {
+    /// The time now (Unix microseconds).
+    pub now_us: i64,
+    /// What is waited before that (microseconds).
+    pub after_us: i64,
+}
+
+/// Things of one project that have waited too long.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectBacklog {
     /// Where they wait.
@@ -64,9 +81,29 @@ pub struct ProjectBacklog {
     pub count: u64,
     /// When the first of them arrived (Unix microseconds).
     pub oldest_at_us: i64,
-    /// When the last of them arrived (Unix microseconds).
-    pub newest_at_us: i64,
+    /// When the last one that ever waited too long arrived, also when it was
+    /// solved since (Unix microseconds). Solving one does not change it.
+    pub last_late_us: i64,
 }
+
+/// The SQL of one kind of thing that waits, always under the alias `item`.
+struct Queue {
+    /// `table item ON …`: those that wait, of the project `p`.
+    waiting: String,
+    /// `table item WHERE …`: all of `:workspace` and `:project`.
+    all: String,
+    /// When it arrived.
+    arrived: &'static str,
+    /// When it stopped waiting; `NULL` when it has not, or nobody knows.
+    solved: &'static str,
+    /// The value of `:owner`, when the conditions have it.
+    owner: Option<String>,
+}
+
+/// The characters `str::trim` takes out: those with the Unicode property
+/// `White_Space`.
+const BLANKS: &str = "\t\n\u{b}\u{c}\r \u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\
+     \u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
 
 /// A project whose current lint report has warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,148 +183,258 @@ impl ReaderPool {
                  FROM session_consolidation_jobs job \
                  WHERE {UNRECOVERED_FAILED_CONSOLIDATION_JOB} AND job.completed_at >= ?1"
             );
-            Ok(conn.query_row(&sql, [since_us], |row| {
+            let mut failed = conn.query_row(&sql, [since_us], |row| {
                 Ok(FailedSummaries {
                     count: unsigned(row.get(0)?),
                     oldest_at_us: row.get(1)?,
                     newest_at_us: row.get(2)?,
+                    last_try_us: None,
                 })
-            })?)
+            })?;
+            if failed.count > 0 {
+                // One made good by a page written later keeps its row, and only
+                // such a completed row still has its error. The time of the
+                // failure is gone from it, so the last try dates them all.
+                failed.last_try_us = conn.query_row(
+                    "SELECT MAX(COALESCE(started_at, requested_at)) \
+                     FROM session_consolidation_jobs \
+                     WHERE state IN ('failed', 'completed') AND completed_at >= ?1 \
+                       AND (state = 'failed' OR last_error IS NOT NULL)",
+                    [since_us],
+                    |row| row.get(0),
+                )?;
+            }
+            Ok(failed)
         })
         .await
     }
 
-    /// Latest pages without a vector of `(provider, model, dim)`. The text of a
-    /// page is read only when it has no vector, to leave out the empty ones,
-    /// which no embedder covers.
+    /// Latest pages without a vector of `(provider, model, dim)`, by project.
+    /// The text of a page is read only when it has no vector, to leave out the
+    /// blank ones, which no embedder covers.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn missing_embeddings(
         &self,
         (provider, model, dim): (String, String, u32),
-    ) -> StoreResult<MissingEmbeddings> {
+    ) -> StoreResult<Vec<MissingEmbeddings>> {
         self.with_conn(move |conn| {
-            let pages: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM ( \
-                     SELECT 1 FROM pages pg \
-                     WHERE pg.is_latest = 1 \
-                       AND NOT EXISTS (SELECT 1 FROM page_embeddings pe \
-                                       WHERE pe.page_id = pg.id AND pe.provider = ?1 \
-                                         AND pe.model = ?2 AND pe.dim = ?3) \
-                       AND TRIM(pg.body) <> '' \
-                     LIMIT ?4)",
-                params![
-                    provider,
-                    model,
-                    dim,
-                    i64::try_from(MISSING_EMBEDDINGS_COUNTED).unwrap_or(i64::MAX)
-                ],
-                |row| row.get(0),
+            // `embed` skips a page that `str::trim` leaves empty, so the same
+            // characters are taken out here.
+            let mut stmt = conn.prepare(
+                "SELECT p.workspace_id, p.id, w.name, p.name, \
+                        (SELECT COUNT(*) FROM ( \
+                             SELECT 1 FROM pages pg \
+                             WHERE pg.workspace_id = p.workspace_id AND pg.project_id = p.id \
+                               AND pg.is_latest = 1 \
+                               AND NOT EXISTS (SELECT 1 FROM page_embeddings pe \
+                                               WHERE pe.page_id = pg.id AND pe.provider = ?1 \
+                                                 AND pe.model = ?2 AND pe.dim = ?3) \
+                               AND TRIM(pg.body, ?5) <> '' \
+                             LIMIT ?4)) \
+                 FROM projects p JOIN workspaces w ON w.id = p.workspace_id",
             )?;
-            let failed: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM page_embed_failures f \
+            let mut namesake = conn.prepare(
+                "SELECT EXISTS (SELECT 1 FROM projects \
+                                WHERE workspace_id = ?1 AND id <> ?2 \
+                                  AND (name = ?3 OR canonical_name = ?3 OR legacy_name = ?3))",
+            )?;
+            let counted = i64::try_from(MISSING_EMBEDDINGS_COUNTED).unwrap_or(i64::MAX);
+            let mut rows = stmt.query(params![provider, model, dim, counted, BLANKS])?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                let pages = unsigned(row.get(4)?);
+                if pages == 0 {
+                    continue;
+                }
+                let project = project_of(row)?;
+                let shared: bool = namesake.query_row(
+                    params![
+                        project.workspace_id.as_bytes(),
+                        project.project_id.as_bytes(),
+                        project.project
+                    ],
+                    |row| row.get(0),
+                )?;
+                let named = |name: &str| !name.is_empty() && name.trim() == name;
+                found.push(MissingEmbeddings {
+                    pages,
+                    failed: 0,
+                    by_name: !shared && named(&project.workspace) && named(&project.project),
+                    project,
+                });
+            }
+            drop(rows);
+            let mut stmt = conn.prepare(
+                "SELECT pg.project_id, COUNT(*) FROM page_embed_failures f \
                  JOIN pages pg ON pg.id = f.page_id AND pg.is_latest = 1 \
-                 WHERE NOT EXISTS (SELECT 1 FROM page_embeddings pe WHERE pe.page_id = f.page_id)",
-                [],
-                |row| row.get(0),
+                 WHERE NOT EXISTS (SELECT 1 FROM page_embeddings pe WHERE pe.page_id = f.page_id) \
+                 GROUP BY pg.project_id",
             )?;
-            Ok(MissingEmbeddings {
-                pages: unsigned(pages),
-                failed: unsigned(failed),
-            })
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id = ProjectId::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+                let failed = unsigned(row.get(1)?);
+                if let Some(one) = found.iter_mut().find(|one| one.project.project_id == id) {
+                    one.failed = failed;
+                }
+            }
+            Ok(found)
         })
         .await
     }
 
-    /// Proposals staged before `before_us` that still wait for a decision, by
+    /// Proposals that have waited for a decision longer than `overdue`, by
     /// project.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn waiting_proposals(&self, before_us: i64) -> StoreResult<Vec<ProjectBacklog>> {
+    pub async fn waiting_proposals(&self, overdue: Overdue) -> StoreResult<Vec<ProjectBacklog>> {
         // Every column read is in the scope and status index: the row holds the
         // whole proposed page.
         self.backlog(
-            "auto_improve_proposals item ON item.workspace_id = p.workspace_id \
-                 AND item.project_id = p.id AND item.status = 'pending' \
-                 AND item.staged_at < ?1",
-            "item.staged_at",
-            vec![Value::Integer(before_us)],
+            Queue {
+                waiting: "auto_improve_proposals item ON item.workspace_id = p.workspace_id \
+                          AND item.project_id = p.id AND item.status = 'pending'"
+                    .to_owned(),
+                all: "auto_improve_proposals item WHERE item.workspace_id = :workspace \
+                      AND item.project_id = :project AND item.status IN \
+                          ('pending', 'approved', 'rejected', 'conflict', 'failed')"
+                    .to_owned(),
+                arrived: "item.staged_at",
+                solved: "item.decided_at",
+                owner: None,
+            },
+            overdue,
         )
         .await
     }
 
-    /// Messages sent before `before_us` that no session of the project they are
-    /// for has taken, by that project. An expired one no longer waits.
+    /// Messages that have waited longer than `overdue` and that no session of
+    /// the project they are for has taken, by that project. One for every
+    /// session was taken once one of them read it, although it stays pending
+    /// for the others. An expired one no longer waits.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
-    pub async fn waiting_messages(&self, before_us: i64) -> StoreResult<Vec<ProjectBacklog>> {
+    pub async fn waiting_messages(&self, overdue: Overdue) -> StoreResult<Vec<ProjectBacklog>> {
         self.backlog(
-            "agent_messages item ON item.to_workspace_id = p.workspace_id \
-                 AND item.to_project_id = p.id AND item.state = 'pending' \
-                 AND item.created_at < ?1 \
-                 AND (item.expires_at IS NULL OR item.expires_at > ?2)",
-            "item.created_at",
-            vec![Value::Integer(before_us), Value::Integer(now_us())],
+            Queue {
+                waiting: format!(
+                    "agent_messages item ON item.to_workspace_id = p.workspace_id \
+                     AND item.to_project_id = p.id AND item.state = 'pending' \
+                     AND (item.expires_at IS NULL OR item.expires_at > {}) \
+                     AND NOT EXISTS (SELECT 1 FROM agent_message_receipts r \
+                                     WHERE r.message_id = item.id)",
+                    overdue.now_us
+                ),
+                all: "agent_messages item WHERE item.to_workspace_id = :workspace \
+                      AND item.to_project_id = :project AND item.state IN \
+                          ('pending', 'editing', 'claimed', 'cancelled')"
+                    .to_owned(),
+                arrived: "item.created_at",
+                solved: "COALESCE(item.claimed_at, item.cancelled_at, \
+                         (SELECT MIN(r.claimed_at) FROM agent_message_receipts r \
+                          WHERE r.message_id = item.id), item.expires_at)",
+                owner: None,
+            },
+            overdue,
         )
         .await
     }
 
-    /// Open handoffs from before `before_us`, by project, of those `owner` may
-    /// list: a handoff belongs to its operator.
+    /// Handoffs open for longer than `overdue`, by project, of those `owner`
+    /// may list: a handoff belongs to its operator.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
     pub async fn waiting_handoffs(
         &self,
-        before_us: i64,
+        overdue: Overdue,
         owner: &OwnerFilter,
     ) -> StoreResult<Vec<ProjectBacklog>> {
-        let mut values = vec![Value::Integer(before_us)];
-        let owned = match owner {
-            OwnerFilter::Any => "",
-            OwnerFilter::Unattributed => " AND item.owner_user IS NULL",
-            OwnerFilter::User(user) => {
-                values.push(Value::Text(user.clone()));
-                " AND (item.owner_user IS NULL OR item.owner_user = ?2)"
-            }
+        let (owned, owner) = match owner {
+            OwnerFilter::Any => ("", None),
+            OwnerFilter::Unattributed => (" AND item.owner_user IS NULL", None),
+            OwnerFilter::User(user) => (
+                " AND (item.owner_user IS NULL OR item.owner_user = :owner)",
+                Some(user.clone()),
+            ),
         };
         self.backlog(
-            &format!(
-                "handoffs item ON item.workspace_id = p.workspace_id \
-                     AND item.project_id = p.id AND item.state = 'open' \
-                     AND item.created_at < ?1{owned}"
-            ),
-            "item.created_at",
-            values,
+            Queue {
+                waiting: format!(
+                    "handoffs item ON item.workspace_id = p.workspace_id \
+                     AND item.project_id = p.id AND item.state = 'open'{owned}"
+                ),
+                // An expired row does not say when. The server expires the
+                // automatic ones all the time, as new ones replace them, so
+                // only one written by hand is taken for one that was late.
+                all: format!(
+                    "handoffs item WHERE item.workspace_id = :workspace AND item.project_id = :project \
+                     AND (item.state <> 'expired' OR item.manual = 1 \
+                          OR item.from_session_id IS NULL){owned}"
+                ),
+                arrived: "item.created_at",
+                solved: "item.accepted_at",
+                owner,
+            },
+            overdue,
         )
         .await
     }
 
-    async fn backlog(
-        &self,
-        waiting: &str,
-        arrived: &str,
-        values: Vec<Value>,
-    ) -> StoreResult<Vec<ProjectBacklog>> {
-        let sql = format!(
+    async fn backlog(&self, queue: Queue, overdue: Overdue) -> StoreResult<Vec<ProjectBacklog>> {
+        let Queue {
+            waiting,
+            all,
+            arrived,
+            solved,
+            owner,
+        } = queue;
+        let before_us = overdue.now_us.saturating_sub(overdue.after_us);
+        let waiting = format!(
             "SELECT p.workspace_id, p.id, w.name, p.name, \
                     COUNT(*), MIN({arrived}), MAX({arrived}) \
              FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
-             JOIN {waiting} GROUP BY p.id"
+             JOIN {waiting} AND {arrived} < :before GROUP BY p.id"
+        );
+        // Only what is newer than the last one that waits can change the answer.
+        let newest = format!(
+            "SELECT MAX({arrived}) FROM {all} \
+               AND {arrived} > :last AND {arrived} < :before \
+               AND COALESCE({solved} - {arrived} >= :after, 1)"
         );
         self.with_conn(move |conn| {
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            let mut stmt = conn.prepare(&waiting)?;
+            let mut values: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":before", &before_us)];
+            if let Some(owner) = &owner {
+                values.push((":owner", owner));
+            }
+            let mut rows = stmt.query(values.as_slice())?;
+            let mut newest = conn.prepare(&newest)?;
             let mut found = Vec::new();
             while let Some(row) = rows.next()? {
+                let project = project_of(row)?;
+                let last_waiting: i64 = row.get(6)?;
+                let mut values: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
+                    (":workspace", project.workspace_id.as_bytes()),
+                    (":project", project.project_id.as_bytes()),
+                    (":last", &last_waiting),
+                    (":before", &before_us),
+                    (":after", &overdue.after_us),
+                ];
+                if let Some(owner) = &owner {
+                    values.push((":owner", owner));
+                }
+                let last_late: Option<i64> =
+                    newest.query_row(values.as_slice(), |row| row.get(0))?;
                 found.push(ProjectBacklog {
-                    project: project_of(row)?,
                     count: unsigned(row.get(4)?),
                     oldest_at_us: row.get(5)?,
-                    newest_at_us: row.get(6)?,
+                    last_late_us: last_late.unwrap_or(last_waiting),
+                    project,
                 });
             }
             Ok(found)
@@ -328,11 +475,11 @@ impl ReaderPool {
         .await
     }
 
-    /// The names that lead to several projects of one workspace. The resolver
-    /// itself says whether a name is refused, so one it settles (the empty twin
-    /// of a repository's own name) is not here. Two names with the same
-    /// projects behind them are one entry. Reserved scopes and private profiles
-    /// are nobody's namesake.
+    /// The names that lead to several projects of one workspace, ordered by
+    /// name. The resolver itself says whether a name is refused, so one it
+    /// settles (the empty twin of a repository's own name) is not here. Two
+    /// names may have the same projects behind them. Reserved scopes and private
+    /// profiles are nobody's namesake.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -354,7 +501,7 @@ impl ReaderPool {
                     Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, String>(1)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut groups: BTreeMap<Vec<[u8; 16]>, SharedProjectName> = BTreeMap::new();
+            let mut found = Vec::new();
             for (workspace, name) in shared {
                 let workspace_id = WorkspaceId::from_slice(&workspace)?;
                 match crate::project_coordinates::resolve(conn, workspace_id, &name) {
@@ -364,16 +511,10 @@ impl ReaderPool {
                 }
                 let projects = namesakes(conn, workspace_id, &name)?;
                 if projects.len() > 1 {
-                    let ids = projects
-                        .iter()
-                        .map(|one| *one.project.project_id.as_bytes())
-                        .collect();
-                    groups
-                        .entry(ids)
-                        .or_insert(SharedProjectName { name, projects });
+                    found.push(SharedProjectName { name, projects });
                 }
             }
-            Ok(groups.into_values().collect())
+            Ok(found)
         })
         .await
     }

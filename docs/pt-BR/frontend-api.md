@@ -1476,7 +1476,7 @@ A interface escreve o texto do aviso a partir de `kind`, `count` e `params`. Os 
 | `embedding_provider` | `error` | 1 | os mesmos, sem `task` | administrador |
 | `low_disk` | `error` ou `warning` | 1 | `free_bytes`, `total_bytes` | administrador |
 | `failed_summaries` | `warning` | sessões | `days`, `last_failed_at` | administrador |
-| `missing_embeddings` | `warning` | páginas, contadas até 1000 | `failed`, e `at_least` quando a contagem parou | administrador |
+| `missing_embeddings` | `warning` | páginas, contadas até 1000 por projeto | `projects`: quantos projetos ele conta, `failed`, `at_least`: se alguma contagem parou em 1000 | administrador |
 | `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrador |
 | `shared_project_name` | `warning` | projetos | `name`, `projects` | quem pode ler dois ou mais deles, e só com esses |
 | `waiting_messages` | `warning` | mensagens | `days` | quem pode ler o projeto |
@@ -1485,19 +1485,31 @@ A interface escreve o texto do aviso a partir de `kind`, `count` e `params`. Os 
 | `lint_warnings` | `suggestion` | avisos | `findings`, `report_path`, `reported_at` | quem pode escrever no projeto |
 | `source_unavailable` | `warning` | 1 | `source`: o `kind` que não pôde ser verificado | administrador quando a fonte é do servidor, todos nos outros casos |
 
+Há um `missing_embeddings` por projeto, com o `workspace` e o `project` dele. Quando mais
+de cinco projetos têm páginas sem vetor, um aviso só conta todos, com `workspace`,
+`project` e `operation` `null`. Uma mensagem para todas as sessões de um projeto deixa de
+esperar quando uma sessão a lê.
+
 `since` é quando começou o mais antigo do que foi contado, e `null` quando o servidor
 não sabe. O texto do erro de um provedor nunca é enviado.
 
 `operation` é uma entrada de `GET /api/v1/assistant/operations` que resolve o aviso, com
-os argumentos. Só vem para quem pode executá-la; para os outros é `null`. Nada roda
+os argumentos. Só vem para quem pode executá-la; para os outros é `null`. Também é `null`
+quando nenhuma operação resolve, como num projeto cujo nome leva também a outro. Nada roda
 sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
 
 **`id`** continua o mesmo enquanto o problema é o mesmo, e assim o cliente pode lembrar
-que a pessoa o dispensou. Renomear um projeto ou resolver parte do problema mantém o id.
-Uma falha nova, uma espera que passa do limite depois, ou um relatório de lint com outros
-avisos recebe outro. `low_disk`, `reclaimable_space`, `missing_embeddings` e
-`source_unavailable` são estados: têm um id por servidor, embedder ou fonte, também quando
-voltam.
+que a pessoa o dispensou. Renomear um projeto ou resolver qualquer parte do problema,
+inclusive a mais nova, mantém o id. Uma falha nova ou outra coisa que passa do prazo de
+espera recebe outro. Os demais são estados, com um id só, também quando voltam: `low_disk`
+e `reclaimable_space` por servidor, `missing_embeddings` por embedder e projeto (e mais um
+para o aviso que conta todos), `lint_warnings` por projeto, `shared_project_name` por nome
+de um workspace e `source_unavailable` por fonte.
+
+`model_provider` e `embedding_provider` recebem outro id a cada pane, reconhecida pela
+última chamada que funcionou. O servidor guarda isso só em memória: quando nenhuma chamada
+funcionou desde o início, o id vem do início do servidor. Por isso a mesma pane pode ter
+outro id depois de reiniciar, e um aviso dispensado pode voltar.
 
 O que foi medido vale por 30 segundos para a mesma pessoa, então um problema recém-resolvido
 ainda pode aparecer. A permissão é conferida a cada requisição: um projeto cujo acesso

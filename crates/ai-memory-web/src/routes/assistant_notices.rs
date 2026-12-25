@@ -9,8 +9,9 @@
 //! Everything found passes [`shown_to`] on its way out, also when it comes from
 //! the cache: a grant that ended a second ago hides its project at once.
 //!
-//! A notice carries numbers and names, never a sentence, and never the text of
-//! a provider's error, which can quote a key or an address.
+//! A notice carries numbers and names, and never the text of a provider's error,
+//! which can quote a key or an address. The screen writes its own sentences; the
+//! model gets those of [`in_plain_words`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,8 +21,8 @@ use ai_memory_core::{ActorContext, AuthLevel, AuthorizedViewer, OwnerFilter, Pro
 use ai_memory_llm::{ProviderHealthSnapshot, ProviderHealthStatus};
 use ai_memory_store::{
     AccessQuestion, DerivedIndexStatus, FailedSummaries, MISSING_EMBEDDINGS_COUNTED,
-    MissingEmbeddings, NoticeProject, ProjectAccess, ProjectBacklog, ProjectLint, ScopeCaller,
-    SessionConsolidationQueue, SharedNameProject, SharedProjectName, StoreResult,
+    MissingEmbeddings, NoticeProject, Overdue, ProjectAccess, ProjectBacklog, ProjectLint,
+    ScopeCaller, SessionConsolidationQueue, SharedNameProject, SharedProjectName, StoreResult,
 };
 use axum::Json;
 use axum::extract::{Extension, Query, State};
@@ -42,6 +43,9 @@ use crate::state::WebState;
 pub(crate) const MAX_NOTICES: usize = 50;
 /// How long what was measured for a person is used again.
 pub(crate) const KEPT_FOR: Duration = Duration::from_secs(30);
+/// Projects without vectors told one by one. With more of them, one notice
+/// tells of all.
+const PROJECTS_TOLD_APART: usize = 5;
 
 const MINUTE_US: i64 = 60 * 1_000_000;
 const DAY_US: i64 = 24 * 60 * MINUTE_US;
@@ -81,7 +85,40 @@ impl NoticeKind {
             Self::LintWarnings => "lint_warnings",
         }
     }
+
+    /// The same in everyday words, for a sentence.
+    const fn what_it_checks(self) -> &'static str {
+        match self {
+            Self::ModelProvider => "the language model",
+            Self::EmbeddingProvider => "the model that lets pages be found by meaning",
+            Self::LowDisk => "the free disk space",
+            Self::FailedSummaries => "the session summaries",
+            Self::MissingEmbeddings => "which pages cannot be found by meaning",
+            Self::SharedProjectName => "the names that several projects share",
+            Self::WaitingMessages => "the messages nobody read",
+            Self::SourceUnavailable => "one of the things it measures",
+            Self::ReclaimableSpace => "the space the database could give back",
+            Self::WaitingHandoffs => "the handoffs nobody continued",
+            Self::WaitingProposals => "the proposed page changes nobody decided on",
+            Self::LintWarnings => "the warnings about pages",
+        }
+    }
 }
+
+const ALL_KINDS: [NoticeKind; 12] = [
+    NoticeKind::ModelProvider,
+    NoticeKind::EmbeddingProvider,
+    NoticeKind::LowDisk,
+    NoticeKind::FailedSummaries,
+    NoticeKind::MissingEmbeddings,
+    NoticeKind::SharedProjectName,
+    NoticeKind::WaitingMessages,
+    NoticeKind::SourceUnavailable,
+    NoticeKind::ReclaimableSpace,
+    NoticeKind::WaitingHandoffs,
+    NoticeKind::WaitingProposals,
+    NoticeKind::LintWarnings,
+];
 
 /// The most severe first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -160,8 +197,9 @@ impl Notice {
 }
 
 /// The id of a problem, from what makes it that one and not another of its
-/// kind. It never comes from a name, so renaming a project keeps it, and never
-/// from the count, so solving part of the problem keeps it too.
+/// kind. It never comes from what a project is called now, so a rename keeps it,
+/// and never from the count or from the things that are left, so solving part of
+/// the problem keeps it too.
 fn notice_id(kind: NoticeKind, problem: &[&[u8]]) -> String {
     let mut hash = Sha256::new();
     for part in problem {
@@ -211,6 +249,14 @@ enum Found {
     },
     /// Told only with the projects the person may read, so it is written later.
     SharedName(SharedProjectName),
+    /// For administrators, and written later: how many projects there are says
+    /// whether they are told apart.
+    MissingEmbeddings {
+        projects: Vec<MissingEmbeddings>,
+        severity: Severity,
+        /// The embedder whose vectors are missing.
+        embedder: String,
+    },
 }
 
 impl Found {
@@ -218,13 +264,18 @@ impl Found {
         match self {
             Self::Server(_) | Self::Source(_) => Vec::new(),
             Self::Project { about, need, .. } => vec![(about.0, about.1, *need)],
-            Self::SharedName(shared) => shared.projects.iter().map(read_of).collect(),
+            Self::SharedName(shared) => {
+                let namesakes = shared.projects.iter();
+                namesakes.map(|one| read_of(&one.project)).collect()
+            }
+            Self::MissingEmbeddings { projects, .. } => {
+                projects.iter().map(|one| read_of(&one.project)).collect()
+            }
         }
     }
 }
 
-fn read_of(namesake: &SharedNameProject) -> AccessQuestion {
-    let project = &namesake.project;
+fn read_of(project: &NoticeProject) -> AccessQuestion {
     (
         project.workspace_id,
         project.project_id,
@@ -323,6 +374,7 @@ async fn shown_to(
         .projects_admitting(reader.caller, questions)
         .await?;
     let mut shown = Vec::new();
+    let mut named = HashSet::new();
     for one in found {
         let notice = match one {
             Found::Server(notice) if reader.is_admin() => notice.clone(),
@@ -342,14 +394,36 @@ async fn shown_to(
                 let visible: Vec<&SharedNameProject> = shared
                     .projects
                     .iter()
-                    .filter(|namesake| admitted.contains(&read_of(namesake)))
+                    .filter(|namesake| admitted.contains(&read_of(&namesake.project)))
                     .collect();
                 // With one left, the name leads to a single project as far as
                 // this person can know.
                 if visible.len() < 2 || !visible.iter().any(|one| wanted(&one.project.project_id)) {
                     continue;
                 }
+                // Two names of the same projects are one problem. Which projects
+                // they are is only known here: another name may differ by one
+                // that this person may not read.
+                let same: Vec<ProjectId> =
+                    visible.iter().map(|one| one.project.project_id).collect();
+                if !named.insert(same) {
+                    continue;
+                }
                 shared_name_notice(&shared.name, &visible)
+            }
+            Found::MissingEmbeddings { .. } if !reader.is_admin() => continue,
+            Found::MissingEmbeddings {
+                projects,
+                severity,
+                embedder,
+            } => {
+                let visible: Vec<&MissingEmbeddings> = projects
+                    .iter()
+                    .filter(|one| wanted(&one.project.project_id))
+                    .filter(|one| admitted.contains(&read_of(&one.project)))
+                    .collect();
+                shown.extend(missing_notices(&visible, *severity, embedder));
+                continue;
             }
         };
         shown.push(notice);
@@ -364,11 +438,53 @@ async fn shown_to(
     Ok(shown)
 }
 
-fn shared_name_notice(name: &str, namesakes: &[&SharedNameProject]) -> Notice {
-    let ids: Vec<&[u8]> = namesakes
+/// One notice for each project, or one for all when they are many: `embed` runs
+/// on a single project, so that one has no operation.
+fn missing_notices(
+    projects: &[&MissingEmbeddings],
+    severity: Severity,
+    embedder: &str,
+) -> Vec<Notice> {
+    let kind = NoticeKind::MissingEmbeddings;
+    let stopped = |one: &&MissingEmbeddings| one.pages >= MISSING_EMBEDDINGS_COUNTED;
+    let params = |projects: &[&MissingEmbeddings]| {
+        json!({
+            "projects": projects.len(),
+            "failed": projects.iter().map(|one| one.failed).sum::<u64>(),
+            "at_least": projects.iter().any(stopped),
+        })
+    };
+    if projects.len() > PROJECTS_TOLD_APART {
+        let pages = projects.iter().map(|one| one.pages).sum();
+        let problem = [embedder.as_bytes()];
+        return vec![Notice::new(kind, severity, pages, &problem).with(params(projects))];
+    }
+    projects
         .iter()
-        .map(|one| one.project.project_id.as_bytes().as_slice())
-        .collect();
+        .map(|one| {
+            let project = &one.project;
+            let problem: [&[u8]; 2] = [embedder.as_bytes(), project.project_id.as_bytes()];
+            let notice = Notice::new(kind, severity, one.pages, &problem)
+                .of(project)
+                .with(params(&[*one]));
+            // The operation takes the project by name.
+            if one.by_name {
+                notice.resolved_by(
+                    "embed",
+                    json!({ "workspace": project.workspace, "project": project.project }),
+                )
+            } else {
+                notice
+            }
+        })
+        .collect()
+}
+
+fn shared_name_notice(name: &str, namesakes: &[&SharedNameProject]) -> Notice {
+    let workspace_id = namesakes[0].project.workspace_id;
+    // The name is the problem: it stays the same when one of three projects is
+    // merged into another.
+    let problem: [&[u8]; 2] = [workspace_id.as_bytes(), name.as_bytes()];
     let names: Vec<&str> = namesakes
         .iter()
         .map(|one| one.project.project.as_str())
@@ -377,7 +493,7 @@ fn shared_name_notice(name: &str, namesakes: &[&SharedNameProject]) -> Notice {
         NoticeKind::SharedProjectName,
         Severity::Warning,
         namesakes.len() as u64,
-        &ids,
+        &problem,
     )
     .with(json!({ "name": name, "projects": names }));
     let workspace = &namesakes[0].project.workspace;
@@ -424,9 +540,12 @@ fn merge_of<'a>(
 async fn measure(state: &WebState, reader: &Reader) -> Vec<Found> {
     let limits = &state.notice_settings;
     let now_us = Timestamp::now().as_microsecond();
-    let days_ago = |days: u32| now_us - i64::from(days) * DAY_US;
+    let after = |days: u32| Overdue {
+        now_us,
+        after_us: i64::from(days) * DAY_US,
+    };
     let store = &state.reader;
-    let unanswered = days_ago(limits.unanswered_days);
+    let unanswered = after(limits.unanswered_days);
     let (server, names, proposals, lint, messages, handoffs) = tokio::join!(
         async {
             if reader.is_admin() {
@@ -436,7 +555,7 @@ async fn measure(state: &WebState, reader: &Reader) -> Vec<Found> {
             }
         },
         store.shared_project_names(),
-        store.waiting_proposals(days_ago(limits.pending_proposal_days)),
+        store.waiting_proposals(after(limits.pending_proposal_days)),
         store.projects_with_lint_warnings(),
         store.waiting_messages(unanswered),
         store.waiting_handoffs(unanswered, &reader.owner),
@@ -505,8 +624,8 @@ fn unavailable(source: NoticeKind) -> Notice {
     .with(json!({ "source": source.name() }))
 }
 
-/// Mail and proposals leave from the oldest, so the last one that is late is
-/// what tells one backlog from the next.
+/// The last one that was ever late tells a backlog from the next. It is the same
+/// after that one is solved: only another that becomes late makes a new problem.
 fn backlog_notice(
     kind: NoticeKind,
     severity: Severity,
@@ -515,7 +634,7 @@ fn backlog_notice(
     row: &ProjectBacklog,
 ) -> Found {
     let project = &row.project;
-    let last = row.newest_at_us.to_be_bytes();
+    let last = row.last_late_us.to_be_bytes();
     let problem: [&[u8]; 2] = [project.project_id.as_bytes(), &last];
     Found::Project {
         notice: Notice::new(kind, severity, row.count, &problem)
@@ -527,13 +646,12 @@ fn backlog_notice(
     }
 }
 
-/// A report is written again by each run, so its warnings tell the problem and
-/// not its date.
+/// A report is written again by each run, with fewer warnings when some were
+/// solved, and names only the first pages. So what is wrong with the project is
+/// one problem, whatever the warnings are.
 fn lint_notice(row: &ProjectLint) -> Found {
     let (project, report) = (&row.project, &row.report);
-    let warnings = report.warnings.to_be_bytes();
-    let mut problem: Vec<&[u8]> = vec![project.project_id.as_bytes(), &warnings];
-    problem.extend(report.warning_pages.iter().map(String::as_bytes));
+    let problem: [&[u8]; 1] = [project.project_id.as_bytes()];
     Found::Project {
         notice: Notice::new(
             NoticeKind::LintWarnings,
@@ -568,7 +686,7 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
         async {
             match embedder.clone() {
                 Some(identity) => store.missing_embeddings(identity).await,
-                None => Ok(MissingEmbeddings::default()),
+                None => Ok(Vec::new()),
             }
         },
         store.storage_status(),
@@ -584,7 +702,7 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
     });
     let missing = missing.unwrap_or_else(|error| {
         unread(NoticeKind::MissingEmbeddings, error);
-        MissingEmbeddings::default()
+        Vec::new()
     });
     match store.disk_space() {
         Ok(disk) => found.extend(low_disk_notice(limits, disk).map(Found::Server)),
@@ -608,7 +726,7 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
         providers,
         process: ProcessState::default(),
         derived: DerivedIndexStatus {
-            latest_pages_missing_embeddings: missing.pages,
+            latest_pages_missing_embeddings: missing.iter().map(|one| one.pages).sum(),
             ..DerivedIndexStatus::default()
         },
         storage: storage
@@ -624,8 +742,23 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
             dim,
         }),
     };
+    found.extend(told_by_checks(
+        limits, &snapshot, &summaries, &missing, started_ms,
+    ));
+    found
+}
+
+/// The notices of what the health checks report of `snapshot`.
+fn told_by_checks(
+    limits: &NoticeSettings,
+    snapshot: &HealthSnapshot,
+    summaries: &FailedSummaries,
+    missing: &[MissingEmbeddings],
+    started_ms: i64,
+) -> Vec<Found> {
+    let mut found = Vec::new();
     let mut tasks_told = false;
-    for check in checks(&snapshot) {
+    for check in checks(snapshot) {
         let severity = Severity::from(check.status);
         match check.id {
             "llm_provider" => found.push(Found::Server(role_notice(
@@ -648,23 +781,13 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
             }
             "missing_vectors" => {
                 let identity = snapshot.embedder.as_ref();
-                let problem = identity.map_or_else(String::new, |embedder| {
-                    format!("{}/{}/{}", embedder.provider, embedder.model, embedder.dim)
+                found.push(Found::MissingEmbeddings {
+                    projects: missing.to_vec(),
+                    severity,
+                    embedder: identity.map_or_else(String::new, |embedder| {
+                        format!("{}/{}/{}", embedder.provider, embedder.model, embedder.dim)
+                    }),
                 });
-                let params = json!({
-                    "failed": missing.failed,
-                    "at_least": missing.pages >= MISSING_EMBEDDINGS_COUNTED,
-                });
-                found.push(Found::Server(
-                    Notice::new(
-                        NoticeKind::MissingEmbeddings,
-                        severity,
-                        missing.pages,
-                        &[problem.as_bytes()],
-                    )
-                    .with(params)
-                    .resolved_by("embed", json!({ "all_projects": true })),
-                ));
             }
             "storage_reclaim" => {
                 let storage = snapshot.storage.unwrap_or_default();
@@ -681,7 +804,7 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
                 found.push(Found::Server(unavailable(NoticeKind::ReclaimableSpace)));
             }
             "consolidation_failed" => {
-                let last = summaries.newest_at_us.unwrap_or_default().to_be_bytes();
+                let last = summaries.last_try_us.unwrap_or_default().to_be_bytes();
                 found.push(Found::Server(
                     Notice::new(
                         NoticeKind::FailedSummaries,
@@ -805,6 +928,154 @@ fn task_notices(
         })
 }
 
+/// A name written by someone else, as a quoted text on one line.
+fn quoted(name: &str) -> String {
+    Value::from(super::assistant::one_line(name)).to_string()
+}
+
+fn counted(count: u64, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn readable_bytes(bytes: u64) -> String {
+    match bytes as f64 / 1e9 {
+        gigabytes if gigabytes >= 1.0 => format!("{gigabytes:.1} GB"),
+        gigabytes => format!("{:.0} MB", gigabytes * 1e3),
+    }
+}
+
+/// One notice as the model gets it: a common word for how much it matters, one
+/// sentence, and the call that prepares the operation. An id is only ever inside
+/// that call, and no name of a kind, a severity or a parameter is anywhere.
+pub(crate) fn in_plain_words(notice: &Notice) -> String {
+    let weight = match notice.severity {
+        Severity::Error => "urgent",
+        Severity::Warning => "attention",
+        Severity::Suggestion => "suggestion",
+    };
+    let mut line = format!("- {weight}: {}", sentence(notice));
+    if let Some(Remedy { id, arguments }) = &notice.operation {
+        let call = json!({ "operation": id, "params": arguments });
+        line.push_str(&format!(" Fix: {call}"));
+    }
+    line
+}
+
+fn sentence(notice: &Notice) -> String {
+    let params = &notice.params;
+    let text = |name: &str| params[name].as_str().unwrap_or_default();
+    let number = |name: &str| params[name].as_u64().unwrap_or_default();
+    let place = format!(
+        "the project {} of the workspace {}",
+        quoted(notice.project.as_deref().unwrap_or_default()),
+        quoted(notice.workspace.as_deref().unwrap_or_default()),
+    );
+    let failed_call = |what: &str| {
+        let code = match params["http_status"].as_u64() {
+            Some(code) => format!(" with the error code {code}"),
+            None => String::new(),
+        };
+        format!(
+            "{what}, {} of {}, failed on its last call{code}.",
+            quoted(text("model")),
+            quoted(text("provider")),
+        )
+    };
+    let waited = |one: &str, many: &str, how: &str| {
+        let days = counted(number("days"), "day", "days");
+        let things = counted(notice.count, one, many);
+        format!("In {place}, {things} waited more than {days} {how}.")
+    };
+    match notice.kind {
+        NoticeKind::ModelProvider => match text("task") {
+            "" => failed_call("The language model of the server"),
+            task => failed_call(&format!(
+                "The language model the server uses for {}",
+                quoted(&task.replace('_', " "))
+            )),
+        },
+        NoticeKind::EmbeddingProvider => {
+            failed_call("The model that lets pages be found by meaning")
+        }
+        NoticeKind::LowDisk => format!(
+            "The disk of the server is almost full: {} free of {}.",
+            readable_bytes(number("free_bytes")),
+            readable_bytes(number("total_bytes")),
+        ),
+        NoticeKind::FailedSummaries => format!(
+            "{} failed in the last {} without a replacement yet.",
+            counted(notice.count, "session summary", "session summaries"),
+            counted(number("days"), "day", "days"),
+        ),
+        NoticeKind::MissingEmbeddings => {
+            let place = match notice.project {
+                Some(_) => place,
+                None => counted(number("projects"), "project", "projects"),
+            };
+            let at_least = match params["at_least"].as_bool() {
+                Some(true) => "at least ",
+                _ => "",
+            };
+            let failed = match number("failed") {
+                0 => String::new(),
+                failed => format!(
+                    " The last try failed for {}.",
+                    counted(failed, "page", "pages")
+                ),
+            };
+            format!(
+                "In {place}, {at_least}{} cannot be found by meaning yet, only by exact words.\
+                 {failed}",
+                counted(notice.count, "page", "pages"),
+            )
+        }
+        NoticeKind::SharedProjectName => {
+            let names = params["projects"].as_array().into_iter().flatten();
+            let names: Vec<String> = names.filter_map(Value::as_str).map(quoted).collect();
+            format!(
+                "In the workspace {}, the name {} leads to {} projects ({}), so the server \
+                 cannot tell which one is meant.",
+                quoted(notice.workspace.as_deref().unwrap_or_default()),
+                quoted(text("name")),
+                notice.count,
+                names.join(", "),
+            )
+        }
+        NoticeKind::WaitingMessages => {
+            waited("message", "messages", "without being read by any session")
+        }
+        NoticeKind::WaitingHandoffs => waited(
+            "handoff",
+            "handoffs",
+            "for a session to continue the work described",
+        ),
+        NoticeKind::WaitingProposals => waited(
+            "proposed page change",
+            "proposed page changes",
+            "for someone to approve or reject",
+        ),
+        NoticeKind::SourceUnavailable => {
+            let checks = ALL_KINDS.iter().find(|kind| kind.name() == text("source"));
+            format!(
+                "The server could not check {} this time, so nothing is known about that.",
+                checks.map_or("one of the things it measures", |kind| kind
+                    .what_it_checks()),
+            )
+        }
+        NoticeKind::ReclaimableSpace => format!(
+            "The database takes {} of disk and {} of it is empty space that can be given back.",
+            readable_bytes(number("database_bytes")),
+            readable_bytes(number("reclaimable_bytes")),
+        ),
+        NoticeKind::LintWarnings => format!(
+            "The last review of the pages of {place} left {} to look at, listed in its page {}.",
+            counted(notice.count, "warning", "warnings"),
+            quoted(text("report_path")),
+        ),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct NoticesQuery {
     workspace: Option<String>,
@@ -918,6 +1189,64 @@ mod tests {
         .map(|status| status == ProviderHealthStatus::Error)
     }
 
+    /// The kinds and severities told of `snapshot`, with their parameters.
+    fn told(snapshot: &HealthSnapshot) -> Vec<Notice> {
+        let limits = NoticeSettings::default();
+        let found = told_by_checks(&limits, snapshot, &FailedSummaries::default(), &[], 1);
+        let notices = found.into_iter().map(|one| match one {
+            Found::Server(notice) => notice,
+            other => panic!("not of the server: {other:?}"),
+        });
+        notices.collect()
+    }
+
+    fn at_rest() -> HealthSnapshot {
+        HealthSnapshot {
+            ingest: ai_memory_core::IngestMetrics::default().snapshot(),
+            providers: ProviderHealthSnapshot::default(),
+            process: ProcessState::default(),
+            derived: DerivedIndexStatus::default(),
+            storage: Some(ai_memory_store::StorageStatus::default()),
+            consolidation: SessionConsolidationQueue::default(),
+            embedder: None,
+        }
+    }
+
+    #[test]
+    fn space_that_cannot_be_read_is_told_and_not_passed_over() {
+        assert_eq!(told(&at_rest()), []);
+        let unread = told(&HealthSnapshot {
+            storage: None,
+            ..at_rest()
+        });
+        assert_eq!(unread.len(), 1, "{unread:?}");
+        assert_eq!(unread[0].kind, NoticeKind::SourceUnavailable);
+        assert_eq!(unread[0].params, json!({ "source": "reclaimable_space" }));
+    }
+
+    #[test]
+    fn each_task_whose_provider_fails_is_told_apart() {
+        let mut snapshot = at_rest();
+        let chain = |task, status| LlmTaskChainHealthSnapshot {
+            task,
+            provider: "p".into(),
+            model: "m".into(),
+            status,
+            candidates: Vec::new(),
+        };
+        let tasks = LlmWorkload::ALL;
+        snapshot.providers.llm_task_chains = vec![
+            chain(tasks[0], ProviderHealthStatus::Error),
+            chain(tasks[1], ProviderHealthStatus::Ok),
+            chain(tasks[2], ProviderHealthStatus::Error),
+        ];
+        let notices = told(&snapshot);
+        let named: Vec<&Value> = notices.iter().map(|one| &one.params["task"]).collect();
+        assert_eq!(named, [tasks[0].config_key(), tasks[2].config_key()]);
+        assert_ne!(notices[0].id, notices[1].id);
+        assert!(in_plain_words(&notices[0]).contains("failed on its last call"));
+    }
+
     #[test]
     fn a_provider_error_counts_for_fifteen_minutes_and_until_a_call_works() {
         assert_eq!(errors_left(minutes_ago(14), None), [true; 3]);
@@ -950,7 +1279,7 @@ mod tests {
         assert_ne!(id(minutes_ago(1), None, 5), id(minutes_ago(1), None, 6));
     }
 
-    fn server_short_of_disk() -> (tempfile::TempDir, WebState) {
+    fn server_short_of_disk() -> (tempfile::TempDir, ai_memory_store::Store, WebState) {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = ai_memory_store::Store::open(tmp.path()).unwrap();
         let wiki = ai_memory_wiki::Wiki::new(tmp.path(), store.writer.clone()).unwrap();
@@ -959,7 +1288,7 @@ mod tests {
             ..NoticeSettings::default()
         };
         let state = WebState::new(store.reader.clone(), wiki).with_notice_settings(settings);
-        (tmp, state)
+        (tmp, store, state)
     }
 
     fn reader(level: AuthLevel) -> Reader {
@@ -977,20 +1306,40 @@ mod tests {
     /// measured for.
     #[tokio::test]
     async fn what_was_measured_of_the_server_leaves_only_to_an_administrator() {
-        let (_tmp, state) = server_short_of_disk();
-        let found = [Found::Server(unavailable(NoticeKind::LowDisk))];
+        let (_tmp, store, state) = server_short_of_disk();
+        let workspace_id = store.writer.get_or_create_workspace("w").await.unwrap();
+        let made = store.writer.get_or_create_project(workspace_id, "p", None);
+        let bare = MissingEmbeddings {
+            project: NoticeProject {
+                workspace_id,
+                project_id: made.await.unwrap(),
+                workspace: "w".into(),
+                project: "p".into(),
+            },
+            pages: 1,
+            failed: 0,
+            by_name: true,
+        };
+        let found = [
+            Found::Server(unavailable(NoticeKind::LowDisk)),
+            Found::MissingEmbeddings {
+                projects: vec![bare],
+                severity: Severity::Warning,
+                embedder: "e".into(),
+            },
+        ];
         let person = reader(AuthLevel::User);
         let shown = shown_to(&state, &person, &found, None).await.unwrap();
         assert_eq!(shown, []);
         let root = reader(AuthLevel::Root);
         let shown = shown_to(&state, &root, &found, None).await.unwrap();
-        assert_eq!(shown.len(), 1);
+        assert_eq!(shown.len(), 2);
     }
 
     /// Nor is the server measured for anyone else.
     #[tokio::test]
     async fn the_server_is_measured_only_for_an_administrator() {
-        let (_tmp, state) = server_short_of_disk();
+        let (_tmp, _store, state) = server_short_of_disk();
         assert!(measure(&state, &reader(AuthLevel::User)).await.is_empty());
         let found = measure(&state, &reader(AuthLevel::Root)).await;
         assert!(matches!(found.as_slice(), [Found::Server(_)]), "{found:?}");

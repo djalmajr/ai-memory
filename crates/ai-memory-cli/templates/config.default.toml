@@ -1045,7 +1045,7 @@ brief_on_project_change = false
 # and proposals, messages and handoffs that wait. `enabled = false` leaves the
 # list empty. The days and minutes say how recent a failure or how old a wait has
 # to be. Free disk under min_free_disk_percent is a warning, and under
-# min_free_disk_bytes an error; 0 turns either off.
+# min_free_disk_bytes (at most 1 PiB) an error; 0 turns either off.
 # Env equivalents: `AI_MEMORY_NOTICES__<KEY>`.
 # [notices]
 # enabled = true

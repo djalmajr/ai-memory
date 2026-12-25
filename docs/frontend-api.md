@@ -1490,7 +1490,7 @@ names in `params`, `workspace` and `project` come from people: escape them.
 | `embedding_provider` | `error` | 1 | the same, without `task` | administrator |
 | `low_disk` | `error` or `warning` | 1 | `free_bytes`, `total_bytes` | administrator |
 | `failed_summaries` | `warning` | sessions | `days`, `last_failed_at` | administrator |
-| `missing_embeddings` | `warning` | pages, counted up to 1000 | `failed`, and `at_least` when the count stopped | administrator |
+| `missing_embeddings` | `warning` | pages, counted up to 1000 for each project | `projects`: how many projects it counts, `failed`, `at_least`: whether a count stopped at 1000 | administrator |
 | `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrator |
 | `shared_project_name` | `warning` | projects | `name`, `projects` | who may read two or more of them, and only with those |
 | `waiting_messages` | `warning` | messages | `days` | who may read the project |
@@ -1499,19 +1499,33 @@ names in `params`, `workspace` and `project` come from people: escape them.
 | `lint_warnings` | `suggestion` | warnings | `findings`, `report_path`, `reported_at` | who may write the project |
 | `source_unavailable` | `warning` | 1 | `source`: the `kind` that could not be checked | administrator when the source is about the server, everyone otherwise |
 
+There is one `missing_embeddings` for each project, with its `workspace` and `project`.
+When more than five projects have pages without vectors, one notice counts them all,
+with `workspace`, `project` and `operation` `null`. A message for every session of a
+project stops waiting once one session reads it.
+
 `since` is when the oldest thing counted began, and `null` when the server does not
 know. The text of a provider's error is never sent.
 
 `operation` is an entry of `GET /api/v1/assistant/operations` that resolves the notice,
 with its arguments. It comes only to a caller who may run it, and is `null`
-otherwise. Nothing runs by itself: show it as a proposal and confirm it as any other.
+otherwise. It is also `null` when no operation can do it, as for a project whose name
+leads to another one too. Nothing runs by itself: show it as a proposal and confirm it
+as any other.
 
 **`id`** stays the same while the problem is the same, so a client can remember that
-a person dismissed it. Renaming a project or solving part of the problem keeps it. A
-new failure, a wait that passes its limit later, or a lint report with other warnings
-gets another. `low_disk`, `reclaimable_space`, `missing_embeddings` and
-`source_unavailable` are states: they have one id for each server, embedder or source,
-also when they come back.
+a person dismissed it. Renaming a project or solving any part of the problem, the
+newest included, keeps it. A new failure or another thing that waits past its limit
+gets another. The others are states, with one id also when they come back: `low_disk`
+and `reclaimable_space` for the server, `missing_embeddings` for each embedder and
+project (and one more for the notice that counts them all), `lint_warnings` for each
+project, `shared_project_name` for each name of a workspace, and `source_unavailable`
+for each source.
+
+`model_provider` and `embedding_provider` get another id with each outage, told from
+the last call that worked. The server keeps that in memory: when no call worked since
+it started, the id comes from the start, so the same outage may have another id after a
+restart and a dismissed notice may come back.
 
 What was measured is used again for 30 seconds for the same person, so a problem just
 solved may still be there. Permissions are checked on every request: a project whose

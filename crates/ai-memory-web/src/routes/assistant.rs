@@ -865,6 +865,14 @@ impl TurnContext {
         self.permissions.offered().next().is_some()
     }
 
+    /// Whether a call of `notices` has every project, whatever it names: no
+    /// project is open nor mentioned, and the access may look across them.
+    fn lists_all_notices(&self) -> bool {
+        self.scope.is_none()
+            && !self.mentions.asked_projects
+            && self.caller != ScopeCaller::ProxyUser
+    }
+
     /// Whether the prompt of this turn offers some proposal tool. Without a
     /// scope the grant is only known per target, so they are offered.
     fn offers_proposals(&self) -> bool {
@@ -952,8 +960,9 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
-    /// The notices were read. They answer by themselves, also when there is
-    /// none: no page has to be listed or searched for after them.
+    /// The notices were read: once is enough for a turn. They tell what the
+    /// server measured and not what the pages say, so they take the place of no
+    /// listing and of no search.
     noticed: bool,
 }
 
@@ -2326,7 +2335,6 @@ impl Planning<'_> {
             && !self.calls.is_empty()
             && self.sources.searches.is_empty()
             && !self.sources.listed_entries
-            && !self.sources.noticed
             && self.sources.reads.is_empty()
             && !self.not_permitted
             && !self.proposing()
@@ -2457,9 +2465,19 @@ impl Planning<'_> {
                 escape_third_party(&missing.join("; "))
             ));
         }
-        let found = !citations.is_empty() || !self.sources.reads.is_empty() || self.sources.noticed;
+        let found = !citations.is_empty() || !self.sources.reads.is_empty();
         if self.calls.is_empty() || self.proposing() || self.not_permitted || found {
             return None;
+        }
+        if !self.sources.listed && self.sources.noticed {
+            // The model has not written its answer yet, so nothing tells here
+            // whether it is about to say that some page does not exist.
+            return Some(
+                "The notices say what the server measured, not what the pages say, and this turn \
+                 has not listed any pages. Call `recent` now, with the project or the folder the \
+                 question is about, before you conclude anything."
+                    .to_string(),
+            );
         }
         if !self.sources.listed {
             return Some(
@@ -2586,6 +2604,17 @@ impl Planning<'_> {
     /// Run one tool call: its step event, its proposal when there is one, and
     /// its result for the model.
     async fn run_tool(&mut self, tool: &str, args: serde_json::Value) -> Result<(), TurnOutcome> {
+        // One list has all there is to tell. Asking again shows the person no
+        // step and costs the turn none: the repeats in a row bound it.
+        if tool == "notices" && self.sources.noticed {
+            self.repeats += 1;
+            self.messages.push(ChatMessage::user(data_block(
+                tool,
+                "repeated",
+                "the notices were already read in this turn and are above; use them, or answer",
+            )));
+            return Ok(());
+        }
         self.steps += 1;
         self.meter.tool_steps.fetch_add(1, Ordering::Relaxed);
         let proposing = tool.starts_with("propose_");
@@ -3054,13 +3083,25 @@ fn system_prompt(ctx: &TurnContext) -> String {
          exist."
     );
     let notices_line = if ctx.tells_notices {
+        let (args, covers) = if ctx.lists_all_notices() {
+            ("", "It already covers every project the person may read.")
+        } else {
+            (wide_args, covers)
+        };
+        let fix = if ctx.runs_operations() {
+            "A notice may end with the fix: the arguments of the `propose_operation` call that \
+             prepares it, the only place where they are of use. "
+        } else {
+            ""
+        };
         format!(
-            "- notices {{{wide_args}}} — the problems the server measured and what could be \
-             better in it, the most severe first: summaries that failed, a model provider with \
-             errors, pages without vectors, disk space, names that several projects share, \
-             proposals, messages and handoffs that wait, lint warnings. Start here when the \
-             person asks about problems, health, warnings or what to improve, and do not call it \
-             for anything else.\n"
+            "- notices {{{args}}} — the problems the server measured and what could be better in \
+             it, the most urgent first: summaries that failed, a model provider with errors, \
+             pages that cannot be found by meaning, disk space, names that several projects \
+             share, proposals, messages and handoffs that wait, warnings about pages. {covers} \
+             Call it once in a turn, never once for each project. Start here when the person \
+             asks about problems, health, warnings or what to improve, and do not call it for \
+             anything else. {fix}{NOTICES_IN_PLAIN_WORDS}\n"
         )
     } else {
         String::new()
@@ -3432,7 +3473,7 @@ fn project_words(conversation: &[ChatMessage]) -> Vec<String> {
 
 /// A name from the database on one line and of bounded length, so it cannot
 /// pass for another entry of a list or for a sentence of the engine.
-fn one_line(name: &str) -> String {
+pub(super) fn one_line(name: &str) -> String {
     let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
     cut_chars(&name, PROJECT_NAME_MAX_CHARS)
 }
@@ -3562,6 +3603,11 @@ fn cards_fact(evidence: &Evidence) -> String {
     fact
 }
 
+/// How the person hears of the notices, told to both phases.
+const NOTICES_IN_PLAIN_WORDS: &str = "Tell the notices in everyday words, in the language of the \
+         person, the urgent ones first. Never write an id, nor the name of a tool, an operation \
+         or a field.";
+
 /// The last message of the final phase: the request itself, after every tool
 /// result. Engine text around the person's own question, so no third-party
 /// text can reach it.
@@ -3598,7 +3644,7 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
              checked. What was not found may still be in the memory.",
         );
     }
-    if looked && !sources.noticed && (sources.searches.is_empty() || !sources.listed) {
+    if looked && (sources.searches.is_empty() || !sources.listed) {
         request.push_str(
             " This turn did not both search and list the wiki: say only where you looked.",
         );
@@ -3606,6 +3652,10 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
     if looked {
         request.push(' ');
         request.push_str(NOT_FOUND_IS_NOT_ABSENT);
+    }
+    if sources.noticed {
+        request.push(' ');
+        request.push_str(NOTICES_IN_PLAIN_WORDS);
     }
     request.push(' ');
     request.push_str(&cards_fact(evidence));
@@ -6501,8 +6551,10 @@ async fn recent_only(
     )
 }
 
-/// The list of `GET /api/v1/assistant/notices`, for the person of the turn.
-/// With a project it has the notices of that project and those of the server.
+/// The list of `GET /api/v1/assistant/notices` in plain words, for the person of
+/// the turn. With a project open it has the notices of that project and those of
+/// the server. With none it always has every project, those of the named one
+/// first: a turn reads the list once.
 async fn tool_notices(
     state: &WebState,
     ctx: &TurnContext,
@@ -6510,8 +6562,16 @@ async fn tool_notices(
     sources: &mut SourceRegistry,
 ) -> (String, String) {
     let named = (args.workspace.as_deref(), args.project.as_deref());
+    let mut first = None;
     let (covers, only) = match look_target(state, ctx, "notices", named, args.all_projects).await {
         Ok(LookTarget::Everywhere) => (coverage_line(None), None),
+        Ok(LookTarget::Project { name, ids }) if ctx.lists_all_notices() => {
+            first = Some([ids.1]);
+            (
+                format!("{}, those of {name} first", coverage_line(None)),
+                None,
+            )
+        }
         Ok(LookTarget::Project { name, ids }) => (coverage_line(Some(&name)), Some(vec![ids.1])),
         Ok(LookTarget::Only(projects)) => {
             let names: Vec<&str> = projects.iter().map(|(name, _)| name.as_str()).collect();
@@ -6528,21 +6588,35 @@ async fn tool_notices(
         owner: ctx.owner.clone(),
         permissions: ctx.permissions,
     };
-    let NoticeList { mut notices, more } =
-        match notices::notices_for(state, &reader, only.as_deref()).await {
-            Ok(list) => list,
-            Err(error) => {
-                tracing::warn!(%error, "assistant notices failed");
-                return refusal("notices", ToolRefusal::Failed, None);
-            }
+    let lists = async {
+        let list = notices::notices_for(state, &reader, only.as_deref()).await?;
+        let Some(first) = first else {
+            return Ok(list);
         };
-    if ctx.scope.is_some() {
-        // A turn with a project open refuses an operation that reaches past it.
+        let mut own = notices::notices_for(state, &reader, Some(&first)).await?;
+        let others = list.notices.into_iter();
+        let others: Vec<_> = others.filter(|one| !own.notices.contains(one)).collect();
+        own.notices.extend(others);
+        own.more = list.more + own.notices.len().saturating_sub(notices::MAX_NOTICES);
+        own.notices.truncate(notices::MAX_NOTICES);
+        ai_memory_store::StoreResult::Ok(own)
+    };
+    let NoticeList { mut notices, more } = match lists.await {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::warn!(%error, "assistant notices failed");
+            return refusal("notices", ToolRefusal::Failed, None);
+        }
+    };
+    if let Some(open) = &ctx.scope {
+        // With a project open, an operation on one project only targets that
+        // one. A merge names its two by id and is taken from anywhere.
         for notice in &mut notices {
             notice.operation = notice.operation.take().filter(|remedy| {
-                let check = operations::find(remedy.id).map(|operation| operation.check);
-                !matches!(check, Some(Check::NotFromAProject(flag))
-                    if remedy.arguments[flag] == serde_json::Value::Bool(true))
+                let given = |name: &str| remedy.arguments[name].as_str();
+                given("project").is_none()
+                    || agrees(given("workspace"), &open.workspace)
+                        && agrees(given("project"), &open.project)
             });
         }
     }
@@ -6555,14 +6629,11 @@ async fn tool_notices(
          one: never say that the server has none"
     };
     let count = match (total, more) {
-        (0, _) => "no notice: the checks found no problem here".to_owned(),
-        (total, 0) => format!("{total} notices, one on each line"),
-        (total, more) => format!("{total} notices, one on each line; {more} of them not shown"),
+        (0, _) => "nothing to tell: the checks found no problem here".to_owned(),
+        (total, 0) => format!("{total} to tell, one on each line"),
+        (total, more) => format!("{total} to tell, one on each line; {more} of them not shown"),
     };
-    let lines: Vec<String> = notices
-        .iter()
-        .filter_map(|notice| serde_json::to_string(notice).ok())
-        .collect();
+    let lines: Vec<String> = notices.iter().map(notices::in_plain_words).collect();
     (
         format!("{total} notices"),
         data_block(

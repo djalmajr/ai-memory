@@ -13173,6 +13173,7 @@ fn notices_have_defaults_load_from_toml_and_refuse_a_value_out_of_range() {
         ("pending_proposal_days", 3_651),
         ("unanswered_days", 0),
         ("min_free_disk_percent", 101),
+        ("min_free_disk_bytes", (1_i64 << 50) + 1),
     ] {
         let error = load(&format!("[notices]\n{key} = {value}\n")).unwrap_err();
         let error = format!("{error:#}");

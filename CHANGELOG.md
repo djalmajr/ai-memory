@@ -18,8 +18,9 @@ version in [`docs/changelog/`](docs/changelog/):
   vectors, space to recover, little free disk, a name that several projects share,
   lint warnings, and proposals, messages and handoffs that wait. The server's own
   problems go only to administrators, and those of a project to who may read it, or
-  write it for proposals and lint. A notice has a stable `id` and, when the caller may
-  run it, the operation that resolves it. The web assistant answers "is anything
+  write it for proposals and lint. A notice has an `id` that stays when part of the
+  problem is solved and, when the caller may run it, the operation that resolves it.
+  Pages without vectors are told by project. The web assistant answers "is anything
   wrong?" from the same list. The limits are in the new `[notices]` section
   (`AI_MEMORY_NOTICES__<KEY>`), and `enabled = false` turns it off. `/health` is
   unchanged. (#NNN)
