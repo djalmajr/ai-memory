@@ -20,7 +20,7 @@ version in [`docs/changelog/`](docs/changelog/):
   problems go only to administrators, and those of a project to who may read it, or
   write it for proposals and lint. A notice has an `id` that stays when part of the
   problem is solved and, when the caller may run it, the operation that resolves it.
-  Pages without vectors are told by project. The web assistant answers "is anything
+  Pages without vectors are told by project, an hour after they were written. The web assistant answers "is anything
   wrong?" from the same list. The limits are in the new `[notices]` section
   (`AI_MEMORY_NOTICES__<KEY>`), and `enabled = false` turns it off. `/health` is
   unchanged. (#NNN)

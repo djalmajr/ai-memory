@@ -48,7 +48,8 @@ pub(crate) const KEPT_FOR: Duration = Duration::from_secs(30);
 const PROJECTS_TOLD_APART: usize = 5;
 
 const MINUTE_US: i64 = 60 * 1_000_000;
-const DAY_US: i64 = 24 * 60 * MINUTE_US;
+const HOUR_US: i64 = 60 * MINUTE_US;
+const DAY_US: i64 = 24 * HOUR_US;
 
 /// What a notice is about. The order is the one inside a severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -333,18 +334,27 @@ pub(crate) struct NoticeList {
     pub(crate) more: usize,
 }
 
-/// The notices `reader` may see, the most severe first. With `only`, those of
-/// these projects and those of no project.
-pub(crate) async fn notices_for(
+/// At most [`MAX_NOTICES`] of [`every_notice`].
+async fn notices_for(
     state: &WebState,
     reader: &Reader,
     only: Option<&[ProjectId]>,
 ) -> StoreResult<NoticeList> {
+    let mut notices = every_notice(state, reader, only).await?;
+    let more = notices.len().saturating_sub(MAX_NOTICES);
+    notices.truncate(MAX_NOTICES);
+    Ok(NoticeList { notices, more })
+}
+
+/// The notices `reader` may see, the most severe first. With `only`, those of
+/// these projects and those of no project.
+pub(crate) async fn every_notice(
+    state: &WebState,
+    reader: &Reader,
+    only: Option<&[ProjectId]>,
+) -> StoreResult<Vec<Notice>> {
     if !state.notice_settings.enabled {
-        return Ok(NoticeList {
-            notices: Vec::new(),
-            more: 0,
-        });
+        return Ok(Vec::new());
     }
     let found = state.notices.measured(state, reader).await;
     let mut notices = shown_to(state, reader, &found, only).await?;
@@ -355,9 +365,7 @@ pub(crate) async fn notices_for(
             .then_with(|| (a.since.is_none(), &a.since).cmp(&(b.since.is_none(), &b.since)))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let more = notices.len().saturating_sub(MAX_NOTICES);
-    notices.truncate(MAX_NOTICES);
-    Ok(NoticeList { notices, more })
+    Ok(notices)
 }
 
 /// What of `found` the person may see now. Every notice leaves through here.
@@ -685,7 +693,7 @@ async fn measure_server(state: &WebState, now_us: i64) -> Vec<Found> {
         store.failed_summaries_since(since_us),
         async {
             match embedder.clone() {
-                Some(identity) => store.missing_embeddings(identity).await,
+                Some(identity) => store.missing_embeddings(identity, now_us - HOUR_US).await,
                 None => Ok(Vec::new()),
             }
         },
@@ -956,7 +964,14 @@ pub(crate) fn in_plain_words(notice: &Notice) -> String {
     };
     let mut line = format!("- {weight}: {}", sentence(notice));
     if let Some(Remedy { id, arguments }) = &notice.operation {
-        let call = json!({ "operation": id, "params": arguments });
+        // The fence around the result escapes these three as markup, which would
+        // change a name in the call. Written like this it leaves them alone, and
+        // they read back as they were.
+        let call = json!({ "operation": id, "params": arguments })
+            .to_string()
+            .replace('&', "\\u0026")
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e");
         line.push_str(&format!(" Fix: {call}"));
     }
     line

@@ -1487,7 +1487,8 @@ A interface escreve o texto do aviso a partir de `kind`, `count` e `params`. Os 
 
 Há um `missing_embeddings` por projeto, com o `workspace` e o `project` dele. Quando mais
 de cinco projetos têm páginas sem vetor, um aviso só conta todos, com `workspace`,
-`project` e `operation` `null`. Uma mensagem para todas as sessões de um projeto deixa de
+`project` e `operation` `null`. Uma página só conta uma hora depois de gravada, porque a
+gravação guarda a página antes de pedir o vetor. Uma mensagem para todas as sessões de um projeto deixa de
 esperar quando uma sessão a lê.
 
 `since` é quando começou o mais antigo do que foi contado, e `null` quando o servidor
@@ -1505,6 +1506,13 @@ espera recebe outro. Os demais são estados, com um id só, também quando volta
 e `reclaimable_space` por servidor, `missing_embeddings` por embedder e projeto (e mais um
 para o aviso que conta todos), `lint_warnings` por projeto, `shared_project_name` por nome
 de um workspace e `source_unavailable` por fonte.
+
+O id de `lint_warnings`, `missing_embeddings` e `shared_project_name` nomeia um estado, não
+o que há nele: outros avisos de lint, páginas ou projetos mantêm o id. Quem mostra a piora é
+o `count`: o cliente que esconde um aviso deve guardar o `count` escondido e mostrar o aviso
+de novo quando um `count` posterior for maior. `missing_embeddings` também troca de id quando
+o agrupamento muda: quando os projetos passam de mais de cinco para cinco ou menos, ou o
+contrário, o aviso único dá lugar a um por projeto, com outros ids.
 
 `model_provider` e `embedding_provider` recebem outro id a cada pane, reconhecida pela
 última chamada que funcionou. O servidor guarda isso só em memória: quando nenhuma chamada

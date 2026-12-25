@@ -209,7 +209,9 @@ impl ReaderPool {
         .await
     }
 
-    /// Latest pages without a vector of `(provider, model, dim)`, by project.
+    /// Latest pages written before `before_us` and without a vector of
+    /// `(provider, model, dim)`, by project. A write stores the page first and
+    /// asks for its vector then, so one just written may still get it.
     /// The text of a page is read only when it has no vector, to leave out the
     /// blank ones, which no embedder covers.
     ///
@@ -218,6 +220,7 @@ impl ReaderPool {
     pub async fn missing_embeddings(
         &self,
         (provider, model, dim): (String, String, u32),
+        before_us: i64,
     ) -> StoreResult<Vec<MissingEmbeddings>> {
         self.with_conn(move |conn| {
             // `embed` skips a page that `str::trim` leaves empty, so the same
@@ -227,7 +230,7 @@ impl ReaderPool {
                         (SELECT COUNT(*) FROM ( \
                              SELECT 1 FROM pages pg \
                              WHERE pg.workspace_id = p.workspace_id AND pg.project_id = p.id \
-                               AND pg.is_latest = 1 \
+                               AND pg.is_latest = 1 AND pg.updated_at < ?6 \
                                AND NOT EXISTS (SELECT 1 FROM page_embeddings pe \
                                                WHERE pe.page_id = pg.id AND pe.provider = ?1 \
                                                  AND pe.model = ?2 AND pe.dim = ?3) \
@@ -241,7 +244,7 @@ impl ReaderPool {
                                   AND (name = ?3 OR canonical_name = ?3 OR legacy_name = ?3))",
             )?;
             let counted = i64::try_from(MISSING_EMBEDDINGS_COUNTED).unwrap_or(i64::MAX);
-            let mut rows = stmt.query(params![provider, model, dim, counted, BLANKS])?;
+            let mut rows = stmt.query(params![provider, model, dim, counted, BLANKS, before_us])?;
             let mut found = Vec::new();
             while let Some(row) = rows.next()? {
                 let pages = unsigned(row.get(4)?);
@@ -269,10 +272,11 @@ impl ReaderPool {
             let mut stmt = conn.prepare(
                 "SELECT pg.project_id, COUNT(*) FROM page_embed_failures f \
                  JOIN pages pg ON pg.id = f.page_id AND pg.is_latest = 1 \
+                                  AND pg.updated_at < ?1 \
                  WHERE NOT EXISTS (SELECT 1 FROM page_embeddings pe WHERE pe.page_id = f.page_id) \
                  GROUP BY pg.project_id",
             )?;
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query([before_us])?;
             while let Some(row) = rows.next()? {
                 let id = ProjectId::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
                 let failed = unsigned(row.get(1)?);

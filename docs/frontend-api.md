@@ -1501,7 +1501,9 @@ names in `params`, `workspace` and `project` come from people: escape them.
 
 There is one `missing_embeddings` for each project, with its `workspace` and `project`.
 When more than five projects have pages without vectors, one notice counts them all,
-with `workspace`, `project` and `operation` `null`. A message for every session of a
+with `workspace`, `project` and `operation` `null`. A page counts once an hour has
+passed since it was written, because a write stores the page before it asks for the
+vector. A message for every session of a
 project stops waiting once one session reads it.
 
 `since` is when the oldest thing counted began, and `null` when the server does not
@@ -1521,6 +1523,13 @@ and `reclaimable_space` for the server, `missing_embeddings` for each embedder a
 project (and one more for the notice that counts them all), `lint_warnings` for each
 project, `shared_project_name` for each name of a workspace, and `source_unavailable`
 for each source.
+
+The id of `lint_warnings`, `missing_embeddings` and `shared_project_name` names a state,
+not the things in it: other warnings, pages or projects keep it. What shows that it got
+worse is `count`, so a client that hides a notice should keep the `count` it hid and show
+the notice again when a later one is higher. `missing_embeddings` also changes id when its
+grouping does: when the projects go from more than five to five or fewer, or back, the one
+notice gives way to one for each project, with other ids.
 
 `model_provider` and `embedding_provider` get another id with each outage, told from
 the last call that worked. The server keeps that in memory: when no call worked since

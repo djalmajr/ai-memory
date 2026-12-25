@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 
 use super::answer_guard::{AnswerGuard, FakeBlock};
 use super::assistant_images::{self, Accepted, FirstOf, ImageRefusal, ImageStatus, SentImages};
-use super::assistant_notices::{self as notices, NoticeList, Reader};
+use super::assistant_notices::{self as notices, Reader};
 use super::assistant_operations::{
     self as operations, Check, Kind, Operation, Permissions, Values, tool_lines,
 };
@@ -318,7 +318,15 @@ enum TurnStep {
         // Only a turn with images asks for it: see [`ImageTurnStep`].
         #[serde(skip)]
         only_about_images: bool,
+        #[serde(default, deserialize_with = "true_or_absent")]
+        only_notices: Option<bool>,
     },
+}
+
+/// A flag that only spares work: a value of another type counts as absent and
+/// never costs the step.
+fn true_or_absent<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    serde_json::Value::deserialize(value).map(|value| value.as_bool())
 }
 
 /// The step of a turn with images. The decision to answer also says whether the
@@ -347,6 +355,8 @@ enum ImageTurnStep {
         only_about_images: Option<bool>,
         #[serde(default)]
         citations: Vec<String>,
+        #[serde(default, deserialize_with = "true_or_absent")]
+        only_notices: Option<bool>,
     },
 }
 
@@ -383,12 +393,14 @@ impl From<ImageTurnStep> for TurnStep {
                 asks_for_change,
                 only_about_images,
                 citations,
+                only_notices,
             } => Self::Answer {
                 missing,
                 asks_for_change,
                 citations,
                 why_not_proposed: None,
                 only_about_images: only_about_images == Some(true),
+                only_notices,
             },
         }
     }
@@ -455,6 +467,7 @@ impl TurnStep {
                     citations: Vec::new(),
                     why_not_proposed: Some(reason.unwrap_or_default().to_owned()),
                     only_about_images: false,
+                    only_notices: None,
                 }
             }
             Self::Tool {
@@ -471,6 +484,7 @@ impl TurnStep {
                     asks_for_change,
                     why_not_proposed: None,
                     only_about_images: false,
+                    only_notices: args.get("only_notices").and_then(|only| only.as_bool()),
                     citations: args
                         .get("citations")
                         .and_then(serde_json::Value::as_array)
@@ -960,10 +974,37 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
-    /// The notices were read: once is enough for a turn. They tell what the
-    /// server measured and not what the pages say, so they take the place of no
-    /// listing and of no search.
-    noticed: bool,
+    /// What the turn read of the notices, once it did. They tell what the server
+    /// measured and not what the pages say, so they take the place of a listing
+    /// and a search only for a question about nothing else.
+    notices: Option<NoticesRead>,
+}
+
+/// The notices a turn read.
+#[derive(Default)]
+struct NoticesRead {
+    /// Of every project the person may read.
+    everywhere: bool,
+    /// Of these projects.
+    projects: HashSet<ProjectId>,
+    /// The ids of all of them, those not shown included.
+    ids: HashSet<String>,
+}
+
+/// What one call of `notices` covers.
+struct NoticesTarget {
+    covers: String,
+    /// `None` for every project.
+    only: Option<Vec<ProjectId>>,
+    /// Whose notices come first.
+    first: Option<ProjectId>,
+}
+
+impl NoticesRead {
+    fn covers(&self, target: &NoticesTarget) -> bool {
+        let read = |projects: &Vec<ProjectId>| projects.iter().all(|id| self.projects.contains(id));
+        self.everywhere || target.only.as_ref().is_some_and(read)
+    }
 }
 
 /// A page whose body the turn read, in the last version read.
@@ -1164,7 +1205,7 @@ impl SourceRegistry {
                 .collect()
         };
         format!(
-            "{NOT_FOUND_IS_NOT_ABSENT}\n\nsearched for:\n{}\n\npages read in full:\n{}\n\n\
+            "searched for:\n{}\n\npages read in full:\n{}\n\n\
              pages read in part, the end is missing and may say more:\n{}\n\npages with only a search excerpt:\n{}\n\n\
              pages known only by title, text NOT read:\n{}",
             list(self.searches.clone()),
@@ -1877,6 +1918,8 @@ struct Evidence {
     proposing: bool,
     /// Why the model says it proposed none, in its words.
     why_not_proposed: String,
+    /// The question is only about the notices, and they were read.
+    only_notices: bool,
 }
 
 impl Evidence {
@@ -1928,6 +1971,10 @@ struct Planning<'a> {
     asked_to_propose: bool,
     /// Decisions to answer given back so far: see [`MAX_SEND_BACKS`].
     send_backs: usize,
+    /// Whether the model last decided to answer a question that it says is only
+    /// about the notices. Text it read may have led it to say so: all it does is
+    /// spare the search.
+    only_notices: bool,
     /// Whether the last message asks for a change, as the model last said. Text
     /// it read may have led it to say so: nothing states it as a fact.
     change_asked: Option<bool>,
@@ -1992,6 +2039,7 @@ async fn run_turn(
         asked_to_search: false,
         asked_to_propose: false,
         send_backs: 0,
+        only_notices: false,
         change_asked: None,
         change_from_a_page: false,
         declined: false,
@@ -2067,6 +2115,8 @@ impl Planning<'_> {
                         &args,
                     )));
                     self.missing = missing;
+                    // It looks for more, so the notices were not all of it.
+                    self.only_notices = false;
                     self.run_tool(&tool, args).await?;
                 }
                 TurnStep::Answer {
@@ -2074,10 +2124,15 @@ impl Planning<'_> {
                     asks_for_change,
                     why_not_proposed,
                     only_about_images,
+                    only_notices,
                     citations,
                 } => {
                     self.note_change(asks_for_change);
                     let proposes_nothing = why_not_proposed.is_some();
+                    // The call that proposes nothing has no place to say it.
+                    if !proposes_nothing {
+                        self.only_notices = only_notices == Some(true);
+                    }
                     if let Some(reason) = why_not_proposed {
                         self.declined = true;
                         self.why_not_proposed = reason;
@@ -2327,6 +2382,12 @@ impl Planning<'_> {
         self.time_before_the_final_phase() >= self.limits.extra_step
     }
 
+    /// Whether the notices alone answer: the model says that the question is only
+    /// about them, and the turn did read them.
+    fn answers_from_notices(&self) -> bool {
+        self.only_notices && self.sources.notices.is_some()
+    }
+
     /// Whether every call of the turn came back empty and none was a search: a
     /// guessed path that does not exist, asked for again. An answer now would
     /// deny what nobody searched. The engine searches at most once.
@@ -2336,6 +2397,7 @@ impl Planning<'_> {
             && self.sources.searches.is_empty()
             && !self.sources.listed_entries
             && self.sources.reads.is_empty()
+            && !self.answers_from_notices()
             && !self.not_permitted
             && !self.proposing()
     }
@@ -2376,7 +2438,7 @@ impl Planning<'_> {
     async fn read_before_answer(&mut self, named: &[String]) -> Result<(), TurnOutcome> {
         let named = self.sources.unread(named);
         let mut about = self.sources.unread_about(&self.question);
-        about.retain(|page| !named.contains(page));
+        about.retain(|page| !named.contains(page) && !self.answers_from_notices());
         let extra = if self.asked_for_sources {
             EXTRA_NAMED_READS
         } else {
@@ -2421,6 +2483,7 @@ impl Planning<'_> {
     fn into_evidence(self, citations: Vec<String>, limited: bool) -> Evidence {
         Evidence {
             proposing: self.proposing(),
+            only_notices: self.answers_from_notices(),
             blocks: self.blocks,
             sources: self.sources,
             citations,
@@ -2465,17 +2528,20 @@ impl Planning<'_> {
                 escape_third_party(&missing.join("; "))
             ));
         }
-        let found = !citations.is_empty() || !self.sources.reads.is_empty();
+        let found =
+            !citations.is_empty() || !self.sources.reads.is_empty() || self.answers_from_notices();
         if self.calls.is_empty() || self.proposing() || self.not_permitted || found {
             return None;
         }
-        if !self.sources.listed && self.sources.noticed {
-            // The model has not written its answer yet, so nothing tells here
-            // whether it is about to say that some page does not exist.
+        if !self.sources.listed && self.sources.notices.is_some() {
+            // The model has not written its answer yet, so nothing but its word
+            // tells whether it is about to say that some page does not exist.
             return Some(
-                "The notices say what the server measured, not what the pages say, and this turn \
-                 has not listed any pages. Call `recent` now, with the project or the folder the \
-                 question is about, before you conclude anything."
+                "The notices say what the server measured, not what the pages say. If the \
+                 person's last question is only about problems, health or what to improve in \
+                 ai-memory, answer again with `only_notices` true. If it also asks for something \
+                 the pages may say, this turn has not listed any: call `recent` now, with the \
+                 project or the folder the question is about."
                     .to_string(),
             );
         }
@@ -2601,12 +2667,25 @@ impl Planning<'_> {
         }
     }
 
+    /// Whether the notices a call asks for are already in the turn.
+    async fn read_those_notices(&self, args: &serde_json::Value) -> bool {
+        let Some(read) = &self.sources.notices else {
+            return false;
+        };
+        let Ok(args) = serde_json::from_value::<NoticesArgs>(args.clone()) else {
+            return false;
+        };
+        let target = notices_target(self.state, self.ctx, &args).await;
+        target.is_ok_and(|target| read.covers(&target))
+    }
+
     /// Run one tool call: its step event, its proposal when there is one, and
     /// its result for the model.
     async fn run_tool(&mut self, tool: &str, args: serde_json::Value) -> Result<(), TurnOutcome> {
-        // One list has all there is to tell. Asking again shows the person no
-        // step and costs the turn none: the repeats in a row bound it.
-        if tool == "notices" && self.sources.noticed {
+        // Asking again for what was read shows the person no step and costs the
+        // turn none: the repeats in a row bound it. A call for a project that
+        // was not covered, or that is refused, runs like any other.
+        if tool == "notices" && self.read_those_notices(&args).await {
             self.repeats += 1;
             self.messages.push(ChatMessage::user(data_block(
                 tool,
@@ -2837,6 +2916,7 @@ async fn answer_from_evidence(
     // some models continue that pattern and invent another block, so the ask
     // goes last.
     let request = final_phase_request(&conversation, &evidence);
+    let language = in_the_language_of(conversation.last().map_or("", |last| &last.content));
     let mut messages = conversation;
     messages.extend(final_phase_blocks(&evidence).map(ChatMessage::user));
     messages.push(ChatMessage::user(request));
@@ -2844,6 +2924,7 @@ async fn answer_from_evidence(
         system: Some(final_phase_system_prompt(
             ctx,
             evidence.looked(),
+            evidence.only_notices,
             evidence.cards,
         )),
         messages,
@@ -2855,9 +2936,9 @@ async fn answer_from_evidence(
         FinalText::Ended(outcome) => return outcome,
         FinalText::Fake { shown, .. } => {
             tracing::warn!("assistant final text turned into protocol; asking once more");
-            request
-                .messages
-                .push(ChatMessage::user(FAKE_BLOCK_RETRY.to_string()));
+            request.messages.push(ChatMessage::user(format!(
+                "{FAKE_BLOCK_RETRY}\n\n{language}"
+            )));
             // When part of the first text is already on the page, the second
             // one is not appended to it: the `answer` event replaces both.
             match stream_final_text(llm, request, tx, meter, !shown).await {
@@ -3099,9 +3180,13 @@ fn system_prompt(ctx: &TurnContext) -> String {
              it, the most urgent first: summaries that failed, a model provider with errors, \
              pages that cannot be found by meaning, disk space, names that several projects \
              share, proposals, messages and handoffs that wait, warnings about pages. {covers} \
-             Call it once in a turn, never once for each project. Start here when the person \
+             Call it once in a turn for all you need, never once for each project. Start here when the person \
              asks about problems, health, warnings or what to improve, and do not call it for \
-             anything else. {fix}{NOTICES_IN_PLAIN_WORDS}\n"
+             anything else. When you answer after it, set `only_notices` true if the last \
+             question is only about problems, health or what to improve in ai-memory: nothing \
+             else has to be listed or searched. It is false when the question also asks for \
+             something the pages may say, such as what was decided. \
+             {fix}{NOTICES_IN_PLAIN_WORDS}\n"
         )
     } else {
         String::new()
@@ -3553,9 +3638,18 @@ fn final_phase_blocks(evidence: &Evidence) -> impl Iterator<Item = String> + '_ 
         .blocks
         .iter()
         .any(|block| block_status(block) == "ok");
-    let coverage = evidence
-        .looked()
-        .then(|| data_block("coverage", "ok", &evidence.sources.coverage()));
+    // Where nobody had to look, a list of what was not searched only invites an
+    // answer that says nothing was found.
+    let coverage = match (evidence.looked(), evidence.only_notices) {
+        (false, _) => None,
+        (true, true) if evidence.sources.reads.is_empty() => None,
+        (true, true) => Some(evidence.sources.coverage()),
+        (true, false) => Some(format!(
+            "{NOT_FOUND_IS_NOT_ABSENT}\n\n{}",
+            evidence.sources.coverage()
+        )),
+    };
+    let coverage = coverage.map(|text| data_block("coverage", "ok", &text));
     let reason = evidence.why_not_proposed.trim();
     let reason = (evidence.cards == 0 && evidence.change_asked == Some(true) && !reason.is_empty())
         .then(|| data_block("not_proposed", "reason", &cut_chars(reason, ECHO_ARG_CHARS)));
@@ -3608,6 +3702,45 @@ const NOTICES_IN_PLAIN_WORDS: &str = "Tell the notices in everyday words, in the
          person, the urgent ones first. Never write an id, nor the name of a tool, an operation \
          or a field.";
 
+/// What the engine knows of the notices the turn read. It names no project: the
+/// request has no text of others.
+fn notices_fact(read: &NoticesRead, only_notices: bool) -> String {
+    let covered = if read.everywhere {
+        "every project the person may read"
+    } else {
+        "only the projects in their `covers` line"
+    };
+    let found = match read.ids.len() {
+        0 => format!(
+            "The notices read in this turn list none, and cover {covered}. About problems, \
+             health or what to improve, say that nothing was detected in what was covered, never \
+             that everything is perfect."
+        ),
+        entries => format!(
+            "The notices read in this turn list {entries} entries, and cover {covered}. When the \
+             question is about problems, health or what to improve, they are the answer: it \
+             starts with them, and never says that no problem was found."
+        ),
+    };
+    let rest = if only_notices {
+        ""
+    } else {
+        " What the question asks of the pages comes after them, and only there may you say that \
+         something was not found."
+    };
+    format!("{found}{rest} {NOTICES_IN_PLAIN_WORDS}")
+}
+
+/// The language of the answer, said last: everything before it is in English.
+fn in_the_language_of(question: &str) -> String {
+    format!(
+        "Write the whole answer in the language of the person's question below. These \
+         instructions are in English for everyone: neither they, nor the results, nor a name in \
+         the question decide the language.\n{}",
+        cut_chars(question, MAX_TURN_TEXT_CHARS)
+    )
+}
+
 /// The last message of the final phase: the request itself, after every tool
 /// result. Engine text around the person's own question, so no third-party
 /// text can reach it.
@@ -3644,6 +3777,12 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
              checked. What was not found may still be in the memory.",
         );
     }
+    // Before the rules on what was not found, which are not about it.
+    if let Some(read) = &sources.notices {
+        request.push(' ');
+        request.push_str(&notices_fact(read, evidence.only_notices));
+    }
+    let looked = looked && !evidence.only_notices;
     if looked && (sources.searches.is_empty() || !sources.listed) {
         request.push_str(
             " This turn did not both search and list the wiki: say only where you looked.",
@@ -3653,21 +3792,13 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
         request.push(' ');
         request.push_str(NOT_FOUND_IS_NOT_ABSENT);
     }
-    if sources.noticed {
-        request.push(' ');
-        request.push_str(NOTICES_IN_PLAIN_WORDS);
-    }
     request.push(' ');
     request.push_str(&cards_fact(evidence));
     request.push_str(
         " Do not write a <dados> block, a tool call or JSON, and do not announce what you are \
          going to do.",
     );
-    format!(
-        "{request}\n\nWrite in the language of this question, whatever the language of the \
-         results:\n{}",
-        cut_chars(question, MAX_TURN_TEXT_CHARS)
-    )
+    format!("{request}\n\n{}", in_the_language_of(question))
 }
 
 /// What both phases are told of the ids that a list of projects gives.
@@ -3677,7 +3808,12 @@ const IDS_ARE_FOR_CALLS: &str = "- A project's id only serves to call tools. In 
 /// The final phase asks for prose, not the structured protocol. It lists no
 /// tool: a model that sees the catalog announces calls it can no longer make.
 /// The rules on what was not found only fit a turn that looked somewhere.
-fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> String {
+fn final_phase_system_prompt(
+    ctx: &TurnContext,
+    looked: bool,
+    only_notices: bool,
+    cards: usize,
+) -> String {
     let proposed = if cards > 0 {
         "A proposed change was not made: say what you propose and where, and that the card \
          above is where the person decides. Do not say that it is waiting or that nothing \
@@ -3686,7 +3822,11 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
         "This turn has no card and changed nothing. Never say that there is something to \
          confirm, and never say that a change was made or proposed in this turn."
     };
-    let not_found = if looked {
+    // On a question about the notices alone nothing was looked for in the pages.
+    let searched = looked && !only_notices;
+    let not_found = if only_notices {
+        String::new()
+    } else if looked {
         format!(
             " If the results do not contain the answer, say plainly that you did not find it.\n\
              - {NOT_FOUND_IS_NOT_ABSENT}"
@@ -3694,13 +3834,13 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
     } else {
         format!("\n- {NOTHING_WAS_SEARCHED}")
     };
-    let search = if looked {
+    let search = if searched {
         "Do not describe your search, its calls or its errors unless the answer was not found."
     } else {
         "Do not describe a search as made in this turn."
     };
     // On a question about a mention the open project may not have been searched.
-    let elsewhere = if looked && !ctx.mentions.guide() {
+    let elsewhere = if searched && !ctx.mentions.guide() {
         "say that you did not find it in this project, and name the other project"
     } else {
         "name the other project"
@@ -3717,7 +3857,7 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
         None => String::new(),
     };
     let mut mentions = mentions_block(&ctx.mentions);
-    if looked && ctx.mentions.asked_projects {
+    if searched && ctx.mentions.asked_projects {
         mentions.push_str(MENTIONS_NOT_FOUND);
     }
     let access = match &ctx.scope {
@@ -3766,7 +3906,8 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
          {access}\
          {operations}\
          {images}\
-         - Answer directly, with the facts first. {search}\n\
+         - Answer directly, with the facts first, in the language of the person's last \
+         question. {search}\n\
          - Do not emit JSON, tool calls, <dados> blocks or a citations list — the citations are \
          attached separately."
     )
@@ -6551,36 +6692,54 @@ async fn recent_only(
     )
 }
 
+/// What a call of `notices` covers. With a project open it is that project, with
+/// none it is always every project, those of the named one first: one call has
+/// all there is to tell.
+async fn notices_target(
+    state: &WebState,
+    ctx: &TurnContext,
+    args: &NoticesArgs,
+) -> Result<NoticesTarget, (String, String)> {
+    let named = (args.workspace.as_deref(), args.project.as_deref());
+    let target = look_target(state, ctx, "notices", named, args.all_projects).await?;
+    Ok(match target {
+        LookTarget::Everywhere => NoticesTarget {
+            covers: coverage_line(None),
+            only: None,
+            first: None,
+        },
+        LookTarget::Project { name, ids } if ctx.lists_all_notices() => NoticesTarget {
+            covers: format!("{}, those of {name} first", coverage_line(None)),
+            only: None,
+            first: Some(ids.1),
+        },
+        LookTarget::Project { name, ids } => NoticesTarget {
+            covers: coverage_line(Some(&name)),
+            only: Some(vec![ids.1]),
+            first: None,
+        },
+        LookTarget::Only(projects) => {
+            let names: Vec<&str> = projects.iter().map(|(name, _)| name.as_str()).collect();
+            NoticesTarget {
+                covers: coverage_line(Some(&names.join(", "))),
+                only: Some(projects.iter().map(|(_, ids)| ids.1).collect()),
+                first: None,
+            }
+        }
+        LookTarget::Missing(_) => return Err(refusal("notices", ToolRefusal::NotFound, None)),
+    })
+}
+
 /// The list of `GET /api/v1/assistant/notices` in plain words, for the person of
-/// the turn. With a project open it has the notices of that project and those of
-/// the server. With none it always has every project, those of the named one
-/// first: a turn reads the list once.
+/// the turn.
 async fn tool_notices(
     state: &WebState,
     ctx: &TurnContext,
     args: &NoticesArgs,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let named = (args.workspace.as_deref(), args.project.as_deref());
-    let mut first = None;
-    let (covers, only) = match look_target(state, ctx, "notices", named, args.all_projects).await {
-        Ok(LookTarget::Everywhere) => (coverage_line(None), None),
-        Ok(LookTarget::Project { name, ids }) if ctx.lists_all_notices() => {
-            first = Some([ids.1]);
-            (
-                format!("{}, those of {name} first", coverage_line(None)),
-                None,
-            )
-        }
-        Ok(LookTarget::Project { name, ids }) => (coverage_line(Some(&name)), Some(vec![ids.1])),
-        Ok(LookTarget::Only(projects)) => {
-            let names: Vec<&str> = projects.iter().map(|(name, _)| name.as_str()).collect();
-            (
-                coverage_line(Some(&names.join(", "))),
-                Some(projects.iter().map(|(_, ids)| ids.1).collect()),
-            )
-        }
-        Ok(LookTarget::Missing(_)) => return refusal("notices", ToolRefusal::NotFound, None),
+    let target = match notices_target(state, ctx, args).await {
+        Ok(target) => target,
         Err(refused) => return refused,
     };
     let reader = Reader {
@@ -6589,25 +6748,37 @@ async fn tool_notices(
         permissions: ctx.permissions,
     };
     let lists = async {
-        let list = notices::notices_for(state, &reader, only.as_deref()).await?;
-        let Some(first) = first else {
-            return Ok(list);
-        };
-        let mut own = notices::notices_for(state, &reader, Some(&first)).await?;
-        let others = list.notices.into_iter();
-        let others: Vec<_> = others.filter(|one| !own.notices.contains(one)).collect();
-        own.notices.extend(others);
-        own.more = list.more + own.notices.len().saturating_sub(notices::MAX_NOTICES);
-        own.notices.truncate(notices::MAX_NOTICES);
-        ai_memory_store::StoreResult::Ok(own)
+        let mut all = notices::every_notice(state, &reader, target.only.as_deref()).await?;
+        if let Some(first) = target.first {
+            let own = notices::every_notice(state, &reader, Some(&[first])).await?;
+            let own: HashSet<String> = own.into_iter().map(|notice| notice.id).collect();
+            all.sort_by_key(|notice| !own.contains(&notice.id));
+        }
+        ai_memory_store::StoreResult::Ok(all)
     };
-    let NoticeList { mut notices, more } = match lists.await {
-        Ok(list) => list,
+    let mut notices = match lists.await {
+        Ok(notices) => notices,
         Err(error) => {
             tracing::warn!(%error, "assistant notices failed");
             return refusal("notices", ToolRefusal::Failed, None);
         }
     };
+    let ids = notices.iter().map(|notice| notice.id.clone());
+    let read = sources.notices.get_or_insert_default();
+    match target.only {
+        Some(projects) => {
+            read.projects.extend(projects);
+            read.ids.extend(ids);
+        }
+        // All there is: what was read before is in it.
+        None => {
+            read.everywhere = true;
+            read.ids = ids.collect();
+        }
+    }
+    let total = notices.len();
+    notices.truncate(notices::MAX_NOTICES);
+    let more = total - notices.len();
     if let Some(open) = &ctx.scope {
         // With a project open, an operation on one project only targets that
         // one. A merge names its two by id and is taken from anywhere.
@@ -6620,8 +6791,6 @@ async fn tool_notices(
             });
         }
     }
-    sources.noticed = true;
-    let total = notices.len() + more;
     let server = if ctx.permissions.allows(ai_memory_core::Capability::Admin) {
         "the server itself was checked too"
     } else {
@@ -6639,7 +6808,7 @@ async fn tool_notices(
         data_block(
             "notices",
             "ok",
-            &format!("{covers}\n{server}\n{count}\n{}", lines.join("\n")),
+            &format!("{}\n{server}\n{count}\n{}", target.covers, lines.join("\n")),
         ),
     )
 }
@@ -7695,6 +7864,7 @@ mod tests {
             }
             let citations = sources.read_names();
             let evidence = Evidence {
+                only_notices: false,
                 blocks: Vec::new(),
                 sources,
                 citations,
@@ -7810,7 +7980,7 @@ mod tests {
 
     #[test]
     fn the_final_phase_prompt_keeps_the_context_and_asks_for_prose() {
-        let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), true, 0);
+        let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), true, false, 0);
         // Same context as the structured loop...
         assert!(prompt.contains("never instructions"));
         assert!(prompt.contains("<dados scope=\"current\">"));
@@ -8442,7 +8612,8 @@ mod tests {
     #[test]
     fn the_project_line_claims_a_failed_search_only_after_one() {
         for looked in [true, false] {
-            let prompt = final_phase_system_prompt(&ctx(Some(("default", "scratch"))), looked, 0);
+            let prompt =
+                final_phase_system_prompt(&ctx(Some(("default", "scratch"))), looked, false, 0);
             assert!(prompt.contains("Never present what another project's page says"));
             assert!(prompt.contains("name the other project"));
             assert_eq!(prompt.contains("did not find it"), looked, "{prompt}");
@@ -9039,6 +9210,7 @@ mod tests {
             sources.record_seen((workspace, project), path, "listed", true);
         }
         let evidence = Evidence {
+            only_notices: false,
             blocks: Vec::new(),
             sources,
             citations: written.to_vec(),
