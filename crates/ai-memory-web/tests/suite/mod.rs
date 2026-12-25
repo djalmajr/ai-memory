@@ -21,6 +21,7 @@ mod management;
 
 mod assistant;
 mod assistant_images;
+mod assistant_notices;
 mod assistant_operations;
 mod contextual;
 

@@ -12,6 +12,17 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added `GET /api/v1/assistant/notices`: what the server measured that the caller
+  should know, the most severe first, without calling a model. It covers session
+  summaries that failed, model and embedding providers with errors, pages without
+  vectors, space to recover, little free disk, a name that several projects share,
+  lint warnings, and proposals, messages and handoffs that wait. The server's own
+  problems go only to administrators, and those of a project to who may read it, or
+  write it for proposals and lint. A notice has a stable `id` and, when the caller may
+  run it, the operation that resolves it. The web assistant answers "is anything
+  wrong?" from the same list. The limits are in the new `[notices]` section
+  (`AI_MEMORY_NOTICES__<KEY>`), and `enabled = false` turns it off. `/health` is
+  unchanged. (#NNN)
 - The web assistant proposes merging, renaming and moving a project
   (`merge_project`, `rename_project`, `move_project`) to whoever may run the
   matching `/admin` route. A project is given by name or id, and the card always

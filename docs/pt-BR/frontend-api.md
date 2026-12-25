@@ -1415,6 +1415,98 @@ abriria: o de um projeto que a pessoa não pode ler é respondido como o de nenh
 fontes de uma resposta trazem o nome do projeto, nunca o id, e o modelo é instruído a
 não escrever ids no texto.
 
+### 4.22 Avisos do assistente
+
+```
+GET /api/v1/assistant/notices
+GET /api/v1/assistant/notices?workspace=default&project=scratch
+```
+
+O que o servidor mediu e a pessoa deve saber: problemas e coisas que poderiam
+melhorar. Nenhum modelo participa, e a resposta não depende de haver um configurado. A
+entrada é a mesma das outras rotas do assistente. O assistente responde "tem algum
+problema?" com a mesma lista, pela ferramenta `notices`.
+
+```json
+{
+  "notices": [
+    {
+      "id": "failed_summaries-3f0c1d5e7a9b2c46",
+      "kind": "failed_summaries",
+      "severity": "warning",
+      "count": 2,
+      "since": "2026-12-19T03:12:44.120551Z",
+      "workspace": null,
+      "project": null,
+      "operation": null,
+      "params": { "days": 7, "last_failed_at": "2026-12-23T03:12:44.120551Z" }
+    },
+    {
+      "id": "shared_project_name-91be04d2c8f7a635",
+      "kind": "shared_project_name",
+      "severity": "warning",
+      "count": 2,
+      "since": null,
+      "workspace": "default",
+      "project": null,
+      "operation": {
+        "id": "merge_project",
+        "arguments": { "workspace": "default", "from": "<project id>", "into": "<project id>" }
+      },
+      "params": { "name": "api", "projects": ["api-old", "acme-api"] }
+    }
+  ],
+  "more": 0
+}
+```
+
+Os mais graves vêm primeiro (`error`, `warning`, `suggestion`), depois por tipo e por
+idade. Uma resposta tem no máximo 50; `more` diz quantos ficaram de fora.
+
+`workspace` e `project` vão juntos: um só recebe `400`, e um projeto que a pessoa não
+pode ler recebe a resposta de qualquer outra rota (`403` ou `404`). Com eles, a lista
+tem os avisos daquele projeto e os do servidor.
+
+A interface escreve o texto do aviso a partir de `kind`, `count` e `params`. Os nomes em
+`params`, `workspace` e `project` vêm de pessoas: escape-os.
+
+| `kind` | `severity` | `count` | `params` | Quem vê |
+|---|---|---|---|---|
+| `model_provider` | `error` | 1 | `provider`, `model`, `http_status`, `last_error_at`, e `task` quando é o provedor de uma tarefa | administrador |
+| `embedding_provider` | `error` | 1 | os mesmos, sem `task` | administrador |
+| `low_disk` | `error` ou `warning` | 1 | `free_bytes`, `total_bytes` | administrador |
+| `failed_summaries` | `warning` | sessões | `days`, `last_failed_at` | administrador |
+| `missing_embeddings` | `warning` | páginas, contadas até 1000 | `failed`, e `at_least` quando a contagem parou | administrador |
+| `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrador |
+| `shared_project_name` | `warning` | projetos | `name`, `projects` | quem pode ler dois ou mais deles, e só com esses |
+| `waiting_messages` | `warning` | mensagens | `days` | quem pode ler o projeto |
+| `waiting_handoffs` | `suggestion` | handoffs | `days` | quem pode ler o projeto, e só os próprios e os compartilhados |
+| `waiting_proposals` | `suggestion` | propostas | `days` | quem pode escrever no projeto |
+| `lint_warnings` | `suggestion` | avisos | `findings`, `report_path`, `reported_at` | quem pode escrever no projeto |
+| `source_unavailable` | `warning` | 1 | `source`: o `kind` que não pôde ser verificado | administrador quando a fonte é do servidor, todos nos outros casos |
+
+`since` é quando começou o mais antigo do que foi contado, e `null` quando o servidor
+não sabe. O texto do erro de um provedor nunca é enviado.
+
+`operation` é uma entrada de `GET /api/v1/assistant/operations` que resolve o aviso, com
+os argumentos. Só vem para quem pode executá-la; para os outros é `null`. Nada roda
+sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
+
+**`id`** continua o mesmo enquanto o problema é o mesmo, e assim o cliente pode lembrar
+que a pessoa o dispensou. Renomear um projeto ou resolver parte do problema mantém o id.
+Uma falha nova, uma espera que passa do limite depois, ou um relatório de lint com outros
+avisos recebe outro. `low_disk`, `reclaimable_space`, `missing_embeddings` e
+`source_unavailable` são estados: têm um id por servidor, embedder ou fonte, também quando
+voltam.
+
+O que foi medido vale por 30 segundos para a mesma pessoa, então um problema recém-resolvido
+ainda pode aparecer. A permissão é conferida a cada requisição: um projeto cujo acesso
+terminou some da resposta seguinte. Quem chega por proxy confiável e não é administrador
+recebe os avisos de projetos e nenhum do servidor.
+
+Os limites ficam em [`[notices]`](../config-properties.md). Com `enabled = false` a resposta
+é `{ "notices": [], "more": 0 }`.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

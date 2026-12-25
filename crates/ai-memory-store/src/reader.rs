@@ -2707,7 +2707,7 @@ pub struct LintSummary {
 
 /// Path of the per-project lint report; matches `ai-memory-consolidate`'s
 /// `REPORT_PATH`.
-const LINT_REPORT_PATH: &str = "_lint/report.md";
+pub(crate) const LINT_REPORT_PATH: &str = "_lint/report.md";
 /// Upper bound on `LintSummary::warning_pages`, whatever the frontmatter
 /// holds: the report is an ordinary page and can be edited by hand.
 const LINT_WARNING_PAGES_MAX: usize = 5;
@@ -2737,16 +2737,14 @@ fn lint_summary_in(
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    let Some((frontmatter, updated_at)) = row else {
-        return Ok(None);
-    };
-    let Ok(frontmatter) = serde_json::from_str::<serde_json::Value>(&frontmatter) else {
-        return Ok(None);
-    };
+    Ok(row.and_then(|(frontmatter, updated_at)| lint_summary_of(&frontmatter, updated_at)))
+}
+
+/// The counts in the frontmatter of a lint report, or `None` when it has none.
+pub(crate) fn lint_summary_of(frontmatter: &str, updated_at: i64) -> Option<LintSummary> {
+    let frontmatter = serde_json::from_str::<serde_json::Value>(frontmatter).ok()?;
     let count = |key: &str| frontmatter.get(key).and_then(serde_json::Value::as_u64);
-    let (Some(warnings), Some(findings)) = (count("warnings"), count("findings")) else {
-        return Ok(None);
-    };
+    let (warnings, findings) = (count("warnings")?, count("findings")?);
     let warning_pages = frontmatter
         .get("warning_pages")
         .and_then(serde_json::Value::as_array)
@@ -2756,7 +2754,7 @@ fn lint_summary_in(
         .take(LINT_WARNING_PAGES_MAX)
         .map(str::to_owned)
         .collect();
-    Ok(Some(LintSummary {
+    Some(LintSummary {
         report_path: LINT_REPORT_PATH.to_owned(),
         updated_at: jiff::Timestamp::from_microsecond(updated_at)
             .map(|ts| ts.to_string())
@@ -2764,7 +2762,7 @@ fn lint_summary_in(
         warnings,
         findings,
         warning_pages,
-    }))
+    })
 }
 
 /// Trimmed page view for the briefing — path, title, kind, updated_at
@@ -17754,6 +17752,19 @@ impl ReaderPool {
         .await
     }
 
+    /// Free and total space of the filesystem that holds the database.
+    ///
+    /// # Errors
+    /// [`StoreError::Io`] when the filesystem does not say.
+    pub fn disk_space(&self) -> StoreResult<crate::DiskSpace> {
+        let db_path = &self.inner.db_path;
+        let dir = db_path.parent().unwrap_or(db_path);
+        Ok(crate::DiskSpace {
+            free_bytes: fs2::available_space(dir)?,
+            total_bytes: fs2::total_space(dir)?,
+        })
+    }
+
     /// Return health counters for derived indexes and link/embedding state.
     ///
     /// "Missing" keeps its historical meaning here: a latest page has no
@@ -18861,7 +18872,7 @@ fn health_page_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<HealthPage>
 /// watchdog to re-run them. A failure newer than the last completed
 /// generation is still listed. Generation is the primary key's second column,
 /// so the probe is an index lookup.
-const UNRECOVERED_FAILED_CONSOLIDATION_JOB: &str = "job.state = 'failed' \
+pub(crate) const UNRECOVERED_FAILED_CONSOLIDATION_JOB: &str = "job.state = 'failed' \
      AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
      WHERE newer.session_id = job.session_id AND newer.state = 'completed' \
      AND newer.generation > job.generation)";

@@ -11,7 +11,9 @@ use ai_memory_store::ReaderPool;
 use ai_memory_wiki::Wiki;
 
 use crate::health::HealthSources;
+use crate::notices::NoticeSettings;
 use crate::recall::Recall;
+use crate::routes::assistant_notices::NoticeCache;
 use crate::slots::Slots;
 
 /// Questions with images one server reads and checks at a time.
@@ -57,6 +59,10 @@ pub struct WebState {
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
+    /// When a measured fact is a notice.
+    pub notice_settings: NoticeSettings,
+    /// What was measured for each person a moment ago.
+    pub(crate) notices: NoticeCache,
 }
 
 impl WebState {
@@ -76,6 +82,8 @@ impl WebState {
             image_uploads: Slots::new(IMAGE_UPLOADS),
             image_upload_limit: IMAGE_UPLOAD_LIMIT,
             health: None,
+            notice_settings: NoticeSettings::default(),
+            notices: NoticeCache::default(),
         }
     }
 
@@ -124,6 +132,13 @@ impl WebState {
     #[must_use]
     pub fn with_assistant_images(mut self, assistant_images: bool) -> Self {
         self.assistant_images = assistant_images;
+        self
+    }
+
+    /// Set when a measured fact is a notice.
+    #[must_use]
+    pub fn with_notice_settings(mut self, settings: NoticeSettings) -> Self {
+        self.notice_settings = settings;
         self
     }
 

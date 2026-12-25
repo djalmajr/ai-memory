@@ -200,6 +200,7 @@ fn mount(h: &Harness, transcription: Option<TranscriptionService>) -> Router {
         AssistantInputs {
             transcription: transcription.map(Arc::new),
             images: false,
+            ..AssistantInputs::default()
         },
         spec,
     )

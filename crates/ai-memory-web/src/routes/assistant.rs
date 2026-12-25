@@ -70,6 +70,7 @@ use serde::{Deserialize, Serialize};
 
 use super::answer_guard::{AnswerGuard, FakeBlock};
 use super::assistant_images::{self, Accepted, FirstOf, ImageRefusal, ImageStatus, SentImages};
+use super::assistant_notices::{self as notices, NoticeList, Reader};
 use super::assistant_operations::{
     self as operations, Check, Kind, Operation, Permissions, Values, tool_lines,
 };
@@ -568,6 +569,16 @@ struct RecentArgs {
     all_projects: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct NoticesArgs {
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    all_projects: bool,
+}
+
 /// `propose_write_page` args: `summary` is the model's one-line reason,
 /// shown beside the proposal card (cut at the event ceiling).
 #[derive(Debug, Deserialize)]
@@ -822,6 +833,8 @@ struct TurnContext {
     mentions: Mentions,
     /// Some question of the conversation carries an image.
     images: bool,
+    /// The operator lets the server tell what it measured.
+    tells_notices: bool,
 }
 
 /// The mentions of a turn, resolved under the person's grant.
@@ -939,6 +952,9 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
+    /// The notices were read. They answer by themselves, also when there is
+    /// none: no page has to be listed or searched for after them.
+    noticed: bool,
 }
 
 /// A page whose body the turn read, in the last version read.
@@ -1440,6 +1456,7 @@ pub(super) async fn turn_handler(
         named_projects,
         mentions: Mentions::default(),
         images: have_images(&conversation),
+        tells_notices: state.notice_settings.enabled,
     };
     ctx.mentions = resolve_mentions(&state, &ctx, &mentions).await;
     let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
@@ -2309,6 +2326,7 @@ impl Planning<'_> {
             && !self.calls.is_empty()
             && self.sources.searches.is_empty()
             && !self.sources.listed_entries
+            && !self.sources.noticed
             && self.sources.reads.is_empty()
             && !self.not_permitted
             && !self.proposing()
@@ -2439,7 +2457,7 @@ impl Planning<'_> {
                 escape_third_party(&missing.join("; "))
             ));
         }
-        let found = !citations.is_empty() || !self.sources.reads.is_empty();
+        let found = !citations.is_empty() || !self.sources.reads.is_empty() || self.sources.noticed;
         if self.calls.is_empty() || self.proposing() || self.not_permitted || found {
             return None;
         }
@@ -3035,6 +3053,18 @@ fn system_prompt(ctx: &TurnContext) -> String {
          folder: start here when the question asks which decisions, rules, gotchas or procedures \
          exist."
     );
+    let notices_line = if ctx.tells_notices {
+        format!(
+            "- notices {{{wide_args}}} — the problems the server measured and what could be \
+             better in it, the most severe first: summaries that failed, a model provider with \
+             errors, pages without vectors, disk space, names that several projects share, \
+             proposals, messages and handoffs that wait, lint warnings. Start here when the \
+             person asks about problems, health, warnings or what to improve, and do not call it \
+             for anything else.\n"
+        )
+    } else {
+        String::new()
+    };
     // The proposal catalog follows the grant: with a scoped write grant the
     // three tools are offered; scoped without one they are NOT offered (and
     // the prompt says the person is read-only there); without a scope they
@@ -3126,6 +3156,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          - sessions {{workspace?, project?}} — the project's recent sessions: \
          which agents worked there, for whom and when.\n\
          {recent_line}\n\
+         {notices_line}\
          {propose_lines}\
          {operation_lines}\
          {scope_line}\n\
@@ -3567,7 +3598,7 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
              checked. What was not found may still be in the memory.",
         );
     }
-    if looked && (sources.searches.is_empty() || !sources.listed) {
+    if looked && !sources.noticed && (sources.searches.is_empty() || !sources.listed) {
         request.push_str(
             " This turn did not both search and list the wiki: say only where you looked.",
         );
@@ -3768,6 +3799,10 @@ async fn execute_tool(
         "recent" => match serde_json::from_value::<RecentArgs>(args) {
             Ok(args) => no_proposal(tool_recent(state, ctx, &args, sources).await),
             Err(_) => no_proposal(refusal("recent", ToolRefusal::Failed, None)),
+        },
+        "notices" if ctx.tells_notices => match serde_json::from_value::<NoticesArgs>(args) {
+            Ok(args) => no_proposal(tool_notices(state, ctx, &args, sources).await),
+            Err(_) => no_proposal(refusal("notices", ToolRefusal::Failed, None)),
         },
         "propose_write_page" => match serde_json::from_value::<ProposeWriteArgs>(args) {
             Ok(args) => tool_propose_write(state, ctx, tool, &args, sources, proposals).await,
@@ -6466,6 +6501,78 @@ async fn recent_only(
     )
 }
 
+/// The list of `GET /api/v1/assistant/notices`, for the person of the turn.
+/// With a project it has the notices of that project and those of the server.
+async fn tool_notices(
+    state: &WebState,
+    ctx: &TurnContext,
+    args: &NoticesArgs,
+    sources: &mut SourceRegistry,
+) -> (String, String) {
+    let named = (args.workspace.as_deref(), args.project.as_deref());
+    let (covers, only) = match look_target(state, ctx, "notices", named, args.all_projects).await {
+        Ok(LookTarget::Everywhere) => (coverage_line(None), None),
+        Ok(LookTarget::Project { name, ids }) => (coverage_line(Some(&name)), Some(vec![ids.1])),
+        Ok(LookTarget::Only(projects)) => {
+            let names: Vec<&str> = projects.iter().map(|(name, _)| name.as_str()).collect();
+            (
+                coverage_line(Some(&names.join(", "))),
+                Some(projects.iter().map(|(_, ids)| ids.1).collect()),
+            )
+        }
+        Ok(LookTarget::Missing(_)) => return refusal("notices", ToolRefusal::NotFound, None),
+        Err(refused) => return refused,
+    };
+    let reader = Reader {
+        caller: ctx.caller,
+        owner: ctx.owner.clone(),
+        permissions: ctx.permissions,
+    };
+    let NoticeList { mut notices, more } =
+        match notices::notices_for(state, &reader, only.as_deref()).await {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(%error, "assistant notices failed");
+                return refusal("notices", ToolRefusal::Failed, None);
+            }
+        };
+    if ctx.scope.is_some() {
+        // A turn with a project open refuses an operation that reaches past it.
+        for notice in &mut notices {
+            notice.operation = notice.operation.take().filter(|remedy| {
+                let check = operations::find(remedy.id).map(|operation| operation.check);
+                !matches!(check, Some(Check::NotFromAProject(flag))
+                    if remedy.arguments[flag] == serde_json::Value::Bool(true))
+            });
+        }
+    }
+    sources.noticed = true;
+    let total = notices.len() + more;
+    let server = if ctx.permissions.allows(ai_memory_core::Capability::Admin) {
+        "the server itself was checked too"
+    } else {
+        "problems of the server itself are told only to an administrator, and this person is not \
+         one: never say that the server has none"
+    };
+    let count = match (total, more) {
+        (0, _) => "no notice: the checks found no problem here".to_owned(),
+        (total, 0) => format!("{total} notices, one on each line"),
+        (total, more) => format!("{total} notices, one on each line; {more} of them not shown"),
+    };
+    let lines: Vec<String> = notices
+        .iter()
+        .filter_map(|notice| serde_json::to_string(notice).ok())
+        .collect();
+    (
+        format!("{total} notices"),
+        data_block(
+            "notices",
+            "ok",
+            &format!("{covers}\n{server}\n{count}\n{}", lines.join("\n")),
+        ),
+    )
+}
+
 /// One listing of `recent`.
 struct RecentList {
     summary: String,
@@ -7126,6 +7233,7 @@ mod tests {
             named_projects: Vec::new(),
             mentions: Mentions::default(),
             images: false,
+            tells_notices: true,
         }
     }
 

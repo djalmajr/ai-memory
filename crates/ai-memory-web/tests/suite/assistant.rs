@@ -348,7 +348,7 @@ pub(super) struct Harness {
     pub(super) walt: Session,
     pub(super) ws: WorkspaceId,
     pub(super) scratch: ProjectId,
-    drafts: ProjectId,
+    pub(super) drafts: ProjectId,
 }
 
 impl Harness {
@@ -4365,7 +4365,7 @@ fn last_operation_blocks(h: &Harness) -> Vec<String> {
     operation_blocks(h.llm.as_ref().expect("the fake LLM"))
 }
 
-async fn stage_pending(
+pub(super) async fn stage_pending(
     h: &Harness,
     project: ProjectId,
     path: &str,

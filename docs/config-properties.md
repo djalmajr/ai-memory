@@ -359,6 +359,20 @@ Defined by `EntropyFilterConfig` in `ai-memory-consolidate`. A skipped page is l
 | `inbox_capacity` | `256` | `AI_MEMORY_MESSAGING__INBOX_CAPACITY` | Pending or held messages one project inbox may hold before new sends are refused, from 1 to 4096, for every project on the server. Lowering it keeps existing mail. `memory_briefing` reports usage as `inbox_capacity`. Unrelated to a project marker's `[messaging]` table. |
 | `environment` | unset | `AI_MEMORY_MESSAGING__ENVIRONMENT` | Client side: the environment label (`[a-z0-9][a-z0-9._-]{0,63}`) that `ai-memory message pop` and `message list --claimable-only` declare when `--environment` is not given, to receive mail sent `to_environment` that label. Routing inside an inbox the caller may already pop, not identity; the server never reads it. |
 
+## `[notices]`
+
+What `GET /api/v1/assistant/notices` and the web assistant tell a person that the server measured. A period outside its range stops the start with the name of the key.
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `enabled` | `true` | `AI_MEMORY_NOTICES__ENABLED` | `false` leaves the list empty and takes the `notices` tool from the assistant. `/health` is not affected. |
+| `failed_summary_days` | `7` | `AI_MEMORY_NOTICES__FAILED_SUMMARY_DAYS` | Days for which a session summary that failed counts. 1 to 3650. |
+| `provider_error_minutes` | `15` | `AI_MEMORY_NOTICES__PROVIDER_ERROR_MINUTES` | Minutes for which a model or embedding provider whose last call failed counts. 1 to 10080. |
+| `pending_proposal_days` | `14` | `AI_MEMORY_NOTICES__PENDING_PROPOSAL_DAYS` | Days a proposal waits for a decision before it is a notice. 1 to 3650. |
+| `unanswered_days` | `7` | `AI_MEMORY_NOTICES__UNANSWERED_DAYS` | Days a message or a handoff waits before it is a notice. 1 to 3650. |
+| `min_free_disk_percent` | `10` | `AI_MEMORY_NOTICES__MIN_FREE_DISK_PERCENT` | Free share of the database's filesystem below which there is a warning. 0 turns this limit off; at most 100. |
+| `min_free_disk_bytes` | `2147483648` (2 GiB) | `AI_MEMORY_NOTICES__MIN_FREE_DISK_BYTES` | Free bytes of the database's filesystem below which there is an error. 0 turns this limit off. |
+
 ## `[recovery]`
 
 | Key | Default | Env equivalent | Purpose |

@@ -25,6 +25,7 @@ mod grants;
 mod maintenance;
 mod migrations;
 mod names;
+mod notices;
 mod ops;
 pub mod password;
 mod profile;
@@ -79,6 +80,10 @@ pub use grants::{
 pub use maintenance::MaintenanceJob;
 pub use migrations::{SchemaStatus, schema_status};
 pub use names::{NameMatches, NameQuery, NamedPage, NamedProject};
+pub use notices::{
+    AccessQuestion, DiskSpace, FailedSummaries, MISSING_EMBEDDINGS_COUNTED, MissingEmbeddings,
+    NoticeProject, ProjectBacklog, ProjectLint, SharedNameProject, SharedProjectName,
+};
 pub use ops::{
     AdmittedSession, AdoptedProjectIdentity, BootstrapChunkRecord, CompactSummary, Compaction,
     ConditionalBatchUpsert, ConditionalUpsert, ConsolidationChunkRecord, DateOnlyTtlPage,

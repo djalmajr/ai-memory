@@ -117,7 +117,7 @@ impl GrantLevel {
 }
 
 /// What a caller is attempting to do in a project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProjectAccess {
     /// A read (query, read page/observations, status, briefing).
     Read,

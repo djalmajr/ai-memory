@@ -1429,6 +1429,98 @@ would: one of a project the person may not read is answered like one of nothing.
 sources of an answer name the project and never give its id, and the model is told to
 keep ids out of its text.
 
+### 4.22 Assistant notices
+
+```
+GET /api/v1/assistant/notices
+GET /api/v1/assistant/notices?workspace=default&project=scratch
+```
+
+What the server measured that the caller should know: problems, and things that
+could be better. No model takes part, and the answer does not depend on one being
+configured. Sign-in is the one of the other assistant routes. The assistant answers
+"is anything wrong?" from the same list, through its `notices` tool.
+
+```json
+{
+  "notices": [
+    {
+      "id": "failed_summaries-3f0c1d5e7a9b2c46",
+      "kind": "failed_summaries",
+      "severity": "warning",
+      "count": 2,
+      "since": "2026-12-19T03:12:44.120551Z",
+      "workspace": null,
+      "project": null,
+      "operation": null,
+      "params": { "days": 7, "last_failed_at": "2026-12-23T03:12:44.120551Z" }
+    },
+    {
+      "id": "shared_project_name-91be04d2c8f7a635",
+      "kind": "shared_project_name",
+      "severity": "warning",
+      "count": 2,
+      "since": null,
+      "workspace": "default",
+      "project": null,
+      "operation": {
+        "id": "merge_project",
+        "arguments": { "workspace": "default", "from": "<project id>", "into": "<project id>" }
+      },
+      "params": { "name": "api", "projects": ["api-old", "acme-api"] }
+    }
+  ],
+  "more": 0
+}
+```
+
+The most severe come first (`error`, `warning`, `suggestion`), then by kind and by
+age. An answer has at most 50; `more` says how many were left out.
+
+`workspace` and `project` go together: one alone gets a `400`, and a project the
+caller may not read gets the answer of any other route (`403` or `404`). With them,
+the list has the notices of that project and those of the server.
+
+The interface writes the text of a notice from `kind`, `count` and `params`. The
+names in `params`, `workspace` and `project` come from people: escape them.
+
+| `kind` | `severity` | `count` | `params` | Who sees it |
+|---|---|---|---|---|
+| `model_provider` | `error` | 1 | `provider`, `model`, `http_status`, `last_error_at`, and `task` when it is the provider of one task | administrator |
+| `embedding_provider` | `error` | 1 | the same, without `task` | administrator |
+| `low_disk` | `error` or `warning` | 1 | `free_bytes`, `total_bytes` | administrator |
+| `failed_summaries` | `warning` | sessions | `days`, `last_failed_at` | administrator |
+| `missing_embeddings` | `warning` | pages, counted up to 1000 | `failed`, and `at_least` when the count stopped | administrator |
+| `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrator |
+| `shared_project_name` | `warning` | projects | `name`, `projects` | who may read two or more of them, and only with those |
+| `waiting_messages` | `warning` | messages | `days` | who may read the project |
+| `waiting_handoffs` | `suggestion` | handoffs | `days` | who may read the project, and only their own and shared ones |
+| `waiting_proposals` | `suggestion` | proposals | `days` | who may write the project |
+| `lint_warnings` | `suggestion` | warnings | `findings`, `report_path`, `reported_at` | who may write the project |
+| `source_unavailable` | `warning` | 1 | `source`: the `kind` that could not be checked | administrator when the source is about the server, everyone otherwise |
+
+`since` is when the oldest thing counted began, and `null` when the server does not
+know. The text of a provider's error is never sent.
+
+`operation` is an entry of `GET /api/v1/assistant/operations` that resolves the notice,
+with its arguments. It comes only to a caller who may run it, and is `null`
+otherwise. Nothing runs by itself: show it as a proposal and confirm it as any other.
+
+**`id`** stays the same while the problem is the same, so a client can remember that
+a person dismissed it. Renaming a project or solving part of the problem keeps it. A
+new failure, a wait that passes its limit later, or a lint report with other warnings
+gets another. `low_disk`, `reclaimable_space`, `missing_embeddings` and
+`source_unavailable` are states: they have one id for each server, embedder or source,
+also when they come back.
+
+What was measured is used again for 30 seconds for the same person, so a problem just
+solved may still be there. Permissions are checked on every request: a project whose
+access ended is gone from the next answer. A trusted-proxy caller who is not an
+administrator gets the notices of projects and none of the server.
+
+The limits are in [`[notices]`](config-properties.md). With `enabled = false` the
+answer is `{ "notices": [], "more": 0 }`.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session
