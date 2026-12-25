@@ -25,11 +25,11 @@ version in [`docs/changelog/`](docs/changelog/):
   the id of a listed project, so the model can open each one and say how they differ.
   When another project the person may read has the same name in another workspace,
   the `target` of the proposal lists it in `same_name`, and without a workspace the
-  model asks which one is meant.
+  model asks which one is meant. (#83)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
-  catalog. The `proposal` event keeps its shape. A refused argument is now named.
+  catalog. The `proposal` event keeps its shape. A refused argument is now named. (#83)
 - Added `[consolidation] max_dropped_parts_percent` (env
   `AI_MEMORY_CONSOLIDATION__MAX_DROPPED_PARTS_PERCENT`, 0 to 50): the share of a
   session's map-reduce parts that may be left out of its page because the model's
