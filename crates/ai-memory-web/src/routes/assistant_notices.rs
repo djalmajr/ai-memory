@@ -837,7 +837,8 @@ fn low_disk_notice(limits: &NoticeSettings, disk: ai_memory_store::DiskSpace) ->
     let few_bytes = disk.free_bytes < limits.min_free_disk_bytes;
     let small_share = u128::from(disk.free_bytes) * 100
         < u128::from(disk.total_bytes) * u128::from(limits.min_free_disk_percent);
-    // A small share of a large disk still has room for a while.
+    // A small share of a large disk still has room for a long while.
+    let small_share = small_share && disk.free_bytes < limits.warn_free_disk_bytes;
     let severity = match (few_bytes, small_share) {
         (true, _) => Severity::Error,
         (false, true) => Severity::Warning,
@@ -1361,7 +1362,7 @@ mod tests {
     }
 
     #[test]
-    fn free_disk_warns_under_ten_percent_and_is_an_error_under_two_gibibytes() {
+    fn free_disk_warns_under_ten_percent_and_twenty_gibibytes_and_is_an_error_under_two() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let severity = |free_gib: u64, total_gib: u64| {
             let disk = ai_memory_store::DiskSpace {
@@ -1370,9 +1371,14 @@ mod tests {
             };
             low_disk_notice(&NoticeSettings::default(), disk).map(|notice| notice.severity)
         };
-        assert_eq!(severity(100, 1000), None);
-        assert_eq!(severity(99, 1000), Some(Severity::Warning));
+        // Either limit alone is not enough.
+        assert_eq!(severity(93, 995), None);
+        assert_eq!(severity(20, 1000), None);
+        assert_eq!(severity(19, 1000), Some(Severity::Warning));
+        assert_eq!(severity(19, 190), None);
+        assert_eq!(severity(19, 191), Some(Severity::Warning));
         assert_eq!(severity(2, 10), None);
+        assert_eq!(severity(2, 21), Some(Severity::Warning));
         assert_eq!(severity(1, 5), Some(Severity::Error));
     }
 }

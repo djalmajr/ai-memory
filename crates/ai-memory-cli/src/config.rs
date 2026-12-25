@@ -13161,6 +13161,7 @@ fn notices_have_defaults_load_from_toml_and_refuse_a_value_out_of_range() {
     assert_eq!(notices.unanswered_days, 7);
     assert_eq!(notices.min_free_disk_percent, 10);
     assert_eq!(notices.min_free_disk_bytes, 2_147_483_648);
+    assert_eq!(notices.warn_free_disk_bytes, 21_474_836_480);
 
     let changed = load("[notices]\nenabled = false\nunanswered_days = 30\n").unwrap();
     assert!(!changed.notices.enabled);
@@ -13174,11 +13175,16 @@ fn notices_have_defaults_load_from_toml_and_refuse_a_value_out_of_range() {
         ("unanswered_days", 0),
         ("min_free_disk_percent", 101),
         ("min_free_disk_bytes", (1_i64 << 50) + 1),
+        ("warn_free_disk_bytes", (1_i64 << 50) + 1),
+        // Less than what is already an error.
+        ("warn_free_disk_bytes", 2_147_483_647),
     ] {
         let error = load(&format!("[notices]\n{key} = {value}\n")).unwrap_err();
         let error = format!("{error:#}");
         assert!(error.contains(&format!("notices.{key}")), "{error}");
     }
+    let least = load("[notices]\nwarn_free_disk_bytes = 2147483648\n").unwrap();
+    assert_eq!(least.notices.warn_free_disk_bytes, 2_147_483_648);
 }
 
 /// `AI_MEMORY_NOTICES__<KEY>` outranks the file.

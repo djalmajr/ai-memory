@@ -370,8 +370,9 @@ What `GET /api/v1/assistant/notices` and the web assistant tell a person that th
 | `provider_error_minutes` | `15` | `AI_MEMORY_NOTICES__PROVIDER_ERROR_MINUTES` | Minutes for which a model or embedding provider whose last call failed counts. 1 to 10080. |
 | `pending_proposal_days` | `14` | `AI_MEMORY_NOTICES__PENDING_PROPOSAL_DAYS` | Days a proposal waits for a decision before it is a notice. 1 to 3650. |
 | `unanswered_days` | `7` | `AI_MEMORY_NOTICES__UNANSWERED_DAYS` | Days a message or a handoff waits before it is a notice. 1 to 3650. |
-| `min_free_disk_percent` | `10` | `AI_MEMORY_NOTICES__MIN_FREE_DISK_PERCENT` | Free share of the database's filesystem below which there is a warning. 0 turns this limit off; at most 100. |
-| `min_free_disk_bytes` | `2147483648` (2 GiB) | `AI_MEMORY_NOTICES__MIN_FREE_DISK_BYTES` | Free bytes of the database's filesystem below which there is an error, up to 1125899906842624 (1 PiB). 0 turns this limit off. |
+| `min_free_disk_percent` | `10` | `AI_MEMORY_NOTICES__MIN_FREE_DISK_PERCENT` | Free share of the database's filesystem below which there is a warning, when the free bytes are also under `warn_free_disk_bytes`. 0 turns the warning off; at most 100. |
+| `warn_free_disk_bytes` | `21474836480` (20 GiB) | `AI_MEMORY_NOTICES__WARN_FREE_DISK_BYTES` | Free bytes below which `min_free_disk_percent` is a warning. A small share of a large disk still has room. Not less than `min_free_disk_bytes`, and up to 1125899906842624 (1 PiB). |
+| `min_free_disk_bytes` | `2147483648` (2 GiB) | `AI_MEMORY_NOTICES__MIN_FREE_DISK_BYTES` | Free bytes of the database's filesystem below which there is an error, up to 1125899906842624 (1 PiB). 0 turns the error off. |
 
 ## `[recovery]`
 

@@ -19,10 +19,13 @@ pub struct NoticeSettings {
     pub pending_proposal_days: u32,
     /// Days a message or a handoff waits before it is a notice.
     pub unanswered_days: u32,
-    /// Free disk below this share of the filesystem is a notice. `0` turns
-    /// this limit off.
+    /// Free disk below this share of the filesystem and also below
+    /// `warn_free_disk_bytes` is a warning. `0` turns the warning off.
     pub min_free_disk_percent: u8,
-    /// Free disk below this many bytes is a notice. `0` turns this limit off.
+    /// The most free bytes a warning needs, never under `min_free_disk_bytes`: a
+    /// small share of a large disk still has room.
+    pub warn_free_disk_bytes: u64,
+    /// Free disk below this many bytes is an error. `0` turns the error off.
     pub min_free_disk_bytes: u64,
 }
 
@@ -35,6 +38,7 @@ impl Default for NoticeSettings {
             pending_proposal_days: 14,
             unanswered_days: 7,
             min_free_disk_percent: 10,
+            warn_free_disk_bytes: 20 * 1024 * 1024 * 1024,
             min_free_disk_bytes: 2 * 1024 * 1024 * 1024,
         }
     }
@@ -44,7 +48,7 @@ impl Default for NoticeSettings {
 const MAX_DAYS: u32 = 3_650;
 /// Longest period of `provider_error_minutes`: a week.
 const MAX_MINUTES: u32 = 7 * 24 * 60;
-/// Most bytes `min_free_disk_bytes` takes: 1 PiB.
+/// Most bytes a setting of free disk takes: 1 PiB.
 const MAX_FREE_BYTES: u64 = 1 << 50;
 
 impl NoticeSettings {
@@ -80,10 +84,21 @@ impl NoticeSettings {
                 self.min_free_disk_percent
             ));
         }
-        if self.min_free_disk_bytes > MAX_FREE_BYTES {
+        for (key, value) in [
+            ("min_free_disk_bytes", self.min_free_disk_bytes),
+            ("warn_free_disk_bytes", self.warn_free_disk_bytes),
+        ] {
+            if value > MAX_FREE_BYTES {
+                return Err(format!(
+                    "notices.{key} must be from 0 to {MAX_FREE_BYTES} (1 PiB); got {value}"
+                ));
+            }
+        }
+        if self.warn_free_disk_bytes < self.min_free_disk_bytes {
             return Err(format!(
-                "notices.min_free_disk_bytes must be from 0 to {MAX_FREE_BYTES} (1 PiB); got {}",
-                self.min_free_disk_bytes
+                "notices.warn_free_disk_bytes must not be less than \
+                 notices.min_free_disk_bytes ({}); got {}",
+                self.min_free_disk_bytes, self.warn_free_disk_bytes
             ));
         }
         Ok(())

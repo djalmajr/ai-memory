@@ -15,7 +15,8 @@ version in [`docs/changelog/`](docs/changelog/):
 - Added `GET /api/v1/assistant/notices`: what the server measured that the caller
   should know, the most severe first, without calling a model. It covers session
   summaries that failed, model and embedding providers with errors, pages without
-  vectors, space to recover, little free disk, a name that several projects share,
+  vectors, space to recover, little free disk (under both 10% and 20 GiB, by
+  default), a name that several projects share,
   lint warnings, and proposals, messages and handoffs that wait. The server's own
   problems go only to administrators, and those of a project to who may read it, or
   write it for proposals and lint. A notice has an `id` that stays when part of the
@@ -41,7 +42,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
-  catalog. The `proposal` event keeps its shape. A refused argument is now named. (#83)
+  catalog. The `proposal` event keeps its shape, and the `summary` of an operation
+  may be empty: the model no longer has to give a reason. A missing or wrongly typed
+  field is now named to the model in every `propose_*` tool, from the engine's own list
+  of fields. (#83)
 - Added `[consolidation] max_dropped_parts_percent` (env
   `AI_MEMORY_CONSOLIDATION__MAX_DROPPED_PARTS_PERCENT`, 0 to 50): the share of a
   session's map-reduce parts that may be left out of its page because the model's

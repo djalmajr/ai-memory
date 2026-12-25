@@ -1348,6 +1348,9 @@ todas:
 }
 ```
 
+`summary` é uma frase com o motivo e pode vir vazio: a chave está sempre lá, então
+esconda a linha quando ela for vazia.
+
 Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
 para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e
 o projeto na query e o id no caminho. O motor não executa nada no turno. A rota
@@ -1490,6 +1493,9 @@ de cinco projetos têm páginas sem vetor, um aviso só conta todos, com `worksp
 `project` e `operation` `null`. Uma página só conta uma hora depois de gravada, porque a
 gravação guarda a página antes de pedir o vetor. Uma mensagem para todas as sessões de um projeto deixa de
 esperar quando uma sessão a lê.
+
+`low_disk` é `warning` quando o espaço livre está abaixo de `min_free_disk_percent` e também
+de `warn_free_disk_bytes`, e `error` quando está abaixo de `min_free_disk_bytes`.
 
 `since` é quando começou o mais antigo do que foi contado, e `null` quando o servidor
 não sabe. O texto do erro de um provedor nunca é enviado.

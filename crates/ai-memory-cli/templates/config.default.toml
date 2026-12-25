@@ -1044,8 +1044,10 @@ brief_on_project_change = false
 # without vectors, disk space, names that several projects share, lint warnings,
 # and proposals, messages and handoffs that wait. `enabled = false` leaves the
 # list empty. The days and minutes say how recent a failure or how old a wait has
-# to be. Free disk under min_free_disk_percent is a warning, and under
-# min_free_disk_bytes (at most 1 PiB) an error; 0 turns either off.
+# to be. Free disk is a warning when it is under min_free_disk_percent and also
+# under warn_free_disk_bytes, and an error under min_free_disk_bytes. Percent 0
+# turns the warning off, and min_free_disk_bytes 0 the error. The two in bytes
+# take at most 1 PiB, and the one of the warning is never under the other.
 # Env equivalents: `AI_MEMORY_NOTICES__<KEY>`.
 # [notices]
 # enabled = true
@@ -1054,6 +1056,7 @@ brief_on_project_change = false
 # pending_proposal_days = 14
 # unanswered_days = 7
 # min_free_disk_percent = 10
+# warn_free_disk_bytes = 21474836480
 # min_free_disk_bytes = 2147483648
 
 # Session-start unfinished-session recovery. deliver_on_session_start true

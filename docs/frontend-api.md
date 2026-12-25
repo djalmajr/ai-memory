@@ -1362,6 +1362,9 @@ for all of them:
 }
 ```
 
+`summary` is one sentence with the reason, and may be an empty string: the key is
+always there, so hide its line when it is empty.
+
 Take the method and the path from this route, never from the event. Send each
 field of `body` where `request` says: `approve_pending` and `reject_pending` take
 the workspace and the project in the query and the id in the path. The engine runs
@@ -1505,6 +1508,9 @@ with `workspace`, `project` and `operation` `null`. A page counts once an hour h
 passed since it was written, because a write stores the page before it asks for the
 vector. A message for every session of a
 project stops waiting once one session reads it.
+
+`low_disk` is a `warning` when the free space is under both `min_free_disk_percent` and
+`warn_free_disk_bytes`, and an `error` when it is under `min_free_disk_bytes`.
 
 `since` is when the oldest thing counted began, and `null` when the server does not
 know. The text of a provider's error is never sent.

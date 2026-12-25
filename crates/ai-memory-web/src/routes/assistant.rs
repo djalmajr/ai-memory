@@ -639,7 +639,99 @@ struct ProposeDeleteArgs {
 struct ProposeOperationArgs {
     operation: String,
     params: serde_json::Value,
-    summary: String,
+    /// The card has its own text, so it does without a reason.
+    summary: Option<String>,
+}
+
+/// What a field of a `propose_*` call takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Takes {
+    Text,
+    /// Text, `null` or nothing.
+    MaybeText,
+    /// A list, or nothing.
+    MaybeList,
+    Object,
+}
+
+type Fields = &'static [(&'static str, Takes)];
+
+const WRITE_FIELDS: Fields = &[
+    ("path", Takes::Text),
+    ("content", Takes::Text),
+    ("summary", Takes::Text),
+    ("workspace", Takes::MaybeText),
+    ("project", Takes::MaybeText),
+];
+const PATCH_FIELDS: Fields = &[
+    ("path", Takes::Text),
+    ("edits", Takes::MaybeList),
+    ("summary", Takes::Text),
+    ("workspace", Takes::MaybeText),
+    ("project", Takes::MaybeText),
+];
+const DELETE_FIELDS: Fields = &[
+    ("path", Takes::Text),
+    ("summary", Takes::Text),
+    ("workspace", Takes::MaybeText),
+    ("project", Takes::MaybeText),
+];
+const OPERATION_FIELDS: Fields = &[
+    ("operation", Takes::Text),
+    ("params", Takes::Object),
+    ("summary", Takes::MaybeText),
+];
+const APPEND_FIELDS: Fields = &[
+    ("op", Takes::Text),
+    ("target", Takes::Text),
+    ("anchor", Takes::MaybeText),
+    ("content", Takes::Text),
+];
+const ADD_SECTION_FIELDS: Fields = &[
+    ("op", Takes::Text),
+    ("anchor", Takes::Text),
+    ("content", Takes::Text),
+];
+
+/// What is wrong with the fields of a call, all of it at once, so that one more
+/// call can fix it. Every name in it is one of `fields`: what the model wrote may
+/// come from a page and is never repeated.
+fn wrong_fields(args: &serde_json::Value, fields: Fields) -> Option<String> {
+    let names: Vec<String> = fields.iter().map(|(name, _)| format!("`{name}`")).collect();
+    let names = names.join(", ");
+    let Some(given) = args.as_object() else {
+        return Some(format!("an object with the fields {names} is needed"));
+    };
+    let problems: Vec<String> = fields
+        .iter()
+        .filter_map(|(name, takes)| {
+            let needed = match (takes, given.get(*name)) {
+                (Takes::Text | Takes::Object, None) => "is required",
+                (Takes::MaybeText | Takes::MaybeList, None) => return None,
+                (Takes::MaybeText, Some(value)) if value.is_null() => return None,
+                (Takes::Text | Takes::MaybeText, Some(value)) if value.is_string() => return None,
+                (Takes::MaybeList, Some(value)) if value.is_array() => return None,
+                (Takes::Object, Some(value)) if value.is_object() => return None,
+                (Takes::Text | Takes::MaybeText, Some(_)) => "must be text",
+                (Takes::MaybeList, Some(_)) => "must be a list",
+                (Takes::Object, Some(_)) => "must be an object",
+            };
+            Some(format!("`{name}` {needed}"))
+        })
+        .collect();
+    (!problems.is_empty()).then(|| format!("{}; the fields are {names}", problems.join("; ")))
+}
+
+/// The args of a `propose_*` call, or what to tell the model: which field is
+/// missing or has the wrong type.
+fn proposal_args<T: serde::de::DeserializeOwned>(
+    args: serde_json::Value,
+    fields: Fields,
+) -> Result<T, String> {
+    match wrong_fields(&args, fields) {
+        Some(wrong) => Err(wrong),
+        None => serde_json::from_value(args).map_err(|_| "invalid arguments".to_owned()),
+    }
 }
 
 /// One citation object of the `answer` event: a source the turn actually read.
@@ -2131,7 +2223,8 @@ impl Planning<'_> {
                     let proposes_nothing = why_not_proposed.is_some();
                     // The call that proposes nothing has no place to say it.
                     if !proposes_nothing {
-                        self.only_notices = only_notices == Some(true);
+                        let nothing_missing = missing.iter().all(|entry| entry.trim().is_empty());
+                        self.only_notices = only_notices == Some(true) && nothing_missing;
                     }
                     if let Some(reason) = why_not_proposed {
                         self.declined = true;
@@ -2383,9 +2476,10 @@ impl Planning<'_> {
     }
 
     /// Whether the notices alone answer: the model says that the question is only
-    /// about them, and the turn did read them.
+    /// about them and that it lacks nothing, and the turn did read them. A search
+    /// that ran shows that there was more to it.
     fn answers_from_notices(&self) -> bool {
-        self.only_notices && self.sources.notices.is_some()
+        self.only_notices && self.sources.notices.is_some() && self.sources.searches.is_empty()
     }
 
     /// Whether every call of the turn came back empty and none was a search: a
@@ -3171,7 +3265,8 @@ fn system_prompt(ctx: &TurnContext) -> String {
         };
         let fix = if ctx.runs_operations() {
             "A notice may end with the fix: the arguments of the `propose_operation` call that \
-             prepares it, the only place where they are of use. "
+             prepares it, to which you add `summary`. That call is the only place where they are \
+             of use. "
         } else {
             ""
         };
@@ -3723,7 +3818,8 @@ fn notices_fact(read: &NoticesRead, only_notices: bool) -> String {
         ),
     };
     let rest = if only_notices {
-        ""
+        " The pages were not searched in this turn: if the question also asks about them, say \
+         that you did not look."
     } else {
         " What the question asks of the pages comes after them, and only there may you say that \
          something was not found."
@@ -3995,17 +4091,17 @@ async fn execute_tool(
             Ok(args) => no_proposal(tool_notices(state, ctx, &args, sources).await),
             Err(_) => no_proposal(refusal("notices", ToolRefusal::Failed, None)),
         },
-        "propose_write_page" => match serde_json::from_value::<ProposeWriteArgs>(args) {
+        "propose_write_page" => match proposal_args::<ProposeWriteArgs>(args, WRITE_FIELDS) {
             Ok(args) => tool_propose_write(state, ctx, tool, &args, sources, proposals).await,
-            Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
+            Err(wrong) => invalid_arguments(tool, &wrong),
         },
-        "propose_patch_page" => match serde_json::from_value::<ProposePatchArgs>(args) {
+        "propose_patch_page" => match proposal_args::<ProposePatchArgs>(args, PATCH_FIELDS) {
             Ok(args) => tool_propose_patch(state, ctx, tool, &args, sources, proposals).await,
-            Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
+            Err(wrong) => invalid_arguments(tool, &wrong),
         },
-        "propose_delete_page" => match serde_json::from_value::<ProposeDeleteArgs>(args) {
+        "propose_delete_page" => match proposal_args::<ProposeDeleteArgs>(args, DELETE_FIELDS) {
             Ok(args) => tool_propose_delete(state, ctx, tool, &args, sources, proposals).await,
-            Err(_) => no_proposal(refusal(tool, ToolRefusal::Failed, None)),
+            Err(wrong) => invalid_arguments(tool, &wrong),
         },
         "propose_operation" => tool_propose_operation(state, ctx, tool, args, proposals).await,
         other => {
@@ -4999,18 +5095,24 @@ fn parse_proposed_edits(
     }
     let mut edits = Vec::with_capacity(raw.len());
     for edit in raw {
-        let parsed: ai_memory_wiki::page_patch::PagePatchEdit =
-            serde_json::from_value(edit.clone())
-                .map_err(|e| format!("invalid edit: {e}; {EDIT_SHAPES}"))?;
-        if matches!(
-            parsed,
-            ai_memory_wiki::page_patch::PagePatchEdit::ReplaceSection { .. }
-        ) {
+        let op = edit.get("op").and_then(serde_json::Value::as_str);
+        if op == Some("replace_section") {
             return Err(
                 "replace_section is not supported here: it needs the section hash this engine never computes; propose the whole page with propose_write_page instead".to_string(),
             );
         }
-        edits.push(parsed);
+        // The error of the parser repeats what the model wrote.
+        let wrong = match op {
+            Some("append") => wrong_fields(edit, APPEND_FIELDS),
+            Some("add_section") => wrong_fields(edit, ADD_SECTION_FIELDS),
+            _ => Some("`op` must be `add_section` or `append`".to_owned()),
+        };
+        let parsed = match wrong {
+            Some(wrong) => Err(wrong),
+            None => serde_json::from_value(edit.clone())
+                .map_err(|_| "`target` must be `section` or `end_of_page`".to_owned()),
+        };
+        edits.push(parsed.map_err(|wrong| format!("invalid edit: {wrong}; {EDIT_SHAPES}"))?);
     }
     Ok(edits)
 }
@@ -5405,7 +5507,7 @@ async fn operation_scope_target(
     Ok((canonical.0, canonical.1, workspace_id, project_id))
 }
 
-fn operation_validation_refusal(tool: &str, message: &str) -> ToolOutput {
+fn invalid_arguments(tool: &str, message: &str) -> ToolOutput {
     no_proposal((
         format!("{tool}: {message}"),
         data_block(tool, "error", message),
@@ -5474,7 +5576,7 @@ impl From<ToolRefusal> for OperationRefusal {
 impl OperationRefusal {
     fn into_output(self, tool: &str) -> ToolOutput {
         match self {
-            Self::Invalid(message) => operation_validation_refusal(tool, &message),
+            Self::Invalid(message) => invalid_arguments(tool, &message),
             Self::NoProject(argument) => no_proposal((
                 format!("{tool}: no such project"),
                 data_block(
@@ -5529,24 +5631,24 @@ async fn tool_propose_operation(
             ),
         ));
     }
-    let args = match serde_json::from_value::<ProposeOperationArgs>(args) {
+    let args = match proposal_args::<ProposeOperationArgs>(args, OPERATION_FIELDS) {
         Ok(args) => args,
-        Err(_) => return operation_validation_refusal(tool, "invalid operation arguments"),
+        Err(wrong) => return invalid_arguments(tool, &wrong),
     };
     let Some(operation) = operations::find(&args.operation) else {
-        return operation_validation_refusal(tool, "unknown operation");
+        return invalid_arguments(tool, "unknown operation");
     };
     if *proposals >= MAX_PROPOSALS_PER_TURN {
         return refused(tool, ToolRefusal::ProposalsExhausted, None);
     }
     let mut values = match operation.read(args.params) {
         Ok(values) => values,
-        Err(message) => return operation_validation_refusal(tool, &message),
+        Err(message) => return invalid_arguments(tool, &message),
     };
     match plan_operation(state, ctx, operation, &mut values).await {
         Ok(OperationPlan { target, summary }) => {
-            let summary = summary.unwrap_or(args.summary);
-            operation_proposal_event(proposals, tool, operation, &summary, target, &values)
+            let summary = summary.or(args.summary).unwrap_or_default();
+            operation_proposal_event(proposals, tool, operation, summary.trim(), target, &values)
         }
         Err(why) => why.into_output(tool),
     }
@@ -6802,13 +6904,24 @@ async fn tool_notices(
         (total, 0) => format!("{total} to tell, one on each line"),
         (total, more) => format!("{total} to tell, one on each line; {more} of them not shown"),
     };
+    // Not in the JSON of each fix: an example there would be copied with it.
+    let fixes = if notices.iter().any(|notice| notice.operation.is_some()) {
+        "\nto propose a `Fix`, call `propose_operation` with it as it is, and add `summary`: one \
+         sentence with the reason, in the language of the person"
+    } else {
+        ""
+    };
     let lines: Vec<String> = notices.iter().map(notices::in_plain_words).collect();
     (
         format!("{total} notices"),
         data_block(
             "notices",
             "ok",
-            &format!("{}\n{server}\n{count}\n{}", target.covers, lines.join("\n")),
+            &format!(
+                "{}\n{server}\n{count}{fixes}\n{}",
+                target.covers,
+                lines.join("\n")
+            ),
         ),
     )
 }
