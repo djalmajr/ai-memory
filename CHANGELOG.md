@@ -37,15 +37,14 @@ version in [`docs/changelog/`](docs/changelog/):
   the id of a listed project, so the model can open each one and say how they differ.
   When another project the person may read has the same name in another workspace,
   the `target` of the proposal lists it in `same_name`, and without a workspace the
-  model asks which one is meant. Asked to join the two projects of one name, the model
-  gets the merge ready to propose: the project tied to a repository stays, or else the
-  one with more pages. The notice of a shared name recommends the same direction, and
-  the person's own choice comes first: "join acme-api into api" gets its card at once
-  when only those two answer to `api`, and the inverse merge is ready to propose too.
-  When the model answers a request for a change without proposing that merge, the server
-  asks it only which project the person said is to stay, and sends the card itself, or
-  asks the person when that cannot be told. Two projects tied to different repositories
-  get no recommendation, and the model asks which one stays. The text of a turn with a
+  model asks which one is meant. Asked to join two projects, the model may give them in
+  any order: before the card, the server asks it only which one the person said is to
+  stay. That one stays, whatever the proposal had; when they did not say, the project
+  tied to a repository stays, or else the one with more pages, as the notice of a shared
+  name recommends; when that does not decide, as with two projects tied to different
+  repositories, the assistant shows the two and asks. When the model answers a request to
+  join the two projects of one name without proposing it, the server sends the card
+  itself. The text of a turn with a
   card is short, does not repeat the card and does not say where it is. (#83)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and

@@ -494,8 +494,7 @@ pub(crate) const CATALOG: &[Operation] = &[
         id: "merge_project",
         group: Group::Project,
         spoken: "merge projects",
-        description: "join two projects of one workspace, such as two that answer to the same \
-                      name: `from` goes away and everything it has moves into `into`",
+        description: "join two projects of one workspace, even of one name: `from` goes away and all it has moves into `into`; any order when the person did not say which stays",
         arguments: &[
             WORKSPACE,
             Argument::required("from", Kind::Project, PROJECT_MAX_CHARS),

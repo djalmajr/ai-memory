@@ -64,6 +64,13 @@ pub(super) struct FakeLlm {
     requests: Arc<Mutex<Vec<ChatRequest>>>,
     /// The schema of each structured request, in order.
     schemas: Mutex<Vec<Value>>,
+    /// What it says of which project of a merge the person wants to stay. `None`
+    /// says the one that its own call keeps, as if they had asked for just that.
+    direction: Mutex<Option<Value>>,
+    /// The requests for that, which are no part of the script nor of `requests`.
+    direction_requests: Mutex<Vec<ChatRequest>>,
+    /// The arguments of the last merge it called for.
+    last_merge: Mutex<Value>,
     /// Whether it says that it takes images.
     images: AtomicBool,
     /// Text pieces (or scripted failures) the final-phase stream yields.
@@ -90,6 +97,9 @@ impl FakeLlm {
             responses: Mutex::new(responses),
             requests: Arc::new(Mutex::new(Vec::new())),
             schemas: Mutex::default(),
+            direction: Mutex::default(),
+            direction_requests: Mutex::default(),
+            last_merge: Mutex::default(),
             images: AtomicBool::new(false),
             deltas: Mutex::new(vec![Ok("done".to_string())]),
             later_deltas: Mutex::default(),
@@ -99,6 +109,69 @@ impl FakeLlm {
             dropped: Arc::new(AtomicBool::new(false)),
             barrier: Mutex::new(None),
         })
+    }
+
+    /// Say `answer` of which project of a merge the person wants to stay.
+    pub(super) fn set_direction(&self, answer: Value) {
+        *self.direction.lock().unwrap() = Some(answer);
+    }
+
+    /// Every request for which project of a merge is to stay, in order.
+    pub(super) fn direction_requests(&self) -> Vec<ChatRequest> {
+        self.direction_requests.lock().unwrap().clone()
+    }
+
+    /// The side of the block with the two projects that the last call keeps.
+    fn as_called(&self, request: &ChatRequest) -> Value {
+        let params = self.last_merge.lock().unwrap().clone();
+        let block = request
+            .messages
+            .iter()
+            .find_map(|message| message.content.strip_prefix("<dados tool=\"projects\""))
+            .expect("the two projects");
+        let two: Value = serde_json::from_str(block.lines().nth(1).unwrap()).unwrap();
+        // Which of the two `side` names, and `None` for both or neither.
+        let named = |side: &str| -> Option<bool> {
+            let written = params[side].as_str()?;
+            let written = written.rsplit('/').next().unwrap();
+            let is = |at: &str, exact: bool| {
+                let name = two[at]["name"].as_str().unwrap();
+                name == written || !exact && name.eq_ignore_ascii_case(written)
+            };
+            [true, false].into_iter().find_map(|exact| {
+                match (is("first", exact), is("second", exact)) {
+                    (true, false) => Some(true),
+                    (false, true) => Some(false),
+                    _ => None,
+                }
+            })
+        };
+        let id = |side: &str| params[side].as_str().filter(|id| id.len() == 36);
+        let first = named("into")
+            .or_else(|| named("from").map(|first| !first))
+            .or_else(|| Some(id("into")? < id("from")?));
+        json!({"stays": match first {
+            Some(true) => "first",
+            Some(false) => "second",
+            None => "not_said",
+        }})
+    }
+
+    /// `response` as a provider gives it.
+    fn given(response: Value) -> LlmResult<Value> {
+        match response {
+            // What a provider reports when a step reaches its token budget.
+            cut if cut == json!("cut") => Err(ai_memory_llm::LlmError::TruncatedResponse {
+                model: "fake-1".into(),
+                completion_tokens: None,
+            }),
+            down if down == json!("down") => Err(ai_memory_llm::LlmError::Provider {
+                status: 503,
+                body: "upstream".into(),
+                retry_after: None,
+            }),
+            response => Ok(response),
+        }
     }
 
     pub(super) fn accept_images(&self) {
@@ -237,6 +310,13 @@ impl LlmProvider for FakeLlm {
         request: ChatRequest,
         schema: Value,
     ) -> LlmResult<Value> {
+        let system = request.system.as_deref().unwrap_or_default();
+        if system.contains("which one the person said is to stay") {
+            let said = self.direction.lock().unwrap().clone();
+            let said = said.unwrap_or_else(|| self.as_called(&request));
+            self.direction_requests.lock().unwrap().push(request);
+            return Self::given(said);
+        }
         self.schemas.lock().unwrap().push(schema);
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call >= FAKE_CALL_BUDGET {
@@ -259,19 +339,13 @@ impl LlmProvider for FakeLlm {
         if let Some((_, mut gate)) = paused {
             let _ = gate.recv().await;
         }
-        match self.next_response() {
-            // What a provider reports when a step reaches its token budget.
-            cut if cut == json!("cut") => Err(ai_memory_llm::LlmError::TruncatedResponse {
-                model: "fake-1".into(),
-                completion_tokens: None,
-            }),
-            down if down == json!("down") => Err(ai_memory_llm::LlmError::Provider {
-                status: 503,
-                body: "upstream".into(),
-                retry_after: None,
-            }),
-            response => Ok(response),
+        let response = self.next_response();
+        let args = &response["args"];
+        if args["operation"] == "merge_project" || response["tool"] == "merge_project" {
+            let params = args.get("params").unwrap_or(args);
+            *self.last_merge.lock().unwrap() = params.clone();
         }
+        Self::given(response)
     }
 
     async fn complete_stream(&self, request: ChatRequest) -> LlmResult<ai_memory_llm::DeltaStream> {

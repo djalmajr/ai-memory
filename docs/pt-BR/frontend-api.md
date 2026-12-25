@@ -1283,7 +1283,7 @@ Esta é a entrada de `merge_project`; as outras têm os mesmos campos:
     {
       "id": "merge_project",
       "group": "project",
-      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "description": "join two projects of one workspace, even of one name: `from` goes away and all it has moves into `into`; any order when the person did not say which stays",
       "arguments": [
         { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
         { "name": "from", "type": "project", "required": true, "max_chars": 300 },
@@ -1409,7 +1409,7 @@ destino de uma união é procurado ao lado da origem.
 Um projeto não se une a si mesmo, e por isso em `merge_project` um lado pode ser
 conhecido pelo outro. Quando um lado é um projeto só, e o nome do outro leva a ele e a um
 único outro projeto do mesmo workspace, é esse outro que vale: se `api` e `acme-api`
-respondem por `api`, "una acme-api em api" recebe o cartão na hora, nessa direção. Quando
+respondem por `api`, "una acme-api em api" recebe o cartão na hora. Quando
 sobra mais de um projeto, ou nenhum, a chamada é recusada com a lista. Também é recusada,
 para qualquer dos lados, quando o nome é o do próprio primeiro projeto, em maiúsculas ou
 minúsculas, ou quando um projeto de outro workspace se chama exatamente assim e o que
@@ -1422,26 +1422,28 @@ não vem quando não há nenhum, e não faz parte do `body`. Para um administrad
 
 Quando os dois lados de uma chamada de `merge_project` levam aos mesmos dois projetos de
 um workspace, como em "una os dois projetos chamados api", a recusa também entrega ao
-modelo a união pronta para propor, com os ids e o motivo da direção. Fica o projeto
-ligado a um repositório; quando nenhum está, o que tem mais páginas não expiradas. O
-aviso `shared_project_name` segue a mesma regra. Dois projetos ligados a repositórios
-diferentes não são tratados como um só: nada é recomendado, e o modelo é instruído a
-perguntar à pessoa qual fica. Em caso de empate também não há recomendação, e com três
-projetos ou mais, ou com dois em workspaces diferentes, o modelo só recebe a lista. Tudo
-isso considera só os projetos que a pessoa pode ler. Um lado dado por id, ou por um nome
-que leva a um só projeto, já é uma direção e não recebe recomendação. Depois da união
-recomendada, o modelo recebe também a inversa, para propor só se a pessoa disse que o
-outro projeto fica. Quando o modelo diz que
-a pessoa pediu uma mudança e mesmo assim responde sem propor a união recomendada, o
-próprio motor faz a ele uma pergunta fechada, qual dos dois a pessoa disse que fica, e
-envia a proposta, com as mesmas checagens e os mesmos limites: na direção que a pessoa
-disse, ou na recomendada quando ela não disse. A pergunta não é um `step`, mas gasta um
-dos passos e parte do tempo do turno. Sem resposta válida nada é enviado, e o texto mostra
-os dois e pergunta. O motor também não envia quando o modelo só disse isso depois de ler
-uma página, nem quando os dois projetos mudaram nesse meio-tempo e a direção não seria
-mais a recomendada. A proposta chega ao cliente nos mesmos eventos `step` e `proposal`.
-A pessoa continua recebendo um cartão para confirmar e, se quiser que o
-outro projeto fique, descarta o cartão e pede de novo.
+modelo a união pronta para propor, com os ids. Com três projetos ou mais, ou com dois em
+workspaces diferentes, ele só recebe a lista. Tudo isso considera só os projetos que a
+pessoa pode ler. Quando o modelo diz que a pessoa pediu uma mudança e mesmo assim
+responde sem propor essa união, o próprio motor envia a proposta, com as mesmas checagens
+e os mesmos limites, a menos que o modelo só tenha dito isso depois de ler uma página.
+
+A direção de uma união é decidida num lugar só, seja quem for que a propôs e em qualquer
+ordem. Antes do cartão, o motor faz ao modelo uma pergunta fechada: qual dos dois
+projetos a pessoa disse que fica.
+
+- Quando a pessoa disse, fica esse projeto, mesmo que a proposta trouxesse o contrário.
+- Quando não disse, fica o projeto ligado a um repositório; se nenhum está, o que tem
+  mais páginas não expiradas. O aviso `shared_project_name` segue a mesma regra.
+- Quando não disse e essa regra não decide, como em um empate ou com dois projetos
+  ligados a repositórios diferentes, não há cartão: o texto mostra os dois e pergunta.
+
+O mesmo acontece sem uma resposta válida a tempo. A pergunta é feita uma vez por turno
+para cada dois projetos. Ela não é um `step`, mas gasta um dos passos e parte do tempo do
+turno. Os dois são lidos de novo depois dela, e por isso o cartão traz o que eles são
+naquele momento. A proposta chega ao cliente nos mesmos eventos `step` e `proposal`, com
+`body`, `target` e `summary` da direção final, e o nome a digitar é o do projeto que some
+nela. Se a pessoa quiser que o outro projeto fique, descarta o cartão e pede de novo.
 
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
 com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a

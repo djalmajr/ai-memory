@@ -1297,7 +1297,7 @@ This is the entry of `merge_project`; the others have the same fields:
     {
       "id": "merge_project",
       "group": "project",
-      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "description": "join two projects of one workspace, even of one name: `from` goes away and all it has moves into `into`; any order when the person did not say which stays",
       "arguments": [
         { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
         { "name": "from", "type": "project", "required": true, "max_chars": 300 },
@@ -1424,8 +1424,7 @@ looked for beside its source.
 A project is not joined to itself, so in `merge_project` a side can be known by the
 other one. When one side is one project, and the name of the other leads to it and to a
 single other project of the same workspace, that other project is meant: with `api` and
-`acme-api` both answering to `api`, "join acme-api into api" gets its card at once, in
-that direction. With more than one project left, or none, the call is refused with the
+`acme-api` both answering to `api`, "join acme-api into api" gets its card at once. With more than one project left, or none, the call is refused with the
 list. So it is, for either side, when the name is the first project's own, in any case,
 or when a project of another workspace is called just that and the one left is not.
 
@@ -1436,25 +1435,30 @@ field is absent when there is none, and is not part of `body`. For an administra
 
 When both sides of a `merge_project` call lead to the same two projects of one
 workspace, as in "join the two projects called api", the refusal also gives the model
-the merge ready to propose, with the ids and the reason for the direction. The
-project tied to a repository stays; when neither is, the one with more pages that have
-not expired. The `shared_project_name` notice follows the same rule. Two projects tied
-to different repositories are not taken for one: nothing is recommended, and the model
-is told to ask the person which one stays. With a tie nothing is recommended either, and with three or more projects, or two in different
-workspaces, the model only gets the list. All of it counts only the projects the
-person may read. A side given by id, or by a name that leads to one project, is
-already a direction and gets no recommendation. After the recommended merge the model
-also gets the inverse one, to propose only if the person said that the other project
-stays. When the model says that the person
-asked for a change and still answers without proposing the recommended merge, the
-engine asks it one closed question, which of the two the person said is to stay, and
-sends the proposal itself, through the same checks and limits: in the direction the
-person said, or in the recommended one when they did not say. The question is no `step`,
-but it takes one of the turn's steps and of its time. Without a valid answer nothing is
-sent, and the text shows the two and asks. The engine does not send it either when the model only said so after it read a page, nor when the two projects changed
-in the meantime and would no longer be recommended in that direction. The proposal reaches the
-client as the same `step` and `proposal` events. The person still gets a card to confirm, and when they
-want the other project to stay they discard it and ask again.
+the merge ready to propose, with the ids. With three or more projects, or two in
+different workspaces, it only gets the list. All of it counts only the projects the
+person may read. When the model says that the person asked for a change and still
+answers without proposing that merge, the engine sends the proposal itself, through the
+same checks and limits, unless the model only said so after it read a page.
+
+The direction of a merge is settled in one place, whoever proposed it and in whatever
+order. Before the card, the engine asks the model one closed question: which of the two
+projects the person said is to stay.
+
+- When the person said it, that project stays, even if the proposal had the opposite.
+- When they did not, the project tied to a repository stays; when neither is, the one
+  with more pages that have not expired. The `shared_project_name` notice follows the
+  same rule.
+- When they did not and that rule does not decide, as with a tie or with two projects
+  tied to different repositories, there is no card: the text shows the two and asks.
+
+The same happens without a valid answer in time. The question is asked once in a turn
+for each two projects. It is no `step`, but it takes one of the turn's steps and of its
+time. The two are read again after it, so the card has what they are at that moment. The
+proposal reaches the client as the same `step` and `proposal` events, with `body`,
+`target` and `summary` of the final direction, and the project to type is the one that
+goes away in it. When the person wants the other project to stay, they discard the card
+and ask again.
 
 These three operations work from any screen, on the projects the person names: with
 a project open, `target` may name others. The open one is meant only when the call

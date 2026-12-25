@@ -426,6 +426,7 @@ const NOTHING_TO_PROPOSE: &str = "nothing_to_propose";
 
 /// The answer to the one question of [`Planning::who_stays`].
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct DirectionSaid {
     stays: SaidToStay,
 }
@@ -434,8 +435,8 @@ struct DirectionSaid {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum SaidToStay {
-    Recommended,
-    Other,
+    First,
+    Second,
     NotSaid,
 }
 
@@ -1092,60 +1093,65 @@ struct SourceRegistry {
 /// What a call of `propose_operation` leaves for the engine, besides its result.
 #[derive(Default)]
 struct MergeTold {
-    /// The merge it was refused with, if it was.
-    recommended: Option<RecommendedMerge>,
-    /// The facts of the two projects of a merge that made a card.
-    joined: Option<serde_json::Value>,
+    /// The only two projects behind the one name it was refused for, if it was.
+    refused: Option<MergePair>,
+    /// The projects of a merge that passed every check: the one that goes away
+    /// and the one that stays, as the call has them.
+    accepted: Option<[ProjectCandidate; 2]>,
 }
 
-/// The merge of the only two projects behind a name, in the direction of
-/// [`operations::which_stays`], as a refusal gives it to the model.
+/// Two projects to join. Which one stays is settled by [`Planning::settle`], and
+/// not by their order here.
 #[derive(Debug, Clone)]
-struct RecommendedMerge {
+struct MergePair {
     workspace: String,
-    from: ProjectId,
-    into: ProjectId,
-    /// Why `into` stays, in the engine's words.
-    because: String,
+    two: [ProjectId; 2],
 }
 
-impl RecommendedMerge {
-    /// The same two the other way around, for a person who said so.
-    fn inverse(&self) -> notices::Remedy {
-        let other_way = Self {
-            from: self.into,
-            into: self.from,
-            ..self.clone()
-        };
-        other_way.remedy()
-    }
-
-    /// The call that keeps the project the person said, or the recommended one.
-    fn as_said(&self, stays: SaidToStay) -> notices::Remedy {
-        match stays {
-            SaidToStay::Recommended | SaidToStay::NotSaid => self.remedy(),
-            SaidToStay::Other => self.inverse(),
-        }
-    }
-
+impl MergePair {
     fn remedy(&self) -> notices::Remedy {
-        notices::Remedy {
-            id: "merge_project",
-            arguments: serde_json::json!({
-                "workspace": self.workspace,
-                "from": self.from.to_string(),
-                "into": self.into.to_string(),
-            }),
-        }
+        merge_remedy(&self.workspace, self.two)
     }
 
     /// Whether `card` joins the same two, in either direction.
     fn is_of(&self, card: &ProposalEffect) -> bool {
         let side = |name: &str| card.body[name].as_str().map(str::to_owned);
-        let (from, into) = (self.from.to_string(), self.into.to_string());
+        let [one, other] = self.two.map(|id| Some(id.to_string()));
         let sides = (side("from_project_id"), side("into_project_id"));
-        sides == (Some(from.clone()), Some(into.clone())) || sides == (Some(into), Some(from))
+        sides == (one.clone(), other.clone()) || sides == (other, one)
     }
+}
+
+/// The call that joins the first of the two into the second.
+fn merge_remedy(workspace: &str, [from, into]: [ProjectId; 2]) -> notices::Remedy {
+    notices::Remedy {
+        id: "merge_project",
+        arguments: serde_json::json!({
+            "workspace": workspace,
+            "from": from.to_string(),
+            "into": into.to_string(),
+        }),
+    }
+}
+
+/// What the person was read to say of the direction of a merge, asked once for
+/// each two projects of a turn.
+struct DirectionAsked {
+    /// Ordered by id, whatever the call was.
+    two: [ProjectId; 2],
+    /// The repository of each when it was asked: one may be told by it.
+    repositories: [Option<String>; 2],
+    /// `None` when there was no valid answer.
+    said: Option<SaidToStay>,
+}
+
+/// The direction of a merge.
+enum Direction {
+    /// The first goes away and the second stays, with the reason.
+    Settled(Box<[ProjectCandidate; 2]>, String),
+    /// One of the two is not there any more for the person: the argument of it.
+    Gone(&'static str),
+    Unknown,
 }
 
 /// The notices a turn read.
@@ -2090,20 +2096,8 @@ struct Evidence {
     only_notices: bool,
     /// Some of the cards joins two projects.
     merges: bool,
-    /// What the engine did of a merge the model left: see
-    /// [`Planning::propose_the_merge`].
-    left_merge: Option<LeftMerge>,
-}
-
-/// What became of a recommended merge that the model did not propose.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LeftMerge {
-    /// Sent in the recommended direction.
-    Recommended,
-    /// Sent in the other one, which the person said.
-    AsSaid,
-    /// Not sent: nobody could tell what the person said.
-    Unsettled,
+    /// Some merge has no card because nobody knows which project is to stay.
+    undecided: bool,
 }
 
 impl Evidence {
@@ -2118,6 +2112,7 @@ impl Evidence {
 /// The planning loop's state.
 struct Planning<'a> {
     state: &'a WebState,
+    llm: &'a Arc<dyn LlmProvider>,
     ctx: &'a TurnContext,
     tx: &'a tokio::sync::mpsc::Sender<TurnEvent>,
     meter: &'a TurnMeter,
@@ -2140,8 +2135,10 @@ struct Planning<'a> {
     not_permitted: bool,
     /// The last proposal was refused for something the model can fix.
     proposal_refused: bool,
-    /// What the engine did of the merge it recommends, which the model left.
-    left_merge: Option<LeftMerge>,
+    /// The directions asked so far.
+    directions: Vec<DirectionAsked>,
+    /// Some merge has no card because nobody knows which project is to stay.
+    undecided: bool,
     /// How many of `messages` are the conversation itself.
     conversation: usize,
     /// The model was already sent back once from a decision to answer.
@@ -2204,6 +2201,7 @@ async fn run_turn(
 ) -> TurnOutcome {
     let planning = Planning {
         state,
+        llm,
         ctx,
         tx,
         meter,
@@ -2221,7 +2219,8 @@ async fn run_turn(
         calls: Vec::new(),
         not_permitted: false,
         proposal_refused: false,
-        left_merge: None,
+        directions: Vec::new(),
+        undecided: false,
         conversation: conversation.len(),
         sent_back: false,
         asked_for_sources: false,
@@ -2339,7 +2338,7 @@ impl Planning<'_> {
                     let citations = self.cited.clone();
                     if asks_for_change == Some(true)
                         && !self.change_from_a_page
-                        && self.propose_the_merge(llm).await?
+                        && self.propose_the_merge().await?
                     {
                         let named: Vec<String> =
                             missing.iter().chain(&citations).cloned().collect();
@@ -2476,42 +2475,19 @@ impl Planning<'_> {
     }
 
     /// Send the merge that the last proposal was refused with, when the model
-    /// says that a change was asked for and answers without it. The model is asked
-    /// only which of the two the person said is to stay: that one stays, or the
-    /// recommended one when they did not say. The call goes through the same
-    /// checks, ceiling and step as one of the model, and the two projects are
-    /// those the model itself asked to join. `true` when the turn has nothing more
-    /// to plan: the card went out, or the answer is to ask which one stays.
-    async fn propose_the_merge(&mut self, llm: &Arc<dyn LlmProvider>) -> Result<bool, TurnOutcome> {
-        let Some(merge) = self.sources.merge.recommended.take() else {
+    /// says that a change was asked for and answers without it. The call goes
+    /// through the same checks, ceiling, step and direction as one of the model,
+    /// and the two projects are those the model itself asked to join. `true` when
+    /// the turn has nothing more to plan: the card went out, or the answer is to
+    /// ask which one stays.
+    async fn propose_the_merge(&mut self) -> Result<bool, TurnOutcome> {
+        let Some(pair) = self.sources.merge.refused.take() else {
             return Ok(false);
         };
-        if self.proposed.iter().any(|card| merge.is_of(card)) {
+        if self.proposed.iter().any(|card| pair.is_of(card)) {
             return Ok(false);
         }
-        let Some((merge, from, into)) = self.still_recommended(&merge).await else {
-            // Nor is the model told to propose what it was given.
-            self.proposal_refused = false;
-            return Ok(false);
-        };
-        // One step for the question and one for the proposal.
-        let stays = if self.steps + 2 <= MAX_TURN_STEPS {
-            self.steps += 1;
-            self.who_stays(llm, &from, &into).await?
-        } else {
-            None
-        };
-        let Some(stays) = stays else {
-            self.proposal_refused = false;
-            self.left_merge = Some(LeftMerge::Unsettled);
-            return Ok(true);
-        };
-        // That took its time too.
-        let Some((merge, ..)) = self.still_recommended(&merge).await else {
-            self.proposal_refused = false;
-            return Ok(false);
-        };
-        let remedy = merge.as_said(stays);
+        let remedy = pair.remedy();
         let tool = "propose_operation";
         let args = serde_json::json!({"operation": remedy.id, "params": remedy.arguments});
         self.messages.push(ChatMessage::assistant(echo_call(
@@ -2522,18 +2498,65 @@ impl Planning<'_> {
         )));
         let cards = self.proposed.len();
         self.run_tool(tool, args).await?;
-        if self.proposed.len() == cards {
-            return Ok(false);
+        Ok(self.proposed.len() > cards || self.undecided)
+    }
+
+    /// Which of the two projects of a merge stays, whoever proposed it: the one
+    /// the person said, or else the one of [`operations::which_stays`]. The order
+    /// of the call says nothing. The two are read again after the model's answer,
+    /// which takes its time.
+    async fn settle(&mut self, call: &[ProjectCandidate; 2]) -> Result<Direction, TurnOutcome> {
+        let mut two = call.clone();
+        two.sort_by_key(|one| *one.project_id.as_bytes());
+        let ids = [two[0].project_id, two[1].project_id];
+        let known = self.directions.iter().position(|asked| asked.two == ids);
+        let known = match known {
+            Some(known) => known,
+            None => {
+                let said = if self.steps < MAX_TURN_STEPS {
+                    self.steps += 1;
+                    self.who_stays(&two).await?
+                } else {
+                    None
+                };
+                self.directions.push(DirectionAsked {
+                    two: ids,
+                    repositories: two.map(|one| one.identity),
+                    said,
+                });
+                self.directions.len() - 1
+            }
+        };
+        let mut now = Vec::new();
+        for id in ids {
+            let found = readable_by_id(self.state, self.ctx, None, id).await;
+            let Some(found) = found.ok().flatten() else {
+                let gone = if call[0].project_id == id {
+                    "from"
+                } else {
+                    "into"
+                };
+                return Ok(Direction::Gone(gone));
+            };
+            now.push(found);
         }
-        self.left_merge = Some(if stays == SaidToStay::Other {
-            LeftMerge::AsSaid
-        } else {
-            let because = serde_json::json!({"because": merge.because});
-            self.blocks
-                .push(data_block(tool, "recommended", &because.to_string()));
-            LeftMerge::Recommended
-        });
-        Ok(true)
+        let Ok([first, second]) = <[ProjectCandidate; 2]>::try_from(now) else {
+            return Ok(Direction::Unknown);
+        };
+        if first.workspace_id != second.workspace_id {
+            return Ok(Direction::Unknown);
+        }
+        let asked = &self.directions[known];
+        // The person may have told the one that stays by its repository.
+        let same = asked.repositories == [first.identity.clone(), second.identity.clone()];
+        let said =
+            |two| Direction::Settled(Box::new(two), "the person said that it stays".to_owned());
+        Ok(match asked.said {
+            Some(SaidToStay::First) if same => said([second, first]),
+            Some(SaidToStay::Second) if same => said([first, second]),
+            Some(SaidToStay::NotSaid) => recommended(first, second),
+            _ => Direction::Unknown,
+        })
     }
 
     /// Which of the two the person said is to stay, in the model's reading of
@@ -2541,13 +2564,11 @@ impl Planning<'_> {
     /// it gives no valid answer in time.
     async fn who_stays(
         &self,
-        llm: &Arc<dyn LlmProvider>,
-        from: &ProjectCandidate,
-        into: &ProjectCandidate,
+        [first, second]: &[ProjectCandidate; 2],
     ) -> Result<Option<SaidToStay>, TurnOutcome> {
         let two = serde_json::json!({
-            "recommended": project_facts(into),
-            "other": project_facts(from),
+            "first": project_facts(first),
+            "second": project_facts(second),
         });
         let mut messages = self.messages[..self.conversation].to_vec();
         messages.push(ChatMessage::user(data_block(
@@ -2567,7 +2588,7 @@ impl Planning<'_> {
             .extra_step
             .min(self.time_before_the_final_phase());
         let _clock = self.meter.model_call();
-        let said = ai_memory_llm::complete_structured::<DirectionSaid>(llm.as_ref(), request);
+        let said = ai_memory_llm::complete_structured::<DirectionSaid>(self.llm.as_ref(), request);
         let said = tokio::select! {
             biased;
             () = self.tx.closed() => return Err(TurnOutcome::Disconnected),
@@ -2585,25 +2606,6 @@ impl Planning<'_> {
             "assistant could not tell which project of a merge is to stay; asking the person"
         );
         Ok(None)
-    }
-
-    /// `merge` with what its two projects are now, if they are still there for the
-    /// person, in one workspace, and recommended in the same direction. The model
-    /// took its time since the refusal.
-    async fn still_recommended(
-        &self,
-        merge: &RecommendedMerge,
-    ) -> Option<(RecommendedMerge, ProjectCandidate, ProjectCandidate)> {
-        let now = async |id| {
-            let found = readable_by_id(self.state, self.ctx, None, id).await;
-            found.ok().flatten()
-        };
-        let (from, into) = (now(merge.from).await?, now(merge.into).await?);
-        if from.workspace_id != into.workspace_id {
-            return None;
-        }
-        let now = merge_of(&from, &into).filter(|now| now.into == merge.into)?;
-        Some((now, from, into))
     }
 
     /// Whether the turn called a proposal tool, accepted or refused.
@@ -2827,7 +2829,7 @@ impl Planning<'_> {
                 .proposed
                 .iter()
                 .any(|card| card.action == "merge_project"),
-            left_merge: self.left_merge,
+            undecided: self.undecided,
         }
     }
 
@@ -3050,11 +3052,11 @@ impl Planning<'_> {
             return Ok(());
         }
         let repeats = std::mem::take(&mut self.repeats);
-        let proposed_args = proposing.then(|| args.to_string());
-        let merging = args["operation"] == "merge_project";
+        let mut proposed_args = proposing.then(|| args.to_string());
         if proposing {
             self.sources.merge = MergeTold::default();
         }
+        let mut why_it_stays = None;
         let (mut summary, mut block, mut proposal) = execute_tool(
             self.state,
             self.ctx,
@@ -3064,14 +3066,49 @@ impl Planning<'_> {
             &mut self.proposals,
         )
         .await;
+        if proposal.is_some()
+            && let Some(call) = self.sources.merge.accepted.take()
+        {
+            // It leaves again in the direction that is settled, if any does.
+            self.proposals -= 1;
+            (summary, block, proposal) = match self.settle(&call).await? {
+                Direction::Settled(two, because) => {
+                    let [from, into] = *two;
+                    let remedy = merge_remedy(&into.workspace, [from.project_id, into.project_id]);
+                    let args =
+                        serde_json::json!({"operation": remedy.id, "params": remedy.arguments});
+                    if into.project_id != call[1].project_id {
+                        // The model's reason was for the other direction.
+                        proposed_args = Some(args.to_string());
+                    }
+                    why_it_stays = Some(because);
+                    tool_propose_operation(
+                        self.state,
+                        self.ctx,
+                        tool,
+                        args,
+                        &mut self.proposals,
+                        &mut self.sources.merge,
+                    )
+                    .await
+                }
+                Direction::Gone(argument) => {
+                    OperationRefusal::NoProject(argument).into_output(tool)
+                }
+                Direction::Unknown => {
+                    self.undecided = true;
+                    self.repeats = repeats + 1;
+                    undecided(tool, &call)
+                }
+            };
+        }
         if proposing {
             // A refusal may ask for the page to be read again.
             self.calls.retain(|(tool, _)| tool != "read_page");
-            // Which of two is meant, or which of two repositories stays, is for
-            // the person to say, not for the model to fix.
+            // Which of two is meant is for the person to say, not for the model
+            // to fix.
             self.proposal_refused = matches!(block_status(&block), "error" | "ambiguous")
-                && !block.contains(ASK_WHICH_WORKSPACE)
-                && !(merging && block.contains(TWO_REPOSITORIES));
+                && !block.contains(ASK_WHICH_WORKSPACE);
             // It proposes after all: why it did not before no longer holds.
             self.why_not_proposed.clear();
         }
@@ -3116,7 +3153,12 @@ impl Planning<'_> {
                 self.blocks.push(data_block(tool, "proposed", &proposed));
             }
             // The model may have taken one project for the other.
-            if let Some(joined) = self.sources.merge.joined.take() {
+            if let Some([from, into]) = self.sources.merge.accepted.take() {
+                let joined = serde_json::json!({
+                    "stays": project_facts(&into),
+                    "goes_away": project_facts(&from),
+                    "because": why_it_stays,
+                });
                 self.blocks
                     .push(data_block(tool, "merge", &joined.to_string()));
             }
@@ -3583,10 +3625,10 @@ fn system_prompt(ctx: &TurnContext) -> String {
              - A result marked `ambiguous` means that several projects answer to one name. When \
              the question is about that, say which ones they are and what each one has; to tell \
              how they differ, first read each one by its id. When they \
-             look like the same project, propose merge_project in this same turn, with their ids. \
-             Keep the one with the repository identity, or else the one with more pages. When \
-             each has a repository identity they may be two projects: propose joining them only if \
-             the person said which one stays, and otherwise ask.\n\
+             look like the same project, propose merge_project in this same turn, with their ids.\n\
+             - In merge_project, when the person did not say which project stays, give the two in \
+             any order, and neither choose nor ask: that is settled afterwards, from what they \
+             said, and never keeps you from proposing.\n\
              - merge_project, rename_project and move_project take any project the person names, \
              whatever project is open. Leave `project` out only for the open one.\n\
              - A request to join, rename or move projects is answered with that call as your \
@@ -3933,7 +3975,9 @@ const ASKS_FOR_CHANGE: &str = "`asks_for_change` is true when the person's last 
 fn nothing_proposed(question: &str, runs_operations: bool) -> String {
     let projects = if runs_operations {
         " To join, rename or move projects call propose_operation with their names as the person \
-         wrote them: it needs no id and no reading, and it says when a name is not enough."
+         wrote them: it needs no id and no reading, and it says when a name is not enough. To \
+         join two when the person did not say which one stays, give them in any order: that is \
+         settled afterwards, and is no reason not to propose."
     } else {
         ""
     };
@@ -4026,47 +4070,53 @@ const WHO_STAYS_SYSTEM: &str = "You read what a person wrote and say one thing o
 /// The one question of [`Planning::who_stays`], after the block with the two.
 fn which_one_stays(question: &str) -> String {
     format!(
-        "The person asked to join the two projects of the block above, which answer to one name. \
-         Set `stays` from the person's own messages, the last one first, and from nothing else:\n\
-         - `recommended`: they said that the project under `recommended` stays, or that the other \
-         one goes into it.\n\
-         - `other`: they said that the project under `other` stays, or that the recommended one \
-         goes into it.\n\
-         - `not_said`: they did not say which one stays.\n\
+        "The person asked to join the two projects of the block above. Set `stays` from the \
+         person's own messages, the last one first, and from nothing else:\n\
+         - `first`: they said that the project under `first` stays, or that the other one goes \
+         into it.\n\
+         - `second`: they said that the project under `second` stays, or that the other one goes \
+         into it.\n\
+         - `not_said`: they did not say which one stays. Naming the two, in any order, does not \
+         say it.\n\
          They may say it by the name, by the repository, which `null` means it has none, by the \
-         pages, or by asking for the opposite of what was proposed before.\n\n\
+         pages, or by asking for the opposite of what was proposed before. The order of the two \
+         in the block means nothing.\n\n\
          The person's last message:\n{}",
         cut_chars(question, MAX_TURN_TEXT_CHARS)
     )
 }
 
+/// The result of a merge that nobody knows the direction of.
+fn undecided(tool: &str, two: &[ProjectCandidate; 2]) -> ToolOutput {
+    let [one, other] = two;
+    no_proposal((
+        format!("{tool}: which project stays is not known"),
+        data_block(
+            tool,
+            "undecided",
+            &format!(
+                "no card: the person did not say which of these two stays, and nothing else \
+                 tells. Do not propose this merge again in this turn: the answer asks them.\n\
+                 {}\n{}",
+                project_facts(one),
+                project_facts(other)
+            ),
+        ),
+    ))
+}
+
 /// What the answer has to have right of the projects of a merge with a card.
 const MERGE_FACTS: &str = " The block marked `merge` has the facts of the two projects that a card \
-         joins: which one stays, which one goes away, and the repository of each, where `null` \
-         means that it has none. Say nothing of the two that differs from it.";
+         joins: which one stays, which one goes away, the repository of each, where `null` means \
+         that it has none, and why that one stays. Say nothing of the two that differs from it. \
+         Which one stays is settled: do not ask it, nor say that the merge was not prepared. If \
+         the person said that the other one is to stay, say that they can discard this card and \
+         ask again.";
 
-/// What the engine did of a merge that the model chose to answer without: the
-/// model would still ask which one stays.
-const fn left_merge_fact(left: LeftMerge) -> &'static str {
-    match left {
-        LeftMerge::Recommended => {
-            " The last of these cards joins the two projects of one name in the recommended \
-             direction: it exists, so do not ask which one stays, nor say that it was not \
-             prepared. The block marked `recommended` says why that one stays. If the person said \
-             that the other one is to stay, say that they can discard this card and ask again."
-        }
-        LeftMerge::AsSaid => {
-            " The last of these cards joins the two projects of one name in the direction that the \
-             person said: it exists, so do not ask which one stays, nor say that it was not \
-             prepared, and do not recommend the opposite."
-        }
-        LeftMerge::Unsettled => {
-            " The two projects of one name have no card that joins them, because it is not known \
-             which one the person wants to stay. Show them the two of the result marked \
-             `ambiguous`, with what each one has, and ask which one stays."
-        }
-    }
-}
+/// What the answer says of a merge without a card for want of a direction.
+const MERGE_UNDECIDED: &str = " The two projects of the result marked `undecided` have no card that \
+         joins them, because it is not known which one the person wants to stay. Show them the \
+         two, with what each one has, and ask which one stays.";
 
 /// Which cards the person has from this turn. The model decided in another call
 /// and does not know whether its proposal went out, so the engine says it. That
@@ -4075,13 +4125,17 @@ const fn left_merge_fact(left: LeftMerge) -> &'static str {
 /// that was tried asks for that judgement too, also when the model then took the
 /// request back.
 fn cards_fact(evidence: &Evidence) -> String {
-    let left = evidence.left_merge.map_or("", left_merge_fact);
+    let undecided = if evidence.undecided {
+        MERGE_UNDECIDED
+    } else {
+        ""
+    };
     if evidence.cards > 0 {
         let merges = if evidence.merges { MERGE_FACTS } else { "" };
         return format!(
             "Cards shown to the person in this turn: {}, one for each change marked `proposed` \
              above. Any other change they asked for has no card: say that it was not prepared.\
-             {merges}{left}",
+             {merges}{undecided}",
             evidence.cards
         );
     }
@@ -4098,7 +4152,7 @@ fn cards_fact(evidence: &Evidence) -> String {
              for no change, answer it and mention none.",
         );
     }
-    fact.push_str(left);
+    fact.push_str(undecided);
     fact
 }
 
@@ -4377,16 +4431,20 @@ impl ToolRefusal {
         }
     }
 
-    /// The merge to recommend with this refusal: of a `merge_project` that gave no
-    /// direction, whose name has exactly two projects behind it, of one workspace.
-    fn recommended_merge(&self) -> Option<RecommendedMerge> {
+    /// The two projects to join with this refusal: of a `merge_project` that gave
+    /// one name for both sides, with exactly two projects behind it, of one
+    /// workspace.
+    fn merge_pair(&self) -> Option<MergePair> {
         match self {
             Self::SharedName {
                 candidates,
                 may_merge: true,
                 both_sides: true,
             } => match candidates.as_slice() {
-                [one, other] if one.workspace_id == other.workspace_id => merge_of(one, other),
+                [one, other] if one.workspace_id == other.workspace_id => Some(MergePair {
+                    workspace: one.workspace.clone(),
+                    two: [one.project_id, other.project_id],
+                }),
                 _ => None,
             },
             _ => None,
@@ -5956,8 +6014,8 @@ struct OperationPlan {
     /// The engine's own words, where the card must say exactly what changes.
     /// The model's reason is shown otherwise.
     summary: Option<String>,
-    /// Of a merge, what the answer has to have right of the two projects.
-    joined: Option<serde_json::Value>,
+    /// Of a merge, the project that goes away and the one that stays.
+    joined: Option<[ProjectCandidate; 2]>,
 }
 
 /// `merge` gets what the engine needs of a merge, refused or accepted.
@@ -6007,13 +6065,13 @@ async fn tool_propose_operation(
             summary,
             joined,
         }) => {
-            merge.joined = joined;
+            merge.accepted = joined;
             let summary = summary.or(args.summary).unwrap_or_default();
             operation_proposal_event(proposals, tool, operation, summary.trim(), target, &values)
         }
         Err(why) => {
             if let OperationRefusal::Scope(why, _) = &why {
-                merge.recommended = why.recommended_merge();
+                merge.refused = why.merge_pair();
             }
             why.into_output(tool)
         }
@@ -6248,10 +6306,6 @@ async fn plan_merge(
         ));
     }
     let same_name = same_names(state, ctx, &[&from, &into]).await?;
-    let joined = serde_json::json!({
-        "stays": project_facts(&into),
-        "goes_away": project_facts(&from),
-    });
     let (from_id, into_id) = (from.project_id.to_string(), into.project_id.to_string());
     let summary = format!(
         "{} goes away and everything it has moves into {}, which stays. Workspace: {}.",
@@ -6267,13 +6321,13 @@ async fn plan_merge(
         "into_project_id": into_id,
     });
     warn_of(&mut target, same_name);
-    values.set("workspace", from.workspace);
+    values.set("workspace", from.workspace.clone());
     values.set("from", from_id);
     values.set("into", into_id);
     Ok(OperationPlan {
         target,
         summary: Some(summary),
-        joined: Some(joined),
+        joined: Some([from, into]),
     })
 }
 
@@ -7609,25 +7663,19 @@ const ASK_WHICH_WORKSPACE: &str = " They are in more than one workspace: unless 
 
 /// What a list of two of one workspace adds: "join the two" needs no question.
 const THESE_ARE_THE_TWO: &str = " When the person asked to join the two projects of that name, \
-         these are the two, and there is nothing to ask: call merge_project again now, with \
-         their ids.";
+         these are the two, and there is nothing to ask: propose merge_project now, in this same \
+         turn, with their ids in any order. Which one stays is settled afterwards, from what the \
+         person said.";
 
-/// What a list of two of one workspace adds when each has a repository: they may
-/// be two projects, so joining them needs the person's word.
-const TWO_REPOSITORIES: &str = " When the person asked to join the two projects of that name, \
-         these are the two, but each is tied to a different repository: they may not be one \
-         project, and none is recommended. If the person said which one stays, call merge_project \
-         with the two ids, the one that stays in `into`. If they did not, do not choose. Answer \
-         now: show them the two, say that each is of another repository, and ask which one stays.";
-
-/// The merge of two projects of one name in the direction of
-/// [`operations::which_stays`]. `None` when nothing tells which one should stay.
-fn merge_of(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<RecommendedMerge> {
+/// The recommended direction of a merge of these two, if there is one.
+fn recommended(one: ProjectCandidate, other: ProjectCandidate) -> Direction {
     let weight = |of: &ProjectCandidate| operations::Weight {
         has_identity: of.identity.is_some(),
         pages: of.pages,
     };
-    let (side, because) = operations::which_stays(weight(one), weight(other))?;
+    let Some((side, because)) = operations::which_stays(weight(&one), weight(&other)) else {
+        return Direction::Unknown;
+    };
     let (from, into) = match side {
         operations::Side::One => (other, one),
         operations::Side::Other => (one, other),
@@ -7640,34 +7688,7 @@ fn merge_of(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<Recommen
             format!("it has more pages, {} against {}", into.pages, from.pages)
         }
     };
-    Some(RecommendedMerge {
-        workspace: into.workspace.clone(),
-        from: from.project_id,
-        into: into.project_id,
-        because,
-    })
-}
-
-/// The recommended merge for the model, ready to copy.
-fn merge_text(merge: &RecommendedMerge, candidates: &[ProjectCandidate]) -> String {
-    let name = |id: ProjectId| {
-        let found = candidates.iter().find(|one| one.project_id == id);
-        notices::quoted(found.map_or("", |one| one.project.as_str()))
-    };
-    format!(
-        " When the person asked to join the two projects of that name, these are the two, and \
-         there is nothing to ask: propose the merge now, in this same turn. If the person said \
-         which one stays, use the `Fix` that keeps that one. If they did not, use the recommended \
-         one; {}.\n\
-         - recommended: {into} stays and {from} goes away, because {}.{}\n\
-         - only if the person said that {from} stays.{}",
-        notices::PROPOSE_A_FIX,
-        merge.because,
-        notices::fix(&merge.remedy()),
-        notices::fix(&merge.inverse()),
-        into = name(merge.into),
-        from = name(merge.from),
-    )
+    Direction::Settled(Box::new([from, into]), because)
 }
 
 /// What tells apart the projects behind one name. Each one is a JSON object on
@@ -7675,7 +7696,7 @@ fn merge_text(merge: &RecommendedMerge, candidates: &[ProjectCandidate]) -> Stri
 fn shared_name_text(
     candidates: &[ProjectCandidate],
     may_merge: bool,
-    merge: Option<&RecommendedMerge>,
+    merge: Option<&MergePair>,
 ) -> String {
     // Whatever their names are now: a merge joins two of one workspace only.
     let in_two_workspaces = candidates
@@ -7683,14 +7704,13 @@ fn shared_name_text(
         .any(|pair| pair[0].workspace_id != pair[1].workspace_id);
     let ask = match (candidates, merge) {
         _ if in_two_workspaces => ASK_WHICH_WORKSPACE.to_owned(),
-        (_, Some(merge)) => merge_text(merge, candidates),
-        ([one, other], None) if may_merge => {
-            if one.identity.is_some() && other.identity.is_some() {
-                TWO_REPOSITORIES.to_owned()
-            } else {
-                THESE_ARE_THE_TWO.to_owned()
-            }
-        }
+        // Ready to copy.
+        (_, Some(merge)) => format!(
+            "{THESE_ARE_THE_TWO} That is the `Fix` of the last line; {}.\n- join these two.{}",
+            notices::PROPOSE_A_FIX,
+            notices::fix(&merge.remedy())
+        ),
+        ([_, _], None) if may_merge => THESE_ARE_THE_TWO.to_owned(),
         _ => String::new(),
     };
     let lines: Vec<String> = candidates
@@ -7725,7 +7745,7 @@ fn shared_name_text(
 /// person can read.
 fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (String, String) {
     let where_ = target.map(|(w, p)| format!("{w}/{p}"));
-    let merge = why.recommended_merge();
+    let merge = why.merge_pair();
     let (summary, status, text) = match why {
         ToolRefusal::NotPermitted => (
             match &where_ {
@@ -8216,8 +8236,12 @@ mod tests {
     /// first: the decision is the second, and which project is to
     /// stay the third, which it answers with `said`. The first of the two has a
     /// repository. The events, how many final phases began, and the calls.
+    ///
+    /// With `by_model` it proposes the two by id instead, in the order that is not
+    /// recommended: the question is then the second call.
     async fn merge_left(
         limits: TurnLimits,
+        by_model: bool,
         held: usize,
         said: &str,
         meanwhile: impl AsyncFnOnce(&Store, WorkspaceId, [ProjectId; 2]) -> bool,
@@ -8239,7 +8263,13 @@ mod tests {
             .unwrap()
             .0;
         let goes = writer.get_or_create_project(ws, "API", None).await.unwrap();
-        let both = serde_json::json!({"from": "api", "into": "api"});
+        // The first of the two in the question is the one with the lower id.
+        assert!(stays.as_bytes() < goes.as_bytes());
+        let both = if by_model {
+            serde_json::json!({"from": stays.to_string(), "into": goes.to_string()})
+        } else {
+            serde_json::json!({"from": "api", "into": "api"})
+        };
         let llm = ScriptedLlm::new(vec![
             serde_json::json!({
                 "kind": "tool",
@@ -8249,6 +8279,10 @@ mod tests {
             serde_json::json!({"kind": "answer", "asks_for_change": true}),
             serde_json::json!({"stays": said}),
         ]);
+        // A question that runs out of time takes no answer.
+        if by_model && limits.extra_step > Duration::from_secs(1) {
+            llm.responses.lock().unwrap().swap(1, 2);
+        }
         let go_on = Arc::new(tokio::sync::Notify::new());
         let llm = ScriptedLlm {
             held: Some((held, Arc::clone(&go_on))),
@@ -8266,12 +8300,15 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
         let asked = vec![ChatMessage::user("join the two projects called api")];
         spawn_turn(state, Arc::clone(&llm) as _, ctx, asked, tx, limits);
-        let refusal = rx.recv().await.unwrap();
-        assert!(
-            matches!(&refusal, TurnEvent::Step { summary, .. } if summary.contains("several")),
-            "{refusal:?}"
-        );
-        let mut events = vec![refusal];
+        let mut events = Vec::new();
+        if !by_model {
+            let refusal = rx.recv().await.unwrap();
+            assert!(
+                matches!(&refusal, TurnEvent::Step { summary, .. } if summary.contains("several")),
+                "{refusal:?}"
+            );
+            events.push(refusal);
+        }
         while llm.call_count() < held {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -8298,80 +8335,106 @@ mod tests {
         events.iter().filter_map(card).collect()
     }
 
-    /// What the engine sends is checked when it sends it: a project renamed since
-    /// the refusal is the same one, with the name of now, and one that is gone or
-    /// that the person may no longer read has no card. So it is while the model
-    /// decides and while it says which one stays.
+    /// Whose merge it is, and the call that is held: the decision of the model that
+    /// leaves it to the engine, and the question of which one stays for each.
+    const HELD: [(bool, usize); 3] = [(false, 2), (false, 3), (true, 2)];
+
+    /// A merge is checked again when it is sent: a project renamed since is the
+    /// same one, with the name of now, and one that is gone or that the person may
+    /// no longer read has no card. So it is while the model decides and while it
+    /// says which one stays.
     #[tokio::test]
-    async fn the_merge_the_engine_sends_is_checked_again() {
+    async fn the_projects_of_a_merge_are_checked_again() {
         let long = limits(Duration::from_secs(20));
-        for slow in [2, 3] {
-            let (events, _, calls) =
-                merge_left(long, slow, "not_said", async |store, ws, [_, goes]| {
-                    let renamed = store
-                        .writer
-                        .rename_project(ws, goes, "now".to_owned(), None);
-                    renamed.await.unwrap();
-                    true
-                })
-                .await;
+        for (by_model, held) in HELD {
+            let renamed = merge_left(long, by_model, held, "not_said", async |store, ws, two| {
+                let renamed = store
+                    .writer
+                    .rename_project(ws, two[1], "now".to_owned(), None);
+                renamed.await.unwrap();
+                true
+            });
+            let (events, _, calls) = renamed.await;
             let cards = cards_of(&events);
             assert_eq!(cards.len(), 1, "{events:?}");
             assert_eq!(cards[0]["from"], "now");
             assert_eq!(calls, 3);
 
-            let hidden = merge_left(long, slow, "other", async |store, _, [_, goes]| {
+            let hidden = merge_left(long, by_model, held, "second", async |store, _, two| {
                 let hide = ai_memory_store::AccessMode::Restricted;
-                store.writer.set_access_mode(goes, hide).await.unwrap();
+                store.writer.set_access_mode(two[1], hide).await.unwrap();
                 true
             });
-            let gone = merge_left(long, slow, "recommended", async |store, ws, [stays, _]| {
+            let gone = merge_left(long, by_model, held, "first", async |store, ws, two| {
                 let (skip, commit) = (
                     ai_memory_store::Compaction::Skip,
                     ai_memory_store::PurgeMode::Commit,
                 );
                 let gone = store
                     .writer
-                    .purge_project(ws, stays, "x", None, true, skip, commit);
+                    .purge_project(ws, two[0], "x", None, true, skip, commit);
                 gone.await.unwrap();
                 true
             });
             for (events, answers, calls) in [hidden.await, gone.await] {
                 assert!(cards_of(&events).is_empty(), "{events:?}");
                 assert_eq!(answers, 1);
-                assert_eq!(calls, slow, "nobody is told to propose it");
+                if !by_model {
+                    assert_eq!(calls, held, "nobody is told to propose it");
+                }
             }
         }
     }
 
-    /// The direction is that of the moment it is sent: one that is no longer
-    /// recommended has no card, and nobody is told to propose it.
+    /// The recommended direction is that of the moment it is sent. One that the
+    /// person said holds, unless a repository changed: they may have meant the
+    /// project by it.
     #[tokio::test]
-    async fn the_engine_sends_no_merge_that_is_no_longer_recommended() {
+    async fn the_direction_of_a_merge_is_that_of_the_moment_it_is_sent() {
         let long = limits(Duration::from_secs(20));
         let tied = "identity = 'github.com/beta/api'";
-        for slow in [2, 3] {
-            for (goes_now, stays_now, cards) in [
+        for (by_model, held) in HELD {
+            for (said, goes_now, stays_now, into) in [
                 // Two repositories now.
-                (tied, "created_at = 1", 0),
+                ("not_said", tied, "created_at = 1", None),
                 // The other one is the repository now.
-                (tied, "identity = ''", 0),
-                // Control: something else of them changed.
-                ("created_at = 1", "created_at = 1", 1),
+                ("not_said", tied, "identity = ''", Some("API")),
+                // Controls: something else of them changed.
+                (
+                    "not_said",
+                    "created_at = 1",
+                    "created_at = 1",
+                    Some("acme-api"),
+                ),
+                ("second", "created_at = 1", "created_at = 1", Some("API")),
             ] {
-                let change = async |store: &Store, _, [stays, goes]: [ProjectId; 2]| {
+                let change = async |store: &Store, _, two: [ProjectId; 2]| {
                     let db = rusqlite::Connection::open(store.db_path()).unwrap();
-                    for (project, change) in [(goes, goes_now), (stays, stays_now)] {
+                    for (project, change) in [(two[1], goes_now), (two[0], stays_now)] {
                         let sql = format!("UPDATE projects SET {change} WHERE id = ?1");
                         assert_eq!(db.execute(&sql, [project.as_bytes()]).unwrap(), 1);
                     }
                     true
                 };
-                let (events, answers, calls) = merge_left(long, slow, "not_said", change).await;
-                assert_eq!(cards_of(&events).len(), cards, "{stays_now}: {events:?}");
-                assert_eq!(answers, 1);
-                assert_eq!(calls, if cards == 1 { 3 } else { slow });
+                let (events, answers, calls) = merge_left(long, by_model, held, said, change).await;
+                let cards = cards_of(&events);
+                let kept: Vec<_> = cards.iter().map(|card| card["into"].as_str()).collect();
+                let into: Vec<_> = into.map(Some).into_iter().collect();
+                assert_eq!(kept, into, "{by_model} {held} {stays_now}: {events:?}");
+                assert_eq!((answers, calls), (1, 3));
             }
+        }
+        for by_model in [false, true] {
+            let swap = async |store: &Store, _, two: [ProjectId; 2]| {
+                let db = rusqlite::Connection::open(store.db_path()).unwrap();
+                let sql = format!("UPDATE projects SET {tied} WHERE id = ?1");
+                assert_eq!(db.execute(&sql, [two[1].as_bytes()]).unwrap(), 1);
+                true
+            };
+            let held = if by_model { 2 } else { 3 };
+            let (events, answers, _) = merge_left(long, by_model, held, "first", swap).await;
+            assert!(cards_of(&events).is_empty(), "{events:?}");
+            assert_eq!(answers, 1);
         }
     }
 
@@ -8379,17 +8442,17 @@ mod tests {
     /// sent, and no answer speaks of one. Without an answer in time to which one
     /// stays, the turn goes on to ask the person.
     #[tokio::test]
-    async fn the_engine_sends_no_merge_after_the_turn_is_over() {
+    async fn no_merge_is_sent_after_the_turn_is_over() {
         let long = limits(Duration::from_secs(20));
-        for slow in [2, 3] {
-            // While the model decides, and while it says which one stays.
-            let (_, answers, calls) =
-                merge_left(long, slow, "not_said", async |_, _, _| false).await;
+        for (by_model, held) in HELD {
+            let left = merge_left(long, by_model, held, "not_said", async |_, _, _| false);
+            let (_, answers, calls) = left.await;
             assert_eq!(answers, 0, "the client left");
-            assert_eq!(calls, slow);
+            assert_eq!(calls, held);
         }
         let short = limits(Duration::from_millis(400));
-        let (events, answers, _) = merge_left(short, 2, "not_said", async |_, _, _| true).await;
+        let (events, answers, _) =
+            merge_left(short, false, 2, "not_said", async |_, _, _| true).await;
         assert!(cards_of(&events).is_empty(), "{events:?}");
         assert_eq!(answers, 0);
         let timed_out = |event: &TurnEvent| matches!(event, TurnEvent::Error { code, .. } if code == "turn_timeout");
@@ -8398,13 +8461,15 @@ mod tests {
             extra_step: Duration::from_millis(100),
             ..long
         };
-        let (events, answers, calls) =
-            merge_left(quick, 3, "recommended", async |_, _, _| true).await;
-        assert!(cards_of(&events).is_empty(), "{events:?}");
-        assert_eq!((answers, calls), (1, 3));
-        // Control: in time.
-        let (events, ..) = merge_left(long, 3, "recommended", async |_, _, _| true).await;
-        assert_eq!(cards_of(&events).len(), 1, "{events:?}");
+        for (by_model, held) in [(false, 3), (true, 2)] {
+            let late = merge_left(quick, by_model, held, "first", async |_, _, _| true);
+            let (events, answers, calls) = late.await;
+            assert!(cards_of(&events).is_empty(), "{events:?}");
+            assert_eq!((answers, calls), (1, 3));
+            // Control: in time.
+            let in_time = merge_left(long, by_model, held, "first", async |_, _, _| true);
+            assert_eq!(cards_of(&in_time.await.0).len(), 1);
+        }
     }
 
     /// Whoever may run operations but may not read every project, a caller no
@@ -8877,7 +8942,7 @@ mod tests {
                 proposing: false,
                 why_not_proposed: String::new(),
                 merges: false,
-                left_merge: None,
+                undecided: false,
             };
             let llm: Arc<dyn LlmProvider> =
                 Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec![text.into()]));
@@ -10225,7 +10290,7 @@ mod tests {
             proposing: false,
             why_not_proposed: String::new(),
             merges: false,
-            left_merge: None,
+            undecided: false,
         };
         let llm: Arc<dyn LlmProvider> =
             Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec!["ok".into()]));
