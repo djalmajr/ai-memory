@@ -120,6 +120,9 @@ chamada falha com `invalid_request` do JSON-RPC, cujo `data` é
 "current_page_id"}`; leia a página novamente e decida. Um chamador sem acesso de escrita
 recebe o erro usual de autorização, nunca a versão atual.
 
+`POST /admin/write-page` aceita os mesmos dois campos e responde por HTTP: veja
+[Salvar uma página a partir de um editor](frontend-api.md#salvar-uma-página-a-partir-de-um-editor).
+
 Chamadas exatas a `memory_read_page` e `memory_write_page` podem selecionar um destino existente
 por ID estável com `workspace` + `project_id`. Isso é mutuamente
 exclusivo com `project` e `scope`; nunca cria um projeto apenas por nome.

@@ -570,9 +570,9 @@ relation objects clear those fields. Empty `kind` or `abstract` strings omit
 those keys. Existing requests without the new fields remain valid, including
 the admin's existing top-level `kind`. Arbitrary frontmatter, scope and author
 fields are never copied from metadata. Without `expected_page_id` or
-`create_only` the write is an unconditional replacement. Only
-`memory_write_page` accepts those preconditions; `POST /admin/write-page` has
-neither. When `memory_write_page` creates a new page, its response also includes
+`create_only` the write is an unconditional replacement. Both surfaces accept
+those preconditions, with the same rules; the `write-page` CLI command has no
+option for them. When `memory_write_page` creates a new page, its response also includes
 advisory `similar_existing_pages` hints if close same-project matches exist,
 without blocking the write. See
 [Change a page only if nobody else has](programmatic-memory.md#change-a-page-only-if-nobody-else-has)

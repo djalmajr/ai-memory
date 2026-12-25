@@ -574,9 +574,9 @@ objetos de relação limpam esses campos. Strings vazias de `kind` ou `abstract`
 essas chaves. Requisições existentes sem os novos campos permanecem válidas, incluindo
 o `kind` de nível superior existente do admin. Campos arbitrários de frontmatter, escopo e autor
 nunca são copiados dos metadados. Sem `expected_page_id` ou
-`create_only`, a gravação é uma substituição incondicional. Apenas
-`memory_write_page` aceita essas pré-condições; `POST /admin/write-page` não tem
-nenhuma das duas. Ao criar uma nova página via `memory_write_page`, a resposta
+`create_only`, a gravação é uma substituição incondicional. As duas interfaces
+aceitam essas pré-condições, com as mesmas regras; o comando `write-page` da CLI
+não tem opção para elas. Ao criar uma nova página via `memory_write_page`, a resposta
 também inclui dicas consultivas em `similar_existing_pages` quando existem páginas
 semelhantes no mesmo projeto, sem bloquear a gravação. Veja
 [Alterar uma página apenas se ninguém mais o fez](programmatic-memory.md#altere-uma-página-apenas-se-ninguém-mais-a-tiver-alterado)

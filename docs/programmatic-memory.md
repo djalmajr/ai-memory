@@ -124,6 +124,9 @@ gets the usual authorization error, never the current version. An empty or
 whitespace-only `expected_page_id` is refused with `invalid_params` and changes
 nothing; leave the field out for an unconditional write or delete.
 
+`POST /admin/write-page` takes the same two fields and answers over HTTP: see
+[Saving a page from an editor](frontend-api.md#saving-a-page-from-an-editor).
+
 Exact `memory_read_page` and `memory_write_page` calls can select an existing
 destination by stable id with `workspace` + `project_id`. This is mutually
 exclusive with `project` and `scope`; it never creates a name-only project.
