@@ -386,7 +386,7 @@ async fn the_catalog_says_what_each_route_takes() {
             "server",
             "/admin/compact",
             Value::Null,
-            "none",
+            "not_needed",
             "button",
         ),
         (
@@ -395,7 +395,7 @@ async fn the_catalog_says_what_each_route_takes() {
             "project",
             "/admin/embed",
             dry.clone(),
-            "none",
+            "not_needed",
             "button",
         ),
         (
@@ -413,7 +413,7 @@ async fn the_catalog_says_what_each_route_takes() {
             "server",
             "/admin/commit",
             Value::Null,
-            "none",
+            "not_needed",
             "button",
         ),
         (
@@ -853,19 +853,7 @@ async fn an_open_project_bounds_the_operations_on_projects() {
 #[tokio::test]
 async fn an_empty_twin_is_listed_and_not_taken_for_the_other() {
     let h = harness(vec![], false).await;
-    let owner = repository(&h, "github.com/acme/api", "api").await;
-    let writer = &h.store.writer;
-    writer
-        .rename_project(h.ws, owner, "main".to_owned(), None)
-        .await
-        .unwrap();
-    rusqlite::Connection::open(h.store.db_path())
-        .unwrap()
-        .execute(
-            "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, 'acme-api', 1)",
-            rusqlite::params![ProjectId::new().as_bytes(), h.ws.as_bytes()],
-        )
-        .unwrap();
+    leftover_twin(&h, "acme-api").await;
     let both = json!({"workspace": "default", "from": "acme-api", "into": "acme-api"});
     let told = refused(&h, None, "merge_project", both).await;
     let mut names: Vec<Value> = listed(&told)
@@ -874,6 +862,450 @@ async fn an_empty_twin_is_listed_and_not_taken_for_the_other() {
         .collect();
     names.sort_by_key(Value::to_string);
     assert_eq!(names, ["acme-api", "main"], "{told}");
+}
+
+/// The repository `acme/api`, renamed to `main` and with a page, and an empty
+/// project called `name`, which an older version left behind.
+async fn leftover_twin(h: &Harness, name: &str) -> (ProjectId, ProjectId) {
+    let owner = repository(h, "github.com/acme/api", "api").await;
+    seed_page(&h.wiki, h.ws, owner, "notes/one.md", "one").await;
+    let writer = &h.store.writer;
+    writer
+        .rename_project(h.ws, owner, "main".to_owned(), None)
+        .await
+        .unwrap();
+    let empty = ProjectId::new();
+    rusqlite::Connection::open(h.store.db_path())
+        .unwrap()
+        .execute(
+            "INSERT INTO projects (id, workspace_id, name, created_at) VALUES (?1, ?2, ?3, 1)",
+            rusqlite::params![empty.as_bytes(), h.ws.as_bytes(), name],
+        )
+        .unwrap();
+    (owner, empty)
+}
+
+/// The ids a refusal lists, in order.
+fn listed_ids(told: &str) -> Vec<String> {
+    let mut ids: Vec<String> = listed(told)
+        .iter()
+        .map(|one| one["id"].as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn sorted_ids(ids: &[ProjectId]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+    ids.sort();
+    ids
+}
+
+/// `operation` over the name of the empty project lists both, whatever is
+/// open and in whatever case the empty one is written. `params` takes how the
+/// project is given. Returns the card made with the id of the empty one.
+async fn twin_is_listed(
+    operation: &str,
+    params: impl Fn(&str) -> Value,
+    scopes: &[Option<(&str, &str)>],
+) -> (Harness, ProjectId, ProjectId, Value) {
+    for name in ["acme-api", "ACME-api"] {
+        let h = harness(vec![], false).await;
+        let (owner, empty) = leftover_twin(&h, name).await;
+        for scope in scopes {
+            for given in ["acme-api", "default/acme-api"] {
+                let told = refused(&h, *scope, operation, params(given)).await;
+                assert!(told.contains("status=\"ambiguous\""), "{told}");
+                assert_eq!(listed_ids(&told), sorted_ids(&[owner, empty]), "{told}");
+            }
+        }
+    }
+    let h = harness(vec![], false).await;
+    let (owner, empty) = leftover_twin(&h, "acme-api").await;
+    // Control: the name only one of them has goes through.
+    proposed(&h, None, operation, params("main")).await;
+    let card = proposed(&h, None, operation, params(&empty.to_string())).await;
+    (h, owner, empty, card)
+}
+
+#[tokio::test]
+async fn a_rename_never_takes_the_other_for_an_empty_twin() {
+    let (h, owner, empty, card) = twin_is_listed(
+        "rename_project",
+        |project| json!({"project": project, "to": "leftover"}),
+        &[
+            None,
+            Some(("default", "main")),
+            Some(("default", "scratch")),
+        ],
+    )
+    .await;
+    assert_eq!(card["target"]["project"], "acme-api");
+    assert_eq!(card["body"]["project_id"], empty.to_string());
+    assert_eq!(run(&h, &card, false).await.0, StatusCode::OK);
+    assert_eq!(name_of(&h, h.ws, empty).await.as_deref(), Some("leftover"));
+    assert_eq!(name_of(&h, h.ws, owner).await.as_deref(), Some("main"));
+}
+
+#[tokio::test]
+async fn a_move_never_takes_the_other_for_an_empty_twin() {
+    let (h, owner, empty, card) = twin_is_listed(
+        "move_project",
+        |project| json!({"project": project, "to_workspace": "lab"}),
+        &[
+            None,
+            Some(("default", "main")),
+            Some(("default", "scratch")),
+        ],
+    )
+    .await;
+    assert_eq!(card["target"]["project"], "acme-api");
+    assert_eq!(card["body"]["project_id"], empty.to_string());
+    assert_eq!(run(&h, &card, false).await.0, StatusCode::OK);
+    assert_eq!(name_of(&h, h.ws, empty).await, None);
+    assert_eq!(name_of(&h, h.ws, owner).await.as_deref(), Some("main"));
+}
+
+#[tokio::test]
+async fn a_merge_never_takes_the_other_for_an_empty_source() {
+    let (h, owner, empty, card) = twin_is_listed(
+        "merge_project",
+        |project| json!({"from": project, "into": "scratch"}),
+        &[
+            None,
+            Some(("default", "main")),
+            Some(("default", "scratch")),
+        ],
+    )
+    .await;
+    assert_eq!(card["target"]["from"], "acme-api");
+    assert_eq!(card["body"]["from_project_id"], empty.to_string());
+    assert_eq!(card["body"]["into_project_id"], h.scratch.to_string());
+    assert_eq!(run(&h, &card, false).await.0, StatusCode::OK);
+    assert_eq!(name_of(&h, h.ws, empty).await, None);
+    assert_eq!(name_of(&h, h.ws, owner).await.as_deref(), Some("main"));
+}
+
+#[tokio::test]
+async fn a_merge_never_takes_the_other_for_an_empty_destination() {
+    let (h, owner, empty, card) = twin_is_listed(
+        "merge_project",
+        |project| json!({"from": "scratch", "into": project}),
+        &[
+            None,
+            Some(("default", "main")),
+            Some(("default", "scratch")),
+        ],
+    )
+    .await;
+    assert_eq!(card["target"]["into"], "acme-api");
+    assert_eq!(card["body"]["from_project_id"], h.scratch.to_string());
+    assert_eq!(card["body"]["into_project_id"], empty.to_string());
+    assert_eq!(run(&h, &card, false).await.0, StatusCode::OK);
+    assert_eq!(name_of(&h, h.ws, h.scratch).await, None);
+    assert_eq!(name_of(&h, h.ws, empty).await.as_deref(), Some("acme-api"));
+    assert_eq!(name_of(&h, h.ws, owner).await.as_deref(), Some("main"));
+}
+
+/// The turn opens `acme-api` and reaches `main`, as every read does. Without a
+/// project in the call, the operation would be on one that is not on screen.
+#[tokio::test]
+async fn an_open_twin_is_not_swapped_when_no_project_is_given() {
+    for (operation, new) in [("rename_project", "to"), ("move_project", "to_workspace")] {
+        let h = harness(vec![], false).await;
+        let (owner, empty) = leftover_twin(&h, "acme-api").await;
+        let open = Some(("default", "acme-api"));
+        let told = refused(&h, open, operation, json!({new: "elsewhere"})).await;
+        assert_eq!(listed_ids(&told), sorted_ids(&[owner, empty]), "{told}");
+        // Controls: said by its id, and opened by its own name.
+        let by_id = json!({"project": owner.to_string(), new: "elsewhere"});
+        let own = Some(("default", "main"));
+        for card in [
+            proposed(&h, open, operation, by_id).await,
+            proposed(&h, own, operation, json!({new: "elsewhere"})).await,
+        ] {
+            assert_eq!(card["body"]["project_id"], owner.to_string());
+        }
+    }
+}
+
+/// A former name with a single project behind it is good, and the card has the
+/// name of now.
+#[tokio::test]
+async fn a_former_name_gives_a_card_with_the_name_of_now() {
+    let h = harness(vec![], false).await;
+    let owner = repository(&h, "github.com/acme/api", "api").await;
+    h.store
+        .writer
+        .rename_project(h.ws, owner, "Main".to_owned(), None)
+        .await
+        .unwrap();
+    for given in ["acme-api", "api", "main"] {
+        for scope in [None, Some(("default", given))] {
+            // A name in another case opens nothing.
+            if scope.is_some() && given == "main" {
+                continue;
+            }
+            for (operation, params, field) in [
+                (
+                    "rename_project",
+                    json!({"project": given, "to": "x"}),
+                    "project",
+                ),
+                (
+                    "move_project",
+                    json!({"project": given, "to_workspace": "x"}),
+                    "project",
+                ),
+                (
+                    "merge_project",
+                    json!({"from": given, "into": "scratch"}),
+                    "from",
+                ),
+                (
+                    "merge_project",
+                    json!({"from": "scratch", "into": given}),
+                    "into",
+                ),
+            ] {
+                let card = proposed(&h, scope, operation, params).await;
+                assert_eq!(card["target"][field], "Main", "{operation} {given}");
+                let id = &card["target"][format!("{field}_id").as_str()];
+                let id = if field == "project" {
+                    id
+                } else {
+                    &card["target"][format!("{field}_project_id").as_str()]
+                };
+                assert_eq!(id, &json!(owner.to_string()));
+                let summary = card["summary"].as_str().unwrap();
+                assert!(summary.contains("\"Main\""), "{summary}");
+            }
+        }
+    }
+    // The open project, by its former name and with none given.
+    let open = Some(("default", "acme-api"));
+    let card = proposed(&h, open, "rename_project", json!({"to": "x"})).await;
+    assert_eq!(card["target"]["project"], "Main");
+}
+
+/// Where to look was guessed, from the open project or from the other side of a
+/// merge, and there the name is only a former one. The project that has it now
+/// is elsewhere, and the person hears of both.
+#[tokio::test]
+async fn a_former_name_does_not_hide_the_one_called_that_elsewhere() {
+    let h = harness(vec![], false).await;
+    let owner = repository(&h, "github.com/acme/api", "api").await;
+    let writer = &h.store.writer;
+    writer
+        .rename_project(h.ws, owner, "main".to_owned(), None)
+        .await
+        .unwrap();
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    let named = writer
+        .get_or_create_project(other, "acme-api", None)
+        .await
+        .unwrap();
+    let open = Some(("default", "main"));
+    let rename = json!({"project": "acme-api", "to": "x"});
+    let into = json!({"from": "scratch", "into": "acme-api"});
+    for (scope, operation, params) in [
+        (open, "rename_project", rename.clone()),
+        (None, "merge_project", into.clone()),
+        (open, "merge_project", into.clone()),
+    ] {
+        let told = refused(&h, scope, operation, params).await;
+        assert_eq!(listed_ids(&told), sorted_ids(&[owner, named]), "{told}");
+    }
+    // Control: with the workspace said, there is one.
+    for (operation, mut params) in [("rename_project", rename), ("merge_project", into)] {
+        params["workspace"] = json!("default");
+        proposed(&h, open, operation, params).await;
+    }
+}
+
+/// `other/api` is the project `api` of `other`, and may also be the whole name
+/// of one that an older version accepted.
+#[tokio::test]
+async fn a_name_with_a_slash_is_not_taken_for_a_workspace_in_silence() {
+    let h = harness(vec![], false).await;
+    let writer = &h.store.writer;
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    let inside = writer
+        .get_or_create_project(other, "api", None)
+        .await
+        .unwrap();
+    let params = json!({"project": "other/api", "to": "x"});
+    let card = proposed(&h, None, "rename_project", params.clone()).await;
+    assert_eq!(card["body"]["project_id"], inside.to_string());
+    let whole = writer
+        .get_or_create_project(h.ws, "other/api", None)
+        .await
+        .unwrap();
+    let told = refused(&h, None, "rename_project", params).await;
+    assert_eq!(listed_ids(&told), sorted_ids(&[inside, whole]), "{told}");
+}
+
+/// The destination is looked for beside the source, not in every workspace.
+#[tokio::test]
+async fn the_destination_of_a_merge_is_the_one_beside_the_source() {
+    let h = harness(vec![], false).await;
+    let writer = &h.store.writer;
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    let here = writer
+        .get_or_create_project(h.ws, "docs", None)
+        .await
+        .unwrap();
+    writer
+        .get_or_create_project(other, "docs", None)
+        .await
+        .unwrap();
+    let params = json!({"from": h.scratch.to_string(), "into": "docs"});
+    let card = proposed(&h, None, "merge_project", params).await;
+    assert_eq!(card["body"]["into_project_id"], here.to_string());
+    // Control: as the source nothing says which of the two it is.
+    let params = json!({"from": "docs", "into": "scratch"});
+    let told = refused(&h, None, "merge_project", params).await;
+    assert_eq!(listed(&told).len(), 2, "{told}");
+}
+
+/// One side by id and the other by a name that a twin also has: both sides are
+/// one project, and the refusal lists the twin whichever side has the name.
+#[tokio::test]
+async fn a_twin_is_listed_whichever_side_of_the_merge_has_the_name() {
+    let h = harness(vec![], false).await;
+    let writer = &h.store.writer;
+    let mut ids = Vec::new();
+    for name in ["docs", "DOCS"] {
+        ids.push(
+            writer
+                .get_or_create_project(h.ws, name, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let id = ids[0].to_string();
+    for (from, into) in [(id.as_str(), "docs"), ("docs", id.as_str())] {
+        let params = json!({"from": from, "into": into});
+        let told = refused(&h, None, "merge_project", params).await;
+        assert_eq!(listed_ids(&told), sorted_ids(&ids), "{told}");
+    }
+}
+
+/// Being called just that settles it only against a name in another case beside
+/// it. A repository that had the name may be meant too, and so may one elsewhere.
+#[tokio::test]
+async fn an_exact_name_does_not_settle_it_against_a_former_one() {
+    let h = harness(vec![], false).await;
+    let twins = twins(&h).await;
+    let writer = &h.store.writer;
+    writer
+        .rename_project(h.ws, h.scratch, "api".to_owned(), None)
+        .await
+        .unwrap();
+    let params = json!({"project": "api", "to": "x"});
+    let told = refused(&h, None, "rename_project", params).await;
+    let all = sorted_ids(&[twins.acme, twins.beta, h.scratch]);
+    assert_eq!(listed_ids(&told), all, "{told}");
+
+    let docs = writer
+        .get_or_create_project(h.ws, "docs", None)
+        .await
+        .unwrap();
+    writer
+        .get_or_create_project(h.ws, "DOCS", None)
+        .await
+        .unwrap();
+    let params = json!({"project": "docs", "to": "x"});
+    let card = proposed(&h, None, "rename_project", params.clone()).await;
+    assert_eq!(card["body"]["project_id"], docs.to_string());
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    writer
+        .get_or_create_project(other, "Docs", None)
+        .await
+        .unwrap();
+    let told = refused(&h, None, "rename_project", params).await;
+    assert_eq!(listed(&told).len(), 3, "{told}");
+}
+
+/// With a project open, a shared name still gets its candidates.
+#[tokio::test]
+async fn a_shared_name_is_listed_with_a_project_open() {
+    let h = harness(vec![], false).await;
+    let twins = twins(&h).await;
+    for (operation, new) in [("rename_project", "to"), ("move_project", "to_workspace")] {
+        for open in ["acme-api", "scratch"] {
+            let params = json!({"project": "api", new: "x"});
+            let told = refused(&h, Some(("default", open)), operation, params).await;
+            let both = sorted_ids(&[twins.acme, twins.beta]);
+            assert_eq!(listed_ids(&told), both, "{told}");
+        }
+    }
+}
+
+/// Whoever may read none of those that share a name, or only one of them, gets
+/// the answer of a name that nothing has.
+#[tokio::test]
+async fn a_shared_name_of_hidden_projects_answers_like_a_missing_one() {
+    let h = harness(vec![], false).await;
+    let twins = twins(&h).await;
+    let ask_for = async |session: &Session, name: &str| {
+        let params = json!({"workspace": "default", "project": name});
+        let script = vec![tool("briefing", params), answer("", vec![])];
+        let (_, fake) = ask(&h, session, None, script).await;
+        let seen = fake.recorded_requests();
+        let block = seen.last().unwrap().messages.iter().rev();
+        block
+            .map(|message| message.content.clone())
+            .find(|text| text.contains("<dados tool=\"briefing\""))
+            .unwrap()
+    };
+    for hidden in [twins.beta, twins.acme] {
+        h.store
+            .writer
+            .set_access_mode(hidden, AccessMode::Restricted)
+            .await
+            .unwrap();
+        let missing = ask_for(&h.alice, "no-such").await;
+        assert!(missing.contains("status=\"not_found\""), "{missing}");
+        assert_eq!(ask_for(&h.alice, "api").await, missing);
+    }
+    // Control: root reads both, and is told.
+    assert_eq!(listed(&ask_for(&h.root, "api").await).len(), 2);
+}
+
+/// What the interface does with a merge and a compaction that do not end in
+/// a `200`, as docs/frontend-api.md says.
+#[tokio::test]
+async fn the_answers_the_interface_has_to_expect() {
+    let h = harness(vec![], false).await;
+    let twins = twins(&h).await;
+    let ids = json!({"from": twins.beta.to_string(), "into": twins.acme.to_string()});
+    h.store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::new(),
+            workspace_id: h.ws,
+            project_id: twins.beta,
+            agent_kind: AgentKind::OpenCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    let card = proposed(&h, None, "merge_project", ids).await;
+    for preview in [true, false] {
+        let (status, said) = run(&h, &card, preview).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{said}");
+        let said = said["error"].as_str().unwrap();
+        assert!(said.contains("1 open session(s)"), "{said}");
+    }
+    let card = proposed(&h, None, "compact", json!({})).await;
+    let (status, job) = run(&h, &card, false).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    assert_eq!(job["state"], "running", "{job}");
 }
 
 /// A name is text of others: it stays one field of one line for the model, and
@@ -970,6 +1402,117 @@ async fn a_long_name_does_not_push_out_which_project_stays() {
     );
 }
 
+/// Two projects never read the same in a summary, however alike their names, and
+/// the engine's own words are never cut.
+#[tokio::test]
+async fn a_summary_tells_apart_two_names_that_look_alike() {
+    let h = harness(vec![], false).await;
+    let writer = &h.store.writer;
+    let long = "company-platform-integration-services-customer-notification-gateway";
+    let middle = |letter: &str| format!("{0}{letter}{0}", "n".repeat(100));
+    for [one, two] in [
+        [format!("{long}-old"), format!("{long}-new")],
+        [middle("a"), middle("b")],
+        ["good\u{202e}eman".to_owned(), "goodeman".to_owned()],
+        ["two  spaces".to_owned(), "two spaces".to_owned()],
+        ["say \"x\"".to_owned(), "say 'x'".to_owned()],
+    ] {
+        let mut ids = Vec::new();
+        for name in [&one, &two] {
+            let id = writer.get_or_create_project(h.ws, &**name, None).await;
+            ids.push(id.unwrap().to_string());
+        }
+        let params = json!({"from": ids[0], "into": ids[1]});
+        let card = proposed(&h, None, "merge_project", params).await;
+        assert_eq!(card["target"]["from"], one);
+        let summary = card["summary"].as_str().unwrap();
+        let (from, rest) = summary
+            .split_once(" goes away and everything it has moves into ")
+            .unwrap();
+        let (into, end) = rest.split_once(", which stays.").unwrap();
+        assert_ne!(from, into);
+        assert_eq!(end, " Workspace: \"default\".");
+        // The id only stands where the name is not all there.
+        let tail = format!(" (id …{})", &ids[0][ids[0].len() - 8..]);
+        assert!(from.ends_with(&tail), "{summary}");
+        assert_eq!(into.contains("(id …"), into != format!("\"{two}\""));
+    }
+}
+
+/// The longest names there can be leave the whole sentence in the card, with
+/// the new name as it is sent.
+#[tokio::test]
+async fn the_longest_names_leave_the_summary_whole() {
+    let h = harness(vec![], false).await;
+    let writer = &h.store.writer;
+    let place = "w".repeat(250);
+    let far = writer.get_or_create_workspace(&*place).await.unwrap();
+    let mut ids = Vec::new();
+    for letter in ["a", "b"] {
+        let name = letter.repeat(250);
+        let id = writer.get_or_create_project(far, &*name, None).await;
+        ids.push(id.unwrap().to_string());
+    }
+    let new = "c".repeat(100);
+    let merge = json!({"from": ids[0], "into": ids[1]});
+    let rename = json!({"project": ids[0], "to": new});
+    let moved = json!({"project": ids[0], "to_workspace": new});
+    for (operation, params, whole) in [
+        ("merge_project", merge, ", which stays. Workspace: \"www"),
+        ("rename_project", rename, &*format!("called \"{new}\". ")),
+        ("move_project", moved, &*format!("to workspace \"{new}\", ")),
+    ] {
+        let card = proposed(&h, None, operation, params).await;
+        let summary = card["summary"].as_str().unwrap();
+        assert!(summary.contains(whole), "{summary}");
+        assert!(summary.ends_with('.'), "{summary}");
+        assert!(summary.chars().count() <= 300, "{summary}");
+    }
+}
+
+/// What the card would not show of a new name is refused, for a project and for
+/// a workspace.
+#[tokio::test]
+async fn a_new_name_is_what_the_card_shows() {
+    let h = harness(vec![], false).await;
+    for (operation, field) in [("rename_project", "to"), ("move_project", "to_workspace")] {
+        for hidden in [
+            "good\u{200b}name",
+            "good\u{202e}eman",
+            "a\u{2066}b",
+            "a\u{ad}b",
+            "a\u{feff}b",
+            "a\u{3164}b",
+            "a\u{fe0f}b",
+            "a\u{e0041}b",
+            "a\u{2028}b",
+            "a\u{a0}b",
+            "a\tb",
+            "two  spaces",
+            " start",
+            "end ",
+            "say \"x\"",
+        ] {
+            let params = json!({"project": "scratch", field: hidden});
+            let told = refused(&h, None, operation, params).await;
+            assert!(told.contains("no invisible character"), "{hidden:?} {told}");
+        }
+        for blank in ["", "  "] {
+            let params = json!({"project": "scratch", field: blank});
+            let told = refused(&h, None, operation, params).await;
+            assert!(told.contains("must be non-empty"), "{told}");
+        }
+        for fine in ["two words", "Ação-São", "日本語", "it's <b> & co."] {
+            let params = json!({"project": "scratch", field: fine});
+            let card = proposed(&h, None, operation, params).await;
+            assert_eq!(card["target"][field], fine);
+            assert_eq!(card["body"][field], fine);
+            let summary = card["summary"].as_str().unwrap();
+            assert!(summary.contains(&format!("\"{fine}\"")), "{summary}");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Between the proposal and the confirmation
 // ---------------------------------------------------------------------------
@@ -1059,7 +1602,7 @@ async fn a_rename_and_its_way_back_run_through_the_route() {
         &h,
         None,
         "rename_project",
-        json!({"project": "beta-api", "to": " gamma "}),
+        json!({"project": "beta-api", "to": "gamma"}),
     )
     .await;
     assert_eq!(

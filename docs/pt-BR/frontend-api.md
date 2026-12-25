@@ -1311,12 +1311,12 @@ Esta é a entrada de `merge_project`; as outras têm os mesmos campos:
 |---|---|
 | `group` | `project`, `session`, `people`, `maintenance` ou `proposal`; ainda não há operação em `session` nem em `people` |
 | `arguments` | o que o modelo preenche: `type` é `text`, `boolean`, `pending_id`, `workspace`, `project_name`, `project` (um nome ou um id) ou `new_name`; `max_chars` é `null` onde o motor não impõe limite |
-| `scope` | `server`, `project` ou `two_projects` |
+| `scope` | `server`, `project` ou `two_projects`: o que uma execução alcança sem os argumentos opcionais. `embed` com `all_projects: true` vai além do `project`, veja abaixo |
 | `permission` | o que a rota exige; hoje, sempre `admin` |
 | `method`, `path` | a rota que executa, a partir da raiz do servidor e não de `/api/v1`; com um caminho base, coloque-o antes |
 | `request` | para onde vai cada campo do `body` do cartão: `in` é `body`, `query` ou `path` (o `{nome}` de `path`). `argument` diz de que argumento vem o valor; `value` é um valor fixo |
 | `preview` | os campos do corpo a trocar para pedir uma prévia à mesma rota; `null` quando não há prévia |
-| `undo` | `checkpoint` (página por página, com `/admin/restore-page`), `inverse` (a mesma operação no sentido contrário) ou `none` |
+| `undo` | `checkpoint` (página por página, com `/admin/restore-page`), `inverse` (a mesma operação no sentido contrário), `not_needed` (não apaga nem muda conteúdo de ninguém: `commit`, `embed` e `compact`) ou `none` (altera algo e não tem volta) |
 | `confirmation`, `typed_field` | `button`, ou `typed`: a pessoa digita o valor que o `target` do cartão tem em `typed_field`, que é `null` para `button` |
 | `secret` | a resposta da rota traz um segredo, mostrado uma vez. O catálogo nunca tem o valor. Ainda não há operação com segredo |
 
@@ -1361,9 +1361,35 @@ de uma união responde com as contagens (`page_versions`, `sessions`,
 assistente nunca propõe mover para um workspace que já tem um projeto de mesmo
 nome, até onde a pessoa pode ler; a rota recusa com `409`.
 
+Nesses resumos, o nome longo de um projeto perde o meio, e o que tem caracteres que
+não se veem fica sem eles. Nesses casos, o fim do id do projeto vem em seguida, como
+em `(id …1a2b3c4d)`. O `target` sempre traz o nome inteiro, como está gravado:
+mostre-o como texto. O nome novo de uma renomeação ou de uma mudança nunca é
+cortado. O motor recusa o que tem caractere invisível, aspas duplas ou espaço nas
+pontas ou ao lado de outro.
+
+Respostas diferentes de `200` que um cliente encontra nessas operações:
+
+- **`merge_project` com sessão aberta em `from`:** `409`, também na prévia, com o
+  motivo em `error`. Passa quando a sessão termina. Uma execução gerenciada ainda
+  ativa em `from` recebe o mesmo.
+- **`move_project` do projeto da sessão ativa:** `409`, com o motivo em `error`. O
+  cartão nunca envia `force`.
+- **`compact`:** `202` com o trabalho em andamento, porque o `body` leva
+  `background: true`. Leia como termina em `GET /admin/compact`: `state` passa de
+  `running` a `succeeded` ou `failed`, com `report` ou `error`. Outro pedido
+  enquanto ele roda recebe `409`, com o trabalho em andamento em `job`.
+- **`embed` com `all_projects: true` no `body`:** cobre todos os projetos do
+  workspace, embora o catálogo diga `scope: "project"` e o `target` nomeie um só. O
+  cliente deve dizer isso no cartão. O assistente só o propõe sem projeto aberto.
+
 Quando vários projetos respondem por um nome, o modelo recebe id, nome, workspace,
 identidade do repositório e número de páginas e de sessões de cada um, e só dos que
-a pessoa pode ler. Assim ele consegue explicá-los e, para um administrador, propor
+a pessoa pode ler. `merge_project`, `rename_project` e `move_project` não escolhem
+entre eles, nem passam por cima de um projeto vazio que tem o nome: só aceitam um
+pelo nome quando ele se chama exatamente assim e os outros diferem dele em
+maiúsculas. Um nome antigo com um só projeto por trás é aceito, e o cartão traz o
+nome atual. Com a recusa, o modelo consegue explicá-los e, para um administrador, propor
 a união no mesmo turno.
 
 ## 5. Limites e paginação

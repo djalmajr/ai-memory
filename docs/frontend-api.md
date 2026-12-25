@@ -1325,12 +1325,12 @@ This is the entry of `merge_project`; the others have the same fields:
 |---|---|
 | `group` | `project`, `session`, `people`, `maintenance` or `proposal`; no operation is in `session` or `people` yet |
 | `arguments` | what the model fills in: `type` is `text`, `boolean`, `pending_id`, `workspace`, `project_name`, `project` (a name or an id) or `new_name`; `max_chars` is `null` where the engine sets no limit |
-| `scope` | `server`, `project` or `two_projects` |
+| `scope` | `server`, `project` or `two_projects`: what a run touches with the arguments left out. `embed` with `all_projects: true` goes past its `project`, see below |
 | `permission` | what the route asks for; today always `admin` |
 | `method`, `path` | the route that runs it, from the server's root and not from `/api/v1`; behind a base path, put the base path before it |
 | `request` | where each field of the card's `body` goes: `in` is `body`, `query` or `path` (the `{name}` of `path`). `argument` says which argument the value comes from; `value` is a fixed one |
 | `preview` | the fields of the body to change to ask the same route for a preview; `null` when there is none |
-| `undo` | `checkpoint` (page by page, with `/admin/restore-page`), `inverse` (the same operation the other way) or `none` |
+| `undo` | `checkpoint` (page by page, with `/admin/restore-page`), `inverse` (the same operation the other way), `not_needed` (it deletes and changes nobody's content: `commit`, `embed` and `compact`) or `none` (it changes something and there is no way back) |
 | `confirmation`, `typed_field` | `button`, or `typed`: the person types the value that the card's `target` has in `typed_field`, which is `null` for `button` |
 | `secret` | the route's answer has a secret, shown once. The catalog never has its value. No operation has one yet |
 
@@ -1375,9 +1375,36 @@ preview of a merge answers with the counts (`page_versions`, `sessions`,
 The assistant never proposes a move to a workspace that has a project of the same
 name, as far as the person may read; the route refuses it with a `409`.
 
+In those summaries a project's name that is long loses its middle, and one with
+characters that are not seen loses them. The end of the project's id then follows
+it, as in `(id …1a2b3c4d)`. `target` always has the whole name, as stored: show it
+as text. The new name of a rename or a move is never cut. The engine refuses one
+with an invisible character, a double quote, or a space at its ends or next to
+another.
+
+Answers other than a `200` that a client meets with these operations:
+
+- **`merge_project` with an open session in `from`:** `409`, for the preview too,
+  with the reason in `error`. It passes once the session ends. A managed run still
+  active in `from` gets the same.
+- **`move_project` of the project of the active session:** `409`, with the reason
+  in `error`. The card never sends `force`.
+- **`compact`:** `202` with the job in progress, since its `body` has
+  `background: true`. Read how it ends in `GET /admin/compact`: `state` goes from
+  `running` to `succeeded` or `failed`, with `report` or `error`. Another one while
+  it runs gets a `409` with the running job in `job`.
+- **`embed` with `all_projects: true` in `body`:** it covers every project of the
+  workspace, although the catalog says `scope: "project"` and `target` names one.
+  A client should say so in the card. The assistant proposes it only without an
+  open project.
+
 When several projects answer to a name, the model is told their id, name,
 workspace, repository identity and number of pages and sessions, and only of those
-the person may read. It can then explain them and, for an administrator, propose
+the person may read. `merge_project`, `rename_project` and `move_project` do not
+choose among them, not even past an empty project that has the name: they take one
+by name only when it is called exactly that and the others differ from it in case.
+A former name with one project behind it is accepted, and the card has the name of
+now. From the refusal the model can explain them and, for an administrator, propose
 the merge in the same turn.
 
 ## 5. Limits and pagination

@@ -6111,7 +6111,8 @@ impl ReaderPool {
     /// (ASCII case-insensitive) or by the canonical and legacy keys the scope
     /// lookup also accepts. `workspace` keeps those of one workspace. The
     /// reserved scopes never answer, and the grant filter applies before
-    /// `limit`, so a project the viewer may not read leaves no trace.
+    /// `limit`, so a project the viewer may not read leaves no trace. Those with
+    /// exactly this name come first, so `limit` never cuts them for an alias.
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
@@ -6128,6 +6129,7 @@ impl ReaderPool {
             "(?3 IS NULL OR p.workspace_id = ?3) \
              AND (p.name = ?4 COLLATE NOCASE \
                   OR (?4 <> '' AND (p.canonical_name = ?4 OR p.legacy_name = ?4)))",
+            "p.name = ?4 DESC, ",
             vec![workspace, Value::Text(name.to_owned())],
             limit,
         )
@@ -6146,16 +6148,18 @@ impl ReaderPool {
     ) -> StoreResult<Option<ProjectCandidate>> {
         let id = Value::Blob(project.as_bytes().to_vec());
         let mut found = self
-            .project_candidates(viewer.into(), "p.id = ?3", vec![id], 1)
+            .project_candidates(viewer.into(), "p.id = ?3", "", vec![id], 1)
             .await?;
         Ok(found.pop())
     }
 
-    /// `wanted` binds its values from `?3` on.
+    /// `wanted` binds its values from `?3` on. `first` is the start of the
+    /// order, before the names.
     async fn project_candidates(
         &self,
         viewer: crate::ScopeCaller,
         wanted: &'static str,
+        first: &'static str,
         values: Vec<Value>,
         limit: usize,
     ) -> StoreResult<Vec<ProjectCandidate>> {
@@ -6178,7 +6182,7 @@ impl ReaderPool {
                  WHERE {wanted} \
                    AND p.name <> '{global}' AND p.name <> '{shared}' \
                    AND substr(p.name, 1, length('{private}')) <> '{private}'{visible} \
-                 ORDER BY w.name, p.name \
+                 ORDER BY {first}w.name, p.name \
                  LIMIT ?1",
                 ttl = not_expired("pg", "?2"),
                 global = ai_memory_core::GLOBAL_SCOPE_PROJECT,

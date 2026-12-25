@@ -83,6 +83,17 @@ async fn a_name_finds_what_answers_to_it_and_the_person_may_read() {
         .await
         .unwrap();
     assert_eq!(names(&found), [acme, away]);
+    // The one with that very name is never the one that the limit leaves out.
+    let zeta = writer.get_or_create_workspace("zeta").await.unwrap();
+    writer
+        .get_or_create_project(zeta, "api", None)
+        .await
+        .unwrap();
+    let found = reader
+        .projects_answering_to(all, None, "api", 2)
+        .await
+        .unwrap();
+    assert_eq!(names(&found), [("zeta", "api"), acme]);
     for name in ["", "_global", "_profile", "_profile.x", "ap"] {
         let found = reader.projects_answering_to(all, None, name, 20).await;
         assert_eq!(found.unwrap(), [], "{name}");

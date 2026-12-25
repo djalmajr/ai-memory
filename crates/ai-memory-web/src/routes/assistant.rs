@@ -4067,8 +4067,9 @@ async fn grant_target(
         Err(ScopeResolutionError::ProjectNameAmbiguous { .. }) => {
             let candidates = candidates(state, ctx, Some(workspace), project).await?;
             // With fewer than two the others are hidden from this person, and
-            // the answer must not say that they exist.
-            Err(shared_name(ctx, candidates).unwrap_or(ToolRefusal::Failed))
+            // the answer must not say that they exist: it is the one of a name
+            // that nothing has.
+            Err(shared_name(ctx, candidates).unwrap_or(ToolRefusal::NotFound))
         }
         Err(e) => Err(scope_refusal(ctx, &e)),
     }
@@ -5160,7 +5161,9 @@ async fn plan_operation(
 
 /// The one project `reference`, a name or an id, stands for. A name is looked
 /// for in the workspace given, else in `home`, else in all the person may read.
-/// When several answer to it, the refusal lists them with their ids.
+/// When several answer to it, the refusal lists them with their ids: unlike the
+/// lookup of a read, nothing here passes over an empty project, since that may
+/// be the one the person wants gone or renamed.
 async fn referenced_project(
     state: &WebState,
     ctx: &TurnContext,
@@ -5182,9 +5185,8 @@ async fn referenced_project(
             .filter(|found| workspace.is_none_or(|workspace| workspace == found.workspace))
             .ok_or_else(missing)?
     } else {
-        // The listings write a project after its workspace, and no project's
-        // name has a `/`.
-        let (workspace, name) = match (workspace, reference.split_once('/')) {
+        // The listings write a project after its workspace.
+        let (searched, name) = match (workspace, reference.split_once('/')) {
             (None, Some((workspace, name))) => (Some(workspace), name),
             _ => (workspace.or(home), reference),
         };
@@ -5193,19 +5195,26 @@ async fn referenced_project(
                 "`{argument}` is a reserved scope: it cannot be merged, renamed or moved"
             )));
         }
-        let mut found = match candidates(state, ctx, workspace, name).await {
+        let mut found = match candidates(state, ctx, searched, name).await {
             Err(ToolRefusal::NotFound | ToolRefusal::NotPermitted) => return Err(missing()),
             found => found?,
         };
-        if found.len() > 1 {
-            // Of several in one workspace the name may still mean one: the
-            // lookup of every route decides.
-            let first = found[0].workspace_id;
-            if found.iter().all(|one| one.workspace_id == first)
-                && let Ok((_, id)) = grant_target(state, ctx, &found[0].workspace, name).await
-            {
-                found.retain(|one| one.project_id == id);
-            }
+        if let Some(id) = exactly_named(&found, name) {
+            found.retain(|one| one.project_id == id);
+        }
+        // Where to look was not said, and what is there has another name: one
+        // elsewhere that is called just that may be what was meant.
+        if workspace.is_none()
+            && searched.is_some()
+            && let [only] = found.as_slice()
+            && only.project != reference
+        {
+            let everywhere = candidates(state, ctx, None, reference).await?;
+            found.extend(
+                everywhere
+                    .into_iter()
+                    .filter(|one| one.project == reference),
+            );
         }
         if found.len() > 1 {
             return Err(ToolRefusal::SharedName {
@@ -5232,6 +5241,18 @@ async fn referenced_project(
     Ok(found)
 }
 
+/// Of several projects of one workspace, the one whose own name is `name`, when
+/// each of the others only differs from it in case. A project with a repository
+/// identity may also answer by a former name, which does not settle it.
+fn exactly_named(found: &[ProjectCandidate], name: &str) -> Option<ProjectId> {
+    let one = found.iter().find(|one| one.project == name)?;
+    found
+        .iter()
+        .filter(|other| other.project_id != one.project_id)
+        .all(|other| other.workspace_id == one.workspace_id && other.identity.is_none())
+        .then_some(one.project_id)
+}
+
 /// The project an operation on one project is about: the one named, or the
 /// open one. With a project open, no other is a target.
 async fn operated_project(
@@ -5241,11 +5262,18 @@ async fn operated_project(
 ) -> Result<ProjectCandidate, OperationRefusal> {
     let workspace = given(values, "workspace");
     let home = ctx.scope.as_ref().map(|scope| scope.workspace.as_str());
+    let named = given(values, "project");
     let open = ctx.scope.as_ref().map(|scope| scope.project_id.to_string());
-    let reference = given(values, "project")
-        .or(open.as_deref())
-        .ok_or(ToolRefusal::MissingScope)?;
-    let found = referenced_project(state, ctx, "project", workspace, home, reference).await;
+    let reference = named.or(open.as_deref()).ok_or(ToolRefusal::MissingScope)?;
+    let mut found = referenced_project(state, ctx, "project", workspace, home, reference).await;
+    // The open project may have been reached by a name that is not its own, past
+    // an empty one that is called that. The name then has to mean only it.
+    if named.is_none()
+        && let (Some(scope), Ok(project)) = (&ctx.scope, &found)
+        && project.project != scope.project
+    {
+        found = referenced_project(state, ctx, "project", home, None, &scope.project).await;
+    }
     match (&ctx.scope, found) {
         (None, found) => found,
         (Some(scope), Ok(found)) if found.project_id == scope.project_id => Ok(found),
@@ -5302,8 +5330,8 @@ async fn plan_merge(
     let (from_id, into_id) = (from.project_id.to_string(), into.project_id.to_string());
     let summary = format!(
         "{} goes away and everything it has moves into {}, which stays. Workspace: {}.",
-        quoted(&from.project),
-        quoted(&into.project),
+        quoted_project(&from),
+        quoted_project(&into),
         quoted(&from.workspace)
     );
     let target = serde_json::json!({
@@ -5345,8 +5373,8 @@ async fn plan_rename(
     }
     let summary = format!(
         "{} will be called {}. Workspace: {}.",
-        quoted(&project.project),
-        quoted(&to),
+        quoted_project(&project),
+        quoted_new(&to),
         quoted(&project.workspace)
     );
     let id = project.project_id.to_string();
@@ -5388,9 +5416,9 @@ async fn plan_move(
     }
     let summary = format!(
         "{} moves from workspace {} to workspace {}, which is created if it does not exist.",
-        quoted(&project.project),
+        quoted_project(&project),
         quoted(&project.workspace),
-        quoted(&to)
+        quoted_new(&to)
     );
     let id = project.project_id.to_string();
     let target = serde_json::json!({
@@ -5407,22 +5435,47 @@ async fn plan_move(
     })
 }
 
-/// Characters of a name in the engine's summary: three of them and the text
-/// around fit [`PROPOSAL_SUMMARY_MAX_CHARS`].
-const SUMMARY_NAME_CHARS: usize = 60;
+/// Characters of a stored name in the engine's summary. Three of them, or two
+/// and a whole new name, fit [`PROPOSAL_SUMMARY_MAX_CHARS`] with the text around.
+const SUMMARY_NAME_CHARS: usize = 50;
+
+/// Characters from the end of an id that tell two projects apart in a summary.
+/// The start of an id is its time, which two projects may share.
+const SUMMARY_ID_CHARS: usize = 8;
 
 /// A name inside the engine's own sentence. It cannot close its quotes, break
-/// the line or turn the direction of the text around it.
+/// the line or turn the direction of the text around it. A long one loses its
+/// middle: names that start alike often differ at the end.
 fn quoted(name: &str) -> String {
-    let name: String = one_line(name)
-        .chars()
-        .filter(|letter| {
-            !letter.is_control()
-                && !matches!(letter, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-        })
-        .map(|letter| if letter == '"' { '\'' } else { letter })
-        .collect();
-    format!("\"{}\"", cut_chars(&name, SUMMARY_NAME_CHARS))
+    const CUT: &str = " […] ";
+    let name = operations::shown_name(name);
+    let length = name.chars().count();
+    if length <= SUMMARY_NAME_CHARS {
+        return format!("\"{name}\"");
+    }
+    let kept = SUMMARY_NAME_CHARS - CUT.chars().count();
+    let tail = kept / 2;
+    let start: String = name.chars().take(kept - tail).collect();
+    let end: String = name.chars().skip(length - tail).collect();
+    format!("\"{start}{CUT}{end}\"")
+}
+
+/// [`quoted`] for a project. When that is not the whole name as it is, the end
+/// of the id follows, so two projects do not read the same.
+fn quoted_project(project: &ProjectCandidate) -> String {
+    let shown = quoted(&project.project);
+    if shown == quoted_new(&project.project) {
+        return shown;
+    }
+    let id = project.project_id.to_string();
+    let end = &id[id.len() - SUMMARY_ID_CHARS..];
+    format!("{shown} (id …{end})")
+}
+
+/// A name to be given, whole: the catalog refused one that is long or that
+/// would not read as it is.
+fn quoted_new(name: &str) -> String {
+    format!("\"{name}\"")
 }
 
 async fn tool_search(
@@ -6878,6 +6931,37 @@ mod tests {
         assert_eq!(block_status(&told), "ambiguous");
         assert!(told.contains(&twins[1].to_string()), "{told}");
         assert!(merge(&full, "hidden-api").await.2.is_some());
+
+        // The former name of the one that is seen, which a hidden project of
+        // another workspace is called now: only who reads both hears of both.
+        writer
+            .rename_project(ws, twins[0], "now".to_owned(), None)
+            .await
+            .unwrap();
+        let other = writer.get_or_create_workspace("other").await.unwrap();
+        let named = writer
+            .get_or_create_project(other, "seen-api", None)
+            .await
+            .unwrap();
+        writer
+            .set_access_mode(named, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let into = async |ctx: &TurnContext| {
+            let args = serde_json::json!({
+                "operation": "merge_project",
+                "params": {"from": "open", "into": "seen-api"},
+                "summary": "",
+            });
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+        };
+        let Some(Proposal::Operation(card)) = into(&limited).await.2 else {
+            panic!("no card");
+        };
+        assert_eq!(card.target["into"], "now");
+        let told = into(&full).await.1;
+        assert_eq!(block_status(&told), "ambiguous");
+        assert!(told.contains(&named.to_string()), "{told}");
     }
 
     #[test]

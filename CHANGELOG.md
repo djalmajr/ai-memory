@@ -19,6 +19,8 @@ version in [`docs/changelog/`](docs/changelog/):
   now tells the model which ones the person may read, with id, repository identity
   and number of pages and sessions, where it used to say only that it failed or that
   there was no such project. The model can propose the merge in the same turn.
+  These three operations never pick one of them by themselves, not even past an
+  empty project with that name. A card shows a new name exactly as it is sent.
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
@@ -255,6 +257,8 @@ version in [`docs/changelog/`](docs/changelog/):
   job. (#18)
 
 ### Fixed
+- Fixed the web assistant answering `error` instead of `not_found` for a name shared
+  by projects the person may not read, which told that the name exists.
 - Fixed `install-mcp --client zed` on Windows ignoring a relocated `%APPDATA%`, or
   failing when the system could not name the folder.
 - Fixed a store that applied the fork's V117 (`agent_message_cursor_indexes`)

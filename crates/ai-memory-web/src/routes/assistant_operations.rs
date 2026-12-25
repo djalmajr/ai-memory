@@ -195,6 +195,9 @@ pub(crate) enum Undo {
     Checkpoint,
     /// By running the operation the other way.
     Inverse,
+    /// It deletes and changes nobody's content, so there is nothing to take back.
+    NotNeeded,
+    /// It changes something and there is no way back.
     None,
 }
 
@@ -203,6 +206,7 @@ impl Undo {
         match self {
             Self::Checkpoint => "checkpoint",
             Self::Inverse => "inverse",
+            Self::NotNeeded => "not_needed",
             Self::None => "none",
         }
     }
@@ -327,7 +331,7 @@ pub(crate) const CATALOG: &[Operation] = &[
         path: "/admin/compact",
         request: &[fixed("confirm", true), fixed("background", true)],
         preview: None,
-        undo: Undo::None,
+        undo: Undo::NotNeeded,
         confirmation: Confirmation::Button,
         secret: false,
         check: Check::None,
@@ -355,7 +359,7 @@ pub(crate) const CATALOG: &[Operation] = &[
             field("all_projects", Body, "all_projects"),
         ],
         preview: DRY_RUN,
-        undo: Undo::None,
+        undo: Undo::NotNeeded,
         confirmation: Confirmation::Button,
         secret: false,
         check: Check::NotFromAProject("all_projects"),
@@ -393,7 +397,7 @@ pub(crate) const CATALOG: &[Operation] = &[
         path: "/admin/commit",
         request: &[field("message", Body, "message")],
         preview: None,
-        undo: Undo::None,
+        undo: Undo::NotNeeded,
         confirmation: Confirmation::Button,
         secret: false,
         check: Check::None,
@@ -690,8 +694,9 @@ impl Argument {
     fn checked(&self, value: String) -> Result<String, String> {
         let name = self.name;
         // The text of a required argument is what the operation is about, so
-        // blanks around it are not part of it.
-        let value = if self.required && self.kind != Kind::PendingId {
+        // blanks around it are not part of it. A new name is taken as it came
+        // or refused: below, blanks around it are an error.
+        let value = if self.required && !matches!(self.kind, Kind::PendingId | Kind::NewName) {
             value.trim().to_owned()
         } else {
             value
@@ -699,7 +704,7 @@ impl Argument {
         let long = self
             .max_chars
             .is_some_and(|max| value.chars().nth(max).is_some());
-        let blank = self.required && self.kind != Kind::PendingId && value.is_empty();
+        let blank = self.required && self.kind != Kind::PendingId && value.trim().is_empty();
         if let Some(max) = self.max_chars
             && (long || blank)
         {
@@ -710,16 +715,55 @@ impl Argument {
             };
             return Err(format!("{name} {rule} {max} characters"));
         }
-        // A name is shown in cards and in lists, one to a line.
-        if self.kind == Kind::NewName
-            && value
-                .chars()
-                .any(|letter| letter == '/' || letter.is_control())
-        {
-            return Err(format!("{name} must have no '/' and no line break"));
+        // The person confirms the name the card shows, so it has to be the one
+        // that is sent.
+        if self.kind == Kind::NewName && (value.contains('/') || shown_name(&value) != value) {
+            return Err(format!(
+                "{name} must have no '/', no line break, no double quote, no invisible \
+                 character, and no space at its ends or next to another"
+            ));
         }
         Ok(value)
     }
+}
+
+/// A name as the engine's own sentence shows it: on one line, with single
+/// spaces, and with nothing that is not seen, turns the direction of the text
+/// or closes the quotes around it.
+pub(crate) fn shown_name(name: &str) -> String {
+    let seen: String = name
+        .chars()
+        .filter(|letter| letter.is_whitespace() || !is_invisible(*letter))
+        .map(|letter| if letter == '"' { '\'' } else { letter })
+        .collect();
+    seen.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Control and format characters, and those that Unicode says to show as
+/// nothing (`Default_Ignorable_Code_Point`) or that are drawn blank.
+fn is_invisible(letter: char) -> bool {
+    letter.is_control()
+        || matches!(
+            letter,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
 }
 
 const fn permission_name(permission: Capability) -> &'static str {
