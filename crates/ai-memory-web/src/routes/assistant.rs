@@ -3799,7 +3799,7 @@ const NOTICES_IN_PLAIN_WORDS: &str = "Tell the notices in everyday words, in the
 
 /// What the engine knows of the notices the turn read. It names no project: the
 /// request has no text of others.
-fn notices_fact(read: &NoticesRead, only_notices: bool) -> String {
+fn notices_fact(read: &NoticesRead, only_notices: bool, read_a_page: bool) -> String {
     let covered = if read.everywhere {
         "every project the person may read"
     } else {
@@ -3817,7 +3817,10 @@ fn notices_fact(read: &NoticesRead, only_notices: bool) -> String {
              starts with them, and never says that no problem was found."
         ),
     };
-    let rest = if only_notices {
+    let rest = if only_notices && read_a_page {
+        " No page was searched for in this turn. If the question also asks about pages, answer \
+         from the ones read above, and say that you did not look for others."
+    } else if only_notices {
         " The pages were not searched in this turn: if the question also asks about them, say \
          that you did not look."
     } else {
@@ -3876,7 +3879,11 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
     // Before the rules on what was not found, which are not about it.
     if let Some(read) = &sources.notices {
         request.push(' ');
-        request.push_str(&notices_fact(read, evidence.only_notices));
+        request.push_str(&notices_fact(
+            read,
+            evidence.only_notices,
+            !sources.reads.is_empty(),
+        ));
     }
     let looked = looked && !evidence.only_notices;
     if looked && (sources.searches.is_empty() || !sources.listed) {

@@ -2433,6 +2433,31 @@ async fn what_is_missing_or_was_searched_is_not_only_about_problems() {
     }
 }
 
+/// With a page read, the answer may not say that it did not look at the pages.
+#[tokio::test]
+async fn a_page_read_is_not_one_the_answer_did_not_look_at() {
+    let h = harness(vec![], false).await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "notes/needle.md",
+        "# Needle\n\nhay",
+    )
+    .await;
+    let page = json!({"workspace": "default", "project": "scratch", "path": "notes/needle.md"});
+    let fake = FakeLlm::new(vec![
+        tool("read_page", page),
+        tool("notices", json!({})),
+        answer_only(json!(true)),
+    ]);
+    let (steps, _) = asked(&telling(&h, &fake), &h.alice, None, &fake).await;
+    assert_eq!(steps, ["read_page", "notices"]);
+    let last = final_phase(&fake);
+    assert!(last.contains("answer from the ones read above"), "{last}");
+    assert!(!last.contains("say that you did not look."), "{last}");
+}
+
 /// A listing shows a page whose title is a word of the question. The engine
 /// reads it before an answer, but not for a question about the notices alone.
 #[tokio::test]
