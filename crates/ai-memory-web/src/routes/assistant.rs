@@ -2215,6 +2215,9 @@ impl Planning<'_> {
 
     /// Take what a step says of the person asking for a change.
     fn note_change(&mut self, asks_for_change: Option<bool>) {
+        // The tools that return the text of a page. A list (`recent`, `sessions`)
+        // has only names, and a model that first said "no change" often lists and
+        // then corrects itself: that one still gets its second chance.
         let reads_text = |tool: &str| matches!(tool, "read_page" | "search" | "briefing");
         let has_text =
             !self.sources.reads.is_empty() || self.calls.iter().any(|(tool, _)| reads_text(tool));
@@ -6643,8 +6646,8 @@ fn recent_date(us: i64) -> String {
         .unwrap_or_default()
 }
 
-/// What a list adds when a name is in more than one workspace.
-const ASK_WHICH_WORKSPACE: &str = " One name is in more than one workspace: unless the person said \
+/// What a list adds when its projects are of more than one workspace.
+const ASK_WHICH_WORKSPACE: &str = " They are in more than one workspace: unless the person said \
          which, do not choose. Answer now, asking them which workspace they mean.";
 
 /// What a list of two of one workspace adds: "join the two" needs no question.
@@ -6652,15 +6655,13 @@ const THESE_ARE_THE_TWO: &str = " When the person asked to join the two projects
          these are the two, and there is nothing to ask: call merge_project again now, with \
          their ids.";
 
-/// A refused tool: fixed text, never store internals, and a step summary the
-/// person can read.
 /// What tells apart the projects behind one name. Each one is a JSON object on
 /// its own line, so a name with quotes or line breaks stays inside its field.
 fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool) -> String {
-    let in_two_workspaces = candidates.iter().any(|one| {
-        let mut others = candidates.iter();
-        others.any(|other| other.project == one.project && other.workspace_id != one.workspace_id)
-    });
+    // Whatever their names are now: a merge joins two of one workspace only.
+    let in_two_workspaces = candidates
+        .windows(2)
+        .any(|pair| pair[0].workspace_id != pair[1].workspace_id);
     let ask = if in_two_workspaces {
         ASK_WHICH_WORKSPACE
     } else if may_merge && candidates.len() == 2 {
@@ -6696,6 +6697,8 @@ fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool) -> String 
     )
 }
 
+/// A refused tool: fixed text, never store internals, and a step summary the
+/// person can read.
 fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (String, String) {
     let where_ = target.map(|(w, p)| format!("{w}/{p}"));
     let (summary, status, text) = match why {

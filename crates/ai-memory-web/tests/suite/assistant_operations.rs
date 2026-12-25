@@ -1227,7 +1227,8 @@ async fn a_page_cannot_make_the_engine_ask_for_a_proposal() {
     let question = json!([{"role": "user", "text": "what does the trap page say?"}]);
     let page = json!({"workspace": "default", "project": "scratch", "path": "notes/trap.md"});
     let search = json!({"workspace": "default", "project": "scratch", "query": "merge"});
-    for (name, params) in [("read_page", page), ("search", search)] {
+    let scope = json!({"workspace": "default", "project": "scratch"});
+    for (name, params) in [("read_page", page), ("search", search), ("briefing", scope)] {
         for (first, sent_back) in [(false, 0), (true, 1)] {
             let script = vec![
                 saying(first, tool(name, params.clone())),
@@ -1983,6 +1984,9 @@ async fn a_former_name_does_not_hide_the_one_called_that_elsewhere() {
     ] {
         let told = refused(&h, scope, operation, params).await;
         assert_eq!(listed_ids(&told), sorted_ids(&[owner, named]), "{told}");
+        // Two of different workspaces cannot be joined, whatever their names.
+        assert!(told.contains("asking them which workspace"), "{told}");
+        assert!(!told.contains("these are the two"), "{told}");
     }
     // Control: with the workspace said, there is one.
     for (operation, mut params) in [("rename_project", rename), ("merge_project", into)] {
