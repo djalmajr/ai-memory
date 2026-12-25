@@ -1571,6 +1571,9 @@ Content-Type: application/json
 }
 ```
 
+The check compares ids in the database: a hand edit to the Markdown file counts
+only after the watcher has indexed it.
+
 The response is the same with or without them. Its `page_id` is the
 `expected_page_id` of the next save.
 
@@ -1578,7 +1581,8 @@ With either field, a refusal changes no file and takes no checkpoint:
 
 | Status | When |
 |---|---|
-| `400` | both fields together, or an `expected_page_id` that is blank or not a page id |
+| `400` | both fields together, an `expected_page_id` that is blank or not a page id, or a project name that more than one project answers to |
+| `422` | a field of the wrong JSON type (`create_only: null` included), or an invalid path |
 | `404` | the workspace or project does not exist. It is not created, so a project renamed, moved or purged since the page was opened does not come back under its old name |
 | `409` | the page is not at the expected version, the id belongs to another page, or `create_only` found a page |
 

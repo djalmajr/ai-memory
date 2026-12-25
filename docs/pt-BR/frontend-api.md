@@ -1547,6 +1547,9 @@ Content-Type: application/json
 }
 ```
 
+A conferência compara ids no banco: uma edição manual do arquivo Markdown só
+conta depois que o watcher a indexa.
+
 A resposta é a mesma com ou sem eles. O `page_id` dela é o `expected_page_id` do
 próximo salvamento.
 
@@ -1554,7 +1557,8 @@ Com qualquer um dos campos, uma recusa não altera nenhum arquivo nem cria check
 
 | Status | Quando |
 |---|---|
-| `400` | os dois campos juntos, ou um `expected_page_id` em branco ou que não é um id de página |
+| `400` | os dois campos juntos, um `expected_page_id` em branco ou que não é um id de página, ou um nome de projeto que serve a mais de um |
+| `422` | um campo com o tipo JSON errado (inclusive `create_only: null`), ou um caminho inválido |
 | `404` | o workspace ou o projeto não existe. Ele não é criado, então um projeto renomeado, movido ou removido desde que a página foi aberta não volta com o nome antigo |
 | `409` | a página não está na versão esperada, o id é de outra página, ou `create_only` encontrou uma página |
 
