@@ -45,7 +45,7 @@ version in [`docs/changelog/`](docs/changelog/):
   repositories, the assistant shows the two and asks. When the model answers a request to
   join the two projects of one name without proposing it, the server sends the card
   itself. The text of a turn with a
-  card is short, does not repeat the card and does not say where it is. (#83)
+  card is short, does not repeat the card and does not say where it is. (#83, #86)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
