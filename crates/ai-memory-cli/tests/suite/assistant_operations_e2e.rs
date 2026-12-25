@@ -33,6 +33,14 @@ mod slow {
                 .filter_map(|message| message["content"].as_str())
                 .rfind(|text| text.contains("tool=\"propose_operation\"") && text.contains(mark))
         };
+        // Which one stays: the first of the two is the first made.
+        let is = |text: &Value| {
+            text.as_str()
+                .is_some_and(|one| one.contains("tool=\"projects\""))
+        };
+        if messages.iter().any(|message| is(&message["content"])) {
+            return json!({"stays": "first"});
+        }
         if said("status=\"ok\"").is_some() {
             return json!({
                 "kind": "answer", "missing": [], "asks_for_change": true, "citations": [],

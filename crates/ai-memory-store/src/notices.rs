@@ -13,7 +13,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::project_authz::{
     ProjectAccess, ProjectPrincipal, ScopeCaller, authorize_project, resolve_project_authz,
 };
-use crate::reader::{LintSummary, UNRECOVERED_FAILED_CONSOLIDATION_JOB, lint_summary_of, now_us};
+use crate::reader::{
+    LintSummary, UNRECOVERED_FAILED_CONSOLIDATION_JOB, lint_summary_of, not_expired, now_us,
+};
 use crate::{ReaderPool, StoreError, StoreResult};
 
 /// Pages without a vector are counted up to here: past it the number adds
@@ -121,7 +123,7 @@ pub struct SharedNameProject {
     pub project: NoticeProject,
     /// It is tied to a repository.
     pub has_identity: bool,
-    /// Its latest pages.
+    /// Its unexpired latest pages, as in [`crate::ProjectCandidate`].
     pub pages: u64,
 }
 
@@ -543,16 +545,17 @@ fn namesakes(
     workspace_id: WorkspaceId,
     name: &str,
 ) -> StoreResult<Vec<SharedNameProject>> {
-    let mut stmt = conn.prepare_cached(
+    let mut stmt = conn.prepare_cached(&format!(
         "SELECT p.workspace_id, p.id, w.name, p.name, COALESCE(p.identity, '') <> '', \
                 (SELECT COUNT(*) FROM pages pg WHERE pg.workspace_id = p.workspace_id \
-                   AND pg.project_id = p.id AND pg.is_latest = 1) \
+                   AND pg.project_id = p.id AND pg.is_latest = 1{ttl}) \
          FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
          WHERE p.workspace_id = ?1 AND ?2 <> '' \
            AND (p.name = ?2 OR p.canonical_name = ?2 OR p.legacy_name = ?2) \
          ORDER BY p.id",
-    )?;
-    let mut rows = stmt.query(params![workspace_id.as_bytes(), name])?;
+        ttl = not_expired("pg", "?3"),
+    ))?;
+    let mut rows = stmt.query(params![workspace_id.as_bytes(), name, now_us()])?;
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
         let project = project_of(row)?;

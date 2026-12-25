@@ -22,6 +22,42 @@ use serde_json::{Value, json};
 
 use crate::state::WebState;
 
+/// What decides which of two projects of one name stays.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Weight {
+    /// It is tied to a repository.
+    pub(crate) has_identity: bool,
+    /// Its unexpired latest pages.
+    pub(crate) pages: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    One,
+    Other,
+}
+
+/// Why one of two projects of one name stays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Because {
+    Repository,
+    MorePages,
+}
+
+/// The one rule for the direction of a merge of two projects of one name, for
+/// the notice and for the refusal of the name: the one tied to a repository
+/// stays, or else the one with more pages. Two repositories are not one project,
+/// and two that nothing tells apart are for the person to choose.
+pub(crate) fn which_stays(one: Weight, other: Weight) -> Option<(Side, Because)> {
+    let side = |one_stays| if one_stays { Side::One } else { Side::Other };
+    match (one.has_identity, other.has_identity) {
+        (true, true) => None,
+        (false, false) if one.pages == other.pages => None,
+        (false, false) => Some((side(one.pages > other.pages), Because::MorePages)),
+        (one_has, _) => Some((side(one_has), Because::Repository)),
+    }
+}
+
 /// The part of the server an operation belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Group {
@@ -458,8 +494,7 @@ pub(crate) const CATALOG: &[Operation] = &[
         id: "merge_project",
         group: Group::Project,
         spoken: "merge projects",
-        description: "join two projects of one workspace, such as two that answer to the same \
-                      name: `from` goes away and everything it has moves into `into`",
+        description: "join two projects of one workspace, even of one name: `from` goes away and all it has moves into `into`; any order when the person did not say which stays",
         arguments: &[
             WORKSPACE,
             Argument::required("from", Kind::Project, PROJECT_MAX_CHARS),

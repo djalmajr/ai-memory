@@ -37,7 +37,15 @@ version in [`docs/changelog/`](docs/changelog/):
   the id of a listed project, so the model can open each one and say how they differ.
   When another project the person may read has the same name in another workspace,
   the `target` of the proposal lists it in `same_name`, and without a workspace the
-  model asks which one is meant. (#83)
+  model asks which one is meant. Asked to join two projects, the model may give them in
+  any order: before the card, the server asks it only which one the person said is to
+  stay, and tells it which of the two is open on the screen, if one is. That one stays, whatever the proposal had; when they did not say, the project
+  tied to a repository stays, or else the one with more pages, as the notice of a shared
+  name recommends; when that does not decide, as with two projects tied to different
+  repositories, the assistant shows the two and asks. When the model answers a request to
+  join the two projects of one name without proposing it, the server sends the card
+  itself. The text of a turn with a
+  card is short, does not repeat the card and does not say where it is. (#83, #86)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same

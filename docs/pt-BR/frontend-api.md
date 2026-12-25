@@ -1283,7 +1283,7 @@ Esta é a entrada de `merge_project`; as outras têm os mesmos campos:
     {
       "id": "merge_project",
       "group": "project",
-      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "description": "join two projects of one workspace, even of one name: `from` goes away and all it has moves into `into`; any order when the person did not say which stays",
       "arguments": [
         { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
         { "name": "from", "type": "project", "required": true, "max_chars": 300 },
@@ -1351,6 +1351,10 @@ todas:
 `summary` é uma frase com o motivo e pode vir vazio: a chave está sempre lá, então
 esconda a linha quando ela for vazia.
 
+O texto de um turno com cartão é curto: o que foi encontrado e por que a mudança é a
+certa. Ele não repete o cartão, não o anuncia nem diz onde ele está, e por isso o cliente
+pode pôr o cartão em qualquer lugar.
+
 Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
 para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e
 o projeto na query e o id no caminho. O motor não executa nada no turno. A rota
@@ -1402,10 +1406,46 @@ aberto, a não ser que a chamada informe o workspace, que a última pergunta men
 conversa não cite outro com esse nome, por uma página ou em pergunta anterior. O
 destino de uma união é procurado ao lado da origem.
 
+Um projeto não se une a si mesmo, e por isso em `merge_project` um lado pode ser
+conhecido pelo outro. Quando um lado é um projeto só, e o nome do outro leva a ele e a um
+único outro projeto do mesmo workspace, é esse outro que vale: se `api` e `acme-api`
+respondem por `api`, "una acme-api em api" recebe o cartão na hora. Quando
+sobra mais de um projeto, ou nenhum, a chamada é recusada com a lista. Também é recusada,
+para qualquer dos lados, quando o nome é o do próprio primeiro projeto, em maiúsculas ou
+minúsculas, ou quando um projeto de outro workspace se chama exatamente assim e o que
+sobrou não.
+
 Quando o projeto do cartão, ou o destino de uma união, tem um homônimo em outro
 workspace, o `target` traz também `same_name`: uma lista de `{ "name", "workspace" }`
 com os que a pessoa pode ler. Mostre-a, porque só o workspace os distingue. O campo
 não vem quando não há nenhum, e não faz parte do `body`. Para um administrador, o modelo pode propor a união no mesmo turno.
+
+Quando os dois lados de uma chamada de `merge_project` levam aos mesmos dois projetos de
+um workspace, como em "una os dois projetos chamados api", a recusa também entrega ao
+modelo a união pronta para propor, com os ids. Com três projetos ou mais, ou com dois em
+workspaces diferentes, ele só recebe a lista. Tudo isso considera só os projetos que a
+pessoa pode ler. Quando o modelo diz que a pessoa pediu uma mudança e mesmo assim
+responde sem propor essa união, o próprio motor envia a proposta, com as mesmas checagens
+e os mesmos limites, a menos que o modelo só tenha dito isso depois de ler uma página.
+
+A direção de uma união é decidida num lugar só, seja quem for que a propôs e em qualquer
+ordem. Antes do cartão, o motor faz ao modelo uma pergunta fechada: qual dos dois
+projetos a pessoa disse que fica. Quando um dos dois é o projeto aberto na tela, a
+pergunta o marca, para que "deixe este" tenha resposta. Estar aberto não é motivo por si
+só: não muda a regra abaixo.
+
+- Quando a pessoa disse, fica esse projeto, mesmo que a proposta trouxesse o contrário.
+- Quando não disse, fica o projeto ligado a um repositório; se nenhum está, o que tem
+  mais páginas não expiradas. O aviso `shared_project_name` segue a mesma regra.
+- Quando não disse e essa regra não decide, como em um empate ou com dois projetos
+  ligados a repositórios diferentes, não há cartão: o texto mostra os dois e pergunta.
+
+O mesmo acontece sem uma resposta válida a tempo. A pergunta é feita uma vez por turno
+para cada dois projetos. Ela não é um `step`, mas gasta um dos passos e parte do tempo do
+turno. Os dois são lidos de novo depois dela, e por isso o cartão traz o que eles são
+naquele momento. A proposta chega ao cliente nos mesmos eventos `step` e `proposal`, com
+`body`, `target` e `summary` da direção final, e o nome a digitar é o do projeto que some
+nela. Se a pessoa quiser que o outro projeto fique, descarta o cartão e pede de novo.
 
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
 com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a
@@ -1502,8 +1542,9 @@ não sabe. O texto do erro de um provedor nunca é enviado.
 
 `operation` é uma entrada de `GET /api/v1/assistant/operations` que resolve o aviso, com
 os argumentos. Só vem para quem pode executá-la; para os outros é `null`. Também é `null`
-quando nenhuma operação resolve, como num projeto cujo nome leva também a outro. Nada roda
-sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
+quando nenhuma operação resolve, como num projeto cujo nome leva também a outro, e num
+`shared_project_name` com três projetos ou mais, ou com dois que estão ambos ligados a um
+repositório ou que nada distingue (veja a direção de uma união em 4.21). Nada roda sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
 
 **`id`** continua o mesmo enquanto o problema é o mesmo, e assim o cliente pode lembrar
 que a pessoa o dispensou. Renomear um projeto ou resolver qualquer parte do problema,
