@@ -16,12 +16,13 @@
 //! open a backtick fence until that line ends. All other text leaves at once.
 
 /// Every tool a turn may name.
-const TOOL_NAMES: [&str; 9] = [
+const TOOL_NAMES: [&str; 10] = [
     "search",
     "read_page",
     "briefing",
     "sessions",
     "recent",
+    "notices",
     "propose_write_page",
     "propose_patch_page",
     "propose_delete_page",

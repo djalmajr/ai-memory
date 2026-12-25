@@ -1362,6 +1362,9 @@ for all of them:
 }
 ```
 
+`summary` is one sentence with the reason, and may be an empty string: the key is
+always there, so hide its line when it is empty.
+
 Take the method and the path from this route, never from the event. Send each
 field of `body` where `request` says: `approve_pending` and `reject_pending` take
 the workspace and the project in the query and the id in the path. The engine runs
@@ -1428,6 +1431,124 @@ the model can open each project and say how they differ. An id opens what the na
 would: one of a project the person may not read is answered like one of nothing. The
 sources of an answer name the project and never give its id, and the model is told to
 keep ids out of its text.
+
+### 4.22 Assistant notices
+
+```
+GET /api/v1/assistant/notices
+GET /api/v1/assistant/notices?workspace=default&project=scratch
+```
+
+What the server measured that the caller should know: problems, and things that
+could be better. No model takes part, and the answer does not depend on one being
+configured. Sign-in is the one of the other assistant routes. The assistant answers
+"is anything wrong?" from the same list, through its `notices` tool.
+
+```json
+{
+  "notices": [
+    {
+      "id": "failed_summaries-3f0c1d5e7a9b2c46",
+      "kind": "failed_summaries",
+      "severity": "warning",
+      "count": 2,
+      "since": "2026-12-19T03:12:44.120551Z",
+      "workspace": null,
+      "project": null,
+      "operation": null,
+      "params": { "days": 7, "last_failed_at": "2026-12-23T03:12:44.120551Z" }
+    },
+    {
+      "id": "shared_project_name-91be04d2c8f7a635",
+      "kind": "shared_project_name",
+      "severity": "warning",
+      "count": 2,
+      "since": null,
+      "workspace": "default",
+      "project": null,
+      "operation": {
+        "id": "merge_project",
+        "arguments": { "workspace": "default", "from": "<project id>", "into": "<project id>" }
+      },
+      "params": { "name": "api", "projects": ["api-old", "acme-api"] }
+    }
+  ],
+  "more": 0
+}
+```
+
+The most severe come first (`error`, `warning`, `suggestion`), then by kind and by
+age. An answer has at most 50; `more` says how many were left out.
+
+`workspace` and `project` go together: one alone gets a `400`, and a project the
+caller may not read gets the answer of any other route (`403` or `404`). With them,
+the list has the notices of that project and those of the server.
+
+The interface writes the text of a notice from `kind`, `count` and `params`. The
+names in `params`, `workspace` and `project` come from people: escape them.
+
+| `kind` | `severity` | `count` | `params` | Who sees it |
+|---|---|---|---|---|
+| `model_provider` | `error` | 1 | `provider`, `model`, `http_status`, `last_error_at`, and `task` when it is the provider of one task | administrator |
+| `embedding_provider` | `error` | 1 | the same, without `task` | administrator |
+| `low_disk` | `error` or `warning` | 1 | `free_bytes`, `total_bytes` | administrator |
+| `failed_summaries` | `warning` | sessions | `days`, `last_failed_at` | administrator |
+| `missing_embeddings` | `warning` | pages, counted up to 1000 for each project | `projects`: how many projects it counts, `failed`, `at_least`: whether a count stopped at 1000 | administrator |
+| `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrator |
+| `shared_project_name` | `warning` | projects | `name`, `projects` | who may read two or more of them, and only with those |
+| `waiting_messages` | `warning` | messages | `days` | who may read the project |
+| `waiting_handoffs` | `suggestion` | handoffs | `days` | who may read the project, and only their own and shared ones |
+| `waiting_proposals` | `suggestion` | proposals | `days` | who may write the project |
+| `lint_warnings` | `suggestion` | warnings | `findings`, `report_path`, `reported_at` | who may write the project |
+| `source_unavailable` | `warning` | 1 | `source`: the `kind` that could not be checked | administrator when the source is about the server, everyone otherwise |
+
+There is one `missing_embeddings` for each project, with its `workspace` and `project`.
+When more than five projects have pages without vectors, one notice counts them all,
+with `workspace`, `project` and `operation` `null`. A page counts once an hour has
+passed since it was written, because a write stores the page before it asks for the
+vector. A message for every session of a
+project stops waiting once one session reads it.
+
+`low_disk` is a `warning` when the free space is under both `min_free_disk_percent` and
+`warn_free_disk_bytes`, and an `error` when it is under `min_free_disk_bytes`.
+
+`since` is when the oldest thing counted began, and `null` when the server does not
+know. The text of a provider's error is never sent.
+
+`operation` is an entry of `GET /api/v1/assistant/operations` that resolves the notice,
+with its arguments. It comes only to a caller who may run it, and is `null`
+otherwise. It is also `null` when no operation can do it, as for a project whose name
+leads to another one too. Nothing runs by itself: show it as a proposal and confirm it
+as any other.
+
+**`id`** stays the same while the problem is the same, so a client can remember that
+a person dismissed it. Renaming a project or solving any part of the problem, the
+newest included, keeps it. A new failure or another thing that waits past its limit
+gets another. The others are states, with one id also when they come back: `low_disk`
+and `reclaimable_space` for the server, `missing_embeddings` for each embedder and
+project (and one more for the notice that counts them all), `lint_warnings` for each
+project, `shared_project_name` for each name of a workspace, and `source_unavailable`
+for each source.
+
+The id of `lint_warnings`, `missing_embeddings` and `shared_project_name` names a state,
+not the things in it: other warnings, pages or projects keep it. What shows that it got
+worse is `count`, so a client that hides a notice should keep the `count` it hid and show
+the notice again when a later one is higher. `missing_embeddings` also changes id when its
+grouping does: when the projects go from more than five to five or fewer, or back, the one
+notice gives way to one for each project, with other ids.
+
+`model_provider` and `embedding_provider` get another id with each outage, told from
+the last call that worked. The server keeps that in memory: when no call worked since
+it started, the id comes from the start, so the same outage may have another id after a
+restart and a dismissed notice may come back.
+
+What was measured is used again for 30 seconds for the same person, so a problem just
+solved may still be there. Permissions are checked on every request: a project whose
+access ended is gone from the next answer. A trusted-proxy caller who is not an
+administrator gets the notices of projects and none of the server.
+
+The limits are in [`[notices]`](config-properties.md). With `enabled = false` the
+answer is `{ "notices": [], "more": 0 }`.
 
 ## 5. Limits and pagination
 

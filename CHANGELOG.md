@@ -12,6 +12,18 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- Added `GET /api/v1/assistant/notices`: what the server measured that the caller
+  should know, the most severe first, without calling a model. It covers session
+  summaries that failed, model and embedding providers with errors, pages without
+  vectors, space to recover, little free disk (under both 10% and 20 GiB, by
+  default), a name that several projects share, lint warnings, and proposals, messages and handoffs that wait. The server's own
+  problems go only to administrators, and those of a project to who may read it, or
+  write it for proposals and lint. A notice has an `id` that stays when part of the
+  problem is solved and, when the caller may run it, the operation that resolves it.
+  Pages without vectors are told by project, an hour after they were written. The web assistant answers "is anything
+  wrong?" from the same list. The limits are in the new `[notices]` section
+  (`AI_MEMORY_NOTICES__<KEY>`), and `enabled = false` turns it off. `/health` is
+  unchanged. (#85)
 - The web assistant proposes merging, renaming and moving a project
   (`merge_project`, `rename_project`, `move_project`) to whoever may run the
   matching `/admin` route. A project is given by name or id, and the card always
@@ -29,7 +41,10 @@ version in [`docs/changelog/`](docs/changelog/):
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
-  catalog. The `proposal` event keeps its shape. A refused argument is now named. (#83)
+  catalog. The `proposal` event keeps its shape, and the `summary` of an operation
+  may be empty: the model no longer has to give a reason. A missing or wrongly typed
+  field is now named to the model in every `propose_*` tool, from the engine's own list
+  of fields. (#83)
 - `POST /admin/write-page` accepts the optional `expected_page_id` and
   `create_only`, with the rules `memory_write_page` already has. With either one
   the route does not create a missing workspace or project (`404`), and a page

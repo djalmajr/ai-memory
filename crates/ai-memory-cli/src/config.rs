@@ -970,6 +970,9 @@ pub struct Config {
     /// Session-start unfinished-session recovery delivery. Default keeps
     /// today's automatic delivery unchanged.
     pub recovery: RecoverySettings,
+    /// `[notices]` — when a measured problem is told to a person, in
+    /// `GET /api/v1/assistant/notices` and by the web assistant.
+    pub notices: ai_memory_web::NoticeSettings,
     /// `[profile]` — the cross-project profile: how this user usually works,
     /// delivered to every project as defaults below the repository's rules
     /// file (`docs/design-cross-project-profile.md`,
@@ -2034,6 +2037,7 @@ impl Default for Config {
             handoff: HandoffSettings::default(),
             messaging: MessagingSettings::default(),
             recovery: RecoverySettings::default(),
+            notices: ai_memory_web::NoticeSettings::default(),
             profile: ai_memory_core::profile::ProfileSettings::default(),
             sanitize: ai_memory_core::SanitizeConfig::default(),
             auth: AuthSettings::default(),
@@ -3722,6 +3726,8 @@ impl Config {
                 config.sessions.idle_end_after_hours
             );
         }
+
+        config.notices.validate().map_err(anyhow::Error::msg)?;
 
         if !config.decay.breadth_weight.is_finite() || config.decay.breadth_weight < 0.0 {
             anyhow::bail!(
@@ -13133,6 +13139,79 @@ fn ambient_llm_base_url_still_configures_opencode() {
         provider.base_url.as_deref(),
         Some("https://opencode.ai/zen/v1")
     );
+}
+
+// --- `[notices]` -----------------------------------------------------
+
+/// The defaults the documentation gives, a value from the file, and a refusal
+/// that names the key.
+#[test]
+fn notices_have_defaults_load_from_toml_and_refuse_a_value_out_of_range() {
+    let load = |text: &str| {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::load(Some(&path), Some(tmp.path().to_path_buf()))
+    };
+    let notices = load("").unwrap().notices;
+    assert!(notices.enabled);
+    assert_eq!(notices.failed_summary_days, 7);
+    assert_eq!(notices.provider_error_minutes, 15);
+    assert_eq!(notices.pending_proposal_days, 14);
+    assert_eq!(notices.unanswered_days, 7);
+    assert_eq!(notices.min_free_disk_percent, 10);
+    assert_eq!(notices.min_free_disk_bytes, 2_147_483_648);
+    assert_eq!(notices.warn_free_disk_bytes, 21_474_836_480);
+
+    let changed = load("[notices]\nenabled = false\nunanswered_days = 30\n").unwrap();
+    assert!(!changed.notices.enabled);
+    assert_eq!(changed.notices.unanswered_days, 30);
+    assert_eq!(changed.notices.pending_proposal_days, 14);
+
+    for (key, value) in [
+        ("failed_summary_days", 0),
+        ("provider_error_minutes", 10_081),
+        ("pending_proposal_days", 3_651),
+        ("unanswered_days", 0),
+        ("min_free_disk_percent", 101),
+        ("min_free_disk_bytes", (1_i64 << 50) + 1),
+        ("warn_free_disk_bytes", (1_i64 << 50) + 1),
+        // Less than what is already an error.
+        ("warn_free_disk_bytes", 2_147_483_647),
+    ] {
+        let error = load(&format!("[notices]\n{key} = {value}\n")).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(&format!("notices.{key}")), "{error}");
+    }
+    let least = load("[notices]\nwarn_free_disk_bytes = 2147483648\n").unwrap();
+    assert_eq!(least.notices.warn_free_disk_bytes, 2_147_483_648);
+}
+
+/// `AI_MEMORY_NOTICES__<KEY>` outranks the file.
+#[test]
+fn notices_env_overrides_config() {
+    const CHILD_MARKER: &str = "AI_MEMORY_TEST_NOTICES_CHILD";
+    if std::env::var_os(CHILD_MARKER).is_some() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[notices]\npending_proposal_days = 20\n").unwrap();
+        let config = Config::load(Some(&path), Some(tmp.path().to_path_buf())).unwrap();
+        assert!(!config.notices.enabled);
+        assert_eq!(config.notices.pending_proposal_days, 30);
+        println!("notices-env-applied");
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "config::notices_env_overrides_config"])
+        .args(["--test-threads=1", "--nocapture"])
+        .env(CHILD_MARKER, "1")
+        .env("AI_MEMORY_NOTICES__ENABLED", "false")
+        .env("AI_MEMORY_NOTICES__PENDING_PROPOSAL_DAYS", "30")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("notices-env-applied"), "{text}");
 }
 
 // --- `[sessions] idle_end_after_hours` ------------------------------

@@ -52,6 +52,7 @@ pub(crate) mod api;
 mod api_dashboard;
 mod assistant;
 mod assistant_images;
+pub(crate) mod assistant_notices;
 pub(crate) mod assistant_operations;
 mod documentation;
 mod graph;

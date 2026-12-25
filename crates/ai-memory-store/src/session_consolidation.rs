@@ -546,7 +546,7 @@ fn reopen_completed(
         &format!(
             "UPDATE session_consolidation_jobs AS job \
              SET state = 'pending', next_attempt_at = ?3, started_at = NULL, \
-                 attempts = 0 \
+                 attempts = 0, last_error = NULL \
              WHERE session_id = ?1 AND generation = ?2 AND state = 'completed' \
                AND EXISTS (SELECT 1 FROM sessions \
                    WHERE id = ?1 AND ended_at IS NOT NULL AND ended_observation_count = ?2 \
@@ -916,7 +916,9 @@ pub fn defer(
 /// worker lease, and stomping it would violate the single-writer/collaboration
 /// invariants (a live automatic attempt must finish and settle its own row
 /// through the claim-guarded `complete`/`fail`). `completed` rows are already
-/// consistent and left untouched. Unlike `complete`/`fail`, this is not
+/// consistent and left untouched. A settled `failed` row keeps its error, the
+/// only trace that it had failed: the notices tell from it that a failure was
+/// solved, not that another one began. Unlike `complete`/`fail`, this is not
 /// claim-guarded: it is a session-scoped reconcile, not a lease transition.
 ///
 /// Returns the number of job rows updated (0 when there was no job, or the only
@@ -944,7 +946,8 @@ pub fn reconcile_session_consolidation_completed(
     }
     let changed = tx.execute(
         "UPDATE session_consolidation_jobs \
-         SET state = 'completed', completed_at = ?1, claim_id = NULL, last_error = NULL \
+         SET state = 'completed', completed_at = ?1, claim_id = NULL, \
+             last_error = iif(state = 'failed', last_error, NULL) \
          WHERE session_id = ?2 AND requested_at <= ?4 \
            AND ((state IN ('failed', 'pending', 'superseded') AND generation <= ?3) \
              OR (state = 'failed' AND generation > ( \

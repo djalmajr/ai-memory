@@ -2466,6 +2466,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 AssistantInputs {
                     transcription: transcription_service(config)?,
                     images: config.assistant_images,
+                    notices: config.notices,
                 },
                 WebMountSpec {
                     enable_api: args.enable_api,

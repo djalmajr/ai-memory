@@ -563,9 +563,6 @@ impl Values {
     }
 }
 
-/// Longest unknown field name repeated in a refusal.
-const FIELD_NAME_SHOWN_CHARS: usize = 60;
-
 impl Operation {
     /// Check the arguments of a call. The error names the field and is for the
     /// model.
@@ -573,14 +570,13 @@ impl Operation {
         let Value::Object(mut params) = params else {
             return Err("invalid params: an object is needed".to_owned());
         };
-        if let Some(unknown) = params
-            .keys()
-            .find(|key| !self.arguments.iter().any(|known| known.name == *key))
-        {
-            let shown: String = unknown.chars().take(FIELD_NAME_SHOWN_CHARS).collect();
+        let known = |key: &String| self.arguments.iter().any(|known| known.name == *key);
+        if !params.keys().all(known) {
+            // The name that was sent may come from a page: it is not repeated.
             return Err(format!(
-                "invalid params: `{}` has no field {shown:?}",
-                self.id
+                "invalid params: `{}` was called with a field it does not have; {}",
+                self.id,
+                self.fields()
             ));
         }
         let mut values = Values::default();
@@ -625,6 +621,15 @@ impl Operation {
             (field.name.to_owned(), value)
         });
         Value::Object(fields.collect())
+    }
+
+    fn fields(&self) -> String {
+        let names = self.arguments.iter();
+        let names: Vec<String> = names.map(|known| format!("`{}`", known.name)).collect();
+        match names.as_slice() {
+            [] => "it takes none".to_owned(),
+            names => format!("the fields are {}", names.join(", ")),
+        }
     }
 
     fn signature(&self) -> String {
@@ -845,7 +850,7 @@ pub(crate) fn tool_lines(operations: impl Iterator<Item = &'static Operation>) -
         return lines;
     }
     format!(
-        "- propose_operation {{operation, params, summary}} — propose one server operation. \
+        "- propose_operation {{operation, params, summary?}} — propose one server operation. \
          Each line is an operation, its params and what it does:\n{lines}"
     )
 }

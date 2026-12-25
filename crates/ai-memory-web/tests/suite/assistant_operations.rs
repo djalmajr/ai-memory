@@ -835,7 +835,7 @@ async fn a_merge_that_cannot_be_is_refused_with_its_reason() {
     for (params, said) in [
         (
             json!({"from": beta, "into": acme, "force": true}),
-            "has no field \"force\"",
+            "a field it does not have; the fields are `workspace`, `from`, `into`",
         ),
         (json!({"from": beta}), "`into` is required"),
         (json!({"from": beta, "into": " "}), "into must be non-empty"),
@@ -1263,7 +1263,7 @@ async fn an_operation_called_by_its_name_is_its_proposal() {
     let open = Some(("default", "scratch"));
     for (args, said) in [
         (json!({"project": "acme-api"}), "status=\"out_of_scope\""),
-        (json!({"force": true}), "has no field"),
+        (json!({"force": true}), "a field it does not have"),
     ] {
         let script = vec![tool("lint", args), answer("", vec![])];
         let (cards, fake) = ask(&h, &h.root, open, script).await;

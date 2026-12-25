@@ -415,8 +415,8 @@ pub fn split_web_routers_with_metrics(
     )
 }
 
-/// What a question to the assistant may be besides text. Everything is off by
-/// default.
+/// What a question to the assistant may be besides text, which is off by
+/// default, and when the server has something to tell on its own.
 #[derive(Default)]
 pub struct AssistantInputs {
     /// The operator's speech service. `None` leaves the transcription route
@@ -424,6 +424,8 @@ pub struct AssistantInputs {
     pub transcription: Option<Arc<crate::TranscriptionService>>,
     /// Questions may carry images, when the provider accepts them.
     pub images: bool,
+    /// When a measured fact is a notice.
+    pub notices: crate::NoticeSettings,
 }
 
 /// [`split_web_routers_with_metrics`] plus the assistant's other inputs.
@@ -466,6 +468,7 @@ fn split_web_routers_unframed(
         .with_trusted_proxy_identity(spec.trusted_proxy_identity)
         .with_recall(spec.recall)
         .with_assistant_images(assistant.images)
+        .with_notice_settings(assistant.notices)
         .with_runtime(spec.runtime);
     if let Some(llm) = spec.llm {
         state = state.with_llm(llm);

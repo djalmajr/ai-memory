@@ -1492,6 +1492,9 @@ reconcile_tombstones_deleted_pages = false
                                    # behavior (deletions still need `ai-memory delete-page`).
                                    # Docs: docs/okf.md, docs/install.md.
 
+[notices]                          # what the web assistant tells of the server's own problems
+enabled = true                     # limits: docs/config-properties.md
+
 [sessions]                         # server-side session lifecycle
 idle_end_after_hours = 0           # 0 (default) = off. N > 0 (capped at 8760):
                                    # the [maintenance] tick ends open sessions whose

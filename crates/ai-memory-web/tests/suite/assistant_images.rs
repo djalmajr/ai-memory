@@ -62,6 +62,7 @@ fn unprotected_over(h: &Harness, llm: Option<Arc<dyn LlmProvider>>, images: bool
     let assistant = AssistantInputs {
         transcription: None,
         images,
+        ..AssistantInputs::default()
     };
     let (reader, wiki) = (h.store.reader.clone(), h.wiki.clone());
     split_web_routers_with_assistant(true, reader, wiki, None, assistant, spec)

@@ -33,8 +33,9 @@
 //! The companion `api_router` exposes the same read-only data as JSON
 //! for custom frontends, plus the assistant query engine:
 //! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired),
-//! `GET /api/v1/assistant/operations` (the operations the caller may confirm)
-//! and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
+//! `GET /api/v1/assistant/operations` (the operations the caller may confirm),
+//! `GET /api/v1/assistant/notices` (the problems the server measured that the
+//! caller may see) and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
 //! answered as SSE), plus `POST /api/v1/assistant/transcribe` (a recording
 //! turned into text by the operator's speech service). It intentionally does
 //! not expose write/admin operations. `clippy.toml` in this crate forbids the
@@ -60,6 +61,7 @@ mod localization;
 pub mod management;
 mod markdown;
 pub mod mount;
+mod notices;
 mod operations;
 pub mod recall;
 mod routes;
@@ -75,6 +77,7 @@ pub use mount::{
     inject_base_path_meta, normalize_prefix, split_web_routers, split_web_routers_with_assistant,
     split_web_routers_with_metrics, web_base_href,
 };
+pub use notices::NoticeSettings;
 pub use recall::Recall;
 pub use state::WebState;
 pub use transcription::TranscriptionService;

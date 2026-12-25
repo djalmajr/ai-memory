@@ -1348,6 +1348,9 @@ todas:
 }
 ```
 
+`summary` é uma frase com o motivo e pode vir vazio: a chave está sempre lá, então
+esconda a linha quando ela for vazia.
+
 Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
 para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e
 o projeto na query e o id no caminho. O motor não executa nada no turno. A rota
@@ -1414,6 +1417,121 @@ projeto. Assim o modelo abre cada um e diz em que diferem. O id abre o que o nom
 abriria: o de um projeto que a pessoa não pode ler é respondido como o de nenhum. As
 fontes de uma resposta trazem o nome do projeto, nunca o id, e o modelo é instruído a
 não escrever ids no texto.
+
+### 4.22 Avisos do assistente
+
+```
+GET /api/v1/assistant/notices
+GET /api/v1/assistant/notices?workspace=default&project=scratch
+```
+
+O que o servidor mediu e a pessoa deve saber: problemas e coisas que poderiam
+melhorar. Nenhum modelo participa, e a resposta não depende de haver um configurado. A
+entrada é a mesma das outras rotas do assistente. O assistente responde "tem algum
+problema?" com a mesma lista, pela ferramenta `notices`.
+
+```json
+{
+  "notices": [
+    {
+      "id": "failed_summaries-3f0c1d5e7a9b2c46",
+      "kind": "failed_summaries",
+      "severity": "warning",
+      "count": 2,
+      "since": "2026-12-19T03:12:44.120551Z",
+      "workspace": null,
+      "project": null,
+      "operation": null,
+      "params": { "days": 7, "last_failed_at": "2026-12-23T03:12:44.120551Z" }
+    },
+    {
+      "id": "shared_project_name-91be04d2c8f7a635",
+      "kind": "shared_project_name",
+      "severity": "warning",
+      "count": 2,
+      "since": null,
+      "workspace": "default",
+      "project": null,
+      "operation": {
+        "id": "merge_project",
+        "arguments": { "workspace": "default", "from": "<project id>", "into": "<project id>" }
+      },
+      "params": { "name": "api", "projects": ["api-old", "acme-api"] }
+    }
+  ],
+  "more": 0
+}
+```
+
+Os mais graves vêm primeiro (`error`, `warning`, `suggestion`), depois por tipo e por
+idade. Uma resposta tem no máximo 50; `more` diz quantos ficaram de fora.
+
+`workspace` e `project` vão juntos: um só recebe `400`, e um projeto que a pessoa não
+pode ler recebe a resposta de qualquer outra rota (`403` ou `404`). Com eles, a lista
+tem os avisos daquele projeto e os do servidor.
+
+A interface escreve o texto do aviso a partir de `kind`, `count` e `params`. Os nomes em
+`params`, `workspace` e `project` vêm de pessoas: escape-os.
+
+| `kind` | `severity` | `count` | `params` | Quem vê |
+|---|---|---|---|---|
+| `model_provider` | `error` | 1 | `provider`, `model`, `http_status`, `last_error_at`, e `task` quando é o provedor de uma tarefa | administrador |
+| `embedding_provider` | `error` | 1 | os mesmos, sem `task` | administrador |
+| `low_disk` | `error` ou `warning` | 1 | `free_bytes`, `total_bytes` | administrador |
+| `failed_summaries` | `warning` | sessões | `days`, `last_failed_at` | administrador |
+| `missing_embeddings` | `warning` | páginas, contadas até 1000 por projeto | `projects`: quantos projetos ele conta, `failed`, `at_least`: se alguma contagem parou em 1000 | administrador |
+| `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrador |
+| `shared_project_name` | `warning` | projetos | `name`, `projects` | quem pode ler dois ou mais deles, e só com esses |
+| `waiting_messages` | `warning` | mensagens | `days` | quem pode ler o projeto |
+| `waiting_handoffs` | `suggestion` | handoffs | `days` | quem pode ler o projeto, e só os próprios e os compartilhados |
+| `waiting_proposals` | `suggestion` | propostas | `days` | quem pode escrever no projeto |
+| `lint_warnings` | `suggestion` | avisos | `findings`, `report_path`, `reported_at` | quem pode escrever no projeto |
+| `source_unavailable` | `warning` | 1 | `source`: o `kind` que não pôde ser verificado | administrador quando a fonte é do servidor, todos nos outros casos |
+
+Há um `missing_embeddings` por projeto, com o `workspace` e o `project` dele. Quando mais
+de cinco projetos têm páginas sem vetor, um aviso só conta todos, com `workspace`,
+`project` e `operation` `null`. Uma página só conta uma hora depois de gravada, porque a
+gravação guarda a página antes de pedir o vetor. Uma mensagem para todas as sessões de um projeto deixa de
+esperar quando uma sessão a lê.
+
+`low_disk` é `warning` quando o espaço livre está abaixo de `min_free_disk_percent` e também
+de `warn_free_disk_bytes`, e `error` quando está abaixo de `min_free_disk_bytes`.
+
+`since` é quando começou o mais antigo do que foi contado, e `null` quando o servidor
+não sabe. O texto do erro de um provedor nunca é enviado.
+
+`operation` é uma entrada de `GET /api/v1/assistant/operations` que resolve o aviso, com
+os argumentos. Só vem para quem pode executá-la; para os outros é `null`. Também é `null`
+quando nenhuma operação resolve, como num projeto cujo nome leva também a outro. Nada roda
+sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
+
+**`id`** continua o mesmo enquanto o problema é o mesmo, e assim o cliente pode lembrar
+que a pessoa o dispensou. Renomear um projeto ou resolver qualquer parte do problema,
+inclusive a mais nova, mantém o id. Uma falha nova ou outra coisa que passa do prazo de
+espera recebe outro. Os demais são estados, com um id só, também quando voltam: `low_disk`
+e `reclaimable_space` por servidor, `missing_embeddings` por embedder e projeto (e mais um
+para o aviso que conta todos), `lint_warnings` por projeto, `shared_project_name` por nome
+de um workspace e `source_unavailable` por fonte.
+
+O id de `lint_warnings`, `missing_embeddings` e `shared_project_name` nomeia um estado, não
+o que há nele: outros avisos de lint, páginas ou projetos mantêm o id. Quem mostra a piora é
+o `count`: o cliente que esconde um aviso deve guardar o `count` escondido e mostrar o aviso
+de novo quando um `count` posterior for maior. `missing_embeddings` também troca de id quando
+o agrupamento muda: quando os projetos passam de mais de cinco para cinco ou menos, ou o
+contrário, o aviso único dá lugar a um por projeto, com outros ids.
+
+`model_provider` e `embedding_provider` recebem outro id a cada pane, reconhecida pela
+última chamada que funcionou. O servidor guarda isso só em memória: quando nenhuma chamada
+funcionou desde o início, o id vem do início do servidor. Por isso a mesma pane pode ter
+outro id depois de reiniciar, e um aviso dispensado pode voltar.
+
+O que foi medido vale por 30 segundos para a mesma pessoa, então um problema recém-resolvido
+ainda pode aparecer. A permissão é conferida a cada requisição: um projeto cujo acesso
+terminou some da resposta seguinte. Quem chega por proxy confiável e não é administrador
+recebe os avisos de projetos e nenhum do servidor.
+
+Os limites ficam em [`[notices]`](../config-properties.md). Com `enabled = false` a resposta
+é `{ "notices": [], "more": 0 }`.
 
 ## 5. Limites e paginação
 
