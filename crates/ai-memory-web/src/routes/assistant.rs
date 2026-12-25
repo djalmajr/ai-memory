@@ -3090,6 +3090,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          `citations` list: the answer will say that it was not found, never that \
          it does not exist.\n\
          - Keep tool calls to a minimum: each one costs time and money.\n\
+         {IDS_ARE_FOR_CALLS}\
          {propose_rules}\
          {operation_rules}\
          {image_rules}"
@@ -3506,6 +3507,10 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
     )
 }
 
+/// What both phases are told of the ids that a list of projects gives.
+const IDS_ARE_FOR_CALLS: &str = "- A project's id only serves to call tools. In the text for the \
+         person, tell projects apart by name and workspace, and never write an id.\n";
+
 /// The final phase asks for prose, not the structured protocol. It lists no
 /// tool: a model that sees the catalog announces calls it can no longer make.
 /// The rules on what was not found only fit a turn that looked somewhere.
@@ -3593,6 +3598,7 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
          - Never fill a gap with general knowledge or with what is usual elsewhere.\
          {not_found}\n\
          - A result marked not_permitted means the person may not read that project: say so.\n\
+         {IDS_ARE_FOR_CALLS}\
          - {proposed}\n\
          {access}\
          {operations}\
@@ -5287,7 +5293,8 @@ async fn plan_operation(
 }
 
 /// The one project `reference`, a name or an id, stands for. A name is looked
-/// for in the workspace given, else in `home`, else in all the person may read.
+/// for in the workspace given, else in `home`, else in all the person may read:
+/// the workspace of the open project never decides between two of one name.
 /// When several answer to it, the refusal lists them with their ids: unlike the
 /// lookup of a read, nothing here passes over an empty project, since that may
 /// be the one the person wants gone or renamed.
@@ -5303,6 +5310,11 @@ async fn referenced_project(
     if let Ok(id) = reference.parse::<ProjectId>() {
         let found = readable_by_id(state, ctx, workspace, id).await?;
         return found.ok_or_else(missing);
+    }
+    if workspace.is_none()
+        && let Some(found) = pointed_at(state, ctx, home.is_none(), reference).await?
+    {
+        return Ok(found);
     }
     let mut found = {
         // The listings write a project after its workspace.
@@ -5329,8 +5341,8 @@ async fn referenced_project(
             Ok::<_, ToolRefusal>(found)
         };
         let mut found = look(searched, name).await?;
-        // Where to look was a guess: from the open project, from the other side
-        // of a merge or from a `/` that may be part of the name. Nothing there
+        // Where to look was a guess: from the other side of a merge or from a
+        // `/` that may be part of the name. Nothing there
         // sends the search everywhere, and something with another name may not
         // be what was meant when one elsewhere is called just that.
         if name != reference || (workspace.is_none() && searched.is_some()) {
@@ -5360,6 +5372,28 @@ async fn referenced_project(
     Ok(found)
 }
 
+/// The project called `name` that the person points at, so that others of that
+/// name do not matter: the one the last question mentions or, with none
+/// mentioned by it and when `open_counts`, the open one. A former name points at
+/// nothing: another project may be called that now.
+async fn pointed_at(
+    state: &WebState,
+    ctx: &TurnContext,
+    open_counts: bool,
+    name: &str,
+) -> Result<Option<ProjectCandidate>, ToolRefusal> {
+    let mentioned = &ctx.mentions.projects;
+    let mut mentioned = mentioned.iter().filter(|known| known.project == name);
+    let id = match (mentioned.next(), mentioned.next()) {
+        (Some(only), None) => Some(only.project_id),
+        (None, _) if open_counts => ctx.scope.as_ref().map(|scope| scope.project_id),
+        _ => None,
+    };
+    let Some(id) = id else { return Ok(None) };
+    let found = readable_by_id(state, ctx, None, id).await?;
+    Ok(found.filter(|found| found.project == name))
+}
+
 /// Of several projects of one workspace, the one whose own name is `name`, when
 /// each of the others only differs from it in case. A project with a repository
 /// identity may also answer by a former name, which does not settle it.
@@ -5380,18 +5414,18 @@ async fn operated_project(
     values: &Values,
 ) -> Result<ProjectCandidate, OperationRefusal> {
     let workspace = given(values, "workspace");
-    let home = ctx.scope.as_ref().map(|scope| scope.workspace.as_str());
     let named = given(values, "project");
     let open = ctx.scope.as_ref().map(|scope| scope.project_id.to_string());
     let reference = named.or(open.as_deref()).ok_or(ToolRefusal::MissingScope)?;
-    let mut found = referenced_project(state, ctx, "project", workspace, home, reference).await;
+    let mut found = referenced_project(state, ctx, "project", workspace, None, reference).await;
     // The open project may have been reached by a name that is not its own, past
     // an empty one that is called that. The name then has to mean only it.
     if named.is_none()
         && let (Some(scope), Ok(project)) = (&ctx.scope, &found)
         && project.project != scope.project
     {
-        found = referenced_project(state, ctx, "project", home, None, &scope.project).await;
+        let (home, name) = (Some(scope.workspace.as_str()), &scope.project);
+        found = referenced_project(state, ctx, "project", home, None, name).await;
     }
     found
 }
@@ -5409,10 +5443,9 @@ async fn plan_merge(
     values: &mut Values,
 ) -> Result<OperationPlan, OperationRefusal> {
     let workspace = given(values, "workspace");
-    let home = ctx.scope.as_ref().map(|scope| scope.workspace.as_str());
     let from_given = given(values, "from").unwrap_or_default();
     let into_given = given(values, "into").unwrap_or_default();
-    let from = referenced_project(state, ctx, "from", workspace, home, from_given).await?;
+    let from = referenced_project(state, ctx, "from", workspace, None, from_given).await?;
     // Both have to be of one workspace, so the other is looked for beside it.
     let home = Some(from.workspace.as_str());
     let into = referenced_project(state, ctx, "into", workspace, home, into_given).await?;
@@ -7084,6 +7117,34 @@ mod tests {
         let told = into(&full).await.1;
         assert_eq!(block_status(&told), "ambiguous");
         assert!(told.contains(&named.to_string()), "{told}");
+
+        // A hidden namesake in another workspace changes nothing: the answer is
+        // the one given before it was there. Who reads it gets the list.
+        let rename = async |ctx: &TurnContext| {
+            let args = serde_json::json!({
+                "operation": "rename_project",
+                "params": {"project": "open", "to": "x"},
+                "summary": "",
+            });
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+        };
+        let chosen = |output: ToolOutput| match output.2 {
+            Some(Proposal::Operation(card)) => (card.summary, card.body),
+            _ => panic!("no card: {}", output.1),
+        };
+        let before = chosen(rename(&limited).await);
+        let namesake = writer
+            .get_or_create_project(other, "open", None)
+            .await
+            .unwrap();
+        writer
+            .set_access_mode(namesake, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        assert_eq!(chosen(rename(&limited).await), before);
+        let told = rename(&full).await.1;
+        assert_eq!(block_status(&told), "ambiguous");
+        assert!(told.contains(&namesake.to_string()), "{told}");
     }
 
     #[test]

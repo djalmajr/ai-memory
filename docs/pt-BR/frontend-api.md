@@ -1391,7 +1391,10 @@ a pessoa pode ler. `merge_project`, `rename_project` e `move_project` não escol
 entre eles, nem passam por cima de um projeto vazio que tem o nome: só aceitam um
 pelo nome quando ele se chama exatamente assim e os outros diferem dele em
 maiúsculas. Um nome antigo com um só projeto por trás é aceito, e o cartão traz o
-nome atual. Para um administrador, o modelo pode propor a união no mesmo turno.
+nome atual. O mesmo nome em dois workspaces também é listado, seja qual for o projeto
+aberto, a não ser que a chamada informe o workspace, que a última pergunta mencione com
+"@" um só projeto com esse nome, ou que o projeto aberto seja ele mesmo o nomeado. O
+destino de uma união é procurado ao lado da origem. Para um administrador, o modelo pode propor a união no mesmo turno.
 
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
 com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a
@@ -1401,7 +1404,8 @@ restritas ao projeto aberto.
 As ferramentas de leitura do assistente aceitam um desses ids no lugar do nome do
 projeto. Assim o modelo abre cada um e diz em que diferem. O id abre o que o nome
 abriria: o de um projeto que a pessoa não pode ler é respondido como o de nenhum. As
-fontes de uma resposta trazem o nome do projeto, nunca o id.
+fontes de uma resposta trazem o nome do projeto, nunca o id, e o modelo é instruído a
+não escrever ids no texto.
 
 ## 5. Limites e paginação
 

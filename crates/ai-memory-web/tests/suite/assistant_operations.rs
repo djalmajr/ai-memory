@@ -105,6 +105,36 @@ async fn ask(
     (operation_proposals(&outcome), fake)
 }
 
+/// One proposal attempt by root whose question mentions `mentioned`, each a
+/// workspace and a project.
+async fn propose_mentioning(
+    h: &Harness,
+    scope: Option<(&str, &str)>,
+    mentioned: &[(&str, &str)],
+    (operation, params): (&str, Value),
+) -> (Option<Value>, String) {
+    let fake = FakeLlm::new(vec![
+        operation_tool(operation, params),
+        answer("done", vec![]),
+    ]);
+    let router = mount_router(&h.store, &h.wiki, &h.auth, Some(Arc::clone(&fake)));
+    let place =
+        |(workspace, project): &(&str, &str)| json!({"workspace": workspace, "project": project});
+    let mentions: Vec<Value> = mentioned.iter().map(place).collect();
+    let body = json!({
+        "messages": [{"role": "user", "text": "do it", "mentions": mentions}],
+        "scope": scope.as_ref().map(place),
+    });
+    let uri = "/api/v1/assistant/turn";
+    let (root, csrf) = (Some(&h.root), Some(h.root.csrf.as_str()));
+    let body = Body::from(body.to_string());
+    let outcome = call(&router, "POST", uri, root, csrf, None, body).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    let mut cards = operation_proposals(&outcome);
+    assert!(cards.len() < 2, "{cards:?}");
+    (cards.pop(), operation_blocks(&fake).remove(0))
+}
+
 /// One proposal attempt by root: the cards, and what the model was told.
 async fn propose(
     h: &Harness,
@@ -890,6 +920,119 @@ async fn the_operations_on_projects_work_from_any_screen() {
     }
 }
 
+/// `notes` and `docs` in two workspaces: the screen the person is on does not
+/// choose between them. What they mentioned does, and so does being on one.
+#[tokio::test]
+async fn one_name_in_two_workspaces_is_never_chosen_in_silence() {
+    let h = harness(vec![], false).await;
+    let writer = &h.store.writer;
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    let mut ids = Vec::new();
+    for (workspace, name) in [
+        (h.ws, "notes"),
+        (other, "notes"),
+        (h.ws, "docs"),
+        (other, "docs"),
+    ] {
+        ids.push(
+            writer
+                .get_or_create_project(workspace, name, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let calls = [
+        ("rename_project", json!({"project": "notes", "to": "x"})),
+        (
+            "move_project",
+            json!({"project": "notes", "to_workspace": "x"}),
+        ),
+        ("merge_project", json!({"from": "notes", "into": "docs"})),
+    ];
+    let scratch = Some(("default", "scratch"));
+    let theirs = [("other", "notes"), ("other", "docs")];
+    let ours = [("default", "notes")];
+    let twice = [("default", "notes"), ("other", "notes")];
+    // What is open, what is mentioned, and the workspace of the card, if any.
+    for (open, mentioned, chosen) in [
+        (None, &[][..], None),
+        (scratch, &[], None),
+        (None, &theirs, Some(1)),
+        (scratch, &theirs, Some(1)),
+        (scratch, &theirs[..1], Some(1)),
+        (None, &ours, Some(0)),
+        (Some(("default", "notes")), &[], Some(0)),
+        (Some(("other", "notes")), &[], Some(1)),
+        // The question says more than the screen.
+        (Some(("default", "notes")), &theirs, Some(1)),
+        (scratch, &twice, None),
+        (Some(("default", "notes")), &twice, None),
+        // A mention of another project says nothing of this one.
+        (scratch, &[("default", "scratch")], None),
+    ] {
+        for (operation, params) in calls.clone() {
+            let call = (operation, params);
+            let (card, told) = propose_mentioning(&h, open, mentioned, call).await;
+            let place = format!("{operation} {open:?} {mentioned:?}: {told}");
+            let Some(at) = chosen else {
+                assert_eq!(card, None, "{place}");
+                assert_eq!(listed_ids(&told), sorted_ids(&ids[..2]), "{place}");
+                continue;
+            };
+            let card = card.unwrap_or_else(|| panic!("no card: {place}"));
+            let field = if operation == "merge_project" {
+                // The destination stays beside the source.
+                assert_eq!(card["body"]["into_project_id"], ids[2 + at].to_string());
+                "from_project_id"
+            } else {
+                "project_id"
+            };
+            assert_eq!(card["body"][field], ids[at].to_string(), "{place}");
+        }
+    }
+    // The destination alone mentioned, in another workspace than the source: it
+    // is not swapped for the one beside the source.
+    let params = json!({"from": "scratch", "into": "docs"});
+    let call = ("merge_project", params);
+    let (card, told) = propose_mentioning(&h, None, &theirs, call).await;
+    assert_eq!(card, None);
+    assert!(told.contains("must be in the same workspace"), "{told}");
+    // The workspace said in the call counts for more than all of it.
+    let params = json!({"workspace": "default", "project": "notes", "to": "x"});
+    let call = ("rename_project", params);
+    let (card, _) = propose_mentioning(&h, Some(theirs[0]), &theirs, call).await;
+    assert_eq!(card.unwrap()["body"]["project_id"], ids[0].to_string());
+}
+
+/// A mention by a former name is not of the project that has the name now.
+#[tokio::test]
+async fn a_mention_by_a_former_name_does_not_settle_it() {
+    let h = harness(vec![], false).await;
+    let (owner, empty) = leftover_twin(&h, "acme-api").await;
+    let mentioned = [("default", "acme-api")];
+    let params = json!({"project": "acme-api", "to": "x"});
+    let call = ("rename_project", params);
+    let (card, told) = propose_mentioning(&h, None, &mentioned, call).await;
+    assert_eq!(card, None);
+    assert_eq!(listed_ids(&told), sorted_ids(&[owner, empty]), "{told}");
+}
+
+/// Both phases are told that ids are for calls, whoever asks.
+#[tokio::test]
+async fn the_model_is_told_to_keep_ids_out_of_the_text() {
+    let h = harness(vec![], false).await;
+    for session in [&h.root, &h.alice] {
+        let (_, fake) = ask(&h, session, None, vec![answer("", vec![])]).await;
+        let planning = fake.recorded_requests().remove(0);
+        let last = fake.stream_recorded_requests().remove(0);
+        for request in [planning, last] {
+            let system = request.system.unwrap();
+            let rule = "tell projects apart by name and workspace, and never write an id";
+            assert_eq!(system.matches(rule).count(), 1, "{system}");
+        }
+    }
+}
+
 /// A page may tell the model to join projects, and the model may obey. What
 /// comes of it is a card that says what it does, and nothing has run.
 #[tokio::test]
@@ -1207,6 +1350,19 @@ async fn a_whole_name_is_found_however_it_is_split() {
     let params = json!({"project": "default/notes", "workspace": "group2", "to": "x"});
     let told = refused(&h, None, "rename_project", params).await;
     assert!(told.contains("no such project"), "{told}");
+    // With the workspace said, the whole name is not looked for in another.
+    let far = writer.get_or_create_workspace("far").await.unwrap();
+    writer
+        .get_or_create_project(far, "default/x", None)
+        .await
+        .unwrap();
+    let params = json!({"project": "default/x", "workspace": "default", "to": "y"});
+    let told = refused(&h, None, "rename_project", params).await;
+    assert!(told.contains("no such project"), "{told}");
+    // Control: without the workspace it is found there.
+    let params = json!({"project": "default/x", "to": "y"});
+    let card = proposed(&h, None, "rename_project", params).await;
+    assert_eq!(card["target"]["workspace"], "far");
     // The whole name of one, beside the one that the split finds.
     let whole = make("default/notes").await;
     let params = json!({"project": "default/notes", "workspace": "default", "to": "x"});

@@ -1406,7 +1406,10 @@ the person may read. `merge_project`, `rename_project` and `move_project` do not
 choose among them, not even past an empty project that has the name: they take one
 by name only when it is called exactly that and the others differ from it in case.
 A former name with one project behind it is accepted, and the card has the name of
-now. For an administrator, the model can propose the merge in the same turn.
+now. The same name in two workspaces is listed too, whatever project is open, unless
+the call says the workspace, the last question mentions with "@" only one project of
+that name, or the open project is itself the one named. The destination of a merge is
+looked for beside its source. For an administrator, the model can propose the merge in the same turn.
 
 These three operations work from any screen, on the projects the person names: with
 a project open, `target` may name others. The open one is meant only when the call
@@ -1415,7 +1418,8 @@ names none. The other operations and the page proposals stay with the open proje
 The assistant's reading tools take one of those ids in place of a project's name, so
 the model can open each project and say how they differ. An id opens what the name
 would: one of a project the person may not read is answered like one of nothing. The
-sources of an answer name the project and never give its id.
+sources of an answer name the project and never give its id, and the model is told to
+keep ids out of its text.
 
 ## 5. Limits and pagination
 
