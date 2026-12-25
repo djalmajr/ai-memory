@@ -45,7 +45,8 @@ version in [`docs/changelog/`](docs/changelog/):
   repositories, the assistant shows the two and asks. When the model answers a request to
   join the two projects of one name without proposing it, the server sends the card
   itself. The text of a turn with a
-  card is short, does not repeat the card and does not say where it is. (#83, #86)
+  card is short, tells the change as what will happen when the person runs it, does not
+  repeat the whole card and does not say where it is. (#83, #86)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
@@ -119,8 +120,12 @@ version in [`docs/changelog/`](docs/changelog/):
   are left alone, and if the second text is stopped after real prose, that prose
   is the answer. Reaching the 8-step limit leads to an answer from what was
   read instead of a `step_limit` error, a repeated call is not run again, and a
-  planning step that never ends is cut at 2000 tokens and asked for once more
-  with 8000. "Nothing found" goes back to the model once, until the turn has
+  planning step that never ends is cut at 1000 tokens and asked for once more,
+  with 8000 when the person asked for a change and with 1000 otherwise. The step
+  has limits on its lists and nothing required after its content, so the model can
+  close it, and one that is cut twice outside a change is no longer an error: the server searches
+  with the person's question, if nothing was searched, and answers from what was
+  read. "Nothing found" goes back to the model once, until the turn has
   both searched and listed. `recent` takes a `folder` such as `decisions/`, a
   project's name works without its workspace when only one readable project has
   it, and from a project's page `recent` and `search` say that they cover that
@@ -175,8 +180,8 @@ version in [`docs/changelog/`](docs/changelog/):
   is never computed here), lists the tools in the system prompt only where
   the person can write (scoped reader: not offered and told read-only;
   scopeless: offered with the per-project check note), and caps the turn
-  at 3 proposals; structured steps raise to 8000 max tokens to carry a
-  page body. Every guarded
+  at 3 proposals; a structured step of a change has up to 8000 max
+  tokens to carry a page body. Every guarded
   lookup of the turn runs under the proxy-aware scope caller, a create
   proposal refuses a portable-path collision (case or Unicode) naming the
   existing page, proposed patches run the confirmation route's own batch

@@ -1365,9 +1365,10 @@ for all of them:
 `summary` is one sentence with the reason, and may be an empty string: the key is
 always there, so hide its line when it is empty.
 
-The text of a turn with a card is short: what was found and why the change is the right
-one. It does not repeat the card, announce it or say where it is, so the client can put
-the card anywhere.
+The text of a turn with a card is short: what running the change will do and, when it
+matters for the decision, what was read. It speaks of the change in the future, never as
+done, and it stays as it is after the person confirms. It does not repeat the whole card
+or say where it is, so the client can put the card anywhere.
 
 Take the method and the path from this route, never from the event. Send each
 field of `body` where `request` says: `approve_pending` and `reject_pending` take

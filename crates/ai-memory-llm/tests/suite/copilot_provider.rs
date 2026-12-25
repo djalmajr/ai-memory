@@ -63,13 +63,15 @@ async fn structured_chat_rejects_token_budget_stops_before_parsing() {
             .mount(&server)
             .await;
 
-        let err = provider(&server, "chat")
-            .complete_structured_raw(
-                ai_memory_llm::ChatRequest::user_prompt("json"),
-                json!({"type":"object","properties":{"updates":{"type":"array","items":{"type":"string"}}}}),
-            )
-            .await
-            .expect_err("a token-budget stop must not be accepted as a complete result");
+        let provider = provider(&server, "chat");
+        let call = provider.complete_structured_raw(
+            ai_memory_llm::ChatRequest::user_prompt("json"),
+            json!({"type":"object","properties":{"updates":{"type":"array","items":{"type":"string"}}}}),
+        );
+        let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+        assert_eq!(written.as_ref().map(|written| written.as_str()), content);
+        let err =
+            result.expect_err("a token-budget stop must not be accepted as a complete result");
 
         assert!(
             matches!(&err, LlmError::TruncatedResponse { model, completion_tokens: actual }
@@ -167,16 +169,20 @@ async fn an_incomplete_responses_answer_is_a_truncated_response() {
             "incomplete_details": { "reason": "max_output_tokens" },
             "error": null,
             "model": "responses-model",
-            "output": [{ "type": "reasoning", "content": [] }],
+            "output": [
+                { "type": "reasoning", "content": [] },
+                { "type": "message", "content": [{ "type": "output_text", "text": "half an ans" }] },
+            ],
             "usage": { "input_tokens": 2, "output_tokens": 4096 },
         })))
         .mount(&server)
         .await;
 
-    let err = provider(&server, "responses")
-        .complete(ai_memory_llm::ChatRequest::user_prompt("hi"))
-        .await
-        .expect_err("a truncated answer must not be returned as text");
+    let provider = provider(&server, "responses");
+    let call = provider.complete(ai_memory_llm::ChatRequest::user_prompt("hi"));
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+    assert_eq!(written.unwrap().as_str(), "half an ans");
+    let err = result.expect_err("a truncated answer must not be returned as text");
 
     assert_eq!(err.class(), "truncated-response", "{err:?}");
     assert!(

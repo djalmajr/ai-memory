@@ -121,6 +121,7 @@ pub mod types;
 mod api_key_file;
 mod auth_file;
 mod codex_responses;
+mod cut_text;
 mod outage;
 mod quota;
 mod redirect;
@@ -148,6 +149,7 @@ pub use copilot::{
 pub use cursor_agent::{
     CURSOR_DEFAULT_MODEL, CursorAgentProvider, cursor_child_env, cursor_executable,
 };
+pub use cut_text::{CutText, keep_cut_text, keeping_cut_text};
 pub use decisions::DecisionsReranker;
 pub use embedding::{
     Embedder, OpenAiCompatEmbedder, OpenAiEmbedder, QueryVector, SyntheticEmbedder, VoyageEmbedder,

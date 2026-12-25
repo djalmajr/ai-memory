@@ -414,6 +414,7 @@ pub(crate) fn parse_sse_response(body: &str, model: &str) -> LlmResult<CodexResp
                     .and_then(serde_json::Value::as_str)
                     == Some("max_output_tokens") =>
             {
+                crate::keep_cut_text(&output_text);
                 return Err(LlmError::TruncatedResponse {
                     model: model.to_owned(),
                     completion_tokens: value
@@ -893,16 +894,21 @@ mod tests {
     /// `is_transient()` tells the fallback chain and the SessionEnd queue to
     /// re-send. `incomplete` for any other reason stays on the 502 path (the
     /// control below).
-    #[test]
-    fn parse_sse_response_maps_incomplete_to_truncated_response() {
+    #[tokio::test]
+    async fn parse_sse_response_maps_incomplete_to_truncated_response() {
         let body = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"half an ans\"}\n\n",
             "event: response.incomplete\n",
             "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\",",
             "\"model\":\"gpt-5.5-wire\",\"usage\":{\"input_tokens\":12,\"output_tokens\":16000},",
             "\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"
         );
 
-        let err = parse_sse_response(body, "gpt-5.5").expect_err("a budget stop must not parse");
+        let call = async { parse_sse_response(body, "gpt-5.5") };
+        let (result, written) = crate::keeping_cut_text(call).await;
+        assert_eq!(written.unwrap().as_str(), "half an ans");
+        let err = result.expect_err("a budget stop must not parse");
         match &err {
             LlmError::TruncatedResponse {
                 model,

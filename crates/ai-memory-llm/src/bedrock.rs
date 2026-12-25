@@ -288,6 +288,13 @@ impl LlmProvider for BedrockProvider {
         // budget can still deserialize, so a truncated answer would pass as
         // a complete one. A retry hits the same budget, so it is terminal.
         if response.stop_reason.as_deref() == Some("max_tokens") {
+            for block in &response.output.message.content {
+                if let Some(tool_use) = &block.tool_use {
+                    crate::keep_cut_text(&tool_use.input.to_string());
+                } else if let Some(text) = &block.text {
+                    crate::keep_cut_text(text);
+                }
+            }
             return Err(LlmError::TruncatedResponse {
                 model: self.model.clone(),
                 completion_tokens: response.usage.as_ref().map(|usage| usage.output_tokens),

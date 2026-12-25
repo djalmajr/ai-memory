@@ -308,3 +308,50 @@ fn every_wrapper_declares_every_method_of_the_trait() {
         }
     }
 }
+
+/// A provider whose every structured answer is cut.
+struct Cut;
+
+#[async_trait]
+impl LlmProvider for Cut {
+    fn name(&self) -> &'static str {
+        "cut"
+    }
+
+    fn model(&self) -> &str {
+        "cut-model"
+    }
+
+    async fn complete(&self, _request: ChatRequest) -> LlmResult<ChatResponse> {
+        self.complete_structured_raw(ChatRequest::user_prompt(""), json!({}))
+            .await
+            .map(|_| unreachable!("always cut"))
+    }
+
+    async fn complete_structured_raw(
+        &self,
+        _request: ChatRequest,
+        _schema: Value,
+    ) -> LlmResult<Value> {
+        ai_memory_llm::keep_cut_text("half an ans");
+        Err(ai_memory_llm::LlmError::TruncatedResponse {
+            model: "cut-model".into(),
+            completion_tokens: None,
+        })
+    }
+}
+
+/// No wrapper runs the call in another task, where the text of a cut answer
+/// would be lost.
+#[tokio::test]
+async fn every_wrapper_lets_the_text_of_a_cut_answer_through() {
+    for (name, _, wrap, _) in wrappers() {
+        let provider = wrap(Arc::new(Cut));
+        let request = ChatRequest::user_prompt("json");
+        let call = provider.complete_structured_raw(request, json!({"type": "object"}));
+        let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+        assert_eq!(result.unwrap_err().class(), "truncated-response", "{name}");
+        let written = written.unwrap_or_else(|| panic!("{name} lost the text"));
+        assert_eq!(written.as_str(), "half an ans", "{name}");
+    }
+}

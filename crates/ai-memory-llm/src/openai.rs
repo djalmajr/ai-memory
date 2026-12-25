@@ -888,6 +888,9 @@ impl OpenAiProvider {
             .first()
             .and_then(|c| c.finish_reason.clone());
         if is_length_truncated(finish_reason.as_deref()) {
+            let choice = response.choices.first();
+            let text = choice.and_then(|choice| choice.message.content.as_deref());
+            crate::keep_cut_text(text.unwrap_or_default());
             return Err(LlmError::TruncatedResponse {
                 model: self.model.clone(),
                 completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),

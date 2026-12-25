@@ -172,10 +172,11 @@ async fn a_structured_answer_stopped_at_max_tokens_is_terminal_truncated() {
         .with_base_url(server.uri());
 
     let schema = json!({"type": "object", "properties": {"updates": {"type": "array"}}});
-    let err = provider
-        .complete_structured_raw(ChatRequest::user_prompt("consolidate"), schema)
-        .await
-        .expect_err("a budget stop must not return a partial structured result");
+    let call = provider.complete_structured_raw(ChatRequest::user_prompt("consolidate"), schema);
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+    let written = written.unwrap();
+    assert!(written.as_str().contains(r#""path":"notes/a.md""#));
+    let err = result.expect_err("a budget stop must not return a partial structured result");
     match &err {
         LlmError::TruncatedResponse {
             model,
