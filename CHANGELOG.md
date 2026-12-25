@@ -23,7 +23,7 @@ version in [`docs/changelog/`](docs/changelog/):
   Pages without vectors are told by project, an hour after they were written. The web assistant answers "is anything
   wrong?" from the same list. The limits are in the new `[notices]` section
   (`AI_MEMORY_NOTICES__<KEY>`), and `enabled = false` turns it off. `/health` is
-  unchanged. (#NNN)
+  unchanged. (#85)
 - The web assistant proposes merging, renaming and moving a project
   (`merge_project`, `rename_project`, `move_project`) to whoever may run the
   matching `/admin` route. A project is given by name or id, and the card always
