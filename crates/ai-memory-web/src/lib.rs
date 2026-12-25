@@ -32,7 +32,8 @@
 //!
 //! The companion `api_router` exposes the same read-only data as JSON
 //! for custom frontends, plus the assistant query engine:
-//! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired)
+//! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired),
+//! `GET /api/v1/assistant/operations` (the operations the caller may confirm)
 //! and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
 //! answered as SSE), plus `POST /api/v1/assistant/transcribe` (a recording
 //! turned into text by the operator's speech service). It intentionally does

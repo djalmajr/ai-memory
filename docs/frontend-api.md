@@ -1276,6 +1276,110 @@ with the code `body_too_large` instead of `images_unavailable`: the server does 
 read it to the end. The code appears only then. While images are available, a body
 with more than 64 KiB of text gets a `400` with `error` and no `code`.
 
+### 4.21 Assistant operations
+
+```
+GET /api/v1/assistant/operations
+```
+
+The operations the caller may run, with what a client needs to show a proposed
+one and to run it. Sign-in is the one of the other assistant routes. A caller who
+may run none gets `{ "operations": [] }`. The answer does not depend on an LLM
+being configured, and is never cached.
+
+This is the entry of `merge_project`; the others have the same fields:
+
+```json
+{
+  "operations": [
+    {
+      "id": "merge_project",
+      "group": "project",
+      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "arguments": [
+        { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
+        { "name": "from", "type": "project", "required": true, "max_chars": 300 },
+        { "name": "into", "type": "project", "required": true, "max_chars": 300 }
+      ],
+      "scope": "two_projects",
+      "permission": "admin",
+      "method": "POST",
+      "path": "/admin/merge-project",
+      "request": [
+        { "name": "workspace", "in": "body", "argument": "workspace" },
+        { "name": "from_project_id", "in": "body", "argument": "from" },
+        { "name": "into_project_id", "in": "body", "argument": "into" },
+        { "name": "confirm", "in": "body", "value": true }
+      ],
+      "preview": { "confirm": false },
+      "undo": "none",
+      "confirmation": "typed",
+      "typed_field": "from",
+      "secret": false
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `group` | `project`, `session`, `people`, `maintenance` or `proposal`; no operation is in `session` or `people` yet |
+| `arguments` | what the model fills in: `type` is `text`, `boolean`, `pending_id`, `workspace`, `project_name`, `project` (a name or an id) or `new_name`; `max_chars` is `null` where the engine sets no limit |
+| `scope` | `server`, `project` or `two_projects` |
+| `permission` | what the route asks for; today always `admin` |
+| `method`, `path` | the route that runs it, from the server's root and not from `/api/v1`; behind a base path, put the base path before it |
+| `request` | where each field of the card's `body` goes: `in` is `body`, `query` or `path` (the `{name}` of `path`). `argument` says which argument the value comes from; `value` is a fixed one |
+| `preview` | the fields of the body to change to ask the same route for a preview; `null` when there is none |
+| `undo` | `checkpoint` (page by page, with `/admin/restore-page`), `inverse` (the same operation the other way) or `none` |
+| `confirmation`, `typed_field` | `button`, or `typed`: the person types the value that the card's `target` has in `typed_field`, which is `null` for `button` |
+| `secret` | the route's answer has a secret, shown once. The catalog never has its value. No operation has one yet |
+
+A turn proposes an operation with the `proposal` event, whose shape is the same
+for all of them:
+
+```json
+{
+  "id": "0199c1f0-0000-7000-8000-000000000001",
+  "action": "operation",
+  "operation": "merge_project",
+  "summary": "\"beta-api\" goes away and everything it has moves into \"acme-api\", which stays. Workspace: \"default\".",
+  "target": {
+    "workspace": "default",
+    "from": "beta-api",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into": "acme-api",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a"
+  },
+  "body": {
+    "workspace": "default",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a",
+    "confirm": true
+  },
+  "preview": true
+}
+```
+
+Take the method and the path from this route, never from the event. Send each
+field of `body` where `request` says: `approve_pending` and `reject_pending` take
+the workspace and the project in the query and the id in the path. The engine runs
+nothing in the turn. The route checks the permission again when the client calls
+it, and a cookie session needs the CSRF header.
+
+`merge_project`, `rename_project` and `move_project` always send project ids. A
+project renamed after the proposal is still the one the card is about, and one
+deleted since then gets a `404`. Their `summary` is written by the engine, in
+English; `target` has the same facts for a client that writes its own text. The
+preview of a merge answers with the counts (`page_versions`, `sessions`,
+`observations`, `handoffs`, `workstreams`, `page_conflicts`) and `dry_run: true`.
+The assistant never proposes a move to a workspace that has a project of the same
+name, as far as the person may read; the route refuses it with a `409`.
+
+When several projects answer to a name, the model is told their id, name,
+workspace, repository identity and number of pages and sessions, and only of those
+the person may read. It can then explain them and, for an administrator, propose
+the merge in the same turn.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session

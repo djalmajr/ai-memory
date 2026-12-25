@@ -1262,6 +1262,110 @@ imagens ou não, recebe `400` com o código `body_too_large` em vez de
 as imagens disponíveis, um corpo com mais de 64 KiB de texto recebe `400` com `error`
 e sem `code`.
 
+### 4.21 Operações do assistente
+
+```
+GET /api/v1/assistant/operations
+```
+
+As operações que quem chama pode executar, com o que um cliente precisa para
+mostrar uma operação proposta e executá-la. O acesso é o das outras rotas do
+assistente. Quem não pode executar nenhuma recebe `{ "operations": [] }`. A
+resposta não depende de haver um LLM configurado e nunca fica em cache.
+
+Esta é a entrada de `merge_project`; as outras têm os mesmos campos:
+
+```json
+{
+  "operations": [
+    {
+      "id": "merge_project",
+      "group": "project",
+      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "arguments": [
+        { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
+        { "name": "from", "type": "project", "required": true, "max_chars": 300 },
+        { "name": "into", "type": "project", "required": true, "max_chars": 300 }
+      ],
+      "scope": "two_projects",
+      "permission": "admin",
+      "method": "POST",
+      "path": "/admin/merge-project",
+      "request": [
+        { "name": "workspace", "in": "body", "argument": "workspace" },
+        { "name": "from_project_id", "in": "body", "argument": "from" },
+        { "name": "into_project_id", "in": "body", "argument": "into" },
+        { "name": "confirm", "in": "body", "value": true }
+      ],
+      "preview": { "confirm": false },
+      "undo": "none",
+      "confirmation": "typed",
+      "typed_field": "from",
+      "secret": false
+    }
+  ]
+}
+```
+
+| Campo | Significado |
+|---|---|
+| `group` | `project`, `session`, `people`, `maintenance` ou `proposal`; ainda não há operação em `session` nem em `people` |
+| `arguments` | o que o modelo preenche: `type` é `text`, `boolean`, `pending_id`, `workspace`, `project_name`, `project` (um nome ou um id) ou `new_name`; `max_chars` é `null` onde o motor não impõe limite |
+| `scope` | `server`, `project` ou `two_projects` |
+| `permission` | o que a rota exige; hoje, sempre `admin` |
+| `method`, `path` | a rota que executa, a partir da raiz do servidor e não de `/api/v1`; com um caminho base, coloque-o antes |
+| `request` | para onde vai cada campo do `body` do cartão: `in` é `body`, `query` ou `path` (o `{nome}` de `path`). `argument` diz de que argumento vem o valor; `value` é um valor fixo |
+| `preview` | os campos do corpo a trocar para pedir uma prévia à mesma rota; `null` quando não há prévia |
+| `undo` | `checkpoint` (página por página, com `/admin/restore-page`), `inverse` (a mesma operação no sentido contrário) ou `none` |
+| `confirmation`, `typed_field` | `button`, ou `typed`: a pessoa digita o valor que o `target` do cartão tem em `typed_field`, que é `null` para `button` |
+| `secret` | a resposta da rota traz um segredo, mostrado uma vez. O catálogo nunca tem o valor. Ainda não há operação com segredo |
+
+O turno propõe uma operação com o evento `proposal`, que tem a mesma forma para
+todas:
+
+```json
+{
+  "id": "0199c1f0-0000-7000-8000-000000000001",
+  "action": "operation",
+  "operation": "merge_project",
+  "summary": "\"beta-api\" goes away and everything it has moves into \"acme-api\", which stays. Workspace: \"default\".",
+  "target": {
+    "workspace": "default",
+    "from": "beta-api",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into": "acme-api",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a"
+  },
+  "body": {
+    "workspace": "default",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a",
+    "confirm": true
+  },
+  "preview": true
+}
+```
+
+Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
+para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e
+o projeto na query e o id no caminho. O motor não executa nada no turno. A rota
+confere a permissão de novo quando o cliente a chama, e uma sessão por cookie
+precisa do cabeçalho CSRF.
+
+`merge_project`, `rename_project` e `move_project` sempre enviam ids de projeto. Um
+projeto renomeado depois da proposta continua sendo o do cartão, e um apagado
+desde então recebe `404`. O `summary` delas é escrito pelo motor, em inglês;
+`target` traz os mesmos fatos para o cliente que escreve o próprio texto. A prévia
+de uma união responde com as contagens (`page_versions`, `sessions`,
+`observations`, `handoffs`, `workstreams`, `page_conflicts`) e `dry_run: true`. O
+assistente nunca propõe mover para um workspace que já tem um projeto de mesmo
+nome, até onde a pessoa pode ler; a rota recusa com `409`.
+
+Quando vários projetos respondem por um nome, o modelo recebe id, nome, workspace,
+identidade do repositório e número de páginas e de sessões de cada um, e só dos que
+a pessoa pode ler. Assim ele consegue explicá-los e, para um administrador, propor
+a união no mesmo turno.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

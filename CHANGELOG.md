@@ -12,6 +12,17 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- The web assistant proposes merging, renaming and moving a project
+  (`merge_project`, `rename_project`, `move_project`) to whoever may run the
+  matching `/admin` route. A project is given by name or id, and the card always
+  sends ids. When several projects answer to one name, every tool of the assistant
+  now tells the model which ones the person may read, with id, repository identity
+  and number of pages and sessions, where it used to say only that it failed or that
+  there was no such project. The model can propose the merge in the same turn.
+- Added `GET /api/v1/assistant/operations`: the operations the caller may run
+  through the assistant, each with its arguments, route, preview, way back and
+  confirmation. The assistant's prompt, checks and proposals come from the same
+  catalog. The `proposal` event keeps its shape. A refused argument is now named.
 - Added `[consolidation] max_dropped_parts_percent` (env
   `AI_MEMORY_CONSOLIDATION__MAX_DROPPED_PARTS_PERCENT`, 0 to 50): the share of a
   session's map-reduce parts that may be left out of its page because the model's

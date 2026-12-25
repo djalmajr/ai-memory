@@ -121,7 +121,7 @@ pub use reader::{
     ObservationPage, ObservationPageResult, ObservationProjectionTotals, ObservationRecord,
     OpenSession, PAGE_KINDS, PAGE_VERSIONS_MAX_LIMIT, PROJECT_LINK_GRAPH_MAX_NODES, PageAuthor,
     PageFilter, PageHit, PageHitWithMeta, PageLinks, PageLinksPreview, PageMeta, PageSummary,
-    PageVersion, PageVersionBody, PageVersions, PageWithSourceFiles,
+    PageVersion, PageVersionBody, PageVersions, PageWithSourceFiles, ProjectCandidate,
     ProjectCoordinateCollisionReason, ProjectCoordinateDiagnostic, ProjectCoordinateStatus,
     ProjectSummary, RELATED_WALK_MAX_DEPTH, RELATED_WALK_MAX_NODES, ReadableProjects, ReaderPool,
     RecentSession, ReindexTargetStatus, RelatedNode, RelatedPage, RrfContributions,

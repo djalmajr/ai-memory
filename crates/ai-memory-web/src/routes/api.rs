@@ -112,6 +112,10 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::get(super::assistant::status_handler),
         )
         .route(
+            "/assistant/operations",
+            axum::routing::get(super::assistant_operations::operations_handler),
+        )
+        .route(
             "/assistant/turn",
             axum::routing::post(super::assistant::turn_handler),
         )

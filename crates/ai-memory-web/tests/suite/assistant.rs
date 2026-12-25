@@ -695,7 +695,7 @@ async fn login(auth: Arc<AuthState>, username: &str, password: &str) -> Session 
 }
 
 /// A turn request as the tab sends it.
-fn turn_body(scope: Option<(&str, &str)>) -> Body {
+pub(super) fn turn_body(scope: Option<(&str, &str)>) -> Body {
     let body = json!({
         "messages": [{"role": "user", "text": "where is the needle?"}],
         "scope": scope.map(|(workspace, project)| json!({"workspace": workspace, "project": project})),
@@ -760,7 +760,12 @@ pub(super) async fn call(
     }
 }
 
-async fn turn(h: &Harness, session: Option<&Session>, csrf: Option<&str>, body: Body) -> Outcome {
+pub(super) async fn turn(
+    h: &Harness,
+    session: Option<&Session>,
+    csrf: Option<&str>,
+    body: Body,
+) -> Outcome {
     call(
         &h.router,
         "POST",
@@ -777,7 +782,7 @@ async fn turn(h: &Harness, session: Option<&Session>, csrf: Option<&str>, body: 
 /// the deployment's identity proxy asserts the actor headers (F1). The
 /// caller is `ScopeCaller::ProxyUser`, never the unrestricted posture a bare
 /// `Option<UserId>` would produce.
-async fn turn_as_proxy(h: &Harness, body: Body) -> Outcome {
+pub(super) async fn turn_as_proxy(h: &Harness, body: Body) -> Outcome {
     let resp = h
         .router
         .clone()
@@ -4329,14 +4334,14 @@ async fn a_proxy_scopeless_search_is_refused() {
 // E3b1: admin operation proposals
 // ---------------------------------------------------------------------------
 
-fn operation_tool(operation: &str, params: Value) -> Value {
+pub(super) fn operation_tool(operation: &str, params: Value) -> Value {
     tool(
         "propose_operation",
         json!({"operation": operation, "params": params, "summary": "operation"}),
     )
 }
 
-fn operation_proposals(outcome: &Outcome) -> Vec<Value> {
+pub(super) fn operation_proposals(outcome: &Outcome) -> Vec<Value> {
     parse_sse(&outcome.text)
         .into_iter()
         .filter(|(event, _)| event == "proposal")
@@ -4345,7 +4350,7 @@ fn operation_proposals(outcome: &Outcome) -> Vec<Value> {
         .collect()
 }
 
-fn operation_blocks(fake: &FakeLlm) -> Vec<String> {
+pub(super) fn operation_blocks(fake: &FakeLlm) -> Vec<String> {
     fake.recorded_requests()
         .last()
         .expect("a structured request")
