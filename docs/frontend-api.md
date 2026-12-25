@@ -1372,8 +1372,10 @@ deleted since then gets a `404`. Their `summary` is written by the engine, in
 English; `target` has the same facts for a client that writes its own text. The
 preview of a merge answers with the counts (`page_versions`, `sessions`,
 `observations`, `handoffs`, `workstreams`, `page_conflicts`) and `dry_run: true`.
-The assistant never proposes a move to a workspace that has a project of the same
-name, as far as the person may read; the route refuses it with a `409`.
+The assistant never proposes a move to a workspace where a project, or several,
+answer to the same name, as far as the person may read. When one that the person may
+not read does, the route refuses the card: with a `409` for one project and with a
+`400` when several share the name.
 
 In those summaries a project's name that is long loses its middle, and one with
 characters that are not seen loses them. The end of the project's id then follows
@@ -1404,8 +1406,16 @@ the person may read. `merge_project`, `rename_project` and `move_project` do not
 choose among them, not even past an empty project that has the name: they take one
 by name only when it is called exactly that and the others differ from it in case.
 A former name with one project behind it is accepted, and the card has the name of
-now. From the refusal the model can explain them and, for an administrator, propose
-the merge in the same turn.
+now. For an administrator, the model can propose the merge in the same turn.
+
+These three operations work from any screen, on the projects the person names: with
+a project open, `target` may name others. The open one is meant only when the call
+names none. The other operations and the page proposals stay with the open project.
+
+The assistant's reading tools take one of those ids in place of a project's name, so
+the model can open each project and say how they differ. An id opens what the name
+would: one of a project the person may not read is answered like one of nothing. The
+sources of an answer name the project and never give its id.
 
 ## 5. Limits and pagination
 

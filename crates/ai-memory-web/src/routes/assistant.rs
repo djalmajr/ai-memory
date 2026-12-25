@@ -2097,7 +2097,7 @@ impl Planning<'_> {
             let (summary, block) = read_page_at(
                 self.state,
                 ctx,
-                (&mention.workspace, &mention.project),
+                &ReadTarget::named((mention.workspace.clone(), mention.project.clone())),
                 path,
                 max,
                 &mut self.sources,
@@ -2306,14 +2306,29 @@ impl Planning<'_> {
                 break;
             }
             self.engine_reads += 1;
+            let project = self.project_of(&page).await;
             let args = serde_json::json!({
                 "path": page.path,
                 "workspace": page.workspace,
-                "project": page.project,
+                "project": project,
             });
             self.run_tool("read_page", args).await?;
         }
         Ok(())
+    }
+
+    /// How a read names the project of a page the turn was shown: by its name,
+    /// or by its id when others answer to that name too.
+    async fn project_of(&self, page: &SeenPage) -> String {
+        let (state, ctx) = (self.state, self.ctx);
+        let (workspace, project) = (&page.workspace, &page.project);
+        if grant_target(state, ctx, workspace, project).await.is_err()
+            && let Ok(found) = candidates(state, ctx, Some(workspace), project).await
+            && let Some(shown) = found.iter().find(|one| one.project == *project)
+        {
+            return shown.project_id.to_string();
+        }
+        project.clone()
     }
 
     fn into_evidence(self, citations: Vec<String>, limited: bool) -> Evidence {
@@ -2998,9 +3013,12 @@ fn system_prompt(ctx: &TurnContext) -> String {
             "- A propose_operation call never executes anything: it emits a proposal \
              the person confirms in their panel, and nothing changes until they do.\n\
              - A result marked `ambiguous` means that several projects answer to one name. When \
-             the question is about that, say which ones they are and what each one has; when they \
+             the question is about that, say which ones they are and what each one has; to tell \
+             how they differ, first read each one by its id. When they \
              look like the same project, propose merge_project in this same turn, with their ids. \
-             Keep the one with the repository identity, or else the one with more pages.\n",
+             Keep the one with the repository identity, or else the one with more pages.\n\
+             - merge_project, rename_project and move_project take any project the person names, \
+             whatever project is open. Leave `project` out only for the open one.\n",
         );
     }
     let withheld = ctx.permissions.withheld();
@@ -3741,6 +3759,111 @@ fn optional_target(
     }
 }
 
+/// A project a read is about, by the names it is shown under.
+struct ReadTarget {
+    workspace: String,
+    project: String,
+    /// Set when the call gave the id: then the names only say what it is
+    /// called, and are never looked up, since others may answer to them.
+    ids: Option<(WorkspaceId, ProjectId)>,
+}
+
+impl ReadTarget {
+    fn named((workspace, project): (String, String)) -> Self {
+        Self {
+            workspace,
+            project,
+            ids: None,
+        }
+    }
+
+    /// The ids of the project, once the person may read it.
+    async fn grant(
+        &self,
+        state: &WebState,
+        ctx: &TurnContext,
+    ) -> Result<(WorkspaceId, ProjectId), ToolRefusal> {
+        match self.ids {
+            Some((_, project)) => readable_by_id(state, ctx, Some(&self.workspace), project)
+                .await?
+                .map(|found| (found.workspace_id, found.project_id))
+                .ok_or(ToolRefusal::NotFound),
+            None => grant_target(state, ctx, &self.workspace, &self.project).await,
+        }
+    }
+}
+
+/// The project `id` stands for, in `workspace` when it is given. One the person
+/// may not read, a reserved scope and an id of nothing are all `None`.
+async fn readable_by_id(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    id: ProjectId,
+) -> Result<Option<ProjectCandidate>, ToolRefusal> {
+    let found = state
+        .reader
+        .readable_project_by_id(ctx.caller, id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "assistant project lookup by id failed");
+            ToolRefusal::Failed
+        })?
+        .filter(|found| workspace.is_none_or(|workspace| workspace == found.workspace));
+    match found {
+        Some(found) => Ok(may_read(state, ctx, &found).await?.then_some(found)),
+        None => Ok(None),
+    }
+}
+
+/// The guarded lookup of every other target, for a project found by its id or
+/// among the candidates of a name.
+async fn may_read(
+    state: &WebState,
+    ctx: &TurnContext,
+    found: &ProjectCandidate,
+) -> Result<bool, ToolRefusal> {
+    let granted = lookup_project_id_guarded_for_caller(
+        &state.reader,
+        &found.workspace,
+        found.project_id,
+        ctx.caller,
+        ProjectAccess::Read,
+    )
+    .await;
+    match granted.map_err(|error| scope_refusal(ctx, &error)) {
+        Ok(_) => Ok(true),
+        Err(ToolRefusal::Failed) => Err(ToolRefusal::Failed),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Where a read looks. `project` may be the id a list of candidates gave: it
+/// then reaches that project from any screen, as a name does. An id that reaches
+/// nothing goes on as a name, so it is answered like any name nothing has.
+async fn optional_read_target(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    project: Option<&str>,
+    all_projects: bool,
+) -> Result<Option<ReadTarget>, ToolRefusal> {
+    let given = workspace.map(str::trim).filter(|name| !name.is_empty());
+    let id = project.and_then(|project| project.trim().parse::<ProjectId>().ok());
+    if !all_projects
+        && let Some(id) = id
+        && let Some(found) = readable_by_id(state, ctx, given, id).await?
+    {
+        return Ok(Some(ReadTarget {
+            ids: Some((found.workspace_id, found.project_id)),
+            workspace: found.workspace,
+            project: found.project,
+        }));
+    }
+    let named = optional_named_target(state, ctx, workspace, project, all_projects).await?;
+    Ok(named.map(ReadTarget::named))
+}
+
 /// [`optional_target`], where a project named without its workspace is found by
 /// name: the turn's own workspace first, then the single project the person may
 /// read that has the name. One they may not read is never a candidate, in the
@@ -3749,7 +3872,7 @@ fn optional_target(
 /// read there is refused as such; only when it does not exist is the name
 /// looked up. `None` is every project the person may
 /// read, and `all_projects` asks for it on a turn that has a scope.
-async fn optional_read_target(
+async fn optional_named_target(
     state: &WebState,
     ctx: &TurnContext,
     workspace: Option<&str>,
@@ -3889,8 +4012,12 @@ async fn look_target(
     match optional_read_target(state, ctx, workspace, project, all_projects).await {
         Ok(None) if proxy => Err(refusal(tool, ToolRefusal::ProxySearchUnavailable, None)),
         Ok(None) => Ok(LookTarget::Everywhere),
-        Ok(Some((workspace, project))) => {
-            match grant_target(state, ctx, &workspace, &project).await {
+        Ok(Some(target)) => {
+            let granted = target.grant(state, ctx).await;
+            let ReadTarget {
+                workspace, project, ..
+            } = target;
+            match granted {
                 Ok(ids) => {
                     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
                     Ok(if mentioned {
@@ -3985,7 +4112,7 @@ async fn read_target(
     ctx: &TurnContext,
     workspace: Option<&str>,
     project: Option<&str>,
-) -> Result<(String, String), ToolRefusal> {
+) -> Result<ReadTarget, ToolRefusal> {
     optional_read_target(state, ctx, workspace, project, false)
         .await?
         .ok_or(ToolRefusal::MissingScope)
@@ -5173,21 +5300,16 @@ async fn referenced_project(
     reference: &str,
 ) -> Result<ProjectCandidate, OperationRefusal> {
     let missing = || OperationRefusal::NoProject(argument);
-    let found = if let Ok(id) = reference.parse::<ProjectId>() {
-        state
-            .reader
-            .readable_project_by_id(ctx.caller, id)
-            .await
-            .map_err(|error| {
-                tracing::warn!(%error, "assistant project lookup by id failed");
-                ToolRefusal::Failed
-            })?
-            .filter(|found| workspace.is_none_or(|workspace| workspace == found.workspace))
-            .ok_or_else(missing)?
-    } else {
+    if let Ok(id) = reference.parse::<ProjectId>() {
+        let found = readable_by_id(state, ctx, workspace, id).await?;
+        return found.ok_or_else(missing);
+    }
+    let mut found = {
         // The listings write a project after its workspace.
-        let (searched, name) = match (workspace, reference.split_once('/')) {
-            (None, Some((workspace, name))) => (Some(workspace), name),
+        let (searched, name) = match reference.split_once('/') {
+            Some((of, name)) if workspace.is_none_or(|workspace| workspace == of) => {
+                (Some(of), name)
+            }
             _ => (workspace.or(home), reference),
         };
         if ai_memory_core::profile::is_reserved_scope_project(name) {
@@ -5195,49 +5317,46 @@ async fn referenced_project(
                 "`{argument}` is a reserved scope: it cannot be merged, renamed or moved"
             )));
         }
-        let mut found = match candidates(state, ctx, searched, name).await {
-            Err(ToolRefusal::NotFound | ToolRefusal::NotPermitted) => return Err(missing()),
-            found => found?,
-        };
-        if let Some(id) = exactly_named(&found, name) {
-            found.retain(|one| one.project_id == id);
-        }
-        // Where to look was not said, and what is there has another name: one
-        // elsewhere that is called just that may be what was meant.
-        if workspace.is_none()
-            && searched.is_some()
-            && let [only] = found.as_slice()
-            && only.project != reference
-        {
-            let everywhere = candidates(state, ctx, None, reference).await?;
-            found.extend(
-                everywhere
-                    .into_iter()
-                    .filter(|one| one.project == reference),
-            );
-        }
-        if found.len() > 1 {
-            return Err(ToolRefusal::SharedName {
-                candidates: found,
-                may_merge: true,
+        let look = async |workspace: Option<&str>, name: &str| {
+            let mut found = match candidates(state, ctx, workspace, name).await {
+                // No such workspace.
+                Err(ToolRefusal::NotFound | ToolRefusal::NotPermitted) => Vec::new(),
+                found => found?,
+            };
+            if let Some(id) = exactly_named(&found, name) {
+                found.retain(|one| one.project_id == id);
             }
-            .into());
+            Ok::<_, ToolRefusal>(found)
+        };
+        let mut found = look(searched, name).await?;
+        // Where to look was a guess: from the open project, from the other side
+        // of a merge or from a `/` that may be part of the name. Nothing there
+        // sends the search everywhere, and something with another name may not
+        // be what was meant when one elsewhere is called just that.
+        if name != reference || (workspace.is_none() && searched.is_some()) {
+            match found.as_slice() {
+                [] => found = look(workspace, reference).await?,
+                [only] if only.project != reference => {
+                    let wider = look(workspace, reference).await?;
+                    found.extend(wider.into_iter().filter(|one| one.project == reference));
+                }
+                _ => {}
+            }
         }
-        found.pop().ok_or_else(missing)?
+        found
     };
+    if found.len() > 1 {
+        return Err(ToolRefusal::SharedName {
+            candidates: found,
+            may_merge: true,
+        }
+        .into());
+    }
+    let found = found.pop().ok_or_else(missing)?;
     // The guarded lookup decides, as for every other target.
-    lookup_project_id_guarded_for_caller(
-        &state.reader,
-        &found.workspace,
-        found.project_id,
-        ctx.caller,
-        ProjectAccess::Read,
-    )
-    .await
-    .map_err(|error| match scope_refusal(ctx, &error) {
-        ToolRefusal::Failed => ToolRefusal::Failed.into(),
-        _ => missing(),
-    })?;
+    if !may_read(state, ctx, &found).await? {
+        return Err(missing());
+    }
     Ok(found)
 }
 
@@ -5253,8 +5372,8 @@ fn exactly_named(found: &[ProjectCandidate], name: &str) -> Option<ProjectId> {
         .then_some(one.project_id)
 }
 
-/// The project an operation on one project is about: the one named, or the
-/// open one. With a project open, no other is a target.
+/// The project an operation on one project is about: the one named, whatever
+/// is open, or the open one.
 async fn operated_project(
     state: &WebState,
     ctx: &TurnContext,
@@ -5274,15 +5393,7 @@ async fn operated_project(
     {
         found = referenced_project(state, ctx, "project", home, None, &scope.project).await;
     }
-    match (&ctx.scope, found) {
-        (None, found) => found,
-        (Some(scope), Ok(found)) if found.project_id == scope.project_id => Ok(found),
-        (Some(_), Err(why @ OperationRefusal::Scope(ToolRefusal::SharedName { .. }, _))) => {
-            Err(why)
-        }
-        // Which of missing, hidden or another one it is, is not said.
-        (Some(_), _) => Err(ToolRefusal::OutOfScope.into()),
-    }
+    found
 }
 
 fn given<'a>(values: &'a Values, name: &str) -> Option<&'a str> {
@@ -5302,7 +5413,8 @@ async fn plan_merge(
     let from_given = given(values, "from").unwrap_or_default();
     let into_given = given(values, "into").unwrap_or_default();
     let from = referenced_project(state, ctx, "from", workspace, home, from_given).await?;
-    let home = home.or(Some(&from.workspace));
+    // Both have to be of one workspace, so the other is looked for beside it.
+    let home = Some(from.workspace.as_str());
     let into = referenced_project(state, ctx, "into", workspace, home, into_given).await?;
     if from.project_id == into.project_id {
         // One name for both: it may have a twin that the lookup passes over
@@ -5319,13 +5431,10 @@ async fn plan_merge(
     }
     if from.workspace_id != into.workspace_id {
         return Err(OperationRefusal::Invalid(
-            "the two projects must be in the same workspace".to_owned(),
+            "the two projects must be in the same workspace; pass `workspace` when the names \
+             are of another one"
+                .to_owned(),
         ));
-    }
-    if let Some(scope) = &ctx.scope
-        && ![from.project_id, into.project_id].contains(&scope.project_id)
-    {
-        return Err(ToolRefusal::OutOfScope.into());
     }
     let (from_id, into_id) = (from.project_id.to_string(), into.project_id.to_string());
     let summary = format!(
@@ -5405,14 +5514,16 @@ async fn plan_move(
         ));
     }
     // The route would ask to throw the history away, which is never proposed.
-    if grant_target(state, ctx, &to, &project.project)
-        .await
-        .is_ok()
-    {
-        return Err(OperationRefusal::Invalid(
-            "that workspace already has a project with this name: rename one of them first"
-                .to_owned(),
-        ));
+    // Several that answer to the name stop it there as one does.
+    match grant_target(state, ctx, &to, &project.project).await {
+        Ok(_) | Err(ToolRefusal::SharedName { .. }) => {
+            return Err(OperationRefusal::Invalid(
+                "that workspace already has a project with this name: rename one of them first"
+                    .to_owned(),
+            ));
+        }
+        Err(ToolRefusal::Failed) => return Err(ToolRefusal::Failed.into()),
+        Err(_) => {}
     }
     let summary = format!(
         "{} moves from workspace {} to workspace {}, which is created if it does not exist.",
@@ -5783,10 +5894,11 @@ async fn hit_lines(
             }
         };
         let Some(meta) = meta else { continue };
-        if lookup_existing_scope_guarded_for_caller(
+        // By id: the name of its project may be one that others answer to.
+        if lookup_project_id_guarded_for_caller(
             &state.reader,
             &meta.workspace_name,
-            &meta.project_name,
+            meta.project_id,
             ctx.caller,
             ProjectAccess::Read,
         )
@@ -5820,7 +5932,7 @@ async fn tool_read_page(
     sources: &mut SourceRegistry,
 ) -> (String, String) {
     let path = args.path.trim();
-    let (workspace, project) = match read_target(
+    let target = match read_target(
         state,
         ctx,
         args.workspace.as_deref(),
@@ -5831,8 +5943,7 @@ async fn tool_read_page(
         Ok(target) => target,
         Err(why) => return refusal("read_page", why, None),
     };
-    let target = (workspace.as_str(), project.as_str());
-    read_page_at(state, ctx, target, path, TOOL_RESULT_MAX_CHARS, sources).await
+    read_page_at(state, ctx, &target, path, TOOL_RESULT_MAX_CHARS, sources).await
 }
 
 /// Read one page of the project named, under the read guard, and show at most
@@ -5840,12 +5951,13 @@ async fn tool_read_page(
 async fn read_page_at(
     state: &WebState,
     ctx: &TurnContext,
-    (workspace, project): (&str, &str),
+    target: &ReadTarget,
     path: &str,
     max: usize,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let (workspace_id, project_id) = match grant_target(state, ctx, workspace, project).await {
+    let (workspace, project) = (target.workspace.as_str(), target.project.as_str());
+    let (workspace_id, project_id) = match target.grant(state, ctx).await {
         Ok(ids) => ids,
         Err(why) => return refusal("read_page", why, Some((workspace, project))),
     };
@@ -5939,7 +6051,7 @@ async fn tool_briefing(
     args: &ScopeArgs,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let (workspace, project) = match read_target(
+    let target = match read_target(
         state,
         ctx,
         args.workspace.as_deref(),
@@ -5950,7 +6062,11 @@ async fn tool_briefing(
         Ok(target) => target,
         Err(why) => return refusal("briefing", why, None),
     };
-    let (workspace_id, project_id) = match grant_target(state, ctx, &workspace, &project).await {
+    let granted = target.grant(state, ctx).await;
+    let ReadTarget {
+        workspace, project, ..
+    } = target;
+    let (workspace_id, project_id) = match granted {
         Ok(ids) => ids,
         Err(why) => return refusal("briefing", why, Some((&workspace, &project))),
     };
@@ -6013,7 +6129,7 @@ async fn tool_sessions(
     args: &ScopeArgs,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let (workspace, project) = match read_target(
+    let target = match read_target(
         state,
         ctx,
         args.workspace.as_deref(),
@@ -6024,7 +6140,11 @@ async fn tool_sessions(
         Ok(target) => target,
         Err(why) => return refusal("sessions", why, None),
     };
-    let (workspace_id, project_id) = match grant_target(state, ctx, &workspace, &project).await {
+    let granted = target.grant(state, ctx).await;
+    let ReadTarget {
+        workspace, project, ..
+    } = target;
+    let (workspace_id, project_id) = match granted {
         Ok(ids) => ids,
         Err(why) => return refusal("sessions", why, Some((&workspace, &project))),
     };
@@ -6380,13 +6500,15 @@ fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool) -> String 
         })
         .collect();
     let next = if may_merge {
-        "In propose_operation pass the id of the one that is meant, in place of the name; \
+        "merge_project, rename_project and move_project take the id too, in place of the name; \
          merge_project joins two of one workspace."
     } else {
         "Tell the person which ones they are. Only an administrator can merge or rename them."
     };
     format!(
-        "several projects answer to that name, so it reaches none of them:\n{}\n{next}",
+        "several projects answer to that name; say which one is meant:\n{}\n\
+         To read one, pass its id as `project` to read_page, briefing, sessions, search or \
+         recent. {next}",
         lines.join("\n")
     )
 }

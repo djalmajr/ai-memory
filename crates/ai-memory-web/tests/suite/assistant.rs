@@ -343,7 +343,7 @@ pub(super) struct Harness {
     llm: Option<Arc<FakeLlm>>,
     pub(super) root: Session,
     pub(super) alice: Session,
-    alice_id: ai_memory_core::UserId,
+    pub(super) alice_id: ai_memory_core::UserId,
     /// The writer beside Alice: same `drafts` project, write grant only.
     pub(super) walt: Session,
     pub(super) ws: WorkspaceId,

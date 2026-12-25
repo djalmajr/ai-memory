@@ -1358,8 +1358,10 @@ desde então recebe `404`. O `summary` delas é escrito pelo motor, em inglês;
 `target` traz os mesmos fatos para o cliente que escreve o próprio texto. A prévia
 de uma união responde com as contagens (`page_versions`, `sessions`,
 `observations`, `handoffs`, `workstreams`, `page_conflicts`) e `dry_run: true`. O
-assistente nunca propõe mover para um workspace que já tem um projeto de mesmo
-nome, até onde a pessoa pode ler; a rota recusa com `409`.
+assistente nunca propõe mover para um workspace em que um projeto, ou vários,
+respondem pelo mesmo nome, até onde a pessoa pode ler. Quando quem responde é um que
+ela não pode ler, a rota recusa o cartão: com `409` se é um projeto só, e com `400`
+se vários têm o nome.
 
 Nesses resumos, o nome longo de um projeto perde o meio, e o que tem caracteres que
 não se veem fica sem eles. Nesses casos, o fim do id do projeto vem em seguida, como
@@ -1389,8 +1391,17 @@ a pessoa pode ler. `merge_project`, `rename_project` e `move_project` não escol
 entre eles, nem passam por cima de um projeto vazio que tem o nome: só aceitam um
 pelo nome quando ele se chama exatamente assim e os outros diferem dele em
 maiúsculas. Um nome antigo com um só projeto por trás é aceito, e o cartão traz o
-nome atual. Com a recusa, o modelo consegue explicá-los e, para um administrador, propor
-a união no mesmo turno.
+nome atual. Para um administrador, o modelo pode propor a união no mesmo turno.
+
+Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
+com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a
+chamada não nomeia nenhum. As outras operações e as propostas de página continuam
+restritas ao projeto aberto.
+
+As ferramentas de leitura do assistente aceitam um desses ids no lugar do nome do
+projeto. Assim o modelo abre cada um e diz em que diferem. O id abre o que o nome
+abriria: o de um projeto que a pessoa não pode ler é respondido como o de nenhum. As
+fontes de uma resposta trazem o nome do projeto, nunca o id.
 
 ## 5. Limites e paginação
 
