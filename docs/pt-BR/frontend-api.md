@@ -1180,7 +1180,9 @@ ignora a lista.
   também pode ter como alvo um projeto mencionado na última pergunta em que a
   pessoa tenha escrita. Mencionar uma página permite propor mudança somente nela:
   em nenhuma outra página do projeto dela, e sem criá-la quando não existe.
-  Operações de administrador ficam no projeto do `scope`.
+  `merge_project`, `rename_project` e `move_project` aceitam um projeto mencionado na
+  última pergunta, de qualquer tela; as outras operações de administrador ficam no
+  projeto do `scope`.
 - **Perguntas anteriores** mantêm suas menções no histórico enviado ao modelo.
   Envie-as em todo turno. Só as da última pergunta guiam o turno.
 
@@ -1261,6 +1263,157 @@ imagens ou não, recebe `400` com o código `body_too_large` em vez de
 `images_unavailable`: o servidor não o lê até o fim. O código só sai nesse caso. Com
 as imagens disponíveis, um corpo com mais de 64 KiB de texto recebe `400` com `error`
 e sem `code`.
+
+### 4.21 Operações do assistente
+
+```
+GET /api/v1/assistant/operations
+```
+
+As operações que quem chama pode executar, com o que um cliente precisa para
+mostrar uma operação proposta e executá-la. O acesso é o das outras rotas do
+assistente. Quem não pode executar nenhuma recebe `{ "operations": [] }`. A
+resposta não depende de haver um LLM configurado e nunca fica em cache.
+
+Esta é a entrada de `merge_project`; as outras têm os mesmos campos:
+
+```json
+{
+  "operations": [
+    {
+      "id": "merge_project",
+      "group": "project",
+      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "arguments": [
+        { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
+        { "name": "from", "type": "project", "required": true, "max_chars": 300 },
+        { "name": "into", "type": "project", "required": true, "max_chars": 300 }
+      ],
+      "scope": "two_projects",
+      "permission": "admin",
+      "method": "POST",
+      "path": "/admin/merge-project",
+      "request": [
+        { "name": "workspace", "in": "body", "argument": "workspace" },
+        { "name": "from_project_id", "in": "body", "argument": "from" },
+        { "name": "into_project_id", "in": "body", "argument": "into" },
+        { "name": "confirm", "in": "body", "value": true }
+      ],
+      "preview": { "confirm": false },
+      "undo": "none",
+      "confirmation": "typed",
+      "typed_field": "from",
+      "secret": false
+    }
+  ]
+}
+```
+
+| Campo | Significado |
+|---|---|
+| `group` | `project`, `session`, `people`, `maintenance` ou `proposal`; ainda não há operação em `session` nem em `people` |
+| `arguments` | o que o modelo preenche: `type` é `text`, `boolean`, `pending_id`, `workspace`, `project_name`, `project` (um nome ou um id) ou `new_name`; `max_chars` é `null` onde o motor não impõe limite |
+| `scope` | `server`, `project` ou `two_projects`: o que uma execução alcança sem os argumentos opcionais. `embed` com `all_projects: true` vai além do `project`, veja abaixo |
+| `permission` | o que a rota exige; hoje, sempre `admin` |
+| `method`, `path` | a rota que executa, a partir da raiz do servidor e não de `/api/v1`; com um caminho base, coloque-o antes |
+| `request` | para onde vai cada campo do `body` do cartão: `in` é `body`, `query` ou `path` (o `{nome}` de `path`). `argument` diz de que argumento vem o valor; `value` é um valor fixo |
+| `preview` | os campos do corpo a trocar para pedir uma prévia à mesma rota; `null` quando não há prévia |
+| `undo` | `checkpoint` (página por página, com `/admin/restore-page`), `inverse` (a mesma operação no sentido contrário), `not_needed` (não apaga nem muda conteúdo de ninguém: `commit`, `embed` e `compact`) ou `none` (altera algo e não tem volta) |
+| `confirmation`, `typed_field` | `button`, ou `typed`: a pessoa digita o valor que o `target` do cartão tem em `typed_field`, que é `null` para `button` |
+| `secret` | a resposta da rota traz um segredo, mostrado uma vez. O catálogo nunca tem o valor. Ainda não há operação com segredo |
+
+O turno propõe uma operação com o evento `proposal`, que tem a mesma forma para
+todas:
+
+```json
+{
+  "id": "0199c1f0-0000-7000-8000-000000000001",
+  "action": "operation",
+  "operation": "merge_project",
+  "summary": "\"beta-api\" goes away and everything it has moves into \"acme-api\", which stays. Workspace: \"default\".",
+  "target": {
+    "workspace": "default",
+    "from": "beta-api",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into": "acme-api",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a"
+  },
+  "body": {
+    "workspace": "default",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a",
+    "confirm": true
+  },
+  "preview": true
+}
+```
+
+Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
+para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e
+o projeto na query e o id no caminho. O motor não executa nada no turno. A rota
+confere a permissão de novo quando o cliente a chama, e uma sessão por cookie
+precisa do cabeçalho CSRF.
+
+`merge_project`, `rename_project` e `move_project` sempre enviam ids de projeto. Um
+projeto renomeado depois da proposta continua sendo o do cartão, e um apagado
+desde então recebe `404`. O `summary` delas é escrito pelo motor, em inglês;
+`target` traz os mesmos fatos para o cliente que escreve o próprio texto. A prévia
+de uma união responde com as contagens (`page_versions`, `sessions`,
+`observations`, `handoffs`, `workstreams`, `page_conflicts`) e `dry_run: true`. O
+assistente nunca propõe mover para um workspace em que um projeto, ou vários,
+respondem pelo mesmo nome, até onde a pessoa pode ler. Quando quem responde é um que
+ela não pode ler, a rota recusa o cartão: com `409` se é um projeto só, e com `400`
+se vários têm o nome.
+
+Nesses resumos, o nome longo de um projeto perde o meio, e o que tem caracteres que
+não se veem fica sem eles. Nesses casos, o fim do id do projeto vem em seguida, como
+em `(id …1a2b3c4d)`. O `target` sempre traz o nome inteiro, como está gravado:
+mostre-o como texto. O nome novo de uma renomeação ou de uma mudança nunca é
+cortado. O motor recusa o que tem caractere invisível, aspas duplas ou espaço nas
+pontas ou ao lado de outro.
+
+Respostas diferentes de `200` que um cliente encontra nessas operações:
+
+- **`merge_project` com sessão aberta em `from`:** `409`, também na prévia, com o
+  motivo em `error`. Passa quando a sessão termina. Uma execução gerenciada ainda
+  ativa em `from` recebe o mesmo.
+- **`move_project` do projeto da sessão ativa:** `409`, com o motivo em `error`. O
+  cartão nunca envia `force`.
+- **`compact`:** `202` com o trabalho em andamento, porque o `body` leva
+  `background: true`. Leia como termina em `GET /admin/compact`: `state` passa de
+  `running` a `succeeded` ou `failed`, com `report` ou `error`. Outro pedido
+  enquanto ele roda recebe `409`, com o trabalho em andamento em `job`.
+- **`embed` com `all_projects: true` no `body`:** cobre todos os projetos do
+  workspace, embora o catálogo diga `scope: "project"` e o `target` nomeie um só. O
+  cliente deve dizer isso no cartão. O assistente só o propõe sem projeto aberto.
+
+Quando vários projetos respondem por um nome, o modelo recebe id, nome, workspace,
+identidade do repositório e número de páginas e de sessões de cada um, e só dos que
+a pessoa pode ler. `merge_project`, `rename_project` e `move_project` não escolhem
+entre eles, nem passam por cima de um projeto vazio que tem o nome: só aceitam um
+pelo nome quando ele se chama exatamente assim e os outros diferem dele em
+maiúsculas. Um nome antigo com um só projeto por trás é aceito, e o cartão traz o
+nome atual. O mesmo nome em dois workspaces também é listado, seja qual for o projeto
+aberto, a não ser que a chamada informe o workspace, que a última pergunta mencione com
+"@" um só projeto com esse nome, ou que o projeto aberto seja ele mesmo o nomeado e a
+conversa não cite outro com esse nome, por uma página ou em pergunta anterior. O
+destino de uma união é procurado ao lado da origem.
+
+Quando o projeto do cartão, ou o destino de uma união, tem um homônimo em outro
+workspace, o `target` traz também `same_name`: uma lista de `{ "name", "workspace" }`
+com os que a pessoa pode ler. Mostre-a, porque só o workspace os distingue. O campo
+não vem quando não há nenhum, e não faz parte do `body`. Para um administrador, o modelo pode propor a união no mesmo turno.
+
+Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
+com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a
+chamada não nomeia nenhum. As outras operações e as propostas de página continuam
+restritas ao projeto aberto.
+
+As ferramentas de leitura do assistente aceitam um desses ids no lugar do nome do
+projeto. Assim o modelo abre cada um e diz em que diferem. O id abre o que o nome
+abriria: o de um projeto que a pessoa não pode ler é respondido como o de nenhum. As
+fontes de uma resposta trazem o nome do projeto, nunca o id, e o modelo é instruído a
+não escrever ids no texto.
 
 ## 5. Limites e paginação
 

@@ -6,6 +6,7 @@
 //! so a new file must be declared here (`scripts/check-test-suites.*` enforces it).
 
 mod assistant_images_e2e;
+mod assistant_operations_e2e;
 mod auth_default_e2e;
 mod auth_device_timeout;
 mod autoscope_env;

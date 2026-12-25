@@ -1197,7 +1197,9 @@ ignores the list.
   also target a project mentioned in the last question that the person can write.
   Mentioning a page there lets the turn propose a change to that page only: no
   other page of its project, and no creation when the page does not exist.
-  Administrator operations stay in the project of the `scope`.
+  `merge_project`, `rename_project` and `move_project` take a project mentioned in the
+  last question, from any screen; the other administrator operations stay in the
+  project of the `scope`.
 - **Earlier questions** keep their mentions in the history sent to the model. Send
   them on every turn. Only those of the last question guide the turn.
 
@@ -1275,6 +1277,157 @@ While images are unavailable, any body over 64 KiB, images included, gets a `400
 with the code `body_too_large` instead of `images_unavailable`: the server does not
 read it to the end. The code appears only then. While images are available, a body
 with more than 64 KiB of text gets a `400` with `error` and no `code`.
+
+### 4.21 Assistant operations
+
+```
+GET /api/v1/assistant/operations
+```
+
+The operations the caller may run, with what a client needs to show a proposed
+one and to run it. Sign-in is the one of the other assistant routes. A caller who
+may run none gets `{ "operations": [] }`. The answer does not depend on an LLM
+being configured, and is never cached.
+
+This is the entry of `merge_project`; the others have the same fields:
+
+```json
+{
+  "operations": [
+    {
+      "id": "merge_project",
+      "group": "project",
+      "description": "join two projects of one workspace, such as two that answer to the same name: `from` goes away and everything it has moves into `into`",
+      "arguments": [
+        { "name": "workspace", "type": "workspace", "required": false, "max_chars": null },
+        { "name": "from", "type": "project", "required": true, "max_chars": 300 },
+        { "name": "into", "type": "project", "required": true, "max_chars": 300 }
+      ],
+      "scope": "two_projects",
+      "permission": "admin",
+      "method": "POST",
+      "path": "/admin/merge-project",
+      "request": [
+        { "name": "workspace", "in": "body", "argument": "workspace" },
+        { "name": "from_project_id", "in": "body", "argument": "from" },
+        { "name": "into_project_id", "in": "body", "argument": "into" },
+        { "name": "confirm", "in": "body", "value": true }
+      ],
+      "preview": { "confirm": false },
+      "undo": "none",
+      "confirmation": "typed",
+      "typed_field": "from",
+      "secret": false
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `group` | `project`, `session`, `people`, `maintenance` or `proposal`; no operation is in `session` or `people` yet |
+| `arguments` | what the model fills in: `type` is `text`, `boolean`, `pending_id`, `workspace`, `project_name`, `project` (a name or an id) or `new_name`; `max_chars` is `null` where the engine sets no limit |
+| `scope` | `server`, `project` or `two_projects`: what a run touches with the arguments left out. `embed` with `all_projects: true` goes past its `project`, see below |
+| `permission` | what the route asks for; today always `admin` |
+| `method`, `path` | the route that runs it, from the server's root and not from `/api/v1`; behind a base path, put the base path before it |
+| `request` | where each field of the card's `body` goes: `in` is `body`, `query` or `path` (the `{name}` of `path`). `argument` says which argument the value comes from; `value` is a fixed one |
+| `preview` | the fields of the body to change to ask the same route for a preview; `null` when there is none |
+| `undo` | `checkpoint` (page by page, with `/admin/restore-page`), `inverse` (the same operation the other way), `not_needed` (it deletes and changes nobody's content: `commit`, `embed` and `compact`) or `none` (it changes something and there is no way back) |
+| `confirmation`, `typed_field` | `button`, or `typed`: the person types the value that the card's `target` has in `typed_field`, which is `null` for `button` |
+| `secret` | the route's answer has a secret, shown once. The catalog never has its value. No operation has one yet |
+
+A turn proposes an operation with the `proposal` event, whose shape is the same
+for all of them:
+
+```json
+{
+  "id": "0199c1f0-0000-7000-8000-000000000001",
+  "action": "operation",
+  "operation": "merge_project",
+  "summary": "\"beta-api\" goes away and everything it has moves into \"acme-api\", which stays. Workspace: \"default\".",
+  "target": {
+    "workspace": "default",
+    "from": "beta-api",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into": "acme-api",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a"
+  },
+  "body": {
+    "workspace": "default",
+    "from_project_id": "0199c1f0-0000-7000-8000-00000000000b",
+    "into_project_id": "0199c1f0-0000-7000-8000-00000000000a",
+    "confirm": true
+  },
+  "preview": true
+}
+```
+
+Take the method and the path from this route, never from the event. Send each
+field of `body` where `request` says: `approve_pending` and `reject_pending` take
+the workspace and the project in the query and the id in the path. The engine runs
+nothing in the turn. The route checks the permission again when the client calls
+it, and a cookie session needs the CSRF header.
+
+`merge_project`, `rename_project` and `move_project` always send project ids. A
+project renamed after the proposal is still the one the card is about, and one
+deleted since then gets a `404`. Their `summary` is written by the engine, in
+English; `target` has the same facts for a client that writes its own text. The
+preview of a merge answers with the counts (`page_versions`, `sessions`,
+`observations`, `handoffs`, `workstreams`, `page_conflicts`) and `dry_run: true`.
+The assistant never proposes a move to a workspace where a project, or several,
+answer to the same name, as far as the person may read. When one that the person may
+not read does, the route refuses the card: with a `409` for one project and with a
+`400` when several share the name.
+
+In those summaries a project's name that is long loses its middle, and one with
+characters that are not seen loses them. The end of the project's id then follows
+it, as in `(id …1a2b3c4d)`. `target` always has the whole name, as stored: show it
+as text. The new name of a rename or a move is never cut. The engine refuses one
+with an invisible character, a double quote, or a space at its ends or next to
+another.
+
+Answers other than a `200` that a client meets with these operations:
+
+- **`merge_project` with an open session in `from`:** `409`, for the preview too,
+  with the reason in `error`. It passes once the session ends. A managed run still
+  active in `from` gets the same.
+- **`move_project` of the project of the active session:** `409`, with the reason
+  in `error`. The card never sends `force`.
+- **`compact`:** `202` with the job in progress, since its `body` has
+  `background: true`. Read how it ends in `GET /admin/compact`: `state` goes from
+  `running` to `succeeded` or `failed`, with `report` or `error`. Another one while
+  it runs gets a `409` with the running job in `job`.
+- **`embed` with `all_projects: true` in `body`:** it covers every project of the
+  workspace, although the catalog says `scope: "project"` and `target` names one.
+  A client should say so in the card. The assistant proposes it only without an
+  open project.
+
+When several projects answer to a name, the model is told their id, name,
+workspace, repository identity and number of pages and sessions, and only of those
+the person may read. `merge_project`, `rename_project` and `move_project` do not
+choose among them, not even past an empty project that has the name: they take one
+by name only when it is called exactly that and the others differ from it in case.
+A former name with one project behind it is accepted, and the card has the name of
+now. The same name in two workspaces is listed too, whatever project is open, unless
+the call says the workspace, the last question mentions with "@" only one project of
+that name, or the open project is itself the one named and the conversation cites no
+other of that name, by a page or in an earlier question. The destination of a merge is
+looked for beside its source.
+
+When the card's project, or the destination of a merge, has a namesake in another
+workspace, `target` also has `same_name`: a list of `{ "name", "workspace" }` with
+the ones the person may read. Show it, since only the workspace tells them apart. The
+field is absent when there is none, and is not part of `body`. For an administrator, the model can propose the merge in the same turn.
+
+These three operations work from any screen, on the projects the person names: with
+a project open, `target` may name others. The open one is meant only when the call
+names none. The other operations and the page proposals stay with the open project.
+
+The assistant's reading tools take one of those ids in place of a project's name, so
+the model can open each project and say how they differ. An id opens what the name
+would: one of a project the person may not read is answered like one of nothing. The
+sources of an answer name the project and never give its id, and the model is told to
+keep ids out of its text.
 
 ## 5. Limits and pagination
 

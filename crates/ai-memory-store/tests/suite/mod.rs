@@ -29,6 +29,7 @@ mod pinned_pages;
 mod profile;
 mod project_activity;
 mod project_authz;
+mod project_candidates;
 mod project_link_graph;
 mod reader_pool_bounds;
 mod reclaim_ledger_versions;

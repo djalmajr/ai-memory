@@ -54,8 +54,9 @@ use ai_memory_core::{
 };
 use ai_memory_llm::{AdmissionWaitMeter, ChatMessage, ChatRequest, LlmError, LlmProvider, Role};
 use ai_memory_store::{
-    AutoImproveProposalStatus, PageFilter, ProjectAccess, ReadableProjects, ScopeCaller,
-    lookup_existing_scope_guarded_for_caller,
+    AutoImproveProposalStatus, PageFilter, ProjectAccess, ProjectCandidate, ReadableProjects,
+    ScopeCaller, ScopeResolutionError, lookup_existing_scope_guarded_for_caller,
+    lookup_existing_workspace, lookup_project_id_guarded_for_caller,
 };
 use axum::Json;
 use axum::body::Body;
@@ -69,6 +70,9 @@ use serde::{Deserialize, Serialize};
 
 use super::answer_guard::{AnswerGuard, FakeBlock};
 use super::assistant_images::{self, Accepted, FirstOf, ImageRefusal, ImageStatus, SentImages};
+use super::assistant_operations::{
+    self as operations, Check, Kind, Operation, Permissions, Values, tool_lines,
+};
 use crate::slots::Slot;
 use crate::state::WebState;
 
@@ -136,6 +140,9 @@ const ENGINE_QUERY_CHARS: usize = 200;
 /// The same call asked for again this many times in a row ends the planning: the
 /// model has nothing else to look at.
 const MAX_REPEATS_IN_A_ROW: usize = 2;
+
+/// Steps left when a turn that only read is asked for the proposal it owes.
+const STEPS_KEPT_FOR_A_PROPOSAL: usize = 2;
 /// Times one turn gives a decision to answer back to the model, whatever the
 /// reasons: something still missing, a refused proposal, nothing searched, no
 /// source named, or a change asked for and never proposed. Each reason is also
@@ -415,6 +422,15 @@ impl From<OwedStep> for TurnStep {
     }
 }
 
+/// The args of `propose_operation` for a call made to `operation` itself, with
+/// its params in `params` or on their own.
+fn operation_call(operation: &str, mut args: serde_json::Value) -> serde_json::Value {
+    let mut take = |name: &str| args.as_object_mut().and_then(|args| args.remove(name));
+    let summary = take("summary").unwrap_or_else(|| "".into());
+    let params = take("params").unwrap_or(args);
+    serde_json::json!({"operation": operation, "params": params, "summary": summary})
+}
+
 impl TurnStep {
     /// A step that names a tool called `answer`, or the call that proposes
     /// nothing, decided to answer.
@@ -463,6 +479,19 @@ impl TurnStep {
                         .collect(),
                 }
             }
+            // The operations are listed among the tools, and a model may call
+            // one by its name: it is that proposal, with the same checks.
+            Self::Tool {
+                missing,
+                asks_for_change,
+                tool,
+                args,
+            } if operations::find(tool.trim()).is_some() => Self::Tool {
+                missing,
+                asks_for_change,
+                args: operation_call(tool.trim(), args),
+                tool: "propose_operation".to_owned(),
+            },
             step => step,
         }
     }
@@ -579,78 +608,13 @@ struct ProposeDeleteArgs {
     project: Option<String>,
 }
 
-/// `propose_operation` args. `params` is decoded again for the selected
-/// operation below, with `deny_unknown_fields` on each operation's own shape.
+/// `propose_operation` args. `params` is checked against the arguments the
+/// catalog declares for the operation.
 #[derive(Debug, Deserialize)]
 struct ProposeOperationArgs {
     operation: String,
     params: serde_json::Value,
     summary: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CommitOperationParams {
-    message: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmptyOperationParams {}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LintOperationParams {
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    no_llm: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct EmbedOperationParams {
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    reembed: bool,
-    #[serde(default)]
-    all_projects: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ForgetSweepOperationParams {
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    project: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PendingOperationParams {
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    project: Option<String>,
-    id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RejectPendingOperationParams {
-    #[serde(default)]
-    workspace: Option<String>,
-    #[serde(default)]
-    project: Option<String>,
-    id: String,
-    #[serde(default)]
-    reason: String,
 }
 
 /// One citation object of the `answer` event: a source the turn actually read.
@@ -844,10 +808,9 @@ struct TurnContext {
     /// `propose_*` tools accordingly. Meaningful only with `scope`: without
     /// a scope the grant is checked per proposal target instead.
     scope_write: bool,
-    /// The same admin capability decision as the `/admin` gate, computed
-    /// once for this turn. Operation proposals use it without a second
-    /// authorization table.
-    admin: bool,
+    /// The same capability decision as the `/admin` gate, computed once for
+    /// this turn: which operations of the catalog the person may propose.
+    permissions: Permissions,
     /// On a turn without a scope, projects the person may read: the names a
     /// tool can be pointed at.
     projects: ReadableProjects,
@@ -877,13 +840,25 @@ struct Mentions {
     pages: Vec<MentionedPage>,
     /// The projects that do not exist or that the person may not read.
     unavailable: Vec<String>,
+    /// The workspace and project, as sent, of each page of the last question
+    /// and of each mention of an earlier one. They guide no call; they only
+    /// say that the conversation was also about that project.
+    cited: Vec<(String, String)>,
 }
 
 impl TurnContext {
+    /// Whether the person may run some operation of the catalog.
+    fn runs_operations(&self) -> bool {
+        self.permissions.offered().next().is_some()
+    }
+
     /// Whether the prompt of this turn offers some proposal tool. Without a
     /// scope the grant is only known per target, so they are offered.
     fn offers_proposals(&self) -> bool {
-        self.scope.is_none() || self.scope_write || self.admin || self.mentions.writable()
+        self.scope.is_none()
+            || self.scope_write
+            || self.runs_operations()
+            || self.mentions.writable()
     }
 }
 
@@ -1339,26 +1314,9 @@ pub(super) async fn turn_handler(
     let owner = super::api::owner_filter_for(actor.clone());
     let level = auth.map(|Extension(level)| level);
     let viewer = viewer.map(|Extension(viewer)| viewer);
-    // Keep this decision identical to `require_root_for_multiuser_admin`:
-    // operator distinction is read per turn, then the capability is checked
-    // with the resulting boolean. Fail closed if that distinction cannot be
-    // determined rather than accidentally offering server operations.
-    let admin = match state
-        .reader
-        .distinguishes_operators(state.trusted_proxy_identity)
-        .await
-    {
-        Ok(distinguishes) => level
-            .unwrap_or(AuthLevel::Anonymous)
-            .authorize(Capability::Admin, distinguishes)
-            .is_ok(),
-        Err(error) => {
-            tracing::error!(%error, "assistant admin authorization could not determine operators");
-            return super::api::json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "admin authorization unavailable: could not verify user configuration",
-            );
-        }
+    let permissions = match Permissions::of(&state, level).await {
+        Ok(permissions) => permissions,
+        Err(response) => return *response,
     };
     // F1: the whole turn authorizes under the proxy-aware caller. A
     // non-root trusted-proxy bearer has no `AuthorizedViewer`; as
@@ -1392,7 +1350,6 @@ pub(super) async fn turn_handler(
                 // The same mapping `api::lookup_project` renders, kept here
                 // because the caller-aware variant returns the raw error.
                 Err(err) => {
-                    use ai_memory_store::ScopeResolutionError;
                     return match err {
                         ScopeResolutionError::ProjectNotFoundInWorkspace { project, .. } => {
                             super::api::json_error(
@@ -1478,7 +1435,7 @@ pub(super) async fn turn_handler(
         session_owner,
         scope,
         scope_write,
-        admin,
+        permissions,
         projects,
         named_projects,
         mentions: Mentions::default(),
@@ -1673,10 +1630,15 @@ async fn resolve_mentions(
         Some((last, earlier)) => (last.as_slice(), earlier),
         None => return Mentions::default(),
     };
+    let pages = last.iter().filter(|mention| mention.path.is_some());
+    let cited = earlier.iter().flatten().chain(pages);
+    let cited = cited.map(|mention| (mention.workspace.clone(), mention.project.clone()));
+    let cited = cited.collect();
     let earlier = earlier.iter().any(|mentions| !mentions.is_empty());
     let mut resolved = Mentions {
         any: earlier || !last.is_empty(),
         earlier,
+        cited,
         ..Mentions::default()
     };
     for mention in last {
@@ -1943,6 +1905,9 @@ struct Planning<'a> {
     /// Whether the last message asks for a change, as the model last said. Text
     /// it read may have led it to say so: nothing states it as a fact.
     change_asked: Option<bool>,
+    /// The model said that the last message asks for no change, and took that
+    /// back once it had text of a page: the page may have asked, not the person.
+    change_from_a_page: bool,
     /// The model has said that it proposes nothing.
     declined: bool,
     /// Why, when it says that a change was asked for.
@@ -2002,6 +1967,7 @@ async fn run_turn(
         asked_to_propose: false,
         send_backs: 0,
         change_asked: None,
+        change_from_a_page: false,
         declined: false,
         why_not_proposed: String::new(),
         cited: Vec::new(),
@@ -2043,6 +2009,15 @@ impl Planning<'_> {
                 }
                 break;
             }
+            // A model that keeps reading never decides to answer: without this
+            // the turn would end out of steps with nothing proposed. What is
+            // left is for the proposal and for one more after a refusal.
+            if self.send_backs == 0
+                && self.steps + STEPS_KEPT_FOR_A_PROPOSAL >= MAX_TURN_STEPS
+                && self.lacks_a_proposal()
+            {
+                self.ask_for_the_proposal();
+            }
             let Some(step) = self.decide(llm).await? else {
                 // What the decision given back cites may be known only by name.
                 let citations = std::mem::take(&mut self.cited);
@@ -2058,7 +2033,7 @@ impl Planning<'_> {
                     tool,
                     args,
                 } => {
-                    self.change_asked = asks_for_change.or(self.change_asked);
+                    self.note_change(asks_for_change);
                     self.messages.push(ChatMessage::assistant(echo_call(
                         &missing,
                         self.asked_for_a_change(),
@@ -2075,7 +2050,7 @@ impl Planning<'_> {
                     only_about_images,
                     citations,
                 } => {
-                    self.change_asked = asks_for_change.or(self.change_asked);
+                    self.note_change(asks_for_change);
                     let proposes_nothing = why_not_proposed.is_some();
                     if let Some(reason) = why_not_proposed {
                         self.declined = true;
@@ -2169,7 +2144,7 @@ impl Planning<'_> {
             let (summary, block) = read_page_at(
                 self.state,
                 ctx,
-                (&mention.workspace, &mention.project),
+                &ReadTarget::named((mention.workspace.clone(), mention.project.clone())),
                 path,
                 max,
                 &mut self.sources,
@@ -2238,6 +2213,19 @@ impl Planning<'_> {
         self.send_backs < MAX_SEND_BACKS && self.time_for_one_more_step()
     }
 
+    /// Take what a step says of the person asking for a change.
+    fn note_change(&mut self, asks_for_change: Option<bool>) {
+        // The tools that return the text of a page. A list (`recent`, `sessions`)
+        // has only names, and a model that first said "no change" often lists and
+        // then corrects itself: that one still gets its second chance.
+        let reads_text = |tool: &str| matches!(tool, "read_page" | "search" | "briefing");
+        let has_text =
+            !self.sources.reads.is_empty() || self.calls.iter().any(|(tool, _)| reads_text(tool));
+        self.change_from_a_page |=
+            has_text && self.change_asked == Some(false) && asks_for_change == Some(true);
+        self.change_asked = asks_for_change.or(self.change_asked);
+    }
+
     /// Whether the model last said that the person asks for a change.
     fn asked_for_a_change(&self) -> bool {
         self.change_asked == Some(true)
@@ -2248,6 +2236,7 @@ impl Planning<'_> {
     /// [`Self::not_ready`].
     fn lacks_a_proposal(&self) -> bool {
         self.asked_for_a_change()
+            && !self.change_from_a_page
             && !self.asked_to_propose
             && !self.proposing()
             && !self.not_permitted
@@ -2257,7 +2246,7 @@ impl Planning<'_> {
 
     fn ask_for_the_proposal(&mut self) {
         self.asked_to_propose = true;
-        self.send_back(nothing_proposed(&self.question));
+        self.send_back(nothing_proposed(&self.question, self.ctx.runs_operations()));
     }
 
     /// Whether a decision to answer goes back to the model, once per turn and
@@ -2378,14 +2367,29 @@ impl Planning<'_> {
                 break;
             }
             self.engine_reads += 1;
+            let project = self.project_of(&page).await;
             let args = serde_json::json!({
                 "path": page.path,
                 "workspace": page.workspace,
-                "project": page.project,
+                "project": project,
             });
             self.run_tool("read_page", args).await?;
         }
         Ok(())
+    }
+
+    /// How a read names the project of a page the turn was shown: by its name,
+    /// or by its id when others answer to that name too.
+    async fn project_of(&self, page: &SeenPage) -> String {
+        let (state, ctx) = (self.state, self.ctx);
+        let (workspace, project) = (&page.workspace, &page.project);
+        if grant_target(state, ctx, workspace, project).await.is_err()
+            && let Ok(found) = candidates(state, ctx, Some(workspace), project).await
+            && let Some(shown) = found.iter().find(|one| one.project == *project)
+        {
+            return shown.project_id.to_string();
+        }
+        project.clone()
     }
 
     fn into_evidence(self, citations: Vec<String>, limited: bool) -> Evidence {
@@ -2596,7 +2600,10 @@ impl Planning<'_> {
         if proposing {
             // A refusal may ask for the page to be read again.
             self.calls.retain(|(tool, _)| tool != "read_page");
-            self.proposal_refused = block_status(&block) == "error";
+            // Which of two is meant is for the person to say, not for the model
+            // to fix.
+            self.proposal_refused = matches!(block_status(&block), "error" | "ambiguous")
+                && !block.contains(ASK_WHICH_WORKSPACE);
             // It proposes after all: why it did not before no longer holds.
             self.why_not_proposed.clear();
         }
@@ -3063,24 +3070,43 @@ fn system_prompt(ctx: &TurnContext) -> String {
         }
         mentions_block.push_str(&mention_propose_rules(ctx));
     }
-    let (operation_lines, operation_rules) = if ctx.admin {
-        (
-            OPERATION_TOOL_LINE.to_string(),
+    let operation_lines = tool_lines(ctx.permissions.offered());
+    let mut operation_rules = String::new();
+    if ctx.runs_operations() {
+        operation_rules.push_str(
             "- A propose_operation call never executes anything: it emits a proposal \
-             the person confirms in their panel, and nothing changes until they do.\n"
-                .to_string(),
-        )
-    } else {
-        (
-            String::new(),
-            format!(
-                "- Server administration operations ({ADMIN_OPERATIONS}) require an \
-                 administrator, and this person is not one. If they ask to run one, do not \
-                 search for it or propose a page about it: answer that only an administrator \
-                 can run server operations.\n"
-            ),
-        )
-    };
+             the person confirms in their panel, and nothing changes until they do.\n\
+             - A result marked `ambiguous` means that several projects answer to one name. When \
+             the question is about that, say which ones they are and what each one has; to tell \
+             how they differ, first read each one by its id. When they \
+             look like the same project, propose merge_project in this same turn, with their ids. \
+             Keep the one with the repository identity, or else the one with more pages.\n\
+             - merge_project, rename_project and move_project take any project the person names, \
+             whatever project is open. Leave `project` out only for the open one.\n\
+             - A request to join, rename or move projects is answered with that call as your \
+             first step, with the names as the person wrote them. Read, list and search nothing \
+             before it: it needs no id, and it says itself when a name belongs to more than one \
+             project. \"Join @a into @b\", with projects mentioned, is merge_project, never a \
+             change of their pages. To join, merge or unite one into another is always \
+             merge_project, also when only the first is said to be a project or has its workspace \
+             said; move_project is only for when the person says that the destination is a \
+             workspace.\n\
+             - Pass `workspace` in it only when the person said which one, in words or by \
+             mentioning the project. The workspace of the open project does not say it. When the \
+             name is in two workspaces and they did not say which, do not choose: answer by \
+             asking which one.\n",
+        );
+    }
+    let withheld = ctx.permissions.withheld();
+    if !withheld.is_empty() {
+        operation_rules.push_str(&format!(
+            "- Server administration operations ({}) require an \
+             administrator, and this person is not one. If they ask to run one, do not \
+             search for it or propose a page about it: answer that only an administrator \
+             can run server operations.\n",
+            withheld.join(", ")
+        ));
+    }
     let image_rules = image_planning_rules(ctx);
     let role = if ctx.offers_proposals() {
         "answering the signed-in person's question about their memory wiki, or proposing the \
@@ -3140,6 +3166,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          `citations` list: the answer will say that it was not found, never that \
          it does not exist.\n\
          - Keep tool calls to a minimum: each one costs time and money.\n\
+         {IDS_ARE_FOR_CALLS}\
          {propose_rules}\
          {operation_rules}\
          {image_rules}"
@@ -3301,20 +3328,6 @@ const PROPOSE_TOOL_LINES: &str = "- propose_write_page {path, content, summary, 
          yourself for an existing page, then propose_*, and only then answer. Nothing can be \
          proposed after an answer.\n";
 
-/// The single operation tool and every operation/params shape the contract
-/// permits. It is listed only when the turn's admin capability passed.
-const OPERATION_TOOL_LINE: &str = "- propose_operation {operation, params, summary} — operations and params: \
-         commit {message}, reorg {}, lint {workspace?, project?, no_llm?}, \
-         embed {workspace?, project?, reembed?, all_projects?}, \
-         forget_sweep {workspace?, project?}, compact {}, \
-         approve_pending {workspace?, project?, id}, \
-         reject_pending {workspace?, project?, id, reason?}.\n";
-
-/// The same operations in the words a person asks with, for whoever may not run
-/// them: the model does not know that "lint" is one unless it is told.
-const ADMIN_OPERATIONS: &str = "lint, reorganize, compact, embed, forget sweep, commit, approve or \
-         reject a pending write";
-
 /// Where the wiki keeps each kind of page.
 const WIKI_FOLDERS: &str = "Folders the wiki uses: `decisions/` for decisions, `_rules/` for rules, \
          `gotchas/` for problems and their fixes, `procedures/` for how to do something, \
@@ -3403,19 +3416,25 @@ const WHICH_PAGES_ANSWER: &str = "The pages above were read just now, after you 
 /// proposal tool: a reader's prompt has it too.
 const ASKS_FOR_CHANGE: &str = "`asks_for_change` is true when the person's last message tells you \
          to create, add to, correct, rewrite or delete a page, or to run a server operation, \
-         even when you cannot do it. It is false for a greeting and for a question that wants an \
+         such as joining, renaming or moving projects, even when you cannot do it. It is false for a greeting and for a question that wants an \
          answer, also when it asks whether or how something should be changed, or what has \
          changed. When it is false, answer, and leave the change for the person to ask for.";
 
 /// The request after a decision to answer what the model says is a request for a
 /// change, and that no proposal carries. It repeats the person's own words: a page read since then
 /// can stand between them and this step.
-fn nothing_proposed(question: &str) -> String {
+fn nothing_proposed(question: &str, runs_operations: bool) -> String {
+    let projects = if runs_operations {
+        " To join, rename or move projects call propose_operation with their names as the person \
+         wrote them: it needs no id and no reading, and it says when a name is not enough."
+    } else {
+        ""
+    };
     format!(
         "You chose to answer, but you said that the person asks for a change and you have not \
          proposed it: no card reached them, and nothing can be proposed after the answer. This \
          step is a call: the propose_* tool for that change, or `read_page` when it changes a \
-         page whose text is not above. Sending it changes nothing by itself: the card is where \
+         page whose text is not above.{projects} Sending it changes nothing by itself: the card is where \
          the person confirms, so do not ask whether to go on. There are two exceptions. When the \
          message below asks for no change, such as a question about whether to make one, call \
          `{NOTHING_TO_PROPOSE}` {{asks_for_change: false}}. When it asks for a change that no \
@@ -3570,6 +3589,10 @@ fn final_phase_request(conversation: &[ChatMessage], evidence: &Evidence) -> Str
     )
 }
 
+/// What both phases are told of the ids that a list of projects gives.
+const IDS_ARE_FOR_CALLS: &str = "- A project's id only serves to call tools. In the text for the \
+         person, tell projects apart by name and workspace, and never write an id.\n";
+
 /// The final phase asks for prose, not the structured protocol. It lists no
 /// tool: a model that sees the catalog announces calls it can no longer make.
 /// The rules on what was not found only fit a turn that looked somewhere.
@@ -3629,13 +3652,15 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
         _ => "",
     };
     let images = if ctx.images { IMAGE_RULES } else { "" };
-    let operations = if ctx.admin {
+    let withheld = ctx.permissions.withheld();
+    let operations = if withheld.is_empty() {
         String::new()
     } else {
         format!(
             "- This person is not an administrator. If they ask to run a server operation \
-             ({ADMIN_OPERATIONS}), say that it did not run because only an administrator can \
-             run it. Never blame a missing tool or a missing page.\n"
+             ({}), say that it did not run because only an administrator can \
+             run it. Never blame a missing tool or a missing page.\n",
+            withheld.join(", ")
         )
     };
     format!(
@@ -3655,6 +3680,7 @@ fn final_phase_system_prompt(ctx: &TurnContext, looked: bool, cards: usize) -> S
          - Never fill a gap with general knowledge or with what is usual elsewhere.\
          {not_found}\n\
          - A result marked not_permitted means the person may not read that project: say so.\n\
+         {IDS_ARE_FOR_CALLS}\
          - {proposed}\n\
          {access}\
          {operations}\
@@ -3693,6 +3719,13 @@ enum ToolRefusal {
     ProxySearchUnavailable,
     /// More than one project the person may read has the name given.
     AmbiguousProject(Vec<String>),
+    /// Several projects the person may read answer to the name given, so the
+    /// name alone reaches none of them. `may_merge` when the person may run the
+    /// operation that joins two.
+    SharedName {
+        candidates: Vec<ProjectCandidate>,
+        may_merge: bool,
+    },
 }
 
 /// One tool result: the step summary, the `<dados>` block for the model,
@@ -3814,6 +3847,111 @@ fn optional_target(
     }
 }
 
+/// A project a read is about, by the names it is shown under.
+struct ReadTarget {
+    workspace: String,
+    project: String,
+    /// Set when the call gave the id: then the names only say what it is
+    /// called, and are never looked up, since others may answer to them.
+    ids: Option<(WorkspaceId, ProjectId)>,
+}
+
+impl ReadTarget {
+    fn named((workspace, project): (String, String)) -> Self {
+        Self {
+            workspace,
+            project,
+            ids: None,
+        }
+    }
+
+    /// The ids of the project, once the person may read it.
+    async fn grant(
+        &self,
+        state: &WebState,
+        ctx: &TurnContext,
+    ) -> Result<(WorkspaceId, ProjectId), ToolRefusal> {
+        match self.ids {
+            Some((_, project)) => readable_by_id(state, ctx, Some(&self.workspace), project)
+                .await?
+                .map(|found| (found.workspace_id, found.project_id))
+                .ok_or(ToolRefusal::NotFound),
+            None => grant_target(state, ctx, &self.workspace, &self.project).await,
+        }
+    }
+}
+
+/// The project `id` stands for, in `workspace` when it is given. One the person
+/// may not read, a reserved scope and an id of nothing are all `None`.
+async fn readable_by_id(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    id: ProjectId,
+) -> Result<Option<ProjectCandidate>, ToolRefusal> {
+    let found = state
+        .reader
+        .readable_project_by_id(ctx.caller, id)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "assistant project lookup by id failed");
+            ToolRefusal::Failed
+        })?
+        .filter(|found| workspace.is_none_or(|workspace| workspace == found.workspace));
+    match found {
+        Some(found) => Ok(may_read(state, ctx, &found).await?.then_some(found)),
+        None => Ok(None),
+    }
+}
+
+/// The guarded lookup of every other target, for a project found by its id or
+/// among the candidates of a name.
+async fn may_read(
+    state: &WebState,
+    ctx: &TurnContext,
+    found: &ProjectCandidate,
+) -> Result<bool, ToolRefusal> {
+    let granted = lookup_project_id_guarded_for_caller(
+        &state.reader,
+        &found.workspace,
+        found.project_id,
+        ctx.caller,
+        ProjectAccess::Read,
+    )
+    .await;
+    match granted.map_err(|error| scope_refusal(ctx, &error)) {
+        Ok(_) => Ok(true),
+        Err(ToolRefusal::Failed) => Err(ToolRefusal::Failed),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Where a read looks. `project` may be the id a list of candidates gave: it
+/// then reaches that project from any screen, as a name does. An id that reaches
+/// nothing goes on as a name, so it is answered like any name nothing has.
+async fn optional_read_target(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    project: Option<&str>,
+    all_projects: bool,
+) -> Result<Option<ReadTarget>, ToolRefusal> {
+    let given = workspace.map(str::trim).filter(|name| !name.is_empty());
+    let id = project.and_then(|project| project.trim().parse::<ProjectId>().ok());
+    if !all_projects
+        && let Some(id) = id
+        && let Some(found) = readable_by_id(state, ctx, given, id).await?
+    {
+        return Ok(Some(ReadTarget {
+            ids: Some((found.workspace_id, found.project_id)),
+            workspace: found.workspace,
+            project: found.project,
+        }));
+    }
+    let named = optional_named_target(state, ctx, workspace, project, all_projects).await?;
+    Ok(named.map(ReadTarget::named))
+}
+
 /// [`optional_target`], where a project named without its workspace is found by
 /// name: the turn's own workspace first, then the single project the person may
 /// read that has the name. One they may not read is never a candidate, in the
@@ -3822,7 +3960,7 @@ fn optional_target(
 /// read there is refused as such; only when it does not exist is the name
 /// looked up. `None` is every project the person may
 /// read, and `all_projects` asks for it on a turn that has a scope.
-async fn optional_read_target(
+async fn optional_named_target(
     state: &WebState,
     ctx: &TurnContext,
     workspace: Option<&str>,
@@ -3962,8 +4100,12 @@ async fn look_target(
     match optional_read_target(state, ctx, workspace, project, all_projects).await {
         Ok(None) if proxy => Err(refusal(tool, ToolRefusal::ProxySearchUnavailable, None)),
         Ok(None) => Ok(LookTarget::Everywhere),
-        Ok(Some((workspace, project))) => {
-            match grant_target(state, ctx, &workspace, &project).await {
+        Ok(Some(target)) => {
+            let granted = target.grant(state, ctx).await;
+            let ReadTarget {
+                workspace, project, ..
+            } = target;
+            match granted {
                 Ok(ids) => {
                     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
                     Ok(if mentioned {
@@ -4058,7 +4200,7 @@ async fn read_target(
     ctx: &TurnContext,
     workspace: Option<&str>,
     project: Option<&str>,
-) -> Result<(String, String), ToolRefusal> {
+) -> Result<ReadTarget, ToolRefusal> {
     optional_read_target(state, ctx, workspace, project, false)
         .await?
         .ok_or(ToolRefusal::MissingScope)
@@ -4083,7 +4225,12 @@ async fn project_by_name(
     // The guarded lookup decides, as for every other target.
     let mut readable = Vec::new();
     for (workspace, project) in found {
-        if grant_target(state, ctx, &workspace, &project).await.is_ok() {
+        // A shared name still counts as found: the lookup that follows says
+        // which projects share it.
+        if matches!(
+            grant_target(state, ctx, &workspace, &project).await,
+            Ok(_) | Err(ToolRefusal::SharedName { .. })
+        ) {
             readable.push((workspace, project));
         }
     }
@@ -4103,7 +4250,12 @@ async fn project_by_name(
                 .collect(),
         ));
     }
-    readable.pop().ok_or(ToolRefusal::NotFound)
+    match readable.pop() {
+        Some(target) => Ok(target),
+        // No project is called that, but several may still answer to it.
+        None => Err(shared_name(ctx, candidates(state, ctx, None, name).await?)
+            .unwrap_or(ToolRefusal::NotFound)),
+    }
 }
 
 /// The same guarded read resolution every `/api/v1` route runs (#708): a
@@ -4117,24 +4269,71 @@ async fn grant_target(
     workspace: &str,
     project: &str,
 ) -> Result<(WorkspaceId, ProjectId), ToolRefusal> {
-    lookup_existing_scope_guarded_for_caller(
+    let found = lookup_existing_scope_guarded_for_caller(
         &state.reader,
         workspace,
         project,
         ctx.caller,
         ProjectAccess::Read,
     )
-    .await
-    .map(|scope| (scope.workspace_id, scope.project_id))
-    .map_err(|e| {
-        if e.is_forbidden() && !ctx.mentions.any {
-            ToolRefusal::NotPermitted
-        } else if e.is_forbidden() || e.is_not_found() {
-            ToolRefusal::NotFound
-        } else {
-            tracing::warn!(error = %e, "assistant tool scope resolution failed");
-            ToolRefusal::Failed
+    .await;
+    match found {
+        Ok(scope) => Ok((scope.workspace_id, scope.project_id)),
+        Err(ScopeResolutionError::ProjectNameAmbiguous { .. }) => {
+            let candidates = candidates(state, ctx, Some(workspace), project).await?;
+            // With fewer than two the others are hidden from this person, and
+            // the answer must not say that they exist: it is the one of a name
+            // that nothing has.
+            Err(shared_name(ctx, candidates).unwrap_or(ToolRefusal::NotFound))
         }
+        Err(e) => Err(scope_refusal(ctx, &e)),
+    }
+}
+
+/// Why a scope could not be used, as every tool says it.
+fn scope_refusal(ctx: &TurnContext, error: &ScopeResolutionError) -> ToolRefusal {
+    if error.is_forbidden() && !ctx.mentions.any {
+        ToolRefusal::NotPermitted
+    } else if error.is_forbidden() || error.is_not_found() {
+        ToolRefusal::NotFound
+    } else {
+        tracing::warn!(%error, "assistant tool scope resolution failed");
+        ToolRefusal::Failed
+    }
+}
+
+/// The projects the person may read that answer to `name`, in one workspace or
+/// in all. One they may not read is never among them.
+async fn candidates(
+    state: &WebState,
+    ctx: &TurnContext,
+    workspace: Option<&str>,
+    name: &str,
+) -> Result<Vec<ProjectCandidate>, ToolRefusal> {
+    let workspace = match workspace {
+        Some(workspace) => Some(
+            lookup_existing_workspace(&state.reader, workspace)
+                .await
+                .map_err(|error| scope_refusal(ctx, &error))?,
+        ),
+        None => None,
+    };
+    state
+        .reader
+        .projects_answering_to(ctx.caller, workspace, name, SAME_NAME_LIMIT)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "assistant project candidates lookup failed");
+            ToolRefusal::Failed
+        })
+}
+
+/// The refusal of a name that more than one of `candidates` answers to.
+fn shared_name(ctx: &TurnContext, candidates: Vec<ProjectCandidate>) -> Option<ToolRefusal> {
+    (candidates.len() > 1).then(|| ToolRefusal::SharedName {
+        candidates,
+        may_merge: operations::find("merge_project")
+            .is_some_and(|merge| ctx.permissions.allows(merge.permission)),
     })
 }
 
@@ -4947,47 +5146,6 @@ async fn tool_propose_delete(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AdminOperation {
-    Commit,
-    Reorg,
-    Lint,
-    Embed,
-    ForgetSweep,
-    Compact,
-    ApprovePending,
-    RejectPending,
-}
-
-impl AdminOperation {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "commit" => Some(Self::Commit),
-            "reorg" => Some(Self::Reorg),
-            "lint" => Some(Self::Lint),
-            "embed" => Some(Self::Embed),
-            "forget_sweep" => Some(Self::ForgetSweep),
-            "compact" => Some(Self::Compact),
-            "approve_pending" => Some(Self::ApprovePending),
-            "reject_pending" => Some(Self::RejectPending),
-            _ => None,
-        }
-    }
-
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Commit => "commit",
-            Self::Reorg => "reorg",
-            Self::Lint => "lint",
-            Self::Embed => "embed",
-            Self::ForgetSweep => "forget_sweep",
-            Self::Compact => "compact",
-            Self::ApprovePending => "approve_pending",
-            Self::RejectPending => "reject_pending",
-        }
-    }
-}
-
 /// Resolve an operation's scope with the page proposal's scope rule, then
 /// return canonical names and ids for the body and pending-write lookup.
 async fn operation_scope_target(
@@ -5038,30 +5196,86 @@ fn no_pending_write(tool: &str) -> ToolOutput {
 fn operation_proposal_event(
     proposals: &mut usize,
     tool: &str,
-    operation: AdminOperation,
+    operation: &Operation,
     summary: &str,
     target: serde_json::Value,
-    body: serde_json::Value,
-    preview: bool,
+    values: &Values,
 ) -> ToolOutput {
     *proposals += 1;
     let id = PageId::new().to_string();
     let summary: String = summary.chars().take(PROPOSAL_SUMMARY_MAX_CHARS).collect();
+    let mut sent = proposal_sent(&id);
+    if let Some(same_name) = target.get("same_name") {
+        sent.push_str(&format!(
+            ". Other projects have the same name in another workspace: {same_name}. Say in the \
+             answer which workspace the card is about, and that these exist"
+        ));
+    }
     (
         format!(
             "proposed {} operation (awaiting confirmation)",
-            operation.name()
+            operation.id
         ),
-        data_block(tool, "ok", &proposal_sent(&id)),
+        data_block(tool, "ok", &sent),
         Some(Proposal::Operation(OperationProposal {
             id,
-            operation: operation.name(),
+            operation: operation.id,
             summary,
             target,
-            body,
-            preview,
+            body: operation.body(values),
+            preview: operation.preview.is_some(),
         })),
     )
+}
+
+/// Why an operation is not proposed.
+enum OperationRefusal {
+    /// A rule of the operation itself; the text is for the model.
+    Invalid(String),
+    /// No project the person may read is what this argument names. One they may
+    /// not read answers the same.
+    NoProject(&'static str),
+    NoPendingWrite,
+    Scope(ToolRefusal, Option<(String, String)>),
+}
+
+impl From<ToolRefusal> for OperationRefusal {
+    fn from(why: ToolRefusal) -> Self {
+        Self::Scope(why, None)
+    }
+}
+
+impl OperationRefusal {
+    fn into_output(self, tool: &str) -> ToolOutput {
+        match self {
+            Self::Invalid(message) => operation_validation_refusal(tool, &message),
+            Self::NoProject(argument) => no_proposal((
+                format!("{tool}: no such project"),
+                data_block(
+                    tool,
+                    "not_found",
+                    &format!(
+                        "`{argument}`: no such project. Pass a name or an id you were given; \
+                         do not guess"
+                    ),
+                ),
+            )),
+            Self::NoPendingWrite => no_pending_write(tool),
+            Self::Scope(why, target) => refused(
+                tool,
+                why,
+                target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
+            ),
+        }
+    }
+}
+
+/// What the card says of an operation whose names were resolved.
+struct OperationPlan {
+    target: serde_json::Value,
+    /// The engine's own words, where the card must say exactly what changes.
+    /// The model's reason is shown otherwise.
+    summary: Option<String>,
 }
 
 async fn tool_propose_operation(
@@ -5071,10 +5285,15 @@ async fn tool_propose_operation(
     args: serde_json::Value,
     proposals: &mut usize,
 ) -> ToolOutput {
+    let permission = args
+        .get("operation")
+        .and_then(serde_json::Value::as_str)
+        .and_then(operations::find)
+        .map_or(Capability::Admin, |operation| operation.permission);
     // This check deliberately precedes argument parsing and every scope or
     // pending-write lookup. A non-admin gets the same answer for an existing
     // and a nonexistent project, and no existence information is returned.
-    if !ctx.admin {
+    if !ctx.permissions.allows(permission) {
         return no_proposal((
             format!("{tool}: not permitted"),
             data_block(
@@ -5088,284 +5307,452 @@ async fn tool_propose_operation(
         Ok(args) => args,
         Err(_) => return operation_validation_refusal(tool, "invalid operation arguments"),
     };
-    let operation = match AdminOperation::parse(&args.operation) {
-        Some(operation) => operation,
-        None => return operation_validation_refusal(tool, "unknown operation"),
+    let Some(operation) = operations::find(&args.operation) else {
+        return operation_validation_refusal(tool, "unknown operation");
     };
     if *proposals >= MAX_PROPOSALS_PER_TURN {
         return refused(tool, ToolRefusal::ProposalsExhausted, None);
     }
-    let params = args.params;
-    let summary = args.summary;
-    match operation {
-        AdminOperation::Commit => {
-            let params = match serde_json::from_value::<CommitOperationParams>(params) {
-                Ok(params) => params,
-                Err(_) => return operation_validation_refusal(tool, "invalid params"),
-            };
-            let message = params.message.trim();
-            if message.is_empty() || message.chars().count() > 200 {
-                return operation_validation_refusal(
-                    tool,
-                    "message must be non-empty and at most 200 characters",
-                );
-            }
-            operation_proposal_event(
-                proposals,
-                tool,
-                operation,
-                &summary,
-                serde_json::json!({}),
-                serde_json::json!({"message": message}),
-                false,
-            )
+    let mut values = match operation.read(args.params) {
+        Ok(values) => values,
+        Err(message) => return operation_validation_refusal(tool, &message),
+    };
+    match plan_operation(state, ctx, operation, &mut values).await {
+        Ok(OperationPlan { target, summary }) => {
+            let summary = summary.unwrap_or(args.summary);
+            operation_proposal_event(proposals, tool, operation, &summary, target, &values)
         }
-        AdminOperation::Reorg => {
-            if serde_json::from_value::<EmptyOperationParams>(params).is_err() {
-                return operation_validation_refusal(tool, "invalid params");
-            }
-            operation_proposal_event(
-                proposals,
-                tool,
-                operation,
-                &summary,
-                serde_json::json!({}),
-                serde_json::json!({"dry_run": false}),
-                true,
-            )
-        }
-        AdminOperation::Lint => {
-            let params = match serde_json::from_value::<LintOperationParams>(params) {
-                Ok(params) => params,
-                Err(_) => return operation_validation_refusal(tool, "invalid params"),
-            };
-            let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
-                state,
-                ctx,
-                params.workspace.as_deref(),
-                params.project.as_deref(),
-            )
-            .await
-            {
-                Ok(target) => target,
-                Err((why, target)) => {
-                    return refused(
-                        tool,
-                        why,
-                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
-                    );
-                }
-            };
-            let target = serde_json::json!({
-                "workspace": workspace.clone(),
-                "project": project.clone(),
-            });
-            let body = serde_json::json!({
-                "workspace": workspace,
-                "project": project,
-                "dry_run": false,
-                "no_llm": params.no_llm,
-            });
-            operation_proposal_event(proposals, tool, operation, &summary, target, body, true)
-        }
-        AdminOperation::Embed => {
-            let params = match serde_json::from_value::<EmbedOperationParams>(params) {
-                Ok(params) => params,
-                Err(_) => return operation_validation_refusal(tool, "invalid params"),
-            };
-            if params.all_projects && ctx.scope.is_some() {
-                return refused(tool, ToolRefusal::OutOfScope, None);
-            }
-            let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
-                state,
-                ctx,
-                params.workspace.as_deref(),
-                params.project.as_deref(),
-            )
-            .await
-            {
-                Ok(target) => target,
-                Err((why, target)) => {
-                    return refused(
-                        tool,
-                        why,
-                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
-                    );
-                }
-            };
-            let target = serde_json::json!({
-                "workspace": workspace.clone(),
-                "project": project.clone(),
-            });
-            let body = serde_json::json!({
-                "workspace": workspace,
-                "project": project,
-                "reembed": params.reembed,
-                "dry_run": false,
-                "all_projects": params.all_projects,
-            });
-            operation_proposal_event(proposals, tool, operation, &summary, target, body, true)
-        }
-        AdminOperation::ForgetSweep => {
-            let params = match serde_json::from_value::<ForgetSweepOperationParams>(params) {
-                Ok(params) => params,
-                Err(_) => return operation_validation_refusal(tool, "invalid params"),
-            };
-            let (workspace, project, _workspace_id, _project_id) = match operation_scope_target(
-                state,
-                ctx,
-                params.workspace.as_deref(),
-                params.project.as_deref(),
-            )
-            .await
-            {
-                Ok(target) => target,
-                Err((why, target)) => {
-                    return refused(
-                        tool,
-                        why,
-                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
-                    );
-                }
-            };
-            let target = serde_json::json!({
-                "workspace": workspace.clone(),
-                "project": project.clone(),
-            });
-            let body = serde_json::json!({
-                "workspace": workspace,
-                "project": project,
-                "dry_run": false,
-            });
-            operation_proposal_event(proposals, tool, operation, &summary, target, body, true)
-        }
-        AdminOperation::Compact => {
-            if serde_json::from_value::<EmptyOperationParams>(params).is_err() {
-                return operation_validation_refusal(tool, "invalid params");
-            }
-            operation_proposal_event(
-                proposals,
-                tool,
-                operation,
-                &summary,
-                serde_json::json!({}),
-                serde_json::json!({"confirm": true, "background": true}),
-                false,
-            )
-        }
-        AdminOperation::ApprovePending => {
-            let params = match serde_json::from_value::<PendingOperationParams>(params) {
-                Ok(params) => params,
-                Err(_) => return operation_validation_refusal(tool, "invalid params"),
-            };
-            let (workspace, project, workspace_id, project_id) = match operation_scope_target(
-                state,
-                ctx,
-                params.workspace.as_deref(),
-                params.project.as_deref(),
-            )
-            .await
-            {
-                Ok(target) => target,
-                Err((why, target)) => {
-                    return refused(
-                        tool,
-                        why,
-                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
-                    );
-                }
-            };
-            let id = match params.id.parse::<AutoImproveProposalId>() {
-                Ok(id) => id,
-                Err(_) => return no_pending_write(tool),
-            };
-            let detail = match state
-                .reader
-                .auto_improve_proposal_detail_with_owner(workspace_id, project_id, id)
-                .await
-            {
-                Ok(Some(detail)) => detail,
-                Ok(None) => return no_pending_write(tool),
-                Err(error) => {
-                    tracing::warn!(%error, "assistant pending-write detail lookup failed");
-                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
-                }
-            };
-            if detail.detail.summary.status != AutoImproveProposalStatus::Pending {
-                return no_pending_write(tool);
-            }
-            let path = detail.detail.summary.target_path.as_str().to_owned();
-            let target = serde_json::json!({
-                "workspace": workspace.clone(),
-                "project": project.clone(),
-                "path": path,
-            });
-            let body = serde_json::json!({
-                "workspace": workspace,
-                "project": project,
-                "id": id.to_string(),
-            });
-            operation_proposal_event(proposals, tool, operation, &summary, target, body, false)
-        }
-        AdminOperation::RejectPending => {
-            let params = match serde_json::from_value::<RejectPendingOperationParams>(params) {
-                Ok(params) => params,
-                Err(_) => return operation_validation_refusal(tool, "invalid params"),
-            };
-            let (workspace, project, workspace_id, project_id) = match operation_scope_target(
-                state,
-                ctx,
-                params.workspace.as_deref(),
-                params.project.as_deref(),
-            )
-            .await
-            {
-                Ok(target) => target,
-                Err((why, target)) => {
-                    return refused(
-                        tool,
-                        why,
-                        target.as_ref().map(|(w, p)| (w.as_str(), p.as_str())),
-                    );
-                }
-            };
-            if params.reason.chars().count() > 500 {
-                return operation_validation_refusal(tool, "reason must be at most 500 characters");
-            }
-            let id = match params.id.parse::<AutoImproveProposalId>() {
-                Ok(id) => id,
-                Err(_) => return no_pending_write(tool),
-            };
-            let detail = match state
-                .reader
-                .auto_improve_proposal_detail_with_owner(workspace_id, project_id, id)
-                .await
-            {
-                Ok(Some(detail)) => detail,
-                Ok(None) => return no_pending_write(tool),
-                Err(error) => {
-                    tracing::warn!(%error, "assistant pending-write detail lookup failed");
-                    return refused(tool, ToolRefusal::Failed, Some((&workspace, &project)));
-                }
-            };
-            if detail.detail.summary.status != AutoImproveProposalStatus::Pending {
-                return no_pending_write(tool);
-            }
-            let path = detail.detail.summary.target_path.as_str().to_owned();
-            let target = serde_json::json!({
-                "workspace": workspace.clone(),
-                "project": project.clone(),
-                "path": path,
-            });
-            let body = serde_json::json!({
-                "workspace": workspace,
-                "project": project,
-                "id": id.to_string(),
-                "reason": params.reason,
-            });
-            operation_proposal_event(proposals, tool, operation, &summary, target, body, false)
-        }
+        Err(why) => why.into_output(tool),
     }
+}
+
+/// Resolve what the values name, leaving in them what the route takes.
+async fn plan_operation(
+    state: &WebState,
+    ctx: &TurnContext,
+    operation: &Operation,
+    values: &mut Values,
+) -> Result<OperationPlan, OperationRefusal> {
+    match operation.check {
+        Check::MergeProject => return plan_merge(state, ctx, values).await,
+        Check::RenameProject => return plan_rename(state, ctx, values).await,
+        Check::MoveProject => return plan_move(state, ctx, values).await,
+        Check::NotFromAProject(flag) if values.flag(flag) && ctx.scope.is_some() => {
+            return Err(ToolRefusal::OutOfScope.into());
+        }
+        Check::NotFromAProject(_) | Check::PendingWrite | Check::None => {}
+    }
+    let named = |argument: &operations::Argument| argument.kind == Kind::ProjectName;
+    if !operation.arguments.iter().any(named) {
+        return Ok(OperationPlan {
+            target: serde_json::json!({}),
+            summary: None,
+        });
+    }
+    let (workspace, project, workspace_id, project_id) =
+        operation_scope_target(state, ctx, values.text("workspace"), values.text("project"))
+            .await
+            .map_err(|(why, target)| OperationRefusal::Scope(why, target))?;
+    let mut target = serde_json::json!({ "workspace": workspace, "project": project });
+    if operation.check == Check::PendingWrite {
+        let id = values
+            .text("id")
+            .and_then(|id| id.parse::<AutoImproveProposalId>().ok())
+            .ok_or(OperationRefusal::NoPendingWrite)?;
+        let detail = state
+            .reader
+            .auto_improve_proposal_detail_with_owner(workspace_id, project_id, id)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "assistant pending-write detail lookup failed");
+                let target = Some((workspace.clone(), project.clone()));
+                OperationRefusal::Scope(ToolRefusal::Failed, target)
+            })?
+            .filter(|found| found.detail.summary.status == AutoImproveProposalStatus::Pending)
+            .ok_or(OperationRefusal::NoPendingWrite)?;
+        target["path"] = detail.detail.summary.target_path.as_str().into();
+        values.set("id", id.to_string());
+    }
+    values.set("workspace", workspace);
+    values.set("project", project);
+    Ok(OperationPlan {
+        target,
+        summary: None,
+    })
+}
+
+/// The one project `reference`, a name or an id, stands for. A name is looked
+/// for in the workspace given, else in `home`, else in all the person may read:
+/// the workspace of the open project never decides between two of one name.
+/// When several answer to it, the refusal lists them with their ids: unlike the
+/// lookup of a read, nothing here passes over an empty project, since that may
+/// be the one the person wants gone or renamed.
+async fn referenced_project(
+    state: &WebState,
+    ctx: &TurnContext,
+    argument: &'static str,
+    workspace: Option<&str>,
+    home: Option<&str>,
+    reference: &str,
+) -> Result<ProjectCandidate, OperationRefusal> {
+    let missing = || OperationRefusal::NoProject(argument);
+    if let Ok(id) = reference.parse::<ProjectId>() {
+        let found = readable_by_id(state, ctx, workspace, id).await?;
+        return found.ok_or_else(missing);
+    }
+    if workspace.is_none()
+        && let Some(found) = pointed_at(state, ctx, home.is_none(), reference).await?
+    {
+        return Ok(found);
+    }
+    let mut found = {
+        // The listings write a project after its workspace.
+        let (searched, name) = match reference.split_once('/') {
+            Some((of, name)) if workspace.is_none_or(|workspace| workspace == of) => {
+                (Some(of), name)
+            }
+            _ => (workspace.or(home), reference),
+        };
+        if ai_memory_core::profile::is_reserved_scope_project(name) {
+            return Err(OperationRefusal::Invalid(format!(
+                "`{argument}` is a reserved scope: it cannot be merged, renamed or moved"
+            )));
+        }
+        let look = async |workspace: Option<&str>, name: &str| {
+            let mut found = match candidates(state, ctx, workspace, name).await {
+                // No such workspace.
+                Err(ToolRefusal::NotFound | ToolRefusal::NotPermitted) => Vec::new(),
+                found => found?,
+            };
+            if let Some(id) = exactly_named(&found, name) {
+                found.retain(|one| one.project_id == id);
+            }
+            Ok::<_, ToolRefusal>(found)
+        };
+        let mut found = look(searched, name).await?;
+        // Where to look was a guess: from the other side of a merge or from a
+        // `/` that may be part of the name. Nothing there
+        // sends the search everywhere, and something with another name may not
+        // be what was meant when one elsewhere is called just that.
+        if name != reference || (workspace.is_none() && searched.is_some()) {
+            match found.as_slice() {
+                [] => found = look(workspace, reference).await?,
+                [only] if only.project != reference => {
+                    let wider = look(workspace, reference).await?;
+                    found.extend(wider.into_iter().filter(|one| one.project == reference));
+                }
+                _ => {}
+            }
+        }
+        found
+    };
+    if found.len() > 1 {
+        return Err(ToolRefusal::SharedName {
+            candidates: found,
+            may_merge: true,
+        }
+        .into());
+    }
+    let found = found.pop().ok_or_else(missing)?;
+    // The guarded lookup decides, as for every other target.
+    if !may_read(state, ctx, &found).await? {
+        return Err(missing());
+    }
+    Ok(found)
+}
+
+/// The project called `name` that the person points at, so that others of that
+/// name do not matter: the one the last question mentions or, with none
+/// mentioned by it and when `open_counts`, the open one, unless the conversation
+/// cites another of that name. A former name points at nothing: another project
+/// may be called that now.
+async fn pointed_at(
+    state: &WebState,
+    ctx: &TurnContext,
+    open_counts: bool,
+    name: &str,
+) -> Result<Option<ProjectCandidate>, ToolRefusal> {
+    let cites_another = |open: &TurnScopeIds| {
+        let mut cited = ctx.mentions.cited.iter();
+        cited.any(|(workspace, project)| project == name && *workspace != open.workspace)
+    };
+    let mentioned = &ctx.mentions.projects;
+    let mut mentioned = mentioned.iter().filter(|known| known.project == name);
+    let id = match (mentioned.next(), mentioned.next()) {
+        (Some(only), None) => Some(only.project_id),
+        (None, _) if open_counts => {
+            let open = ctx.scope.as_ref().filter(|open| !cites_another(open));
+            open.map(|open| open.project_id)
+        }
+        _ => None,
+    };
+    let Some(id) = id else { return Ok(None) };
+    let found = readable_by_id(state, ctx, None, id).await?;
+    Ok(found.filter(|found| found.project == name))
+}
+
+/// Of several projects of one workspace, the one whose own name is `name`, when
+/// each of the others only differs from it in case. A project with a repository
+/// identity may also answer by a former name, which does not settle it.
+fn exactly_named(found: &[ProjectCandidate], name: &str) -> Option<ProjectId> {
+    let one = found.iter().find(|one| one.project == name)?;
+    found
+        .iter()
+        .filter(|other| other.project_id != one.project_id)
+        .all(|other| other.workspace_id == one.workspace_id && other.identity.is_none())
+        .then_some(one.project_id)
+}
+
+/// The project an operation on one project is about: the one named, whatever
+/// is open, or the open one.
+async fn operated_project(
+    state: &WebState,
+    ctx: &TurnContext,
+    values: &Values,
+) -> Result<ProjectCandidate, OperationRefusal> {
+    let workspace = given(values, "workspace");
+    let named = given(values, "project");
+    let open = ctx.scope.as_ref().map(|scope| scope.project_id.to_string());
+    let reference = named.or(open.as_deref()).ok_or(ToolRefusal::MissingScope)?;
+    let mut found = referenced_project(state, ctx, "project", workspace, None, reference).await;
+    // The open project may have been reached by a name that is not its own, past
+    // an empty one that is called that. The name then has to mean only it.
+    if named.is_none()
+        && let (Some(scope), Ok(project)) = (&ctx.scope, &found)
+        && project.project != scope.project
+    {
+        let (home, name) = (Some(scope.workspace.as_str()), &scope.project);
+        found = referenced_project(state, ctx, "project", home, None, name).await;
+    }
+    found
+}
+
+fn given<'a>(values: &'a Values, name: &str) -> Option<&'a str> {
+    values
+        .text(name)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+async fn plan_merge(
+    state: &WebState,
+    ctx: &TurnContext,
+    values: &mut Values,
+) -> Result<OperationPlan, OperationRefusal> {
+    let workspace = given(values, "workspace");
+    let from_given = given(values, "from").unwrap_or_default();
+    let into_given = given(values, "into").unwrap_or_default();
+    let from = referenced_project(state, ctx, "from", workspace, None, from_given).await?;
+    // Both have to be of one workspace, so the other is looked for beside it.
+    let home = Some(from.workspace.as_str());
+    let into = referenced_project(state, ctx, "into", workspace, home, into_given).await?;
+    if from.project_id == into.project_id {
+        // One name for both: it may have a twin that the lookup passes over
+        // because it is empty, and that one is what the person wants gone.
+        for name in [from_given, into_given] {
+            let twins = candidates(state, ctx, Some(&from.workspace), name).await?;
+            if let Some(why) = shared_name(ctx, twins) {
+                return Err(why.into());
+            }
+        }
+        return Err(OperationRefusal::Invalid(
+            "`from` and `into` are the same project".to_owned(),
+        ));
+    }
+    if from.workspace_id != into.workspace_id {
+        return Err(OperationRefusal::Invalid(
+            "the two projects must be in the same workspace; pass `workspace` when the names \
+             are of another one"
+                .to_owned(),
+        ));
+    }
+    let same_name = same_names(state, ctx, &[&from, &into]).await?;
+    let (from_id, into_id) = (from.project_id.to_string(), into.project_id.to_string());
+    let summary = format!(
+        "{} goes away and everything it has moves into {}, which stays. Workspace: {}.",
+        quoted_project(&from),
+        quoted_project(&into),
+        quoted(&from.workspace)
+    );
+    let mut target = serde_json::json!({
+        "workspace": from.workspace,
+        "from": from.project,
+        "from_project_id": from_id,
+        "into": into.project,
+        "into_project_id": into_id,
+    });
+    warn_of(&mut target, same_name);
+    values.set("workspace", from.workspace);
+    values.set("from", from_id);
+    values.set("into", into_id);
+    Ok(OperationPlan {
+        target,
+        summary: Some(summary),
+    })
+}
+
+/// The projects of other workspaces that are called just as one of `targets`,
+/// among those the person may read: the card says that they exist, since only
+/// the workspace tells them from what it is about.
+async fn same_names(
+    state: &WebState,
+    ctx: &TurnContext,
+    targets: &[&ProjectCandidate],
+) -> Result<Vec<serde_json::Value>, ToolRefusal> {
+    let mut same = Vec::new();
+    for target in targets {
+        let found = candidates(state, ctx, None, &target.project).await?;
+        let others = found.into_iter().filter(|other| {
+            other.project == target.project && other.workspace_id != target.workspace_id
+        });
+        same.extend(
+            others.map(
+                |other| serde_json::json!({"name": other.project, "workspace": other.workspace}),
+            ),
+        );
+    }
+    Ok(same)
+}
+
+/// Add [`same_names`] to a card's target, when there is any.
+fn warn_of(target: &mut serde_json::Value, same_name: Vec<serde_json::Value>) {
+    if !same_name.is_empty() {
+        target["same_name"] = same_name.into();
+    }
+}
+
+async fn plan_rename(
+    state: &WebState,
+    ctx: &TurnContext,
+    values: &mut Values,
+) -> Result<OperationPlan, OperationRefusal> {
+    let project = operated_project(state, ctx, values).await?;
+    let to = given(values, "to").unwrap_or_default().to_owned();
+    if ai_memory_core::profile::is_reserved_scope_project(&to) {
+        return Err(OperationRefusal::Invalid(
+            "`to` is a reserved name".to_owned(),
+        ));
+    }
+    // Only a project the person may read is told of; the route refuses the
+    // name of any other.
+    let taken = candidates(state, ctx, Some(&project.workspace), &to).await?;
+    if taken.iter().any(|known| known.project == to) {
+        return Err(OperationRefusal::Invalid(
+            "a project of that workspace already has the name in `to`; merge_project joins two"
+                .to_owned(),
+        ));
+    }
+    let summary = format!(
+        "{} will be called {}. Workspace: {}.",
+        quoted_project(&project),
+        quoted_new(&to),
+        quoted(&project.workspace)
+    );
+    let same_name = same_names(state, ctx, &[&project]).await?;
+    let id = project.project_id.to_string();
+    let mut target = serde_json::json!({
+        "workspace": project.workspace,
+        "project": project.project,
+        "project_id": id,
+        "to": to,
+    });
+    warn_of(&mut target, same_name);
+    values.set("workspace", project.workspace);
+    values.set("project", id);
+    Ok(OperationPlan {
+        target,
+        summary: Some(summary),
+    })
+}
+
+async fn plan_move(
+    state: &WebState,
+    ctx: &TurnContext,
+    values: &mut Values,
+) -> Result<OperationPlan, OperationRefusal> {
+    let project = operated_project(state, ctx, values).await?;
+    let to = given(values, "to_workspace").unwrap_or_default().to_owned();
+    if to == project.workspace {
+        return Err(OperationRefusal::Invalid(
+            "the project is already in that workspace".to_owned(),
+        ));
+    }
+    // The route would ask to throw the history away, which is never proposed.
+    // Several that answer to the name stop it there as one does.
+    match grant_target(state, ctx, &to, &project.project).await {
+        Ok(_) | Err(ToolRefusal::SharedName { .. }) => {
+            return Err(OperationRefusal::Invalid(
+                "that workspace already has a project with this name: rename one of them first"
+                    .to_owned(),
+            ));
+        }
+        Err(ToolRefusal::Failed) => return Err(ToolRefusal::Failed.into()),
+        Err(_) => {}
+    }
+    let summary = format!(
+        "{} moves from workspace {} to workspace {}, which is created if it does not exist.",
+        quoted_project(&project),
+        quoted(&project.workspace),
+        quoted_new(&to)
+    );
+    let same_name = same_names(state, ctx, &[&project]).await?;
+    let id = project.project_id.to_string();
+    let mut target = serde_json::json!({
+        "workspace": project.workspace,
+        "project": project.project,
+        "project_id": id,
+        "to_workspace": to,
+    });
+    warn_of(&mut target, same_name);
+    values.set("workspace", project.workspace);
+    values.set("project", id);
+    Ok(OperationPlan {
+        target,
+        summary: Some(summary),
+    })
+}
+
+/// Characters of a stored name in the engine's summary. Three of them, or two
+/// and a whole new name, fit [`PROPOSAL_SUMMARY_MAX_CHARS`] with the text around.
+const SUMMARY_NAME_CHARS: usize = 50;
+
+/// Characters from the end of an id that tell two projects apart in a summary.
+/// The start of an id is its time, which two projects may share.
+const SUMMARY_ID_CHARS: usize = 8;
+
+/// A name inside the engine's own sentence. It cannot close its quotes, break
+/// the line or turn the direction of the text around it. A long one loses its
+/// middle: names that start alike often differ at the end.
+fn quoted(name: &str) -> String {
+    const CUT: &str = " […] ";
+    let name = operations::shown_name(name);
+    let length = name.chars().count();
+    if length <= SUMMARY_NAME_CHARS {
+        return format!("\"{name}\"");
+    }
+    let kept = SUMMARY_NAME_CHARS - CUT.chars().count();
+    let tail = kept / 2;
+    let start: String = name.chars().take(kept - tail).collect();
+    let end: String = name.chars().skip(length - tail).collect();
+    format!("\"{start}{CUT}{end}\"")
+}
+
+/// [`quoted`] for a project. When that is not the whole name as it is, the end
+/// of the id follows, so two projects do not read the same.
+fn quoted_project(project: &ProjectCandidate) -> String {
+    let shown = quoted(&project.project);
+    if shown == quoted_new(&project.project) {
+        return shown;
+    }
+    let id = project.project_id.to_string();
+    let end = &id[id.len() - SUMMARY_ID_CHARS..];
+    format!("{shown} (id …{end})")
+}
+
+/// A name to be given, whole: the catalog refused one that is long or that
+/// would not read as it is.
+fn quoted_new(name: &str) -> String {
+    format!("\"{name}\"")
 }
 
 async fn tool_search(
@@ -5673,10 +6060,11 @@ async fn hit_lines(
             }
         };
         let Some(meta) = meta else { continue };
-        if lookup_existing_scope_guarded_for_caller(
+        // By id: the name of its project may be one that others answer to.
+        if lookup_project_id_guarded_for_caller(
             &state.reader,
             &meta.workspace_name,
-            &meta.project_name,
+            meta.project_id,
             ctx.caller,
             ProjectAccess::Read,
         )
@@ -5710,7 +6098,7 @@ async fn tool_read_page(
     sources: &mut SourceRegistry,
 ) -> (String, String) {
     let path = args.path.trim();
-    let (workspace, project) = match read_target(
+    let target = match read_target(
         state,
         ctx,
         args.workspace.as_deref(),
@@ -5721,8 +6109,7 @@ async fn tool_read_page(
         Ok(target) => target,
         Err(why) => return refusal("read_page", why, None),
     };
-    let target = (workspace.as_str(), project.as_str());
-    read_page_at(state, ctx, target, path, TOOL_RESULT_MAX_CHARS, sources).await
+    read_page_at(state, ctx, &target, path, TOOL_RESULT_MAX_CHARS, sources).await
 }
 
 /// Read one page of the project named, under the read guard, and show at most
@@ -5730,12 +6117,13 @@ async fn tool_read_page(
 async fn read_page_at(
     state: &WebState,
     ctx: &TurnContext,
-    (workspace, project): (&str, &str),
+    target: &ReadTarget,
     path: &str,
     max: usize,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let (workspace_id, project_id) = match grant_target(state, ctx, workspace, project).await {
+    let (workspace, project) = (target.workspace.as_str(), target.project.as_str());
+    let (workspace_id, project_id) = match target.grant(state, ctx).await {
         Ok(ids) => ids,
         Err(why) => return refusal("read_page", why, Some((workspace, project))),
     };
@@ -5829,7 +6217,7 @@ async fn tool_briefing(
     args: &ScopeArgs,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let (workspace, project) = match read_target(
+    let target = match read_target(
         state,
         ctx,
         args.workspace.as_deref(),
@@ -5840,7 +6228,11 @@ async fn tool_briefing(
         Ok(target) => target,
         Err(why) => return refusal("briefing", why, None),
     };
-    let (workspace_id, project_id) = match grant_target(state, ctx, &workspace, &project).await {
+    let granted = target.grant(state, ctx).await;
+    let ReadTarget {
+        workspace, project, ..
+    } = target;
+    let (workspace_id, project_id) = match granted {
         Ok(ids) => ids,
         Err(why) => return refusal("briefing", why, Some((&workspace, &project))),
     };
@@ -5903,7 +6295,7 @@ async fn tool_sessions(
     args: &ScopeArgs,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let (workspace, project) = match read_target(
+    let target = match read_target(
         state,
         ctx,
         args.workspace.as_deref(),
@@ -5914,7 +6306,11 @@ async fn tool_sessions(
         Ok(target) => target,
         Err(why) => return refusal("sessions", why, None),
     };
-    let (workspace_id, project_id) = match grant_target(state, ctx, &workspace, &project).await {
+    let granted = target.grant(state, ctx).await;
+    let ReadTarget {
+        workspace, project, ..
+    } = target;
+    let (workspace_id, project_id) = match granted {
         Ok(ids) => ids,
         Err(why) => return refusal("sessions", why, Some((&workspace, &project))),
     };
@@ -6250,6 +6646,57 @@ fn recent_date(us: i64) -> String {
         .unwrap_or_default()
 }
 
+/// What a list adds when its projects are of more than one workspace.
+const ASK_WHICH_WORKSPACE: &str = " They are in more than one workspace: unless the person said \
+         which, do not choose. Answer now, asking them which workspace they mean.";
+
+/// What a list of two of one workspace adds: "join the two" needs no question.
+const THESE_ARE_THE_TWO: &str = " When the person asked to join the two projects of that name, \
+         these are the two, and there is nothing to ask: call merge_project again now, with \
+         their ids.";
+
+/// What tells apart the projects behind one name. Each one is a JSON object on
+/// its own line, so a name with quotes or line breaks stays inside its field.
+fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool) -> String {
+    // Whatever their names are now: a merge joins two of one workspace only.
+    let in_two_workspaces = candidates
+        .windows(2)
+        .any(|pair| pair[0].workspace_id != pair[1].workspace_id);
+    let ask = if in_two_workspaces {
+        ASK_WHICH_WORKSPACE
+    } else if may_merge && candidates.len() == 2 {
+        THESE_ARE_THE_TWO
+    } else {
+        ""
+    };
+    let lines: Vec<String> = candidates
+        .iter()
+        .map(|candidate| {
+            serde_json::json!({
+                "id": candidate.project_id.to_string(),
+                "name": one_line(&candidate.project),
+                "workspace": one_line(&candidate.workspace),
+                "identity": candidate.identity.as_deref().map(one_line),
+                "pages": candidate.pages,
+                "sessions": candidate.sessions,
+            })
+            .to_string()
+        })
+        .collect();
+    let next = if may_merge {
+        "merge_project, rename_project and move_project take the id too, in place of the name; \
+         merge_project joins two of one workspace."
+    } else {
+        "Tell the person which ones they are. Only an administrator can merge or rename them."
+    };
+    format!(
+        "several projects answer to that name; say which one is meant:\n{}\n\
+         To read one, pass its id as `project` to read_page, briefing, sessions, search or \
+         recent. {next}{ask}",
+        lines.join("\n")
+    )
+}
+
 /// A refused tool: fixed text, never store internals, and a step summary the
 /// person can read.
 fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (String, String) {
@@ -6284,6 +6731,15 @@ fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (Strin
                         projects.join(", ")
                     ),
                 ),
+            );
+        }
+        ToolRefusal::SharedName {
+            candidates,
+            may_merge,
+        } => {
+            return (
+                format!("{tool}: several projects answer to that name"),
+                data_block(tool, "ambiguous", &shared_name_text(&candidates, may_merge)),
             );
         }
         ToolRefusal::MissingScope => (
@@ -6662,7 +7118,10 @@ mod tests {
                 project_id: ProjectId::new(),
             }),
             scope_write: false,
-            admin: false,
+            permissions: Permissions {
+                level: AuthLevel::User,
+                distinguishes_operators: true,
+            },
             projects: ReadableProjects::default(),
             named_projects: Vec::new(),
             mentions: Mentions::default(),
@@ -6710,6 +7169,153 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    /// Whoever may run operations but may not read every project, a caller no
+    /// sign-in gives today: the operations then reach only what they may read,
+    /// and say of the rest what they say of what does not exist.
+    #[tokio::test]
+    async fn an_administrator_operates_only_on_what_they_may_read() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let writer = &store.writer;
+        let wiki = ai_memory_wiki::Wiki::new(tmp.path(), writer.clone()).unwrap();
+        let state = WebState::new(store.reader.clone(), wiki);
+        let ws = writer.get_or_create_workspace("default").await.unwrap();
+        let open = writer
+            .get_or_create_project(ws, "open", None)
+            .await
+            .unwrap();
+        let mut twins = Vec::new();
+        for owner in ["seen", "hidden"] {
+            let identity = ai_memory_core::repository_identity::RepositoryIdentity {
+                identity: format!("github.com/{owner}/api"),
+                source: ai_memory_core::repository_identity::IdentitySource::GitRemote,
+            };
+            let style = ai_memory_core::repository_identity::IdentityStyle::Path;
+            let found = writer
+                .resolve_project_by_identity(ws, identity, style, "api", None, None, None)
+                .await
+                .unwrap();
+            twins.push(found.0);
+        }
+        writer
+            .set_access_mode(twins[1], ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let administrator = |caller| TurnContext {
+            caller,
+            permissions: Permissions {
+                level: AuthLevel::Root,
+                distinguishes_operators: true,
+            },
+            ..ctx(None)
+        };
+        let limited = administrator(ScopeCaller::User(ai_memory_core::UserId::new()));
+        let merge = async |ctx: &TurnContext, from: &str| {
+            let args = serde_json::json!({
+                "operation": "merge_project",
+                "params": {"from": from, "into": "open"},
+                "summary": "",
+            });
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+        };
+        let missing = merge(&limited, "no-such").await.1;
+        assert_eq!(block_status(&missing), "not_found");
+        for hidden in ["hidden-api", &twins[1].to_string()] {
+            let (_, told, card) = merge(&limited, hidden).await;
+            assert_eq!(told, missing, "hidden and missing read the same");
+            assert_eq!(card, None);
+        }
+        // Of the two that share the name, only one is there for this person.
+        let Some(Proposal::Operation(card)) = merge(&limited, "api").await.2 else {
+            panic!("no card");
+        };
+        assert_eq!(card.body["from_project_id"], twins[0].to_string());
+        assert_eq!(card.body["into_project_id"], open.to_string());
+        // Control: with no limit both are there, and the hidden one is a target.
+        let full = administrator(ScopeCaller::Unrestricted);
+        let told = merge(&full, "api").await.1;
+        assert_eq!(block_status(&told), "ambiguous");
+        assert!(told.contains(&twins[1].to_string()), "{told}");
+        assert!(merge(&full, "hidden-api").await.2.is_some());
+
+        // The former name of the one that is seen, which a hidden project of
+        // another workspace is called now: only who reads both hears of both.
+        writer
+            .rename_project(ws, twins[0], "now".to_owned(), None)
+            .await
+            .unwrap();
+        let other = writer.get_or_create_workspace("other").await.unwrap();
+        let named = writer
+            .get_or_create_project(other, "seen-api", None)
+            .await
+            .unwrap();
+        writer
+            .set_access_mode(named, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let into = async |ctx: &TurnContext| {
+            let args = serde_json::json!({
+                "operation": "merge_project",
+                "params": {"from": "open", "into": "seen-api"},
+                "summary": "",
+            });
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+        };
+        let Some(Proposal::Operation(card)) = into(&limited).await.2 else {
+            panic!("no card");
+        };
+        assert_eq!(card.target["into"], "now");
+        let told = into(&full).await.1;
+        assert_eq!(block_status(&told), "ambiguous");
+        assert!(told.contains(&named.to_string()), "{told}");
+
+        // A hidden namesake in another workspace changes nothing: the answer is
+        // the one given before it was there. Who reads it gets the list.
+        let rename = async |ctx: &TurnContext| {
+            let args = serde_json::json!({
+                "operation": "rename_project",
+                "params": {"project": "open", "to": "x"},
+                "summary": "",
+            });
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+        };
+        let chosen = |output: ToolOutput| match output.2 {
+            Some(Proposal::Operation(card)) => (card.summary, card.body),
+            _ => panic!("no card: {}", output.1),
+        };
+        let before = chosen(rename(&limited).await);
+        let namesake = writer
+            .get_or_create_project(other, "open", None)
+            .await
+            .unwrap();
+        writer
+            .set_access_mode(namesake, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        assert_eq!(chosen(rename(&limited).await), before);
+        // Nor does the card tell of it; the one of who reads it does.
+        let by_id = async |ctx: &TurnContext| {
+            let args = serde_json::json!({
+                "operation": "rename_project",
+                "params": {"project": open.to_string(), "to": "x"},
+                "summary": "",
+            });
+            let output =
+                tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await;
+            assert_eq!(output.1.contains("same name"), output.1.contains("other"));
+            match output.2 {
+                Some(Proposal::Operation(card)) => card.target.get("same_name").cloned(),
+                _ => panic!("no card: {}", output.1),
+            }
+        };
+        assert_eq!(by_id(&limited).await, None);
+        let same = serde_json::json!([{"name": "open", "workspace": "other"}]);
+        assert_eq!(by_id(&full).await, Some(same));
+        let told = rename(&full).await.1;
+        assert_eq!(block_status(&told), "ambiguous");
+        assert!(told.contains(&namesake.to_string()), "{told}");
     }
 
     #[test]

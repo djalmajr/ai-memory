@@ -2855,6 +2855,26 @@ pub struct ProjectSummary {
     pub last_activity: Option<String>,
 }
 
+/// A project someone may mean by a name, with what tells it from the others
+/// that answer to the same name. See [`ReaderPool::projects_answering_to`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCandidate {
+    /// Id of the workspace that holds the project.
+    pub workspace_id: WorkspaceId,
+    /// Name of that workspace.
+    pub workspace: String,
+    /// Id of the project.
+    pub project_id: ProjectId,
+    /// The project's own name, which may differ from the one asked for.
+    pub project: String,
+    /// The repository identity the project owns, if any.
+    pub identity: Option<String>,
+    /// Unexpired latest pages.
+    pub pages: u64,
+    /// Recorded sessions, open ones included.
+    pub sessions: u64,
+}
+
 /// Counts of the records a destructive project operation would discard
 /// (#1713).
 ///
@@ -6083,6 +6103,106 @@ impl ReaderPool {
                 projects.total = usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
             }
             Ok(projects)
+        })
+        .await
+    }
+
+    /// The projects `viewer` may read that answer to `name`: by their own name
+    /// (ASCII case-insensitive) or by the canonical and legacy keys the scope
+    /// lookup also accepts. `workspace` keeps those of one workspace. The
+    /// reserved scopes never answer, and the grant filter applies before
+    /// `limit`, so a project the viewer may not read leaves no trace. Those with
+    /// exactly this name come first, so `limit` never cuts them for an alias.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn projects_answering_to(
+        &self,
+        viewer: impl Into<crate::ScopeCaller>,
+        workspace: Option<WorkspaceId>,
+        name: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<ProjectCandidate>> {
+        let workspace = workspace.map_or(Value::Null, |id| Value::Blob(id.as_bytes().to_vec()));
+        self.project_candidates(
+            viewer.into(),
+            "(?3 IS NULL OR p.workspace_id = ?3) \
+             AND (p.name = ?4 COLLATE NOCASE \
+                  OR (?4 <> '' AND (p.canonical_name = ?4 OR p.legacy_name = ?4)))",
+            "p.name = ?4 DESC, ",
+            vec![workspace, Value::Text(name.to_owned())],
+            limit,
+        )
+        .await
+    }
+
+    /// The project with this id, wherever it is, when `viewer` may read it.
+    /// One they may not read answers like one that does not exist.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn readable_project_by_id(
+        &self,
+        viewer: impl Into<crate::ScopeCaller>,
+        project: ProjectId,
+    ) -> StoreResult<Option<ProjectCandidate>> {
+        let id = Value::Blob(project.as_bytes().to_vec());
+        let mut found = self
+            .project_candidates(viewer.into(), "p.id = ?3", "", vec![id], 1)
+            .await?;
+        Ok(found.pop())
+    }
+
+    /// `wanted` binds its values from `?3` on. `first` is the start of the
+    /// order, before the names.
+    async fn project_candidates(
+        &self,
+        viewer: crate::ScopeCaller,
+        wanted: &'static str,
+        first: &'static str,
+        values: Vec<Value>,
+        limit: usize,
+    ) -> StoreResult<Vec<ProjectCandidate>> {
+        let (visible, visible_params) =
+            readable_repository_filter("p.id", viewer, 3 + values.len());
+        let mut bound = vec![
+            Value::Integer(i64::try_from(limit).unwrap_or(i64::MAX)),
+            Value::Integer(now_us()),
+        ];
+        bound.extend(values);
+        bound.extend(visible_params);
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT w.id, w.name, p.id, p.name, NULLIF(p.identity, ''), \
+                        (SELECT COUNT(*) FROM pages pg WHERE pg.workspace_id = w.id \
+                           AND pg.project_id = p.id AND pg.is_latest = 1{ttl}), \
+                        (SELECT COUNT(*) FROM sessions s WHERE s.workspace_id = w.id \
+                           AND s.project_id = p.id) \
+                 FROM projects p JOIN workspaces w ON w.id = p.workspace_id \
+                 WHERE {wanted} \
+                   AND p.name <> '{global}' AND p.name <> '{shared}' \
+                   AND substr(p.name, 1, length('{private}')) <> '{private}'{visible} \
+                 ORDER BY {first}w.name, p.name \
+                 LIMIT ?1",
+                ttl = not_expired("pg", "?2"),
+                global = ai_memory_core::GLOBAL_SCOPE_PROJECT,
+                shared = ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT,
+                private = ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX,
+            ))?;
+            let mut rows = stmt.query(params_from_iter(bound.iter()))?;
+            let mut found = Vec::new();
+            while let Some(row) = rows.next()? {
+                found.push(ProjectCandidate {
+                    workspace_id: WorkspaceId::from_slice(&row.get::<_, Vec<u8>>(0)?)?,
+                    workspace: row.get(1)?,
+                    project_id: ProjectId::from_slice(&row.get::<_, Vec<u8>>(2)?)?,
+                    project: row.get(3)?,
+                    identity: row.get(4)?,
+                    pages: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
+                    sessions: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                });
+            }
+            Ok(found)
         })
         .await
     }

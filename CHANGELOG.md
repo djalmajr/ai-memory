@@ -12,6 +12,24 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- The web assistant proposes merging, renaming and moving a project
+  (`merge_project`, `rename_project`, `move_project`) to whoever may run the
+  matching `/admin` route. A project is given by name or id, and the card always
+  sends ids. When several projects answer to one name, every tool of the assistant
+  now tells the model which ones the person may read, with id, repository identity
+  and number of pages and sessions, where it used to say only that it failed or that
+  there was no such project. The model can propose the merge in the same turn.
+  These three operations never pick one of them by themselves, not even past an
+  empty project with that name. A card shows a new name exactly as it is sent.
+  They work from any screen, on the projects the person names. The reading tools take
+  the id of a listed project, so the model can open each one and say how they differ.
+  When another project the person may read has the same name in another workspace,
+  the `target` of the proposal lists it in `same_name`, and without a workspace the
+  model asks which one is meant. (#83)
+- Added `GET /api/v1/assistant/operations`: the operations the caller may run
+  through the assistant, each with its arguments, route, preview, way back and
+  confirmation. The assistant's prompt, checks and proposals come from the same
+  catalog. The `proposal` event keeps its shape. A refused argument is now named. (#83)
 - `POST /admin/write-page` accepts the optional `expected_page_id` and
   `create_only`, with the rules `memory_write_page` already has. With either one
   the route does not create a missing workspace or project (`404`), and a page
@@ -250,6 +268,10 @@ version in [`docs/changelog/`](docs/changelog/):
   job. (#18)
 
 ### Fixed
+- Fixed the web assistant leaving out of its search results the pages of a project
+  whose name another project also answers to.
+- Fixed the web assistant answering `error` instead of `not_found` for a name shared
+  by projects the person may not read, which told that the name exists.
 - A page write or delete refused by `expected_page_id` or `create_only` no longer
   creates a missing `_meta.md` scope manifest, such as in a project that has no
   page yet. This covers `memory_write_page`, `memory_delete_page`, the
