@@ -1471,6 +1471,8 @@ impl Wiki {
     /// which is what guarantees a project directory never outlives its
     /// `_meta.md`: the directory comes into existence with the first page
     /// written into it, and this runs first.
+    /// A conditional write or delete runs the two halves apart, with the
+    /// precondition between them, so a refusal creates no manifest.
     pub(crate) async fn ensure_project_workspace(
         &self,
         workspace_id: WorkspaceId,
@@ -2214,7 +2216,7 @@ impl Wiki {
     ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
-        self.ensure_project_workspace(workspace_id, project_id)
+        self.ensure_project_scope_rows(workspace_id, project_id)
             .await?;
         let reader = self.store_reader.as_ref().ok_or_else(|| {
             ai_memory_wiki_error("conditional page delete requires a store reader")
@@ -2225,6 +2227,8 @@ impl Wiki {
         if current != Some(expected_latest_id) {
             return Ok(false);
         }
+        // After the check, so a refused delete writes no manifest either.
+        self.ensure_scope_manifests(workspace_id, project_id).await;
         self.remove_page_locked(
             workspace_id,
             project_id,
@@ -4765,7 +4769,7 @@ impl Wiki {
             let _page_guard = self.lock_page(workspace_id, project_id, &path).await;
             self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
             if !is_backfill {
-                self.ensure_project_workspace(workspace_id, project_id)
+                self.ensure_project_scope_rows(workspace_id, project_id)
                     .await?;
             }
             if let (Some(precondition), Some(reader)) = (precondition, &self.store_reader) {
@@ -4775,6 +4779,11 @@ impl Wiki {
                 if !precondition_holds(precondition, current) {
                     return Ok(ConditionalWrite::Mismatch { current });
                 }
+            }
+            // Only now: a refused precondition leaves the tree as it was, and
+            // a project with no page yet has no manifest to begin with.
+            if !is_backfill {
+                self.ensure_scope_manifests(workspace_id, project_id).await;
             }
             let abs = self.confined_page_path(workspace_id, project_id, &path, Prepare::Parents)?;
             let installed =
@@ -7200,6 +7209,141 @@ mod tests {
         );
         assert_delete_manifests(&wiki, &tmp, ws, proj);
         wiki.reindex_all().await.unwrap();
+    }
+
+    /// Every directory and file under the wiki root, git metadata aside.
+    fn wiki_tree(tmp: &TempDir) -> Vec<(PathBuf, Option<String>)> {
+        fn walk(dir: &Path, out: &mut Vec<(PathBuf, Option<String>)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.file_name().is_some_and(|name| name == ".git") {
+                    continue;
+                }
+                if path.is_dir() {
+                    out.push((path.clone(), None));
+                    walk(&path, out);
+                } else {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    out.push((path, Some(text)));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&tmp.path().join("wiki"), &mut out);
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_refused_precondition_leaves_a_project_without_pages_untouched() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let before = wiki_tree(&tmp);
+        let page = |path: &str| req(ws, proj, path, "x", serde_json::json!({}));
+        let stale = PagePrecondition::Latest(PageId::new());
+
+        let refused = wiki.write_page_if(page("notes/a.md"), stale).await.unwrap();
+        assert!(matches!(
+            refused,
+            ConditionalWrite::Mismatch { current: None }
+        ));
+        assert_eq!(wiki_tree(&tmp), before, "write");
+
+        let batch = vec![
+            (page("notes/a.md"), PagePrecondition::Absent),
+            (page("notes/b.md"), stale),
+        ];
+        let refused = wiki.apply_batch_if(batch).await.unwrap();
+        assert!(matches!(
+            refused,
+            ConditionalBatchWrite::Mismatch { index: 1, .. }
+        ));
+        assert_eq!(wiki_tree(&tmp), before, "batch");
+
+        let path = PagePath::new("notes/a.md").unwrap();
+        let deleted = wiki
+            .delete_page_if_latest(ws, proj, &path, PageId::new(), None, None)
+            .await
+            .unwrap();
+        assert!(!deleted);
+        assert_eq!(wiki_tree(&tmp), before, "delete");
+
+        // Control: the first accepted write describes the project at once.
+        let written = wiki
+            .write_page_if(page("notes/a.md"), PagePrecondition::Absent)
+            .await
+            .unwrap();
+        assert!(matches!(written, ConditionalWrite::Written(_)));
+        let manifest = wiki.project_root(ws, proj).join("_meta.md");
+        let manifest = std::fs::read_to_string(manifest).unwrap();
+        assert!(manifest.contains("project: scratch"), "{manifest}");
+        assert_eq!(wiki.backfill_scope_manifests().await.unwrap(), 0);
+    }
+
+    /// The same refusals on a page whose project lost its manifests, after a
+    /// restart: `create_only` finds the page, and the other two a newer id.
+    #[tokio::test]
+    async fn a_refused_precondition_does_not_restore_missing_manifests() {
+        let (tmp, _store, wiki, ws, proj, _current, path) = delete_manifest_fixture().await;
+        let before = wiki_tree(&tmp);
+        for precondition in [
+            PagePrecondition::Absent,
+            PagePrecondition::Latest(PageId::new()),
+        ] {
+            let request = req(ws, proj, path.as_str(), "late", serde_json::json!({}));
+            let refused = wiki.write_page_if(request, precondition).await.unwrap();
+            assert!(matches!(refused, ConditionalWrite::Mismatch { .. }));
+            assert_eq!(wiki_tree(&tmp), before, "{precondition:?}");
+        }
+        assert!(
+            !wiki
+                .delete_page_if_latest(ws, proj, &path, PageId::new(), None, None)
+                .await
+                .unwrap()
+        );
+        assert_eq!(wiki_tree(&tmp), before, "delete");
+    }
+
+    /// Two first writes into one new project, released together. Both reach
+    /// the manifest step, and the tree ends with one manifest per scope.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_conditional_writes_leave_one_manifest() {
+        for _ in 0..10 {
+            let tmp = TempDir::new().unwrap();
+            let (_store, wiki, ws, proj) = scoped(&tmp).await;
+            let start = Arc::new(tokio::sync::Barrier::new(2));
+            let writes = ["notes/a.md", "notes/b.md"].map(|path| {
+                let (wiki, start) = (wiki.clone(), start.clone());
+                tokio::spawn(async move {
+                    start.wait().await;
+                    let request = req(ws, proj, path, path, serde_json::json!({}));
+                    wiki.write_page_if(request, PagePrecondition::Absent).await
+                })
+            });
+            for write in writes {
+                let written = write.await.unwrap().unwrap();
+                assert!(matches!(written, ConditionalWrite::Written(_)));
+            }
+            let root = tmp.path().join("wiki");
+            let project = wiki.project_root(ws, proj);
+            let mut files: Vec<PathBuf> = wiki_tree(&tmp)
+                .into_iter()
+                .filter(|(path, text)| {
+                    text.is_some() && path.starts_with(root.join(ws.to_string()))
+                })
+                .map(|(path, _)| path)
+                .collect();
+            files.sort();
+            let mut expected = vec![
+                root.join(ws.to_string()).join("_meta.md"),
+                project.join("_meta.md"),
+                project.join("notes/a.md"),
+                project.join("notes/b.md"),
+            ];
+            expected.sort();
+            assert_eq!(files, expected, "no second manifest and no leftover");
+            assert_eq!(wiki.backfill_scope_manifests().await.unwrap(), 0);
+        }
     }
 
     fn req(

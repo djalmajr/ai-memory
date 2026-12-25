@@ -16,8 +16,7 @@ version in [`docs/changelog/`](docs/changelog/):
   should know, the most severe first, without calling a model. It covers session
   summaries that failed, model and embedding providers with errors, pages without
   vectors, space to recover, little free disk (under both 10% and 20 GiB, by
-  default), a name that several projects share,
-  lint warnings, and proposals, messages and handoffs that wait. The server's own
+  default), a name that several projects share, lint warnings, and proposals, messages and handoffs that wait. The server's own
   problems go only to administrators, and those of a project to who may read it, or
   write it for proposals and lint. A notice has an `id` that stays when part of the
   problem is solved and, when the caller may run it, the operation that resolves it.
@@ -46,6 +45,12 @@ version in [`docs/changelog/`](docs/changelog/):
   may be empty: the model no longer has to give a reason. A missing or wrongly typed
   field is now named to the model in every `propose_*` tool, from the engine's own list
   of fields. (#83)
+- `POST /admin/write-page` accepts the optional `expected_page_id` and
+  `create_only`, with the rules `memory_write_page` already has. With either one
+  the route does not create a missing workspace or project (`404`), and a page
+  that changed or already exists answers `409` with the code
+  `precondition_failed` and is left as it was. Requests without them are
+  unchanged. (#84)
 - Added `[consolidation] max_dropped_parts_percent` (env
   `AI_MEMORY_CONSOLIDATION__MAX_DROPPED_PARTS_PERCENT`, 0 to 50): the share of a
   session's map-reduce parts that may be left out of its page because the model's
@@ -282,6 +287,10 @@ version in [`docs/changelog/`](docs/changelog/):
   whose name another project also answers to.
 - Fixed the web assistant answering `error` instead of `not_found` for a name shared
   by projects the person may not read, which told that the name exists.
+- A page write or delete refused by `expected_page_id` or `create_only` no longer
+  creates a missing `_meta.md` scope manifest, such as in a project that has no
+  page yet. This covers `memory_write_page`, `memory_delete_page`, the
+  `/management/v1/pages` routes and `POST /admin/write-page`. (#84)
 - Fixed `install-mcp --client zed` on Windows ignoring a relocated `%APPDATA%`, or
   failing when the system could not name the folder.
 - Fixed a store that applied the fork's V117 (`agent_message_cursor_indexes`)
