@@ -102,7 +102,8 @@ const TURN_EVENT_BUFFER: usize = 64;
 /// the object by this point is usually repeating itself, so the step is cut here
 /// instead of at the wide budget.
 const TURN_STEP_MAX_TOKENS: u32 = 2_000;
-/// Another try of a cut step of a change: wide enough for a proposed page body.
+/// Another try of a cut step of a change, or of one that may be: wide enough for
+/// a proposed page body, and for a model that thinks for long before it writes.
 const TURN_LONG_STEP_MAX_TOKENS: u32 = 8_000;
 /// The final phase writes only prose, but a reasoning model spends the same
 /// budget on thinking first: too small a cap ends the stream before any text.
@@ -170,7 +171,7 @@ const COVERAGE_LISTED: usize = 40;
 /// until its budget ends; [`TurnStep::normalized`] cuts what comes anyway.
 const STEP_MISSING: usize = 4;
 const STEP_MISSING_CHARS: usize = 200;
-const STEP_CITATIONS: usize = 8;
+const STEP_CITATIONS: usize = 16;
 const STEP_CITATION_CHARS: usize = 300;
 /// Characters of one string argument kept when a call is shown back to the
 /// model.
@@ -316,6 +317,7 @@ enum TurnStep {
         #[schemars(with = "bool")]
         asks_for_change: Option<bool>,
         tool: String,
+        #[schemars(schema_with = "any_value")]
         args: serde_json::Value,
     },
     Answer {
@@ -338,6 +340,12 @@ enum TurnStep {
         #[schemars(skip)]
         only_notices: Option<bool>,
     },
+}
+
+/// Any value, as an object. The schema of a JSON value is the boolean `true`,
+/// and Gemini takes only an object for a property.
+fn any_value(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({})
 }
 
 /// Ask for `flag` in every shape of a step, right after `asks_for_change`, and
@@ -367,19 +375,33 @@ fn true_or_absent<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<b
     serde_json::Value::deserialize(value).map(|value| value.as_bool())
 }
 
-/// A step as it comes, before its shape is known. Only `tool` and `citations`
-/// say which one it is. A provider may ignore the schema, so a `kind` is accepted
-/// and ignored, and so are the flags and the empty `citations` of a call.
+/// A value of another type counts as absent, like a list with anything but text.
+fn of_its_type_or_absent<'de, T, D>(value: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::de::DeserializeOwned,
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(value).map(|value| serde_json::from_value(value).ok())
+}
+
+/// A step as it comes, before its shape is known. `tool` and `citations` say
+/// which one it is. A provider may ignore the schema, so `kind` is still read,
+/// but it decides only where those two say nothing; the flags and the empty
+/// `citations` of a call are ignored.
 #[derive(Deserialize)]
 struct StepFields {
     #[serde(default)]
     missing: Vec<String>,
     asks_for_change: Option<bool>,
+    #[serde(default, deserialize_with = "of_its_type_or_absent")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "of_its_type_or_absent")]
     tool: Option<String>,
     #[serde(default)]
     args: serde_json::Value,
     #[serde(default, deserialize_with = "true_or_absent")]
     only_about_images: Option<bool>,
+    #[serde(default, deserialize_with = "of_its_type_or_absent")]
     citations: Option<Vec<String>>,
     #[serde(default, deserialize_with = "true_or_absent")]
     only_notices: Option<bool>,
@@ -387,17 +409,38 @@ struct StepFields {
 
 impl StepFields {
     fn into_step(self) -> Result<TurnStep, &'static str> {
-        match (self.tool, self.citations) {
-            (Some(_), Some(citations)) if !citations.is_empty() => {
+        let kind = self.kind.as_deref();
+        let listed = self.citations.is_some();
+        let citations = self.citations.unwrap_or_default();
+        let tool = self.tool.filter(|tool| {
+            // A call without a name stays one only when nothing else says what
+            // the step is: its result tells the model that there is no such tool.
+            !tool.trim().is_empty() || kind == Some("tool") && !listed
+        });
+        match tool {
+            Some(tool) if names_the_answer(&tool) => Ok(TurnStep::Answer {
+                missing: self.missing,
+                asks_for_change: self.asks_for_change,
+                citations: if citations.is_empty() {
+                    citations_in(&self.args)
+                } else {
+                    citations
+                },
+                why_not_proposed: None,
+                only_about_images: self.only_about_images == Some(true),
+                only_notices: self.only_notices.or_else(|| only_notices_in(&self.args)),
+            }),
+            // The call that proposes nothing is a decision to answer too.
+            Some(tool) if !citations.is_empty() && tool.trim() != NOTHING_TO_PROPOSE => {
                 Err("a step has both `tool` and `citations`")
             }
-            (Some(tool), _) => Ok(TurnStep::Tool {
+            Some(tool) => Ok(TurnStep::Tool {
                 missing: self.missing,
                 asks_for_change: self.asks_for_change,
                 tool,
                 args: self.args,
             }),
-            (None, Some(citations)) => Ok(TurnStep::Answer {
+            None if listed || kind == Some("answer") => Ok(TurnStep::Answer {
                 missing: self.missing,
                 asks_for_change: self.asks_for_change,
                 citations,
@@ -405,9 +448,29 @@ impl StepFields {
                 only_about_images: self.only_about_images == Some(true),
                 only_notices: self.only_notices,
             }),
-            (None, None) => Err("a step has neither `tool` nor `citations`"),
+            None => Err("a step has neither `tool` nor `citations`"),
         }
     }
+}
+
+/// Whether a call names the answer as if it were a tool.
+fn names_the_answer(tool: &str) -> bool {
+    tool.trim_matches(|letter: char| !letter.is_alphanumeric())
+        .eq_ignore_ascii_case("answer")
+}
+
+/// The sources in the arguments of such a call.
+fn citations_in(args: &serde_json::Value) -> Vec<String> {
+    args.get("citations")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|path| path.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn only_notices_in(args: &serde_json::Value) -> Option<bool> {
+    args.get("only_notices").and_then(|only| only.as_bool())
 }
 
 impl<'de> Deserialize<'de> for TurnStep {
@@ -564,25 +627,14 @@ impl TurnStep {
                 asks_for_change,
                 tool,
                 args,
-            } if tool
-                .trim_matches(|letter: char| !letter.is_alphanumeric())
-                .eq_ignore_ascii_case("answer") =>
-            {
-                Self::Answer {
-                    missing,
-                    asks_for_change,
-                    why_not_proposed: None,
-                    only_about_images: false,
-                    only_notices: args.get("only_notices").and_then(|only| only.as_bool()),
-                    citations: args
-                        .get("citations")
-                        .and_then(serde_json::Value::as_array)
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|path| path.as_str().map(str::to_owned))
-                        .collect(),
-                }
-            }
+            } if names_the_answer(&tool) => Self::Answer {
+                missing,
+                asks_for_change,
+                why_not_proposed: None,
+                only_about_images: false,
+                only_notices: only_notices_in(&args),
+                citations: citations_in(&args),
+            },
             // The operations are listed among the tools, and a model may call
             // one by its name: it is that proposal, with the same checks.
             Self::Tool {
@@ -2161,6 +2213,9 @@ struct Evidence {
     cards: usize,
     /// Whether the last message asks for a change, as the model last said.
     change_asked: Option<bool>,
+    /// The planning ended on a step that never came, cut, failed or too slow, and
+    /// nothing the model wrote says whether a change was asked for.
+    change_unknown: bool,
     /// The turn called some proposal tool, accepted or refused.
     proposing: bool,
     /// Why the model says it proposed none, in its words.
@@ -2236,6 +2291,8 @@ struct Planning<'a> {
     /// Whether the last message asks for a change, as the model last said. Text
     /// it read may have led it to say so: nothing states it as a fact.
     change_asked: Option<bool>,
+    /// See [`Evidence::change_unknown`].
+    change_unknown: bool,
     /// The model said that the last message asks for no change, and took that
     /// back once it had text of a page: the page may have asked, not the person.
     change_from_a_page: bool,
@@ -2261,8 +2318,9 @@ enum StepFailure {
     /// The client closed the stream.
     Disconnected,
     Provider(LlmError),
-    /// Cut twice at its token budget, with no change asked for.
-    NeverEnded,
+    /// Cut at its last token budget, with no change known of. It carries what the
+    /// cut texts said of one: `Some(false)`, or `None` when they did not say.
+    NeverEnded(Option<bool>),
 }
 
 /// What a planning step decided.
@@ -2274,19 +2332,33 @@ enum Decision {
     NeverEnded,
 }
 
-/// Whether a cut step was already part of a change: it said that one was asked
-/// for, or it was calling a proposal tool. The text is broken JSON, so it is
-/// searched and not parsed. It is the model's own output and only chooses the
-/// budget of the next try. Inside a string the quotes are escaped, so nothing
+/// Whether a cut step was part of a change: `Some(true)` when it said that one
+/// was asked for or was calling a proposal tool, `Some(false)` when it said that
+/// none was, and `None` when it was cut before it said. The text is broken JSON,
+/// so it is searched and not parsed. It is the model's own output and only
+/// chooses the budget of the next try and whether the answer is told to look for
+/// a change in the question. Inside a string the quotes are escaped, so nothing
 /// quoted there counts.
-fn cut_in_a_change(text: &str) -> bool {
+fn change_in_a_cut(text: &str) -> Option<bool> {
     let says = |name: &str, value: &str| {
         text.split(name).skip(1).any(|rest| {
             let rest = rest.trim_start().strip_prefix(':');
             rest.is_some_and(|rest| rest.trim_start().starts_with(value))
         })
     };
-    says("\"asks_for_change\"", "true") || says("\"tool\"", "\"propose_")
+    if says("\"asks_for_change\"", "true") || says("\"tool\"", "\"propose_") {
+        return Some(true);
+    }
+    says("\"asks_for_change\"", "false").then_some(false)
+}
+
+/// Whether a cut step shows nothing of the step itself: no text, text that is
+/// not the object, or the empty object that some providers give for a call whose
+/// arguments never began. The budget went before the step, on thinking, so the
+/// short one would end the same way.
+fn cut_before_the_step(text: &str) -> bool {
+    let text = text.trim();
+    !text.starts_with('{') || text == "{}"
 }
 
 async fn run_turn(
@@ -2329,6 +2401,7 @@ async fn run_turn(
         send_backs: 0,
         only_notices: false,
         change_asked: None,
+        change_unknown: false,
         change_from_a_page: false,
         declined: false,
         why_not_proposed: String::new(),
@@ -2963,6 +3036,7 @@ impl Planning<'_> {
             limited,
             cards: self.proposed.len(),
             change_asked: self.change_asked,
+            change_unknown: self.change_unknown,
             why_not_proposed: self.why_not_proposed,
             merges: self
                 .proposed
@@ -3047,7 +3121,7 @@ impl Planning<'_> {
     /// read. So does, after any decision to answer given back, a step that takes
     /// too long. A step that never ends is no error either, unless a change was
     /// asked for: the person still gets an answer.
-    async fn decide(&self, llm: &Arc<dyn LlmProvider>) -> Result<Decision, TurnOutcome> {
+    async fn decide(&mut self, llm: &Arc<dyn LlmProvider>) -> Result<Decision, TurnOutcome> {
         let step = self.next_step(llm);
         let extra = self.on_extra_steps();
         let step = if self.send_backs > 0 {
@@ -3069,8 +3143,9 @@ impl Planning<'_> {
         let failed = match step {
             Some(Ok(step)) => return Ok(Decision::Step(step)),
             Some(Err(StepFailure::Disconnected)) => return Err(TurnOutcome::Disconnected),
-            Some(Err(StepFailure::NeverEnded)) => {
+            Some(Err(StepFailure::NeverEnded(said))) => {
                 tracing::warn!("assistant step was cut twice; answering without the model's step");
+                self.change_unknown = said.or(self.change_asked).is_none();
                 // Asked only which of the pages it has answer, it needs no search.
                 return Ok(if self.asked_for_sources {
                     Decision::AnswerNow
@@ -3099,6 +3174,7 @@ impl Planning<'_> {
                 "assistant step after an answer that was not ready took too long; answering with what was read"
             }
         );
+        self.change_unknown = self.change_asked.is_none();
         Ok(Decision::AnswerNow)
     }
 
@@ -3109,12 +3185,14 @@ impl Planning<'_> {
     }
 
     /// One structured step. A step cut at its token budget is asked for once
-    /// more. Only a change may need the wide budget, for the body of a page; any
-    /// other step that long never ends, and gets the short one again.
+    /// more. The wide budget is for a change, which may carry the body of a page,
+    /// and for a cut that shows nothing of the step, which may be one. A step cut
+    /// while it writes something else never ends, and gets the short one again.
     async fn next_step(&self, llm: &Arc<dyn LlmProvider>) -> Result<TurnStep, StepFailure> {
         let mut messages = self.messages.clone();
         let mut max_tokens = TURN_STEP_MAX_TOKENS;
         let mut cut_before = false;
+        let mut said = None;
         loop {
             let request = ChatRequest {
                 system: Some(system_prompt(self.ctx)),
@@ -3134,15 +3212,24 @@ impl Planning<'_> {
             };
             match step {
                 Ok(step) => return Ok(step.normalized()),
-                Err(LlmError::TruncatedResponse { .. })
-                    if max_tokens < TURN_LONG_STEP_MAX_TOKENS =>
-                {
+                Err(error @ LlmError::TruncatedResponse { .. }) => {
                     // Never logged: it is what the model wrote.
                     let written = written.as_ref().map_or("", |text| text.as_str());
-                    if self.in_a_change() || cut_in_a_change(written) {
+                    if said != Some(true) {
+                        said = change_in_a_cut(written).or(said);
+                    }
+                    let in_a_change = self.in_a_change() || said == Some(true);
+                    if max_tokens == TURN_LONG_STEP_MAX_TOKENS {
+                        return Err(if in_a_change {
+                            StepFailure::Provider(error)
+                        } else {
+                            StepFailure::NeverEnded(said)
+                        });
+                    }
+                    if in_a_change || cut_before_the_step(written) {
                         max_tokens = TURN_LONG_STEP_MAX_TOKENS;
                     } else if cut_before {
-                        return Err(StepFailure::NeverEnded);
+                        return Err(StepFailure::NeverEnded(said));
                     }
                     tracing::warn!("assistant step was cut at its token budget; asking once more");
                     if !cut_before {
@@ -4304,7 +4391,7 @@ const MERGE_UNDECIDED: &str = " The two projects of the result marked `undecided
 /// the person asked for a change is only what the model said, after reading text
 /// of others: the final phase judges it by the person's own words. A proposal
 /// that was tried asks for that judgement too, also when the model then took the
-/// request back.
+/// request back, and so does a planning that ended before it said.
 fn cards_fact(evidence: &Evidence) -> String {
     let undecided = if evidence.undecided {
         MERGE_UNDECIDED
@@ -4324,7 +4411,7 @@ fn cards_fact(evidence: &Evidence) -> String {
                     made, so say nothing about a card, a button, a proposal or something to \
                     confirm."
         .to_string();
-    if evidence.change_asked == Some(true) || evidence.proposing {
+    if evidence.change_asked == Some(true) || evidence.proposing || evidence.change_unknown {
         fact.push_str(
             " If the person's question below asks for a change, say first that it was not \
              prepared, then why, when a result, a rule or the `not_proposed` block above gives \
@@ -9200,6 +9287,7 @@ mod tests {
                 limited,
                 cards: 0,
                 change_asked: None,
+                change_unknown: false,
                 proposing: false,
                 why_not_proposed: String::new(),
                 merges: false,
@@ -10490,8 +10578,10 @@ mod tests {
                     assert_eq!(&names, order);
                     assert_eq!(shape["required"], serde_json::json!(order));
                     limited(&properties["missing"], 4, 200);
+                    let args = properties.get("args");
+                    assert!(args.is_none_or(serde_json::Value::is_object), "{shape}");
                     if let Some(citations) = properties.get("citations") {
-                        limited(citations, 8, 300);
+                        limited(citations, 16, 300);
                     }
                 }
             }
@@ -10510,6 +10600,129 @@ mod tests {
             }
             assert_eq!(strict, ours);
         }
+    }
+
+    /// Gemini takes an object for every property, never the boolean that stands for
+    /// "any value" in JSON Schema.
+    #[test]
+    fn the_step_schema_gives_gemini_an_object_for_every_property() {
+        fn check(schema: &serde_json::Value, names: &mut Vec<String>) {
+            if let Some(properties) = schema.get("properties") {
+                for (name, property) in properties.as_object().unwrap() {
+                    assert!(property.is_object(), "{name}: {property}");
+                    names.push(name.clone());
+                }
+            }
+            match schema {
+                serde_json::Value::Object(map) => map.values().for_each(|v| check(v, names)),
+                serde_json::Value::Array(list) => list.iter().for_each(|v| check(v, names)),
+                _ => {}
+            }
+        }
+        for (schema, contents) in [
+            (schemars::schema_for!(TurnStep), &["args", "citations"][..]),
+            (schemars::schema_for!(ImageTurnStep), &["args", "citations"]),
+            (schemars::schema_for!(OwedStep), &["args"]),
+        ] {
+            let schema = serde_json::to_value(schema).unwrap();
+            let sent = ai_memory_llm::gemini::prepare_schema_for_gemini(schema).unwrap();
+            let mut names = Vec::new();
+            check(&sent, &mut names);
+            for content in contents {
+                assert!(names.iter().any(|name| name == content), "{sent}");
+            }
+        }
+    }
+
+    /// What a provider that ignores the schema may send, as both steps read it:
+    /// the tool of a call, or the sources of an answer.
+    #[test]
+    fn a_step_that_ignores_the_schema_is_read_as_what_it_means() {
+        type Read = Result<Result<String, Vec<String>>, String>;
+        fn read<T: serde::de::DeserializeOwned + Into<TurnStep>>(step: &serde_json::Value) -> Read {
+            let step: T = serde_json::from_value(step.clone()).map_err(|e| e.to_string())?;
+            Ok(match step.into().normalized() {
+                TurnStep::Tool { tool, .. } => Ok(tool),
+                TurnStep::Answer { citations, .. } => Err(citations),
+            })
+        }
+        let call = |tool: &str| Some(Ok(tool.to_owned()));
+        let answer = |sources: &[&str]| {
+            let sources = sources.iter().map(|&source| source.to_owned());
+            Some(Err(sources.collect::<Vec<_>>()))
+        };
+        for (step, expected) in [
+            // An answer without its list, or with something else in its place.
+            (r#"{"kind":"answer"}"#, answer(&[])),
+            (r#"{"kind":"answer","citations":null}"#, answer(&[])),
+            (r#"{"kind":"answer","citations":"a.md"}"#, answer(&[])),
+            (r#"{"kind":"answer","citations":[1]}"#, answer(&[])),
+            // A tool that is no tool.
+            (
+                r#"{"kind":"answer","tool":"","citations":["a.md"]}"#,
+                answer(&["a.md"]),
+            ),
+            (r#"{"tool":" ","citations":["a.md"]}"#, answer(&["a.md"])),
+            (r#"{"tool":7,"citations":["a.md"]}"#, answer(&["a.md"])),
+            (r#"{"kind":"answer","tool":""}"#, answer(&[])),
+            // The answer named as a tool, its sources on either side.
+            (
+                r#"{"kind":"answer","tool":"answer","citations":["a.md"]}"#,
+                answer(&["a.md"]),
+            ),
+            (
+                r#"{"kind":"tool","tool":"answer","args":{"citations":["a.md"]},"citations":[]}"#,
+                answer(&["a.md"]),
+            ),
+            // The call that proposes nothing decides to answer.
+            (
+                r#"{"kind":"tool","tool":"nothing_to_propose","args":{},"citations":["a.md"]}"#,
+                answer(&[]),
+            ),
+            // A call beside a `citations` that is no list of sources.
+            (
+                r#"{"tool":"recent","args":{},"citations":{}}"#,
+                call("recent"),
+            ),
+            (
+                r#"{"tool":"recent","args":{},"citations":""}"#,
+                call("recent"),
+            ),
+            (
+                r#"{"tool":"recent","args":{},"citations":[1]}"#,
+                call("recent"),
+            ),
+            // It is told that there is no such tool, and goes on.
+            (r#"{"kind":"tool","tool":"","args":{}}"#, call("")),
+            // No step: two contents, or none and nothing that says which.
+            (
+                r#"{"kind":"answer","tool":"recent","citations":["a.md"]}"#,
+                None,
+            ),
+            (r#"{"kind":"tool"}"#, None),
+            (r#"{"kind":"tool","citations":"a.md"}"#, None),
+            (r#"{"tool":""}"#, None),
+            (r#"{"kind":["answer"]}"#, None),
+            (r#"{}"#, None),
+        ] {
+            let step: serde_json::Value = serde_json::from_str(step).unwrap();
+            for given in [read::<TurnStep>(&step), read::<ImageTurnStep>(&step)] {
+                assert_eq!(given.clone().ok(), expected, "{step}: {given:?}");
+            }
+        }
+        // The flags of an answer named as a tool are those of the step.
+        let step = serde_json::json!({
+            "kind": "answer", "tool": "answer", "only_notices": true, "only_about_images": true,
+        });
+        let step: ImageTurnStep = serde_json::from_value(step).unwrap();
+        assert!(matches!(
+            TurnStep::from(step),
+            TurnStep::Answer {
+                only_notices: Some(true),
+                only_about_images: true,
+                ..
+            }
+        ));
     }
 
     /// `tool` or `citations` says which step it is, with or without a `kind`, and
@@ -10559,11 +10772,14 @@ mod tests {
                 assert_eq!(citations, ["a.md"]);
                 assert_eq!(only_about_images, about_images, "only a turn with images");
             }
-            for no_step in [
-                serde_json::json!({"tool": "recent", "args": {}, "citations": ["a.md"]}),
+            let both = serde_json::json!({"tool": "recent", "args": {}, "citations": ["a.md"]});
+            // Without either, the word "answer" is the only one that says something.
+            let neither = [
                 serde_json::json!({"missing": [], "asks_for_change": false}),
                 serde_json::json!({"tool": null, "citations": null}),
-            ] {
+            ];
+            let neither = neither.into_iter().filter(|_| kind != Some("answer"));
+            for no_step in std::iter::once(both).chain(neither) {
                 let no_step = with(&no_step);
                 assert!(serde_json::from_value::<TurnStep>(no_step.clone()).is_err());
                 assert!(serde_json::from_value::<ImageTurnStep>(no_step).is_err());
@@ -10576,7 +10792,7 @@ mod tests {
     #[test]
     fn a_step_over_the_limits_is_cut_and_not_refused() {
         let missing = vec!["é".repeat(201); 5];
-        let citations = vec!["é".repeat(301); 9];
+        let citations = vec!["é".repeat(301); 17];
         let answer = serde_json::json!({
             "missing": missing, "kind": "answer", "citations": citations,
         });
@@ -10598,7 +10814,7 @@ mod tests {
                 panic!("not an answer");
             };
             assert_eq!(missing, vec!["é".repeat(200); 4]);
-            assert_eq!(citations, vec!["é".repeat(300); 8]);
+            assert_eq!(citations, vec!["é".repeat(300); 16]);
         }
         let owed = serde_json::json!({
             "missing": missing, "tool": "search", "args": {"query": "é".repeat(500)},
@@ -10615,33 +10831,53 @@ mod tests {
         );
     }
 
+    /// More sources than the turn has steps: the person mentioned some of them.
+    #[test]
+    fn an_answer_from_ten_pages_shows_the_ten() {
+        let paths = [
+            "0.md", "1.md", "2.md", "3.md", "4.md", "5.md", "6.md", "7.md", "8.md", "9.md",
+        ];
+        let read = paths.map(|path| ("w", "p", path));
+        let step = serde_json::json!({"citations": paths});
+        let step: TurnStep = serde_json::from_value(step).unwrap();
+        let TurnStep::Answer { citations, .. } = step.normalized() else {
+            panic!("not an answer");
+        };
+        let shown = cited(&read, &[], &citations);
+        let shown: Vec<&str> = shown.iter().map(|citation| &*citation.path).collect();
+        assert_eq!(shown, paths);
+    }
+
     #[test]
     fn a_cut_step_says_whether_it_was_part_of_a_change() {
         for (text, change) in [
-            (r#"{"missing":[],"asks_for_change":true,"tool":"pro"#, true),
-            ("{\"missing\": [],\n \"asks_for_change\" : true", true),
+            (
+                r#"{"missing":[],"asks_for_change":true,"tool":"pro"#,
+                Some(true),
+            ),
+            ("{\"missing\": [],\n \"asks_for_change\" : true", Some(true)),
             (
                 r#"{"missing":[],"tool": "propose_write_page","args":{"#,
-                true,
+                Some(true),
             ),
             (
                 r#"{"missing":[],"asks_for_change":false,"tool":"search"#,
-                false,
+                Some(false),
             ),
-            (r#"{"missing":["a","b","c"#, false),
-            (r#"{"missing":[],"asks_for_change":"#, false),
-            ("", false),
+            (r#"{"missing":["a","b","c"#, None),
+            (r#"{"missing":[],"asks_for_change":"#, None),
+            ("", None),
             // Quoted inside a text, it says nothing of this step.
             (
                 r#"{"missing":["\"asks_for_change\":true"],"asks_for_change":false"#,
-                false,
+                Some(false),
             ),
             (
                 r#"{"missing":["\"tool\":\"propose_x\""],"tool":"search""#,
-                false,
+                None,
             ),
         ] {
-            assert_eq!(cut_in_a_change(text), change, "{text}");
+            assert_eq!(change_in_a_cut(text), change, "{text}");
         }
     }
 
@@ -10652,6 +10888,9 @@ mod tests {
         leaves_at: usize,
         /// The step waits to be cancelled, or ends with the client gone.
         waits: bool,
+        /// What it had written at each cut.
+        written: &'static str,
+        budgets: Mutex<Vec<u32>>,
         calls: AtomicUsize,
         stream_calls: AtomicUsize,
     }
@@ -10672,16 +10911,17 @@ mod tests {
 
         async fn complete_structured_raw(
             &self,
-            _request: ChatRequest,
+            request: ChatRequest,
             _schema: serde_json::Value,
         ) -> LlmResult<serde_json::Value> {
+            self.budgets.lock().unwrap().push(request.max_tokens);
             if self.calls.fetch_add(1, Ordering::SeqCst) + 1 == self.leaves_at {
                 drop(self.rx.lock().unwrap().take());
                 if self.waits {
                     std::future::pending::<()>().await;
                 }
             }
-            ai_memory_llm::keep_cut_text("{\"missing\":[\"SECRET-CUT\",");
+            ai_memory_llm::keep_cut_text(self.written);
             Err(LlmError::TruncatedResponse {
                 model: "never-ends-1".into(),
                 completion_tokens: Some(1_000),
@@ -10696,25 +10936,34 @@ mod tests {
         }
     }
 
-    /// Nobody is left to read: the second try is cancelled, and the search of the
+    const CUT_IN_A_LIST: &str = "{\"missing\":[\"SECRET-CUT\",";
+
+    /// Nobody is left to read: the second try, short or long, is cancelled, and the search of the
     /// engine that comes after two cuts leads to no other call.
     #[tokio::test]
     async fn a_client_that_leaves_a_step_that_never_ends_stops_the_turn() {
         // The call where the client leaves, whether that call waits, how many
         // steps were asked for, the tools that ran, and the final phases.
-        for (leaves_at, waits, calls, tools, answers) in [
+        let cases = [
             (2, true, 2, 0, 0),
             // It is gone when the search of the engine begins.
             (2, false, 2, 1, 0),
             // Control: it stays.
             (0, false, 2, 1, 1),
-        ] {
+        ];
+        let tries = [(CUT_IN_A_LIST, [2_000, 2_000]), ("", [2_000, 8_000])];
+        for ((leaves_at, waits, calls, tools, answers), (written, budgets)) in cases
+            .into_iter()
+            .flat_map(|case| tries.map(|tried| (case, tried)))
+        {
             let (_tmp, state) = web_state();
             let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
             let llm = Arc::new(NeverEnds {
                 rx: Mutex::new(Some(rx)),
                 leaves_at,
                 waits,
+                written,
+                budgets: Mutex::default(),
                 calls: AtomicUsize::new(0),
                 stream_calls: AtomicUsize::new(0),
             });
@@ -10726,7 +10975,8 @@ mod tests {
             let turn = run_turn(&state, &provider, &ctx, said, &tx, &meter, limits);
             let outcome = tokio::time::timeout(Duration::from_secs(20), turn).await;
             let outcome = outcome.expect("the call was not cancelled");
-            let case = format!("{leaves_at} {waits}");
+            let case = format!("{leaves_at} {waits} {written}");
+            assert_eq!(*llm.budgets.lock().unwrap(), budgets, "{case}");
             assert_eq!(outcome == TurnOutcome::Disconnected, answers == 0, "{case}");
             assert_eq!(llm.calls.load(Ordering::SeqCst), calls, "{case}");
             assert_eq!(meter.tool_steps.load(Ordering::SeqCst), tools, "{case}");
@@ -10748,6 +10998,8 @@ mod tests {
             rx: Mutex::new(None),
             leaves_at: 0,
             waits: false,
+            written: CUT_IN_A_LIST,
+            budgets: Mutex::default(),
             calls: AtomicUsize::new(0),
             stream_calls: AtomicUsize::new(0),
         });
@@ -10917,6 +11169,7 @@ mod tests {
             limited: false,
             cards: 0,
             change_asked: None,
+            change_unknown: false,
             proposing: false,
             why_not_proposed: String::new(),
             merges: false,

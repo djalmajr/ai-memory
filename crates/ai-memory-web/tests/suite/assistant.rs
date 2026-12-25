@@ -7791,12 +7791,117 @@ async fn a_cut_step_of_a_change_is_asked_once_more_with_room_for_a_page() {
     }
 }
 
+/// A cut that shows nothing of the step may be a change: a model that thinks for
+/// long is cut before it writes. It gets the wide budget too.
+#[tokio::test]
+async fn a_step_cut_before_it_begins_is_asked_once_more_with_room_for_a_page() {
+    let h = harness(vec![], true).await;
+    let page = || {
+        tool(
+            "propose_write_page",
+            json!({"path": "notes/guide.md", "content": "Guia.", "summary": "guide",
+                   "workspace": "default", "project": DRAFTS}),
+        )
+    };
+    let question = "Crie a página notes/guide.md com o guia";
+    for (cuts, asked) in [
+        (vec![json!("cut")], vec![2000, 8000, 2000]),
+        (
+            vec![cut("<think>They want a page with")],
+            vec![2000, 8000, 2000],
+        ),
+        (vec![cut(" \n")], vec![2000, 8000, 2000]),
+        // The arguments of a call that never began, as some providers give them.
+        (vec![cut("{}")], vec![2000, 8000, 2000]),
+        (
+            vec![cut(INVENTING), json!("cut")],
+            vec![2000, 2000, 8000, 2000],
+        ),
+    ] {
+        let mut script = cuts.clone();
+        script.extend([page(), answer("", vec![])]);
+        let (cards, fake) = change_turn(&h, &h.walt, question, script).await;
+        assert_eq!(budgets(&fake), asked, "{cuts:?}");
+        assert_eq!(cards.len(), 1, "{cuts:?}");
+    }
+}
+
+/// When the planning ends on cuts and nobody knows whether a change was asked
+/// for, the answer is told to look for one in the question and to say that it
+/// was not prepared.
+#[tokio::test]
+async fn an_answer_after_cuts_says_that_a_change_was_not_prepared() {
+    let h = harness(vec![], true).await;
+    let said_no = || cut("{\"missing\": [], \"asks_for_change\": false,   ");
+    let denied = |mut step: Value| {
+        step["asks_for_change"] = json!(false);
+        step
+    };
+    let list = || tool("recent", json!({}));
+    let hi = || answer("", vec![]);
+    // The script, the budgets of its cut steps, and whether the answer is told.
+    for (script, asked, told) in [
+        (vec![json!("cut")], vec![2000, 8000], true),
+        (vec![cut(INVENTING)], vec![2000, 2000], true),
+        (vec![json!("cut"), cut(INVENTING)], vec![2000, 8000], true),
+        (vec![list(), cut(INVENTING)], vec![2000, 2000], true),
+        // It had chosen to answer without a search.
+        (vec![hi(), cut(INVENTING)], vec![2000, 2000], true),
+        // It was asked which of the pages the engine read answer.
+        (
+            vec![
+                tool("search", json!({"query": "widget"})),
+                hi(),
+                cut(INVENTING),
+            ],
+            vec![2000, 2000],
+            true,
+        ),
+        // Said before the cut, by a cut text or by a whole step.
+        (vec![said_no()], vec![2000, 2000], false),
+        (vec![cut(INVENTING), said_no()], vec![2000, 2000], false),
+        (vec![said_no(), cut(INVENTING)], vec![2000, 2000], false),
+        (
+            vec![denied(list()), cut(INVENTING)],
+            vec![2000, 2000],
+            false,
+        ),
+        // The step after a decision to answer failed: that ends the planning too.
+        (vec![hi(), json!("down")], vec![2000], true),
+        (vec![denied(hi()), json!("down")], vec![2000], false),
+        // No cut at all.
+        (vec![hi()], vec![2000], false),
+    ] {
+        let fake = FakeLlm::new(script.clone());
+        let events = scripted_turn(&h, &h.walt, None, &fake).await;
+        let kinds = names(&events);
+        assert!(!kinds.contains(&"error"), "{script:?}: {events:?}");
+        let spent = budgets(&fake);
+        assert_eq!(spent[spent.len() - asked.len()..], asked, "{script:?}");
+        let sent = final_requests(&fake).remove(0);
+        let says = sent.contains("say first that it was not prepared");
+        assert_eq!(says, told, "{script:?}: {sent}");
+    }
+}
+
+/// A provider that ignores the schema may leave `citations` out of a greeting.
+#[tokio::test]
+async fn an_answer_without_its_citations_is_an_answer() {
+    let h = harness(vec![], true).await;
+    let fake = FakeLlm::new(vec![json!({"kind": "answer", "missing": []})]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(names(&events), ["delta", "answer", "done"]);
+    // Control: nothing says what this one is.
+    let fake = FakeLlm::new(vec![json!({"missing": []})]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(names(&events), ["error", "done"]);
+}
+
 /// Any other step gets the short budget again: nothing in it is that long.
 #[tokio::test]
 async fn a_step_that_never_ends_is_asked_once_more_and_no_longer() {
     let h = harness(vec![], true).await;
     for written in [
-        json!("cut"),
         cut(INVENTING),
         cut("{\"missing\": [], \"asks_for_change\": false,   "),
     ] {

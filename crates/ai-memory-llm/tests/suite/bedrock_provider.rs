@@ -192,6 +192,31 @@ async fn a_structured_answer_cut_at_max_tokens_is_truncated_not_accepted() {
     );
 }
 
+/// A model that is not forced to call the tool may be cut while it writes the
+/// JSON as text: the caller that asks for the text still gets it.
+#[tokio::test]
+async fn a_structured_answer_cut_as_text_keeps_the_text() {
+    let written_by_then = r#"{"answer": "par"#;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(converse_path(LLAMA)))
+        .respond_with(reply(json!([{"text": written_by_then}]), "max_tokens"))
+        .mount(&server)
+        .await;
+
+    let provider = provider(&server, LLAMA);
+    let call = provider.complete_structured_raw(ChatRequest::user_prompt("2+2?"), schema());
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+
+    let error = result.expect_err("truncated");
+    assert!(
+        matches!(error, LlmError::TruncatedResponse { .. }),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("par"), "{error}");
+    assert_eq!(written.expect("the text").as_str(), written_by_then);
+}
+
 #[tokio::test]
 async fn an_answer_with_neither_a_tool_call_nor_json_is_an_unexpected_shape() {
     let server = MockServer::start().await;
