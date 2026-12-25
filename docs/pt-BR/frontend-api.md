@@ -1402,6 +1402,12 @@ aberto, a não ser que a chamada informe o workspace, que a última pergunta men
 conversa não cite outro com esse nome, por uma página ou em pergunta anterior. O
 destino de uma união é procurado ao lado da origem.
 
+Um projeto não se une a si mesmo, e por isso em `merge_project` um lado pode ser
+conhecido pelo outro. Quando um lado é um projeto só, e o nome do outro leva a ele e a um
+único outro projeto do mesmo workspace, é esse outro que vale: se `api` e `acme-api`
+respondem por `api`, "una acme-api em api" recebe o cartão na hora, nessa direção. Quando
+sobra mais de um projeto, ou nenhum, a chamada é recusada com a lista.
+
 Quando o projeto do cartão, ou o destino de uma união, tem um homônimo em outro
 workspace, o `target` traz também `same_name`: uma lista de `{ "name", "workspace" }`
 com os que a pessoa pode ler. Mostre-a, porque só o workspace os distingue. O campo
@@ -1416,10 +1422,13 @@ diferentes não são tratados como um só: nada é recomendado, e o modelo é in
 perguntar à pessoa qual fica. Em caso de empate também não há recomendação, e com três
 projetos ou mais, ou com dois em workspaces diferentes, o modelo só recebe a lista. Tudo
 isso considera só os projetos que a pessoa pode ler. Um lado dado por id, ou por um nome
-que leva a um só projeto, já é uma direção e não recebe recomendação, e o modelo é
-avisado de que a escolha da pessoa sobre qual fica vem primeiro. Quando o modelo diz que
+que leva a um só projeto, já é uma direção e não recebe recomendação. Depois da união
+recomendada, o modelo recebe também a inversa, para propor só se a pessoa disse que o
+outro projeto fica. Quando o modelo diz que
 a pessoa pediu uma mudança e mesmo assim responde sem propor a união recomendada, o
-próprio motor envia essa proposta, com as mesmas checagens e os mesmos limites. Ela chega
+próprio motor envia a recomendada, com as mesmas checagens e os mesmos limites. Ele não a
+envia quando o modelo só disse isso depois de ler uma página, nem quando os dois projetos
+mudaram nesse meio-tempo e a direção não seria mais a recomendada. A proposta chega
 ao cliente nos mesmos eventos `step` e `proposal`, e o texto diz qual projeto fica, qual
 some e por quê. A pessoa continua recebendo um cartão para confirmar e, se quiser que o
 outro projeto fique, descarta o cartão e pede de novo.

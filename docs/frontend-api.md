@@ -1417,6 +1417,13 @@ that name, or the open project is itself the one named and the conversation cite
 other of that name, by a page or in an earlier question. The destination of a merge is
 looked for beside its source.
 
+A project is not joined to itself, so in `merge_project` a side can be known by the
+other one. When one side is one project, and the name of the other leads to it and to a
+single other project of the same workspace, that other project is meant: with `api` and
+`acme-api` both answering to `api`, "join acme-api into api" gets its card at once, in
+that direction. With more than one project left, or none, the call is refused with the
+list.
+
 When the card's project, or the destination of a merge, has a namesake in another
 workspace, `target` also has `same_name`: a list of `{ "name", "workspace" }` with
 the ones the person may read. Show it, since only the workspace tells them apart. The
@@ -1431,10 +1438,13 @@ to different repositories are not taken for one: nothing is recommended, and the
 is told to ask the person which one stays. With a tie nothing is recommended either, and with three or more projects, or two in different
 workspaces, the model only gets the list. All of it counts only the projects the
 person may read. A side given by id, or by a name that leads to one project, is
-already a direction and gets no recommendation, and the model is told that the
-person's choice of which one stays comes first. When the model says that the person
+already a direction and gets no recommendation. After the recommended merge the model
+also gets the inverse one, to propose only if the person said that the other project
+stays. When the model says that the person
 asked for a change and still answers without proposing the recommended merge, the
-engine sends that proposal itself, through the same checks and limits. It reaches the
+engine sends the recommended one itself, through the same checks and limits. It does
+not when the model only said so after it read a page, nor when the two projects changed
+in the meantime and would no longer be recommended in that direction. The proposal reaches the
 client as the same `step` and `proposal` events, and the text says which project stays,
 which one goes away and why. The person still gets a card to confirm, and when they
 want the other project to stay they discard it and ask again.

@@ -1086,6 +1086,16 @@ struct RecommendedMerge {
 }
 
 impl RecommendedMerge {
+    /// The same two the other way around, for a person who said so.
+    fn inverse(&self) -> notices::Remedy {
+        let other_way = Self {
+            from: self.into,
+            into: self.from,
+            ..self.clone()
+        };
+        other_way.remedy()
+    }
+
     fn remedy(&self) -> notices::Remedy {
         notices::Remedy {
             id: "merge_project",
@@ -2279,7 +2289,10 @@ impl Planning<'_> {
                         self.cited = citations;
                     }
                     let citations = self.cited.clone();
-                    if asks_for_change == Some(true) && self.propose_the_merge().await? {
+                    if asks_for_change == Some(true)
+                        && !self.change_from_a_page
+                        && self.propose_the_merge().await?
+                    {
                         let named: Vec<String> =
                             missing.iter().chain(&citations).cloned().collect();
                         self.read_before_answer(&named).await?;
@@ -2418,7 +2431,8 @@ impl Planning<'_> {
     /// says that a change was asked for and answers without it. It is the call the
     /// model was given to copy, through the same checks, ceiling and step, and the
     /// two projects are those the model itself asked to join. `false` when there
-    /// is none, the person already has a card for the two, or a check refuses it.
+    /// is none, the person already has a card for the two, the two would not be
+    /// recommended like that any more, or a check refuses it.
     async fn propose_the_merge(&mut self) -> Result<bool, TurnOutcome> {
         let Some(merge) = self.sources.merge.take() else {
             return Ok(false);
@@ -2426,6 +2440,11 @@ impl Planning<'_> {
         if self.proposed.iter().any(|card| merge.is_of(card)) {
             return Ok(false);
         }
+        let Some(merge) = self.still_recommended(&merge).await else {
+            // Nor is the model told to propose what it was given.
+            self.proposal_refused = false;
+            return Ok(false);
+        };
         let remedy = merge.remedy();
         let tool = "propose_operation";
         let args = serde_json::json!({"operation": remedy.id, "params": remedy.arguments});
@@ -2450,6 +2469,21 @@ impl Planning<'_> {
             .push(data_block(tool, "recommended", &told.to_string()));
         self.merge_by_engine = true;
         Ok(true)
+    }
+
+    /// `merge` with what its two projects are now, if they are still there for the
+    /// person, in one workspace, and recommended in the same direction. The model
+    /// took its time since the refusal.
+    async fn still_recommended(&self, merge: &RecommendedMerge) -> Option<RecommendedMerge> {
+        let now = async |id| {
+            let found = readable_by_id(self.state, self.ctx, None, id).await;
+            found.ok().flatten()
+        };
+        let (from, into) = (now(merge.from).await?, now(merge.into).await?);
+        if from.workspace_id != into.workspace_id {
+            return None;
+        }
+        merge_of(&from, &into).filter(|now| now.into == merge.into)
     }
 
     /// Whether the turn called a proposal tool, accepted or refused.
@@ -4160,6 +4194,14 @@ enum ToolRefusal {
 }
 
 impl ToolRefusal {
+    /// The projects behind a shared name.
+    fn candidates(&self) -> &[ProjectCandidate] {
+        match self {
+            Self::SharedName { candidates, .. } => candidates,
+            _ => &[],
+        }
+    }
+
     /// The merge to recommend with this refusal: of a `merge_project` that gave no
     /// direction, whose name has exactly two projects behind it, of one workspace.
     fn recommended_merge(&self) -> Option<RecommendedMerge> {
@@ -6013,34 +6055,7 @@ async fn plan_merge(
     let workspace = given(values, "workspace");
     let from_given = given(values, "from").unwrap_or_default();
     let into_given = given(values, "into").unwrap_or_default();
-    let from = match referenced_project(state, ctx, "from", workspace, None, from_given).await {
-        Err(OperationRefusal::Scope(why, _)) => {
-            let undirected = leads_to_the_same(state, ctx, workspace, &why, into_given).await;
-            return Err(of_both_sides(why, undirected).into());
-        }
-        found => found?,
-    };
-    // One name for both sides says which two, and not which of them stays.
-    let one_name = from_given == into_given;
-    // Both have to be of one workspace, so the other is looked for beside it.
-    let home = Some(from.workspace.as_str());
-    let into = match referenced_project(state, ctx, "into", workspace, home, into_given).await {
-        Err(OperationRefusal::Scope(why, _)) => return Err(of_both_sides(why, one_name).into()),
-        found => found?,
-    };
-    if from.project_id == into.project_id {
-        // One name for both: it may have a twin that the lookup passes over
-        // because it is empty, and that one is what the person wants gone.
-        for name in [from_given, into_given] {
-            let twins = candidates(state, ctx, Some(&from.workspace), name).await?;
-            if let Some(why) = shared_name(ctx, twins) {
-                return Err(of_both_sides(why, one_name).into());
-            }
-        }
-        return Err(OperationRefusal::Invalid(
-            "`from` and `into` are the same project".to_owned(),
-        ));
-    }
+    let (from, into) = two_to_merge(state, ctx, workspace, from_given, into_given).await?;
     if from.workspace_id != into.workspace_id {
         return Err(OperationRefusal::Invalid(
             "the two projects must be in the same workspace; pass `workspace` when the names \
@@ -6073,26 +6088,112 @@ async fn plan_merge(
     })
 }
 
-/// Whether `into` is refused for the same candidates as `from` was in `why`.
-/// One that is an id, or a name that settles on a project, gives the direction.
-async fn leads_to_the_same(
+/// The two projects of a merge. A project is not joined to itself, so when one
+/// side is one project and the name of the other leads to it and to a single
+/// other, that other is meant: "join acme-api into api", where `api` also leads
+/// to `acme-api`. Only the projects the person may read count.
+async fn two_to_merge(
     state: &WebState,
     ctx: &TurnContext,
     workspace: Option<&str>,
-    why: &ToolRefusal,
-    into: &str,
-) -> bool {
-    let ToolRefusal::SharedName { candidates, .. } = why else {
-        return false;
+    from_given: &str,
+    into_given: &str,
+) -> Result<(ProjectCandidate, ProjectCandidate), OperationRefusal> {
+    let from = match referenced_project(state, ctx, "from", workspace, None, from_given).await {
+        Err(OperationRefusal::Scope(why @ ToolRefusal::SharedName { .. }, _)) => {
+            // Looked for where `from` was.
+            let into = referenced_project(state, ctx, "into", workspace, None, into_given).await;
+            return match into {
+                Ok(into) => match the_other(state, ctx, why.candidates(), &into).await? {
+                    Some(from) => Ok((from, into)),
+                    None => Err(why.into()),
+                },
+                Err(OperationRefusal::Scope(of, _)) => {
+                    let ids = |of: &ToolRefusal| -> HashSet<ProjectId> {
+                        of.candidates().iter().map(|one| one.project_id).collect()
+                    };
+                    let led = ids(&why) == ids(&of);
+                    Err(of_both_sides(why, led).into())
+                }
+                Err(_) => Err(why.into()),
+            };
+        }
+        found => found?,
     };
-    // Looked for where `from` was.
-    let into = referenced_project(state, ctx, "into", workspace, None, into).await;
-    let Err(OperationRefusal::Scope(ToolRefusal::SharedName { candidates: of, .. }, _)) = into
-    else {
-        return false;
+    // One name for both sides says which two, and not which of them stays.
+    let names = [from_given, into_given].map(|given| name_within(&from.workspace, given));
+    let one_name = names[0] == names[1];
+    // Both have to be of one workspace, so the other is looked for beside it.
+    let home = Some(from.workspace.as_str());
+    let into = match referenced_project(state, ctx, "into", workspace, home, into_given).await {
+        Err(OperationRefusal::Scope(why @ ToolRefusal::SharedName { .. }, _)) => {
+            if !one_name && let Some(into) = the_other(state, ctx, why.candidates(), &from).await? {
+                return Ok((from, into));
+            }
+            return Err(of_both_sides(why, one_name).into());
+        }
+        found => found?,
     };
-    let ids = |of: &[ProjectCandidate]| of.iter().map(|one| one.project_id).collect::<HashSet<_>>();
-    ids(candidates) == ids(&of)
+    if from.project_id != into.project_id {
+        return Ok((from, into));
+    }
+    // Both sides are one project: a name may have a twin that the lookup passes
+    // over, because it is empty or differs in case.
+    let mut twins = Vec::new();
+    for name in names {
+        twins.push(candidates(state, ctx, Some(&from.workspace), name).await?);
+    }
+    let mentioned = |name: &str| {
+        let mut mentioned = ctx.mentions.projects.iter();
+        mentioned.any(|known| known.project_id == from.project_id && known.project == name)
+    };
+    for (side, name) in names.into_iter().enumerate() {
+        // The other side has to be of this project alone, which one name for both
+        // sides never is.
+        if twins[1 - side].len() < 2
+            && !mentioned(name)
+            && let Some(other) = the_other(state, ctx, &twins[side], &from).await?
+        {
+            return Ok(if side == 0 {
+                (other, from)
+            } else {
+                (from, other)
+            });
+        }
+    }
+    for twins in twins {
+        if let Some(why) = shared_name(ctx, twins) {
+            return Err(of_both_sides(why, one_name).into());
+        }
+    }
+    Err(OperationRefusal::Invalid(
+        "`from` and `into` are the same project".to_owned(),
+    ))
+}
+
+/// The name in `given`, which may have its workspace before it.
+fn name_within<'a>(workspace: &str, given: &'a str) -> &'a str {
+    given
+        .strip_prefix(workspace)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(given)
+}
+
+/// Of `candidates`, the only one besides `known`, when `known` is among them and
+/// the two are of one workspace.
+async fn the_other(
+    state: &WebState,
+    ctx: &TurnContext,
+    candidates: &[ProjectCandidate],
+    known: &ProjectCandidate,
+) -> Result<Option<ProjectCandidate>, ToolRefusal> {
+    let other = match candidates {
+        [one, other] if one.project_id == known.project_id => other,
+        [other, one] if one.project_id == known.project_id => other,
+        _ => return Ok(None),
+    };
+    let meant = other.workspace_id == known.workspace_id && may_read(state, ctx, other).await?;
+    Ok(meant.then(|| other.clone()))
 }
 
 /// Say in the refusal of a shared name whether both sides of the merge led to it.
@@ -7342,14 +7443,16 @@ fn merge_text(merge: &RecommendedMerge, candidates: &[ProjectCandidate]) -> Stri
     format!(
         " When the person asked to join the two projects of that name, these are the two, and \
          there is nothing to ask: propose the merge now, in this same turn. If the person said \
-         which one stays, do as they said: call merge_project with the two ids, the one that \
-         stays in `into`. If they did not, use the `Fix` of the last line; {}.\n\
-         - recommended: {} stays and {} goes away, because {}.{}",
+         which one stays, use the `Fix` that keeps that one. If they did not, use the recommended \
+         one; {}.\n\
+         - recommended: {into} stays and {from} goes away, because {}.{}\n\
+         - only if the person said that {from} stays.{}",
         notices::PROPOSE_A_FIX,
-        name(merge.into),
-        name(merge.from),
         merge.because,
         notices::fix(&merge.remedy()),
+        notices::fix(&merge.inverse()),
+        into = name(merge.into),
+        from = name(merge.from),
     )
 }
 
@@ -7947,6 +8050,8 @@ mod tests {
             drop(rx);
             tokio::time::sleep(Duration::from_millis(900)).await;
         }
+        // The refused call and the decision: the model is never sent back.
+        assert_eq!(llm.call_count(), 2);
         (events, llm.stream_calls.load(Ordering::SeqCst))
     }
 
@@ -7999,6 +8104,34 @@ mod tests {
         .await;
         assert!(cards_of(&events).is_empty(), "{events:?}");
         assert_eq!(answers, 1);
+    }
+
+    /// The direction is that of the moment it is sent: one that is no longer
+    /// recommended has no card, and nobody is told to propose it.
+    #[tokio::test]
+    async fn the_engine_sends_no_merge_that_is_no_longer_recommended() {
+        let long = limits(Duration::from_secs(20));
+        let tied = "identity = 'github.com/beta/api'";
+        for (goes_now, stays_now, cards) in [
+            // Two repositories now.
+            (tied, "created_at = 1", 0),
+            // The other one is the repository now.
+            (tied, "identity = ''", 0),
+            // Control: something else of them changed.
+            ("created_at = 1", "created_at = 1", 1),
+        ] {
+            let (events, answers) = merge_left(long, async |store, _, [stays, goes]| {
+                let db = rusqlite::Connection::open(store.db_path()).unwrap();
+                for (project, change) in [(goes, goes_now), (stays, stays_now)] {
+                    let sql = format!("UPDATE projects SET {change} WHERE id = ?1");
+                    assert_eq!(db.execute(&sql, [project.as_bytes()]).unwrap(), 1);
+                }
+                true
+            })
+            .await;
+            assert_eq!(cards_of(&events).len(), cards, "{stays_now}: {events:?}");
+            assert_eq!(answers, 1);
+        }
     }
 
     /// Nobody to see the card, or no time left for the model to decide: none is
@@ -8100,12 +8233,47 @@ mod tests {
                 .await
                 .1
         };
+        let args = serde_json::json!({
+            "operation": "merge_project",
+            "params": {"from": "seen-api", "into": "api"},
+        });
+        let left = tool_propose_operation(
+            &state,
+            &limited,
+            "propose_operation",
+            args,
+            &mut 0,
+            &mut None,
+        )
+        .await;
+        assert_eq!(left.2, None);
+        assert!(!left.1.contains("hidden"), "{}", left.1);
         let told = both(&limited).await;
+        assert_eq!(left.1, told, "as with no other project");
         assert_eq!(block_status(&told), "error", "{told}");
         assert!(told.contains("are the same project"), "{told}");
         // A second one that is seen makes two, and the hidden one neither shows
         // nor takes the recommendation away: the answer is the one without it.
         writer.get_or_create_project(ws, "API", None).await.unwrap();
+        // The side that is left is the same as without the hidden one, and with
+        // only the hidden one left there is none.
+        for (from, into) in [("seen-api", "api"), ("api", "seen-api")] {
+            let args = serde_json::json!({
+                "operation": "merge_project",
+                "params": {"from": from, "into": into},
+            });
+            let call = "propose_operation";
+            let told =
+                tool_propose_operation(&state, &limited, call, args.clone(), &mut 0, &mut None)
+                    .await;
+            let Some(Proposal::Operation(card)) = told.2 else {
+                panic!("no card: {}", told.1);
+            };
+            assert!(!card.body.to_string().contains(&twins[1].to_string()));
+            // Control: who reads the three has two left.
+            let told = tool_propose_operation(&state, &full, call, args, &mut 0, &mut None).await;
+            assert_eq!(told.2, None, "{}", told.1);
+        }
         let with_it = both(&limited).await;
         assert!(
             with_it.contains(&format!(r#""into":"{}""#, twins[0])),
