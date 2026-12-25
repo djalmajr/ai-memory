@@ -1417,9 +1417,12 @@ perguntar à pessoa qual fica. Em caso de empate também não há recomendação
 projetos ou mais, ou com dois em workspaces diferentes, o modelo só recebe a lista. Tudo
 isso considera só os projetos que a pessoa pode ler. Um lado dado por id, ou por um nome
 que leva a um só projeto, já é uma direção e não recebe recomendação, e o modelo é
-avisado de que a escolha da pessoa sobre qual fica vem primeiro. Um modelo que responde
-sem propor a união recomendada a recebe mais uma vez no mesmo turno. A pessoa continua
-recebendo um cartão para confirmar.
+avisado de que a escolha da pessoa sobre qual fica vem primeiro. Quando o modelo diz que
+a pessoa pediu uma mudança e mesmo assim responde sem propor a união recomendada, o
+próprio motor envia essa proposta, com as mesmas checagens e os mesmos limites. Ela chega
+ao cliente nos mesmos eventos `step` e `proposal`, e o texto diz qual projeto fica, qual
+some e por quê. A pessoa continua recebendo um cartão para confirmar e, se quiser que o
+outro projeto fique, descarta o cartão e pede de novo.
 
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
 com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a

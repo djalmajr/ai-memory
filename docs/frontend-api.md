@@ -1432,9 +1432,12 @@ is told to ask the person which one stays. With a tie nothing is recommended eit
 workspaces, the model only gets the list. All of it counts only the projects the
 person may read. A side given by id, or by a name that leads to one project, is
 already a direction and gets no recommendation, and the model is told that the
-person's choice of which one stays comes first. A model that answers without
-proposing the recommended merge gets it once more in the same turn. The person still
-gets a card to confirm.
+person's choice of which one stays comes first. When the model says that the person
+asked for a change and still answers without proposing the recommended merge, the
+engine sends that proposal itself, through the same checks and limits. It reaches the
+client as the same `step` and `proposal` events, and the text says which project stays,
+which one goes away and why. The person still gets a card to confirm, and when they
+want the other project to stay they discard it and ask again.
 
 These three operations work from any screen, on the projects the person names: with
 a project open, `target` may name others. The open one is meant only when the call

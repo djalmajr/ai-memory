@@ -1070,6 +1070,40 @@ struct SourceRegistry {
     /// measured and not what the pages say, so they take the place of a listing
     /// and a search only for a question about nothing else.
     notices: Option<NoticesRead>,
+    /// The merge that the last proposal of the turn was refused with, if it was.
+    merge: Option<RecommendedMerge>,
+}
+
+/// The merge of the only two projects behind a name, in the direction of
+/// [`operations::which_stays`], as a refusal gives it to the model.
+#[derive(Debug, Clone)]
+struct RecommendedMerge {
+    workspace: String,
+    from: ProjectId,
+    into: ProjectId,
+    /// Why `into` stays, in the engine's words.
+    because: String,
+}
+
+impl RecommendedMerge {
+    fn remedy(&self) -> notices::Remedy {
+        notices::Remedy {
+            id: "merge_project",
+            arguments: serde_json::json!({
+                "workspace": self.workspace,
+                "from": self.from.to_string(),
+                "into": self.into.to_string(),
+            }),
+        }
+    }
+
+    /// Whether `card` joins the same two, in either direction.
+    fn is_of(&self, card: &ProposalEffect) -> bool {
+        let side = |name: &str| card.body[name].as_str().map(str::to_owned);
+        let (from, into) = (self.from.to_string(), self.into.to_string());
+        let sides = (side("from_project_id"), side("into_project_id"));
+        sides == (Some(from.clone()), Some(into.clone())) || sides == (Some(into), Some(from))
+    }
 }
 
 /// The notices a turn read.
@@ -2012,6 +2046,9 @@ struct Evidence {
     why_not_proposed: String,
     /// The question is only about the notices, and they were read.
     only_notices: bool,
+    /// The engine sent the merge it recommends: see
+    /// [`Planning::propose_the_merge`].
+    merge_by_engine: bool,
 }
 
 impl Evidence {
@@ -2048,8 +2085,8 @@ struct Planning<'a> {
     not_permitted: bool,
     /// The last proposal was refused for something the model can fix.
     proposal_refused: bool,
-    /// The merge that this refusal recommended, as [`recommended_merge`] reads it.
-    refused_with: Option<String>,
+    /// The engine sent the merge it recommends, which the model left at that.
+    merge_by_engine: bool,
     /// The model was already sent back once from a decision to answer.
     sent_back: bool,
     /// The model was already asked which of the pages the engine read for it
@@ -2127,7 +2164,7 @@ async fn run_turn(
         calls: Vec::new(),
         not_permitted: false,
         proposal_refused: false,
-        refused_with: None,
+        merge_by_engine: false,
         sent_back: false,
         asked_for_sources: false,
         asks_for_sources: false,
@@ -2242,6 +2279,12 @@ impl Planning<'_> {
                         self.cited = citations;
                     }
                     let citations = self.cited.clone();
+                    if asks_for_change == Some(true) && self.propose_the_merge().await? {
+                        let named: Vec<String> =
+                            missing.iter().chain(&citations).cloned().collect();
+                        self.read_before_answer(&named).await?;
+                        return Ok(self.into_evidence(citations, false));
+                    }
                     // First of the reasons: the others look for an answer, and
                     // here the proposal is the answer.
                     if self.lacks_a_proposal() {
@@ -2369,6 +2412,44 @@ impl Planning<'_> {
             self.blocks.push(block);
         }
         Ok(())
+    }
+
+    /// Send the merge that the last proposal was refused with, when the model
+    /// says that a change was asked for and answers without it. It is the call the
+    /// model was given to copy, through the same checks, ceiling and step, and the
+    /// two projects are those the model itself asked to join. `false` when there
+    /// is none, the person already has a card for the two, or a check refuses it.
+    async fn propose_the_merge(&mut self) -> Result<bool, TurnOutcome> {
+        let Some(merge) = self.sources.merge.take() else {
+            return Ok(false);
+        };
+        if self.proposed.iter().any(|card| merge.is_of(card)) {
+            return Ok(false);
+        }
+        let remedy = merge.remedy();
+        let tool = "propose_operation";
+        let args = serde_json::json!({"operation": remedy.id, "params": remedy.arguments});
+        self.messages.push(ChatMessage::assistant(echo_call(
+            &[],
+            self.asked_for_a_change(),
+            tool,
+            &args,
+        )));
+        let cards = self.proposed.len();
+        self.run_tool(tool, args).await?;
+        let Some(card) = self.proposed.get(cards) else {
+            return Ok(false);
+        };
+        // The names are text of others, and those of now.
+        let told = serde_json::json!({
+            "stays": card.target["into"],
+            "goes_away": card.target["from"],
+            "because": merge.because,
+        });
+        self.blocks
+            .push(data_block(tool, "recommended", &told.to_string()));
+        self.merge_by_engine = true;
+        Ok(true)
     }
 
     /// Whether the turn called a proposal tool, accepted or refused.
@@ -2588,6 +2669,7 @@ impl Planning<'_> {
             cards: self.proposed.len(),
             change_asked: self.change_asked,
             why_not_proposed: self.why_not_proposed,
+            merge_by_engine: self.merge_by_engine,
         }
     }
 
@@ -2606,14 +2688,6 @@ impl Planning<'_> {
                     "the {count} before it did reach the person, so do not send those again"
                 ),
             };
-            if let Some(merge) = &self.refused_with {
-                return Some(format!(
-                    "Your last proposal was refused; {earlier}. The person asked to join these \
-                     two projects. Propose now the action of this `Fix`, or the inverse, with \
-                     `from` and `into` swapped, if the person said which one stays. They still \
-                     confirm it in the card, so there is nothing to ask.\n{merge}"
-                ));
-            }
             return Some(format!(
                 "Your last proposal was refused; {earlier}. Do what the refusal asks, such as \
                  reading the page, and propose that change again. Answer only if it cannot be \
@@ -2819,6 +2893,10 @@ impl Planning<'_> {
         }
         let repeats = std::mem::take(&mut self.repeats);
         let proposed_args = proposing.then(|| args.to_string());
+        let merging = args["operation"] == "merge_project";
+        if proposing {
+            self.sources.merge = None;
+        }
         let (mut summary, mut block, mut proposal) = execute_tool(
             self.state,
             self.ctx,
@@ -2831,11 +2909,11 @@ impl Planning<'_> {
         if proposing {
             // A refusal may ask for the page to be read again.
             self.calls.retain(|(tool, _)| tool != "read_page");
-            // Which of two is meant is for the person to say, not for the model
-            // to fix.
+            // Which of two is meant, or which of two repositories stays, is for
+            // the person to say, not for the model to fix.
             self.proposal_refused = matches!(block_status(&block), "error" | "ambiguous")
-                && !block.contains(ASK_WHICH_WORKSPACE);
-            self.refused_with = recommended_merge(&block).map(str::to_owned);
+                && !block.contains(ASK_WHICH_WORKSPACE)
+                && !(merging && block.contains(TWO_REPOSITORIES));
             // It proposes after all: why it did not before no longer holds.
             self.why_not_proposed.clear();
         }
@@ -3343,7 +3421,9 @@ fn system_prompt(ctx: &TurnContext) -> String {
              the question is about that, say which ones they are and what each one has; to tell \
              how they differ, first read each one by its id. When they \
              look like the same project, propose merge_project in this same turn, with their ids. \
-             Keep the one with the repository identity, or else the one with more pages.\n\
+             Keep the one with the repository identity, or else the one with more pages. When \
+             each has a repository identity they may be two projects: propose joining them only if \
+             the person said which one stays, and otherwise ask.\n\
              - merge_project, rename_project and move_project take any project the person names, \
              whatever project is open. Leave `project` out only for the open one.\n\
              - A request to join, rename or move projects is answered with that call as your \
@@ -3774,6 +3854,14 @@ fn final_phase_blocks(evidence: &Evidence) -> impl Iterator<Item = String> + '_ 
     )
 }
 
+/// What the answer says of the merge that the engine sent: the model chose to
+/// answer without it, so it would still ask which one stays.
+const MERGE_BY_ENGINE: &str = " The last of these cards joins the two projects of one name in the \
+         recommended direction: it exists, so do not ask which one stays, nor say that it was not \
+         prepared. Say which project stays, which one goes away and why, as the block marked \
+         `recommended` says. If the person said that the other one is to stay, say that they can \
+         discard this card and ask again.";
+
 /// Which cards the person has from this turn. The model decided in another call
 /// and does not know whether its proposal went out, so the engine says it. That
 /// the person asked for a change is only what the model said, after reading text
@@ -3782,11 +3870,15 @@ fn final_phase_blocks(evidence: &Evidence) -> impl Iterator<Item = String> + '_ 
 /// request back.
 fn cards_fact(evidence: &Evidence) -> String {
     if evidence.cards > 0 {
-        return format!(
+        let mut fact = format!(
             "Cards shown to the person in this turn: {}, one for each change marked `proposed` \
              above. Any other change they asked for has no card: say that it was not prepared.",
             evidence.cards
         );
+        if evidence.merge_by_engine {
+            fact.push_str(MERGE_BY_ENGINE);
+        }
+        return fact;
     }
     let mut fact = "Cards shown to the person in this turn: none. No change was proposed or \
                     made, so say nothing about a card, a button, a proposal or something to \
@@ -4067,6 +4159,24 @@ enum ToolRefusal {
     },
 }
 
+impl ToolRefusal {
+    /// The merge to recommend with this refusal: of a `merge_project` that gave no
+    /// direction, whose name has exactly two projects behind it, of one workspace.
+    fn recommended_merge(&self) -> Option<RecommendedMerge> {
+        match self {
+            Self::SharedName {
+                candidates,
+                may_merge: true,
+                both_sides: true,
+            } => match candidates.as_slice() {
+                [one, other] if one.workspace_id == other.workspace_id => merge_of(one, other),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 /// One tool result: the step summary, the `<dados>` block for the model,
 /// and — for a `propose_*` tool — the emitted proposal. The engine never
 /// executes the proposal; the third slot is what the `proposal` SSE event
@@ -4124,7 +4234,10 @@ async fn execute_tool(
             Ok(args) => tool_propose_delete(state, ctx, tool, &args, sources, proposals).await,
             Err(wrong) => invalid_arguments(tool, &wrong),
         },
-        "propose_operation" => tool_propose_operation(state, ctx, tool, args, proposals).await,
+        "propose_operation" => {
+            let merge = &mut sources.merge;
+            tool_propose_operation(state, ctx, tool, args, proposals, merge).await
+        }
         other => {
             tracing::warn!(tool = %other, "assistant asked for an unknown tool");
             no_proposal((
@@ -5628,12 +5741,14 @@ struct OperationPlan {
     summary: Option<String>,
 }
 
+/// `recommended` gets the merge that a refusal gives the model, if it gives one.
 async fn tool_propose_operation(
     state: &WebState,
     ctx: &TurnContext,
     tool: &str,
     args: serde_json::Value,
     proposals: &mut usize,
+    recommended: &mut Option<RecommendedMerge>,
 ) -> ToolOutput {
     let permission = args
         .get("operation")
@@ -5672,7 +5787,12 @@ async fn tool_propose_operation(
             let summary = summary.or(args.summary).unwrap_or_default();
             operation_proposal_event(proposals, tool, operation, summary.trim(), target, &values)
         }
-        Err(why) => why.into_output(tool),
+        Err(why) => {
+            if let OperationRefusal::Scope(why, _) = &why {
+                *recommended = why.recommended_merge();
+            }
+            why.into_output(tool)
+        }
     }
 }
 
@@ -7177,28 +7297,17 @@ const THESE_ARE_THE_TWO: &str = " When the person asked to join the two projects
          these are the two, and there is nothing to ask: call merge_project again now, with \
          their ids.";
 
-/// What the refusal of a merge adds when both of the two have a repository.
-const ASK_WHICH_REPOSITORY: &str = " These two are tied to different repositories, so they may \
-         not be one project, and none is recommended. If the person said which one stays, call \
-         merge_project with the two ids, the one that stays in `into`. If they did not, answer \
+/// What a list of two of one workspace adds when each has a repository: they may
+/// be two projects, so joining them needs the person's word.
+const TWO_REPOSITORIES: &str = " When the person asked to join the two projects of that name, \
+         these are the two, but each is tied to a different repository: they may not be one \
+         project, and none is recommended. If the person said which one stays, call merge_project \
+         with the two ids, the one that stays in `into`. If they did not, do not choose. Answer \
          now: show them the two, say that each is of another repository, and ask which one stays.";
 
-/// How the line with a recommended merge starts.
-const RECOMMENDED: &str = "- recommended: ";
-
-/// The line of a refusal with the merge that [`merge_fix`] made ready. It is the
-/// last one, and already escaped as the rest of the block: a name in it stays in
-/// its quotes.
-fn recommended_merge(block: &str) -> Option<&str> {
-    let (told, _) = block.rsplit_once("\n</dados>")?;
-    let last = told.lines().last()?;
-    (block_status(block) == "ambiguous" && last.starts_with(RECOMMENDED)).then_some(last)
-}
-
-/// The merge of the only two projects behind a name, ready to copy, in the
-/// direction of [`operations::which_stays`]. `None` when nothing tells which one
-/// should stay. The two are of one workspace.
-fn merge_fix(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<String> {
+/// The merge of two projects of one name in the direction of
+/// [`operations::which_stays`]. `None` when nothing tells which one should stay.
+fn merge_of(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<RecommendedMerge> {
     let weight = |of: &ProjectCandidate| operations::Weight {
         has_identity: of.identity.is_some(),
         pages: of.pages,
@@ -7208,7 +7317,7 @@ fn merge_fix(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<String>
         operations::Side::One => (other, one),
         operations::Side::Other => (one, other),
     };
-    let reason = match because {
+    let because = match because {
         operations::Because::Repository => {
             "it is tied to a repository and the other is not".to_owned()
         }
@@ -7216,44 +7325,55 @@ fn merge_fix(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<String>
             format!("it has more pages, {} against {}", into.pages, from.pages)
         }
     };
-    let remedy = notices::Remedy {
-        id: "merge_project",
-        arguments: serde_json::json!({
-            "workspace": into.workspace,
-            "from": from.project_id.to_string(),
-            "into": into.project_id.to_string(),
-        }),
+    Some(RecommendedMerge {
+        workspace: into.workspace.clone(),
+        from: from.project_id,
+        into: into.project_id,
+        because,
+    })
+}
+
+/// The recommended merge for the model, ready to copy.
+fn merge_text(merge: &RecommendedMerge, candidates: &[ProjectCandidate]) -> String {
+    let name = |id: ProjectId| {
+        let found = candidates.iter().find(|one| one.project_id == id);
+        notices::quoted(found.map_or("", |one| one.project.as_str()))
     };
-    Some(format!(
+    format!(
         " When the person asked to join the two projects of that name, these are the two, and \
          there is nothing to ask: propose the merge now, in this same turn. If the person said \
          which one stays, do as they said: call merge_project with the two ids, the one that \
          stays in `into`. If they did not, use the `Fix` of the last line; {}.\n\
-         {RECOMMENDED}{} stays and {} goes away, because {reason}.{}",
+         - recommended: {} stays and {} goes away, because {}.{}",
         notices::PROPOSE_A_FIX,
-        notices::quoted(&into.project),
-        notices::quoted(&from.project),
-        notices::fix(&remedy),
-    ))
+        name(merge.into),
+        name(merge.from),
+        merge.because,
+        notices::fix(&merge.remedy()),
+    )
 }
 
 /// What tells apart the projects behind one name. Each one is a JSON object on
 /// its own line, so a name with quotes or line breaks stays inside its field.
-fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool, both_sides: bool) -> String {
+fn shared_name_text(
+    candidates: &[ProjectCandidate],
+    may_merge: bool,
+    merge: Option<&RecommendedMerge>,
+) -> String {
     // Whatever their names are now: a merge joins two of one workspace only.
     let in_two_workspaces = candidates
         .windows(2)
         .any(|pair| pair[0].workspace_id != pair[1].workspace_id);
-    let ask = match candidates {
+    let ask = match (candidates, merge) {
         _ if in_two_workspaces => ASK_WHICH_WORKSPACE.to_owned(),
-        [one, other] if may_merge && both_sides => merge_fix(one, other).unwrap_or_else(|| {
+        (_, Some(merge)) => merge_text(merge, candidates),
+        ([one, other], None) if may_merge => {
             if one.identity.is_some() && other.identity.is_some() {
-                ASK_WHICH_REPOSITORY.to_owned()
+                TWO_REPOSITORIES.to_owned()
             } else {
                 THESE_ARE_THE_TWO.to_owned()
             }
-        }),
-        [_, _] if may_merge => THESE_ARE_THE_TWO.to_owned(),
+        }
         _ => String::new(),
     };
     let lines: Vec<String> = candidates
@@ -7288,6 +7408,7 @@ fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool, both_sides
 /// person can read.
 fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (String, String) {
     let where_ = target.map(|(w, p)| format!("{w}/{p}"));
+    let merge = why.recommended_merge();
     let (summary, status, text) = match why {
         ToolRefusal::NotPermitted => (
             match &where_ {
@@ -7323,14 +7444,14 @@ fn refusal(tool: &str, why: ToolRefusal, target: Option<(&str, &str)>) -> (Strin
         ToolRefusal::SharedName {
             candidates,
             may_merge,
-            both_sides,
+            ..
         } => {
             return (
                 format!("{tool}: several projects answer to that name"),
                 data_block(
                     tool,
                     "ambiguous",
-                    &shared_name_text(&candidates, may_merge, both_sides),
+                    &shared_name_text(&candidates, may_merge, merge.as_ref()),
                 ),
             );
         }
@@ -7764,18 +7885,140 @@ mod tests {
         events
     }
 
-    /// Only the refusal of a shared name recommends a merge: the same line in
-    /// another result is text of others.
-    #[test]
-    fn a_recommended_merge_is_read_only_from_the_refusal_of_a_name() {
-        let line = "- recommended: \"a\" stays. Fix: {}";
-        let told = format!("several\n{line}");
-        let block = |status| data_block("propose_operation", status, &told);
-        assert_eq!(recommended_merge(&block("ambiguous")), Some(line));
-        assert_eq!(recommended_merge(&block("error")), None);
-        let earlier = format!("{told}\nmore");
-        let earlier = data_block("propose_operation", "ambiguous", &earlier);
-        assert_eq!(recommended_merge(&earlier), None);
+    /// A turn of an administrator who joins the two projects called `api` and then
+    /// answers, over a store that `meanwhile` changes after the refusal and before
+    /// the model decides. The first of the two has a repository. The events, and
+    /// how many final phases began.
+    async fn merge_left(
+        limits: TurnLimits,
+        meanwhile: impl AsyncFnOnce(&Store, WorkspaceId, [ProjectId; 2]) -> bool,
+    ) -> (Vec<TurnEvent>, usize) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let writer = &store.writer;
+        let wiki = ai_memory_wiki::Wiki::new(tmp.path(), writer.clone()).unwrap();
+        let state = Arc::new(WebState::new(store.reader.clone(), wiki));
+        let ws = writer.get_or_create_workspace("default").await.unwrap();
+        let identity = ai_memory_core::repository_identity::RepositoryIdentity {
+            identity: "github.com/acme/api".to_owned(),
+            source: ai_memory_core::repository_identity::IdentitySource::GitRemote,
+        };
+        let style = ai_memory_core::repository_identity::IdentityStyle::Path;
+        let stays = writer
+            .resolve_project_by_identity(ws, identity, style, "api", None, None, None)
+            .await
+            .unwrap()
+            .0;
+        let goes = writer.get_or_create_project(ws, "API", None).await.unwrap();
+        let both = serde_json::json!({"from": "api", "into": "api"});
+        let llm = ScriptedLlm::new(vec![
+            serde_json::json!({
+                "kind": "tool",
+                "tool": "propose_operation",
+                "args": {"operation": "merge_project", "params": both},
+            }),
+            serde_json::json!({"kind": "answer", "asks_for_change": true}),
+        ]);
+        // Time for `meanwhile`, which waits for the refusal and not for a clock.
+        let llm = llm.slow_calls(&[(2, Duration::from_millis(700))]);
+        let llm = Arc::new(llm.with_deltas(vec!["text".into()]));
+        let ctx = TurnContext {
+            caller: ScopeCaller::User(ai_memory_core::UserId::new()),
+            permissions: Permissions {
+                level: AuthLevel::Root,
+                distinguishes_operators: true,
+            },
+            ..ctx(None)
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+        let asked = vec![ChatMessage::user("join the two projects called api")];
+        spawn_turn(state, Arc::clone(&llm) as _, ctx, asked, tx, limits);
+        let refusal = rx.recv().await.unwrap();
+        assert!(
+            matches!(&refusal, TurnEvent::Step { summary, .. } if summary.contains("several")),
+            "{refusal:?}"
+        );
+        let mut events = vec![refusal];
+        if meanwhile(&store, ws, [stays, goes]).await {
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+        } else {
+            drop(rx);
+            tokio::time::sleep(Duration::from_millis(900)).await;
+        }
+        (events, llm.stream_calls.load(Ordering::SeqCst))
+    }
+
+    fn cards_of(events: &[TurnEvent]) -> Vec<&serde_json::Value> {
+        let card = |event| match event {
+            &TurnEvent::Proposal(Proposal::Operation(ref card)) => Some(&card.target),
+            _ => None,
+        };
+        events.iter().filter_map(card).collect()
+    }
+
+    /// What the engine sends is checked when it sends it: a project renamed since
+    /// the refusal is the same one, with the name of now, and one that is gone or
+    /// that the person may no longer read has no card.
+    #[tokio::test]
+    async fn the_merge_the_engine_sends_is_checked_again() {
+        let long = limits(Duration::from_secs(20));
+        let (events, _) = merge_left(long, async |store, ws, [_, goes]| {
+            let renamed = store
+                .writer
+                .rename_project(ws, goes, "now".to_owned(), None);
+            renamed.await.unwrap();
+            true
+        })
+        .await;
+        let cards = cards_of(&events);
+        assert_eq!(cards.len(), 1, "{events:?}");
+        assert_eq!(cards[0]["from"], "now");
+
+        let (events, answers) = merge_left(long, async |store, _, [_, goes]| {
+            let hide = ai_memory_store::AccessMode::Restricted;
+            store.writer.set_access_mode(goes, hide).await.unwrap();
+            true
+        })
+        .await;
+        assert!(cards_of(&events).is_empty(), "{events:?}");
+        assert_eq!(answers, 1);
+
+        let (events, answers) = merge_left(long, async |store, ws, [stays, _]| {
+            let (skip, commit) = (
+                ai_memory_store::Compaction::Skip,
+                ai_memory_store::PurgeMode::Commit,
+            );
+            let gone = store
+                .writer
+                .purge_project(ws, stays, "x", None, true, skip, commit);
+            gone.await.unwrap();
+            true
+        })
+        .await;
+        assert!(cards_of(&events).is_empty(), "{events:?}");
+        assert_eq!(answers, 1);
+    }
+
+    /// Nobody to see the card, or no time left for the model to decide: none is
+    /// sent, and no answer speaks of one.
+    #[tokio::test]
+    async fn the_engine_sends_no_merge_after_the_turn_is_over() {
+        let long = limits(Duration::from_secs(20));
+        let (_, answers) = merge_left(long, async |_, _, _| false).await;
+        assert_eq!(answers, 0, "the client left");
+
+        let short = limits(Duration::from_millis(400));
+        let (events, answers) = merge_left(short, async |_, _, _| true).await;
+        assert!(cards_of(&events).is_empty(), "{events:?}");
+        assert_eq!(answers, 0);
+        assert!(
+            events.iter().any(
+                |event| matches!(event, TurnEvent::Error { code, .. } if code == "turn_timeout")
+            ),
+            "{events:?}"
+        );
     }
 
     /// Whoever may run operations but may not read every project, a caller no
@@ -7825,7 +8068,7 @@ mod tests {
                 "params": {"from": from, "into": "open"},
                 "summary": "",
             });
-            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0, &mut None).await
         };
         let missing = merge(&limited, "no-such").await.1;
         assert_eq!(block_status(&missing), "not_found");
@@ -7853,7 +8096,7 @@ mod tests {
                 "operation": "merge_project",
                 "params": {"from": "api", "into": "api"},
             });
-            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0)
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0, &mut None)
                 .await
                 .1
         };
@@ -7896,7 +8139,7 @@ mod tests {
                 "params": {"from": "open", "into": "seen-api"},
                 "summary": "",
             });
-            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0, &mut None).await
         };
         let Some(Proposal::Operation(card)) = into(&limited).await.2 else {
             panic!("no card");
@@ -7914,7 +8157,7 @@ mod tests {
                 "params": {"project": "open", "to": "x"},
                 "summary": "",
             });
-            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await
+            tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0, &mut None).await
         };
         let chosen = |output: ToolOutput| match output.2 {
             Some(Proposal::Operation(card)) => (card.summary, card.body),
@@ -7938,7 +8181,8 @@ mod tests {
                 "summary": "",
             });
             let output =
-                tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await;
+                tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0, &mut None)
+                    .await;
             assert_eq!(output.1.contains("same name"), output.1.contains("other"));
             match output.2 {
                 Some(Proposal::Operation(card)) => card.target.get("same_name").cloned(),
@@ -8160,6 +8404,7 @@ mod tests {
                 change_asked: None,
                 proposing: false,
                 why_not_proposed: String::new(),
+                merge_by_engine: false,
             };
             let llm: Arc<dyn LlmProvider> =
                 Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec![text.into()]));
@@ -9506,6 +9751,7 @@ mod tests {
             change_asked: None,
             proposing: false,
             why_not_proposed: String::new(),
+            merge_by_engine: false,
         };
         let llm: Arc<dyn LlmProvider> =
             Arc::new(ScriptedLlm::new(Vec::new()).with_deltas(vec!["ok".into()]));
