@@ -1365,6 +1365,10 @@ for all of them:
 `summary` is one sentence with the reason, and may be an empty string: the key is
 always there, so hide its line when it is empty.
 
+The text of a turn with a card is short: what was found and why the change is the right
+one. It does not repeat the card, announce it or say where it is, so the client can put
+the card anywhere.
+
 Take the method and the path from this route, never from the event. Send each
 field of `body` where `request` says: `approve_pending` and `reject_pending` take
 the workspace and the project in the query and the id in the path. The engine runs
@@ -1422,7 +1426,8 @@ other one. When one side is one project, and the name of the other leads to it a
 single other project of the same workspace, that other project is meant: with `api` and
 `acme-api` both answering to `api`, "join acme-api into api" gets its card at once, in
 that direction. With more than one project left, or none, the call is refused with the
-list.
+list. So it is, for either side, when the name is the first project's own, in any case,
+or when a project of another workspace is called just that and the one left is not.
 
 When the card's project, or the destination of a merge, has a namesake in another
 workspace, `target` also has `same_name`: a list of `{ "name", "workspace" }` with
@@ -1442,11 +1447,13 @@ already a direction and gets no recommendation. After the recommended merge the 
 also gets the inverse one, to propose only if the person said that the other project
 stays. When the model says that the person
 asked for a change and still answers without proposing the recommended merge, the
-engine sends the recommended one itself, through the same checks and limits. It does
-not when the model only said so after it read a page, nor when the two projects changed
+engine asks it one closed question, which of the two the person said is to stay, and
+sends the proposal itself, through the same checks and limits: in the direction the
+person said, or in the recommended one when they did not say. The question is no `step`,
+but it takes one of the turn's steps and of its time. Without a valid answer nothing is
+sent, and the text shows the two and asks. The engine does not send it either when the model only said so after it read a page, nor when the two projects changed
 in the meantime and would no longer be recommended in that direction. The proposal reaches the
-client as the same `step` and `proposal` events, and the text says which project stays,
-which one goes away and why. The person still gets a card to confirm, and when they
+client as the same `step` and `proposal` events. The person still gets a card to confirm, and when they
 want the other project to stay they discard it and ask again.
 
 These three operations work from any screen, on the projects the person names: with

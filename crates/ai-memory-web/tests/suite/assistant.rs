@@ -2513,7 +2513,10 @@ async fn the_final_phase_knows_where_a_proposed_operation_applies() {
         .expect("the target");
     assert!(line.contains("scratch"), "{line}");
     let system = fake.stream_recorded_requests()[0].system.clone().unwrap();
-    assert!(system.contains("Do not say that it is waiting"), "{system}");
+    assert!(
+        system.contains("or that it is still to be confirmed"),
+        "{system}"
+    );
 }
 
 /// "Run the lint" from someone who may not is refused with the reason. Both
@@ -11350,6 +11353,30 @@ fn final_ask(fake: &FakeLlm) -> (String, String) {
     )
 }
 
+/// The screen decides where a card is, so no instruction names a place for it.
+pub(super) fn assert_no_place_for_the_card(text: &str) {
+    for place in [
+        "above",
+        "below",
+        "beside",
+        "under",
+        "at the top",
+        "at the end",
+    ] {
+        for card in ["card", "cards"] {
+            for said in [
+                format!("{card} {place}"),
+                format!("{card} is {place}"),
+                format!("{card} right {place}"),
+                format!("{card} of the change {place}"),
+                format!("{card} of the change right {place}"),
+            ] {
+                assert!(!text.contains(&said), "{said}: {text}");
+            }
+        }
+    }
+}
+
 /// The final phase knows that no card exists, and is never told of one.
 fn assert_told_of_no_card(fake: &FakeLlm, change_asked: bool) {
     let (system, ask) = final_ask(fake);
@@ -11359,7 +11386,7 @@ fn assert_told_of_no_card(fake: &FakeLlm, change_asked: bool) {
     );
     assert_eq!(ask.contains("it was not prepared"), change_asked, "{ask}");
     assert!(system.contains("This turn has no card"), "{system}");
-    assert!(!system.contains("card above"), "{system}");
+    assert!(!system.contains("the card of the change"), "{system}");
 }
 
 #[tokio::test]
@@ -11384,7 +11411,17 @@ async fn a_change_answered_without_a_proposal_is_asked_for_once_and_then_propose
         "{ask}"
     );
     assert!(!ask.contains("this turn: none"), "{ask}");
-    assert!(system.contains("card above"), "{system}");
+    assert!(
+        system.contains("on the screen: never say where"),
+        "{system}"
+    );
+    assert!(system.contains("at most two short sentences"), "{system}");
+    for text in [&system, &ask] {
+        assert_no_place_for_the_card(text);
+        assert!(!text.contains("say what you propose"), "{text}");
+    }
+    // A page has no projects to get right.
+    assert!(!ask.contains("marked `merge`"), "{ask}");
     assert_eq!(draft_page(&h).await, before, "only the person changes it");
 }
 

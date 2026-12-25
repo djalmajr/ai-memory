@@ -1351,6 +1351,10 @@ todas:
 `summary` é uma frase com o motivo e pode vir vazio: a chave está sempre lá, então
 esconda a linha quando ela for vazia.
 
+O texto de um turno com cartão é curto: o que foi encontrado e por que a mudança é a
+certa. Ele não repete o cartão, não o anuncia nem diz onde ele está, e por isso o cliente
+pode pôr o cartão em qualquer lugar.
+
 Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
 para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e
 o projeto na query e o id no caminho. O motor não executa nada no turno. A rota
@@ -1406,7 +1410,10 @@ Um projeto não se une a si mesmo, e por isso em `merge_project` um lado pode se
 conhecido pelo outro. Quando um lado é um projeto só, e o nome do outro leva a ele e a um
 único outro projeto do mesmo workspace, é esse outro que vale: se `api` e `acme-api`
 respondem por `api`, "una acme-api em api" recebe o cartão na hora, nessa direção. Quando
-sobra mais de um projeto, ou nenhum, a chamada é recusada com a lista.
+sobra mais de um projeto, ou nenhum, a chamada é recusada com a lista. Também é recusada,
+para qualquer dos lados, quando o nome é o do próprio primeiro projeto, em maiúsculas ou
+minúsculas, ou quando um projeto de outro workspace se chama exatamente assim e o que
+sobrou não.
 
 Quando o projeto do cartão, ou o destino de uma união, tem um homônimo em outro
 workspace, o `target` traz também `same_name`: uma lista de `{ "name", "workspace" }`
@@ -1426,11 +1433,14 @@ que leva a um só projeto, já é uma direção e não recebe recomendação. De
 recomendada, o modelo recebe também a inversa, para propor só se a pessoa disse que o
 outro projeto fica. Quando o modelo diz que
 a pessoa pediu uma mudança e mesmo assim responde sem propor a união recomendada, o
-próprio motor envia a recomendada, com as mesmas checagens e os mesmos limites. Ele não a
-envia quando o modelo só disse isso depois de ler uma página, nem quando os dois projetos
-mudaram nesse meio-tempo e a direção não seria mais a recomendada. A proposta chega
-ao cliente nos mesmos eventos `step` e `proposal`, e o texto diz qual projeto fica, qual
-some e por quê. A pessoa continua recebendo um cartão para confirmar e, se quiser que o
+próprio motor faz a ele uma pergunta fechada, qual dos dois a pessoa disse que fica, e
+envia a proposta, com as mesmas checagens e os mesmos limites: na direção que a pessoa
+disse, ou na recomendada quando ela não disse. A pergunta não é um `step`, mas gasta um
+dos passos e parte do tempo do turno. Sem resposta válida nada é enviado, e o texto mostra
+os dois e pergunta. O motor também não envia quando o modelo só disse isso depois de ler
+uma página, nem quando os dois projetos mudaram nesse meio-tempo e a direção não seria
+mais a recomendada. A proposta chega ao cliente nos mesmos eventos `step` e `proposal`.
+A pessoa continua recebendo um cartão para confirmar e, se quiser que o
 outro projeto fique, descarta o cartão e pede de novo.
 
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:

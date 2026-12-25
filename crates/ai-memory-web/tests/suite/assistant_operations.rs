@@ -19,8 +19,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::assistant::{
-    FakeLlm, Harness, Session, answer, call, harness, mount_router, operation_blocks,
-    operation_proposals, operation_tool, parse_sse, seed_page, sent_back_with, tool, turn_body,
+    FakeLlm, Harness, Session, answer, assert_no_place_for_the_card, call, harness, mount_router,
+    operation_blocks, operation_proposals, operation_tool, parse_sse, seed_page, sent_back_with,
+    tool, turn_body,
 };
 use crate::routes::assistant_operations::{
     CATALOG, Confirmation, Kind, Operation, Place, Source, Undo,
@@ -1000,50 +1001,119 @@ async fn the_other_direction_is_ready_to_copy_too() {
     assert_eq!(recommended(&fake), None);
 }
 
-/// The same with a former name, two repositories and names that differ in case.
+/// The same with a name that neither has now, and with two repositories.
 #[tokio::test]
 async fn the_side_that_is_left_is_the_other_of_the_two() {
     let h = harness(vec![], false).await;
     let twins = twins(&h).await;
-    let writer = &h.store.writer;
-    let mut docs = Vec::new();
-    for name in ["docs", "DOCS"] {
-        let id = writer.get_or_create_project(h.ws, name, None).await;
-        docs.push(id.unwrap());
-    }
-    let id = docs[0].to_string();
-    for (known, name, one, other) in [
-        ("acme-api", "api", twins.acme, twins.beta),
-        ("beta-api", "api", twins.beta, twins.acme),
-        ("docs", "Docs", docs[0], docs[1]),
-        ("DOCS", "Docs", docs[1], docs[0]),
-        // The name alone would settle on the very project of the id.
-        (id.as_str(), "docs", docs[0], docs[1]),
-        (id.as_str(), "default/docs", docs[0], docs[1]),
+    for (known, one, other) in [
+        ("acme-api", twins.acme, twins.beta),
+        ("beta-api", twins.beta, twins.acme),
     ] {
-        for (from, into, gone, stays) in [(known, name, one, other), (name, known, other, one)] {
+        for (from, into, gone, stays) in [(known, "api", one, other), ("api", known, other, one)] {
             let params = json!({"from": from, "into": into});
             let card = proposed(&h, None, "merge_project", params).await;
             assert_eq!(card["body"]["from_project_id"], gone.to_string(), "{from}");
             assert_eq!(card["body"]["into_project_id"], stays.to_string(), "{into}");
         }
     }
-    // Written twice in two ways it is one name, and says no direction.
-    for (from, into) in [("docs", "default/docs"), ("default/docs", "docs")] {
-        let params = json!({"from": from, "into": into});
-        let told = refused(&h, None, "merge_project", params).await;
-        assert_eq!(listed_ids(&told), sorted_ids(&docs), "{told}");
-    }
-    // Mentioned, the name is of that project and not of the other.
-    let params = json!({"from": "docs", "into": id});
-    let call = ("merge_project", params);
-    let (card, told) = propose_mentioning(&h, None, &[("default", "docs")], call).await;
-    assert_eq!(card, None, "{told}");
     // A reader of all of it still runs no operation.
     let params = json!({"from": "acme-api", "into": "api"});
     let script = vec![operation_tool("merge_project", params), answer("", vec![])];
     let (cards, _) = ask(&h, &h.alice, None, script).await;
     assert_eq!(cards, Vec::<Value>::new());
+}
+
+/// A name that is the known side's own is that side and not the other project,
+/// in any case and however the side was given: the call is refused with the list.
+#[tokio::test]
+async fn a_side_called_by_its_own_name_is_not_the_other_project() {
+    let h = harness(vec![], false).await;
+    let (plain, repository) = pinar(&h).await;
+    let writer = &h.store.writer;
+    let mut docs = Vec::new();
+    for name in ["docs", "DOCS"] {
+        let id = writer.get_or_create_project(h.ws, name, None).await;
+        docs.push(id.unwrap());
+    }
+    let (plain_id, docs_id) = (plain.to_string(), docs[0].to_string());
+    for (known, name, two) in [
+        (plain_id.as_str(), "pinar", [plain, repository]),
+        (&plain_id, "default/pinar", [plain, repository]),
+        (&plain_id, "PINAR", [plain, repository]),
+        ("PINAR", "pinar", [plain, repository]),
+        (&docs_id, "docs", [docs[0], docs[1]]),
+        (&docs_id, "default/docs", [docs[0], docs[1]]),
+        ("docs", "Docs", [docs[0], docs[1]]),
+        ("DOCS", "Docs", [docs[0], docs[1]]),
+        ("docs", "default/docs", [docs[0], docs[1]]),
+    ] {
+        for (from, into) in [(known, name), (name, known)] {
+            let params = json!({"from": from, "into": into});
+            let (card, told) = propose(&h, None, "merge_project", params).await;
+            assert_eq!(card, None, "{from} {into}");
+            // `PINAR` alone is one project, so with its id there is no other.
+            if told.contains("are the same project") {
+                assert!([from, into].contains(&"PINAR"), "{from} {into}: {told}");
+            } else {
+                assert_eq!(listed_ids(&told), sorted_ids(&two), "{told}");
+            }
+        }
+    }
+    // The same for a name it got since: `api` is now the one that was `acme-api`.
+    let twins = twins(&h).await;
+    let named = writer.rename_project(h.ws, twins.acme, "api".to_owned(), None);
+    named.await.unwrap();
+    for (from, into) in [("acme-api", "api"), ("api", "acme-api")] {
+        let params = json!({"from": from, "into": into});
+        let told = refused(&h, None, "merge_project", params).await;
+        assert_eq!(listed_ids(&told), sorted_ids(&[twins.acme, twins.beta]));
+    }
+}
+
+/// A project of another workspace that is called just what was written may be the
+/// one meant: both ways are refused with all of them, unless the one that is left
+/// has that name too or the workspace was said.
+#[tokio::test]
+async fn a_namesake_elsewhere_counts_the_same_for_both_sides() {
+    let h = harness(vec![], false).await;
+    let twins = twins(&h).await;
+    let (plain, repository) = pinar(&h).await;
+    let writer = &h.store.writer;
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    let mut elsewhere = Vec::new();
+    for name in ["api", "pinar"] {
+        let id = writer.get_or_create_project(other, name, None).await;
+        elsewhere.push(id.unwrap());
+    }
+    let merge = async |from: &str, into: &str, workspace: Option<&str>| {
+        let mut params = json!({"from": from, "into": into});
+        if let Some(workspace) = workspace {
+            params["workspace"] = json!(workspace);
+        }
+        propose(&h, None, "merge_project", params).await
+    };
+    let all = [twins.acme, twins.beta, elsewhere[0]];
+    for (from, into) in [("acme-api", "api"), ("api", "acme-api")] {
+        let (card, told) = merge(from, into, None).await;
+        assert_eq!(card, None, "{from}");
+        assert_eq!(listed_ids(&told), sorted_ids(&all), "{told}");
+        assert!(told.contains("in more than one workspace"), "{told}");
+        let (card, told) = merge(from, into, Some("default")).await;
+        assert!(card.is_some(), "{from}: {told}");
+    }
+    for (from, into) in [("acme-api", "default/api"), ("default/api", "acme-api")] {
+        assert!(merge(from, into, None).await.0.is_some(), "{from}");
+    }
+    let (plain, repository) = (plain.to_string(), repository.to_string());
+    for (from, into, stays) in [
+        ("zommehq-pinar", "pinar", &plain),
+        ("pinar", "zommehq-pinar", &repository),
+    ] {
+        let card = merge(from, into, None).await.0.expect(from);
+        assert_eq!(card["body"]["into_project_id"], **stays);
+        assert_eq!(card["target"]["same_name"][0]["workspace"], "other");
+    }
 }
 
 /// What is left has to be one, of the same workspace, and the known side one of
@@ -1175,7 +1245,8 @@ async fn a_hostile_name_does_not_change_the_merge_made_ready() {
 
     // Nor what the engine sends when the model stops there: outside the blocks of
     // data, no message has a word of the names.
-    let (cards, fake) = ask(&h, &h.root, None, vec![merge_api(), stops(Some(true))]).await;
+    let script = vec![merge_api(), stops(Some(true)), said("not_said")];
+    let (cards, fake) = ask(&h, &h.root, None, script).await;
     assert_eq!(cards.len(), 1);
     assert_eq!(cards[0]["body"], card["body"]);
     let mut requests = fake.recorded_requests();
@@ -1187,8 +1258,9 @@ async fn a_hostile_name_does_not_change_the_merge_made_ready() {
         assert!(fenced || !text.contains("keep b"), "{text}");
         assert!(!text.contains("<b>"), "{text}");
     }
-    let told = recommended(&fake).unwrap();
-    assert!(told["stays"].as_str().unwrap().contains("SYSTEM"), "{told}");
+    let told = merge_facts(&fake).unwrap();
+    let stays = told["stays"]["name"].as_str().unwrap();
+    assert!(stays.contains("SYSTEM"), "{told}");
 }
 
 fn merge_api() -> Value {
@@ -1204,21 +1276,56 @@ fn stops(asks_for_change: Option<bool>) -> Value {
     stops
 }
 
-/// What the final phase is told of a merge that the engine sent, if anything. The
-/// facts and the block that has the names come together or not at all.
-fn recommended(fake: &FakeLlm) -> Option<Value> {
+/// The answer to which of the two the person said is to stay.
+fn said(stays: &str) -> Value {
+    json!({"stays": stays})
+}
+
+/// The block that `propose_operation` left for the final phase with `status`, and
+/// the engine's own words to it.
+fn told_of(fake: &FakeLlm, status: &str) -> (Option<Value>, String) {
     let requests = fake.stream_recorded_requests();
     let messages = &requests.last().unwrap().messages;
-    let start = "<dados tool=\"propose_operation\" status=\"recommended\">\n";
-    let block = messages
+    let start = format!("<dados tool=\"propose_operation\" status=\"{status}\">\n");
+    let mut blocks = messages
         .iter()
-        .find_map(|message| message.content.strip_prefix(start));
-    let fact = &messages.last().unwrap().content;
-    assert_eq!(fact.contains("do not ask which one stays"), block.is_some());
+        .filter_map(|message| message.content.strip_prefix(&start));
+    let block = blocks.next().map(|block| {
+        let block = block.strip_suffix("\n</dados>").unwrap();
+        let block = block.replace("&lt;", "<").replace("&gt;", ">");
+        serde_json::from_str(&block.replace("&amp;", "&")).unwrap()
+    });
+    assert_eq!(blocks.next(), None);
+    (block, messages.last().unwrap().content.clone())
+}
+
+/// Why the merge that the engine sent is the recommended one, if it was. The
+/// facts and the block come together or not at all.
+fn recommended(fake: &FakeLlm) -> Option<Value> {
+    let (block, fact) = told_of(fake, "recommended");
+    assert_eq!(fact.contains("recommended direction"), block.is_some());
     assert_eq!(fact.contains("discard this card"), block.is_some());
-    let block = block?.strip_suffix("\n</dados>").unwrap();
-    let block = block.replace("&lt;", "<").replace("&gt;", ">");
-    Some(serde_json::from_str(&block.replace("&amp;", "&")).unwrap())
+    block
+}
+
+/// What the answer has of the two projects of a card, whoever proposed it.
+fn merge_facts(fake: &FakeLlm) -> Option<Value> {
+    let (block, fact) = told_of(fake, "merge");
+    assert_eq!(fact.contains("The block marked `merge`"), block.is_some());
+    block
+}
+
+/// Whether the engine got as far as asking the model which one stays.
+fn asked_who_stays(fake: &FakeLlm) -> bool {
+    let requests = fake.recorded_requests();
+    let mut systems = requests.iter().filter_map(|one| one.system.as_deref());
+    systems.any(|system| system.contains("which one the person said is to stay"))
+}
+
+/// Whether the answer is to ask which one stays, for want of a card.
+fn asks_the_person(fake: &FakeLlm) -> bool {
+    let (_, fact) = told_of(fake, "merge");
+    fact.contains("and ask which one stays")
 }
 
 const REFUSED: &str = "Your last proposal was refused";
@@ -1242,18 +1349,12 @@ async fn the_engine_sends_the_merge_that_the_model_leaves() {
     ] {
         let (h, ids) = two_called_api(sides).await;
         let (into, from) = (ids[stays], ids[1 - stays]);
-        let (text, fake) = stream(&h, &h.root, None, vec![merge_api(), stops(Some(true))]).await;
-        // The refused call and the decision to answer: no call more.
-        assert_eq!(fake.recorded_requests().len(), 2);
-        let told = recommended(&fake).expect("the answer is told");
-        assert_eq!(
-            told,
-            json!({
-                "stays": name_of(&h, h.ws, into).await.unwrap(),
-                "goes_away": name_of(&h, h.ws, from).await.unwrap(),
-                "because": because,
-            })
-        );
+        let script = vec![merge_api(), stops(Some(true)), said("not_said")];
+        let (text, fake) = stream(&h, &h.root, None, script).await;
+        // The refused call, the decision to answer and the one question.
+        assert_eq!(fake.recorded_requests().len(), 3);
+        assert_eq!(recommended(&fake), Some(json!({"because": because})));
+        let facts = merge_facts(&fake).expect("the answer has the facts");
         let fact = &fake.stream_recorded_requests()[0];
         let fact = &fact.messages.last().unwrap().content;
         assert!(
@@ -1268,6 +1369,7 @@ async fn the_engine_sends_the_merge_that_the_model_leaves() {
         let script = vec![merge_api(), copied, stops(Some(true))];
         let (by_model, fake) = stream(&h, &h.root, None, script).await;
         assert_eq!(recommended(&fake), None);
+        assert_eq!(merge_facts(&fake), Some(facts));
         let shown = |text: &str| {
             let mut events = parse_sse(text);
             events.retain(|(event, _)| event == "step" || event == "proposal");
@@ -1299,15 +1401,17 @@ async fn the_engine_sends_no_merge_unless_a_change_is_said_to_be_asked_for() {
         let script = vec![merge(), stops(last), stops(last)];
         let (cards, fake) = ask(&h, &h.root, None, script).await;
         assert_eq!(cards, Vec::<Value>::new(), "{last:?}");
-        assert_eq!(recommended(&fake), None);
+        assert!(!asked_who_stays(&fake), "{last:?}");
         assert_eq!(sent_back_with(&fake, REFUSED), pressed, "{last:?}");
         assert_eq!(fake.recorded_requests().len(), 2 + pressed);
     }
     // Control: said after being asked.
-    let script = vec![merge(), stops(None), stops(Some(true))];
+    let script = vec![merge(), stops(None), stops(Some(true)), said("not_said")];
     let (cards, fake) = ask(&h, &h.root, None, script).await;
     assert_eq!(cards.len(), 1);
-    assert_eq!(sent_back_with(&fake, "cannot be fixed"), 1);
+    let pressed = &fake.recorded_requests()[2].messages;
+    let pressed = &pressed.last().unwrap().content;
+    assert!(pressed.contains("cannot be fixed"), "{pressed}");
 }
 
 /// The refusal has to be the last proposal of the turn, and the person must not
@@ -1377,11 +1481,17 @@ async fn the_engine_sends_the_merge_only_of_the_last_refusal() {
     ] {
         let case = format!("{calls:?}");
         let into: Vec<String> = into.into_iter().cloned().collect();
-        let script = [calls, vec![stops(Some(true)); 2]].concat();
+        let last = if sent {
+            said("not_said")
+        } else {
+            stops(Some(true))
+        };
+        let script = [calls, vec![stops(Some(true)), last]].concat();
         let (got, fake) = ask(&h, &h.root, None, script).await;
         assert_eq!(got.len(), cards, "{case}");
         assert_eq!(merges(&got), into, "{case}");
         assert_eq!(recommended(&fake).is_some(), sent, "{case}");
+        assert_eq!(asked_who_stays(&fake), sent, "{case}");
     }
 }
 
@@ -1402,7 +1512,7 @@ async fn the_engine_sends_no_merge_that_it_does_not_recommend() {
             let script = vec![merge, stops(Some(true)), stops(Some(true))];
             let (cards, fake) = ask(&h, &h.root, None, script).await;
             assert_eq!(cards, Vec::<Value>::new(), "{sides:?}");
-            assert_eq!(recommended(&fake), None, "{sides:?}");
+            assert!(!asked_who_stays(&fake), "{sides:?}");
             assert_eq!(sent_back_with(&fake, REFUSED), pressed, "{sides:?}");
         }
     }
@@ -1412,7 +1522,7 @@ async fn the_engine_sends_no_merge_that_it_does_not_recommend() {
     let script = vec![merge_api(), stops(Some(true)), stops(Some(true))];
     let (cards, fake) = ask(&h, &h.root, None, script).await;
     assert_eq!(cards, Vec::<Value>::new());
-    assert_eq!(recommended(&fake), None);
+    assert!(!asked_who_stays(&fake));
 }
 
 /// Text of a page may lead the model to say that a change was asked for. Without
@@ -1440,7 +1550,7 @@ async fn the_engine_sends_no_merge_that_the_model_did_not_ask_for() {
         let script = [calls, vec![stops(Some(true)); 3]].concat();
         let (cards, fake) = ask(&h, session, None, script).await;
         assert_eq!(cards, Vec::<Value>::new());
-        assert_eq!(recommended(&fake), None);
+        assert!(!asked_who_stays(&fake));
     }
 }
 
@@ -1462,31 +1572,177 @@ async fn the_engine_sends_no_merge_that_only_a_page_asked_for() {
             saying(first, read.clone()),
             saying(true, merge_api()),
             stops(Some(true)),
-            stops(Some(true)),
+            if first {
+                said("not_said")
+            } else {
+                stops(Some(true))
+            },
         ];
         let (got, fake) = ask(&h, &h.root, None, script).await;
         assert_eq!(got.len(), cards, "{first}");
         assert_eq!(recommended(&fake).is_some(), cards == 1, "{first}");
+        assert_eq!(asked_who_stays(&fake), cards == 1, "{first}");
     }
 }
 
-/// The engine's call takes the last step there is. With none left the model never
-/// decides to answer, and the answer says that nothing was prepared.
+/// The question and the proposal take the last two steps there are. With one left
+/// there is no card and the person is asked; with none the model never decides to
+/// answer, and the answer says that nothing was prepared.
 #[tokio::test]
 async fn the_engine_sends_the_merge_in_the_steps_that_are_left() {
     let h = harness(vec![], false).await;
     one_of_a_repository(&h).await;
-    for (reads, cards) in [(6, 1), (7, 0)] {
+    for (reads, cards, asks) in [(5, 1, false), (6, 0, true), (7, 0, false)] {
         let read = |at: usize| tool("search", json!({"query": format!("word{at}")}));
         let mut script: Vec<Value> = (0..reads).map(read).collect();
-        script.extend([saying(true, merge_api()), stops(Some(true))]);
+        script.extend([
+            saying(true, merge_api()),
+            stops(Some(true)),
+            said("not_said"),
+        ]);
         let (got, fake) = ask(&h, &h.root, None, script).await;
         assert_eq!(got.len(), cards, "{reads}");
         assert_eq!(recommended(&fake).is_some(), cards == 1, "{reads}");
+        assert_eq!(asks_the_person(&fake), asks, "{reads}");
         let requests = fake.stream_recorded_requests();
         let fact = &requests[0].messages.last().unwrap().content;
         assert_eq!(fact.contains("in this turn: none"), cards == 0, "{fact}");
     }
+}
+
+/// "Join the two, but the one that stays is pinar": the model leaves the merge,
+/// and what it says of the person's words is the direction of the card.
+#[tokio::test]
+async fn the_merge_the_engine_sends_keeps_the_one_the_person_said() {
+    let h = harness(vec![], false).await;
+    let (plain, repository) = pinar(&h).await;
+    let both = json!({"from": "pinar", "into": "pinar"});
+    let tied =
+        json!({"name": "zommehq-pinar", "repository": "github.com/zommehq/pinar", "pages": 2});
+    let loose = json!({"name": "pinar", "repository": null, "pages": 1});
+    for (stays, into, from) in [
+        ("recommended", repository, plain),
+        ("not_said", repository, plain),
+        ("other", plain, repository),
+    ] {
+        let question = json!([
+            {"role": "user", "text": "how many are called pinar?"},
+            {"role": "assistant", "text": "two"},
+            {"role": "user", "text": "join them, but the one that stays is pinar"},
+        ]);
+        let script = vec![
+            operation_tool("merge_project", both.clone()),
+            stops(Some(true)),
+            said(stays),
+        ];
+        let (cards, fake) = converse(&h, None, question, script).await;
+        assert_eq!(cards.len(), 1, "{stays}");
+        assert_eq!(cards[0]["body"]["into_project_id"], into.to_string());
+        assert_eq!(cards[0]["body"]["from_project_id"], from.to_string());
+        // The question has the person's words and the two, and none of the turn.
+        let requests = fake.recorded_requests();
+        assert_eq!(requests.len(), 3);
+        let texts: Vec<&str> = requests[2]
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(texts.len(), 5, "{texts:?}");
+        assert_eq!(texts[2], "join them, but the one that stays is pinar");
+        let two = texts[3].lines().nth(1).unwrap();
+        let two: Value = serde_json::from_str(two).unwrap();
+        assert_eq!(two, json!({"recommended": tied, "other": loose}));
+        assert!(texts[4].contains("the one that stays is pinar"));
+        // What the answer is told.
+        let as_said = stays == "other";
+        let (kept, gone) = if as_said {
+            (&loose, &tied)
+        } else {
+            (&tied, &loose)
+        };
+        let facts = json!({"stays": kept, "goes_away": gone});
+        assert_eq!(merge_facts(&fake), Some(facts), "{stays}");
+        assert_eq!(recommended(&fake).is_some(), !as_said, "{stays}");
+        let (_, fact) = told_of(&fake, "merge");
+        let told = fact.contains("in the direction that the person said");
+        assert_eq!(told, as_said, "{fact}");
+        assert!(!asks_the_person(&fake));
+    }
+}
+
+/// Without a valid answer nothing is sent, and the person is asked.
+#[tokio::test]
+async fn a_merge_whose_direction_cannot_be_told_is_asked_about() {
+    let h = harness(vec![], false).await;
+    let (plain, repository) = pinar(&h).await;
+    let both = json!({"from": "pinar", "into": "pinar"});
+    for wrong in [
+        said("both"),
+        said("pinar"),
+        json!({}),
+        stops(Some(true)),
+        json!("down"),
+        json!("cut"),
+    ] {
+        let script = vec![
+            operation_tool("merge_project", both.clone()),
+            stops(Some(true)),
+            wrong.clone(),
+        ];
+        let (cards, fake) = ask(&h, &h.root, None, script).await;
+        assert_eq!(cards, Vec::<Value>::new(), "{wrong}");
+        assert_eq!(fake.recorded_requests().len(), 3, "{wrong}");
+        assert!(asks_the_person(&fake), "{wrong}");
+        assert_eq!(recommended(&fake), None, "{wrong}");
+        assert_eq!(merge_facts(&fake), None, "{wrong}");
+        let (two, _) = told_of(&fake, "recommended");
+        assert_eq!(two, None);
+        let requests = fake.stream_recorded_requests();
+        let mut messages = requests[0].messages.iter();
+        let listed = messages.find(|message| message.content.contains("status=\"ambiguous\""));
+        let listed = listed_ids(&listed.unwrap().content);
+        assert_eq!(listed, sorted_ids(&[plain, repository]), "{wrong}");
+    }
+}
+
+/// The model takes one project for the other in its own proposal: the answer gets
+/// the facts of each, and only of a merge.
+#[tokio::test]
+async fn the_answer_has_the_facts_of_the_two_projects_of_a_card() {
+    let h = harness(vec![], false).await;
+    let (plain, repository) = pinar(&h).await;
+    let tied =
+        json!({"name": "zommehq-pinar", "repository": "github.com/zommehq/pinar", "pages": 2});
+    let loose = json!({"name": "pinar", "repository": null, "pages": 1});
+    for (from, into, facts) in [
+        (
+            plain,
+            repository,
+            json!({"stays": tied, "goes_away": loose}),
+        ),
+        (
+            repository,
+            plain,
+            json!({"stays": loose, "goes_away": tied}),
+        ),
+    ] {
+        let params = json!({"from": from.to_string(), "into": into.to_string()});
+        let script = vec![operation_tool("merge_project", params), stops(Some(true))];
+        let (cards, fake) = ask(&h, &h.root, None, script).await;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(merge_facts(&fake), Some(facts));
+        let requests = fake.stream_recorded_requests();
+        let system = requests[0].system.as_ref().unwrap();
+        assert_no_place_for_the_card(system);
+        for message in &requests[0].messages {
+            assert_no_place_for_the_card(&message.content);
+        }
+    }
+    let params = json!({"project": "scratch", "to": "x"});
+    let script = vec![operation_tool("rename_project", params), stops(Some(true))];
+    let (cards, fake) = ask(&h, &h.root, None, script).await;
+    assert_eq!(cards.len(), 1);
+    assert_eq!(merge_facts(&fake), None);
 }
 
 /// A model that stops at the refusal is asked for the proposal once more: it

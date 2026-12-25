@@ -42,9 +42,11 @@ version in [`docs/changelog/`](docs/changelog/):
   one with more pages. The notice of a shared name recommends the same direction, and
   the person's own choice comes first: "join acme-api into api" gets its card at once
   when only those two answer to `api`, and the inverse merge is ready to propose too.
-  When the model answers a request for a change
-  without proposing that merge, the server sends the card itself. Two projects tied to
-  different repositories get no recommendation, and the model asks which one stays. (#83)
+  When the model answers a request for a change without proposing that merge, the server
+  asks it only which project the person said is to stay, and sends the card itself, or
+  asks the person when that cannot be told. Two projects tied to different repositories
+  get no recommendation, and the model asks which one stays. The text of a turn with a
+  card is short, does not repeat the card and does not say where it is. (#83)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same
