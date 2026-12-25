@@ -253,6 +253,28 @@ fn write_body(_h: &Harness, project: &str, path: &str, content: &str) -> Value {
     })
 }
 
+#[tokio::test]
+async fn a_conflict_in_a_project_without_pages_creates_nothing_on_disk() {
+    let h = harness().await;
+    let project = h.wiki.project_root(h.ws, h.secret);
+    let checkpoints = h.wiki.git().recent_checkpoints(10).unwrap().len();
+    for uri in [WRITE_URI, DELETE_URI] {
+        let body = json!({
+            "workspace": "default", "project": "secret", "path": "notes/a.md",
+            "content": "x", "expected_page_id": "01234567-0123-4123-8123-012345678901",
+        });
+        let (status, _, text) = call(&h, Some(&h.writer), "POST", uri, body, true).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {text}");
+        assert!(!project.exists(), "{uri} created {}", project.display());
+        let now = h.wiki.git().recent_checkpoints(10).unwrap().len();
+        assert_eq!(now, checkpoints, "{uri}");
+    }
+    let body = write_body(&h, "secret", "notes/a.md", "x");
+    let (status, _, text) = call(&h, Some(&h.writer), "POST", WRITE_URI, body, true).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(project.join("_meta.md").is_file());
+}
+
 async fn latest(h: &Harness, project: ProjectId, path: &str) -> Option<ai_memory_core::PageId> {
     h.store
         .reader
