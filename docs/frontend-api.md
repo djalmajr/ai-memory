@@ -1443,7 +1443,9 @@ same checks and limits, unless the model only said so after it read a page.
 
 The direction of a merge is settled in one place, whoever proposed it and in whatever
 order. Before the card, the engine asks the model one closed question: which of the two
-projects the person said is to stay.
+projects the person said is to stay. When one of the two is the project open on the
+screen, the question marks it, so "keep this one" can be answered. Being open is not a
+reason by itself: it does not change the rule below.
 
 - When the person said it, that project stays, even if the proposal had the opposite.
 - When they did not, the project tied to a repository stays; when neither is, the one

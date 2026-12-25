@@ -1430,7 +1430,9 @@ e os mesmos limites, a menos que o modelo só tenha dito isso depois de ler uma 
 
 A direção de uma união é decidida num lugar só, seja quem for que a propôs e em qualquer
 ordem. Antes do cartão, o motor faz ao modelo uma pergunta fechada: qual dos dois
-projetos a pessoa disse que fica.
+projetos a pessoa disse que fica. Quando um dos dois é o projeto aberto na tela, a
+pergunta o marca, para que "deixe este" tenha resposta. Estar aberto não é motivo por si
+só: não muda a regra abaixo.
 
 - Quando a pessoa disse, fica esse projeto, mesmo que a proposta trouxesse o contrário.
 - Quando não disse, fica o projeto ligado a um repositório; se nenhum está, o que tem

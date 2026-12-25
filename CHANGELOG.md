@@ -39,7 +39,7 @@ version in [`docs/changelog/`](docs/changelog/):
   the `target` of the proposal lists it in `same_name`, and without a workspace the
   model asks which one is meant. Asked to join two projects, the model may give them in
   any order: before the card, the server asks it only which one the person said is to
-  stay. That one stays, whatever the proposal had; when they did not say, the project
+  stay, and tells it which of the two is open on the screen, if one is. That one stays, whatever the proposal had; when they did not say, the project
   tied to a repository stays, or else the one with more pages, as the notice of a shared
   name recommends; when that does not decide, as with two projects tied to different
   repositories, the assistant shows the two and asks. When the model answers a request to
