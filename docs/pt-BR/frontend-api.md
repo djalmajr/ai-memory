@@ -1521,6 +1521,60 @@ inalterada. O corpo indica a caixa de correio (`workspace`, `project`), e `save`
 projeto de onde a mensagem veio. Uma mensagem fora do estado esperado
 retorna 409.
 
+## Salvar uma página a partir de um editor
+
+`/api/v1` não tem rota de gravação. Um frontend usado por um administrador pode
+salvar uma página com `POST /admin/write-page`, a rota que o comando
+`write-page` da CLI usa. Ela substitui a página inteira. Por padrão, a gravação é
+incondicional e cria o workspace ou o projeto que faltar. Um editor deve enviar
+um de dois campos opcionais, para nunca sobrescrever uma versão que não leu:
+
+| Campo | A página só é gravada se |
+|---|---|
+| `expected_page_id` | este ainda for o id da versão mais recente (`id` em [§4.4](#44-página-leitura-completa)) |
+| `create_only: true` | não existir página no caminho |
+
+```http
+POST /admin/write-page
+Content-Type: application/json
+
+{
+  "workspace": "default",
+  "project": "my-app",
+  "path": "notes/plan.md",
+  "body": "# Plan\n\nSecond draft.",
+  "expected_page_id": "0193e7a1-0000-7000-8000-00000000000c"
+}
+```
+
+A resposta é a mesma com ou sem eles. O `page_id` dela é o `expected_page_id` do
+próximo salvamento.
+
+Com qualquer um dos campos, uma recusa não altera nenhum arquivo nem cria checkpoint:
+
+| Status | Quando |
+|---|---|
+| `400` | os dois campos juntos, ou um `expected_page_id` em branco ou que não é um id de página |
+| `404` | o workspace ou o projeto não existe. Ele não é criado, então um projeto renomeado, movido ou removido desde que a página foi aberta não volta com o nome antigo |
+| `409` | a página não está na versão esperada, o id é de outra página, ou `create_only` encontrou uma página |
+
+O corpo do `409` traz um `code` estável:
+
+```json
+{
+  "error": "precondition failed for notes/plan.md: the page is not at the expected version; nothing was written",
+  "code": "precondition_failed"
+}
+```
+
+A versão é conferida na transação que grava a página: de dois salvamentos com o
+mesmo id, um grava e o outro recebe o `409`. A página mantém o id quando o projeto
+é renomeado ou movido para um workspace novo: o mesmo `expected_page_id` vale no
+nome novo. Depois de unir dois projetos que tinham a mesma página, nenhum dos ids
+antigos vale; leia a página de novo. `null` em `expected_page_id` e `false` em
+`create_only` contam como ausentes, o que torna a gravação incondicional. Um
+servidor anterior a esses campos os ignora e também grava sem condição.
+
 ## Documentação embutida para agentes
 
 O catálogo de documentação está em `GET /api/v1/docs?q=token`. Cada entrada tem um

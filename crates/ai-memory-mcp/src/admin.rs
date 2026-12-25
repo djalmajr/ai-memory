@@ -92,8 +92,8 @@ use ai_memory_store::{
     StoreError, WriterHandle, f32_vec_to_bytes, lookup_existing_scope, lookup_existing_workspace,
 };
 use ai_memory_wiki::{
-    AdmissionContext, AdmissionOp, Markdown, MergeProjectFile, SessionPageFile, Wiki, WikiError,
-    WritePageRequest,
+    AdmissionContext, AdmissionOp, ConditionalWrite, Markdown, MergeProjectFile, SessionPageFile,
+    Wiki, WikiError, WritePageRequest,
 };
 use axum::Json;
 use axum::Router;
@@ -9708,9 +9708,9 @@ async fn handle_merge_workspace(
 /// JSON request body for `POST /admin/write-page`.
 #[derive(Deserialize)]
 struct WritePageAdminRequest {
-    /// Workspace name (auto-created if absent).
+    /// Workspace name (auto-created if absent, unless the write is conditional).
     workspace: String,
-    /// Project name (auto-created if absent).
+    /// Project name (auto-created if absent, unless the write is conditional).
     project: String,
     /// Relative wiki path (e.g. `concepts/foo.md`).
     path: String,
@@ -9743,6 +9743,13 @@ struct WritePageAdminRequest {
     /// `memory_write_page` and the hook ingress have no such field.
     #[serde(default)]
     allow_text: Vec<String>,
+    /// Write only if this is still the page's latest version. Same rules as
+    /// `memory_write_page`; cannot be combined with `create_only`.
+    #[serde(default)]
+    expected_page_id: Option<String>,
+    /// Write only if no page exists at the path.
+    #[serde(default)]
+    create_only: bool,
 }
 
 fn default_write_tier() -> String {
@@ -9803,6 +9810,21 @@ fn write_page_texts<'a>(
     texts
 }
 
+/// The 409 for a conditional `write-page` whose precondition no longer holds.
+/// `code` is the reason the MCP tools report for the same refusal.
+fn write_precondition_failed(path: &PagePath) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": format!(
+                "precondition failed for {path}: the page is not at the expected version; \
+                 nothing was written"
+            ),
+            "code": "precondition_failed",
+        })),
+    )
+}
+
 async fn handle_write_page(
     State(state): State<Arc<AdminState>>,
     actor_ext: Option<axum::Extension<ai_memory_core::ActorContext>>,
@@ -9825,6 +9847,15 @@ async fn handle_write_page(
                 )
             })?;
     }
+
+    let precondition =
+        crate::server::page_precondition(req.expected_page_id.as_deref(), req.create_only)
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.message })),
+                )
+            })?;
 
     let metadata = req.metadata.into_frontmatter().map_err(|e| {
         (
@@ -9900,9 +9931,17 @@ async fn handle_write_page(
         Some((sanitizer.with_extra_allowlist(&allow_text), report.kept))
     };
 
-    let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
-    let (ws, proj) = target.scope.as_tuple();
-    let manifest_warning = target.manifest_warning;
+    // A conditional write is about a page the caller has seen, or a project it
+    // has: a name that no longer resolves was renamed, moved or purged, and
+    // creating it would bring the old project back. It does not promote a
+    // legacy project name either, so a refused write changes nothing.
+    let ((ws, proj), manifest_warning) = if precondition.is_some() {
+        let scope = lookup_ws_proj_no_create(&state, &req.workspace, &req.project).await?;
+        (scope, None)
+    } else {
+        let target = create_ws_proj(&state, &req.workspace, &req.project).await?;
+        (target.scope.as_tuple(), target.manifest_warning)
+    };
 
     let mut fm = metadata;
     if let Some(title) = &req.title {
@@ -9959,26 +9998,38 @@ async fn handle_write_page(
         }
         None => &state.wiki,
     };
-    let page_id = wiki
-        .write_page(WritePageRequest {
-            workspace_id: ws,
-            project_id: proj,
-            path: path.clone(),
-            frontmatter,
-            body: req.body,
-            tier,
-            pinned: req.pinned,
-            title: req.title,
-            admission_ctx,
-            author_id,
-            actor,
-            evidence: Vec::new(),
-            trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
-        })
-        .await
-        .map_err(|e| {
+    let request = WritePageRequest {
+        workspace_id: ws,
+        project_id: proj,
+        path: path.clone(),
+        frontmatter,
+        body: req.body,
+        tier,
+        pinned: req.pinned,
+        title: req.title,
+        admission_ctx,
+        author_id,
+        actor,
+        evidence: Vec::new(),
+        trust_class: Some(ai_memory_core::TrustClass::OperatorAuthored),
+    };
+    let page_id = match precondition {
+        Some(precondition) => match wiki.write_page_if(request, precondition).await {
+            Ok(ConditionalWrite::Written(page_id)) => page_id,
+            Ok(ConditionalWrite::Mismatch { .. }) => return Err(write_precondition_failed(&path)),
+            // The project was purged or moved after the lookup above.
+            Err(WikiError::Store(StoreError::NotFound(error))) => {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": error })),
+                ));
+            }
+            Err(e) => return Err(internal_err(e.to_string())),
+        },
+        None => wiki.write_page(request).await.map_err(|e| {
             with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
-        })?;
+        })?,
+    };
     let kept_redactions = exemption.map(|(_, kept)| {
         kept.into_iter()
             .map(|(kind, count)| KeptRedaction { kind, count })

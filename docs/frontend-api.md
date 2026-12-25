@@ -1545,6 +1545,61 @@ unchanged. The body names the mailbox (`workspace`, `project`), and `save` adds
 the project the message came from. A message outside the expected state
 returns 409.
 
+## Saving a page from an editor
+
+`/api/v1` has no write route. A frontend whose user is an administrator can save
+a page with `POST /admin/write-page`, the route the `write-page` CLI command
+uses. It replaces the whole page. By default the write is unconditional and
+creates a missing workspace or project. An editor should send one of two
+optional fields, so it never overwrites a version it did not read:
+
+| Field | The page is written only if |
+|---|---|
+| `expected_page_id` | this is still the id of the latest version (`id` in [§4.4](#44-page-read-full)) |
+| `create_only: true` | no page exists at the path |
+
+```http
+POST /admin/write-page
+Content-Type: application/json
+
+{
+  "workspace": "default",
+  "project": "my-app",
+  "path": "notes/plan.md",
+  "body": "# Plan\n\nSecond draft.",
+  "expected_page_id": "0193e7a1-0000-7000-8000-00000000000c"
+}
+```
+
+The response is the same with or without them. Its `page_id` is the
+`expected_page_id` of the next save.
+
+With either field, a refusal changes no file and takes no checkpoint:
+
+| Status | When |
+|---|---|
+| `400` | both fields together, or an `expected_page_id` that is blank or not a page id |
+| `404` | the workspace or project does not exist. It is not created, so a project renamed, moved or purged since the page was opened does not come back under its old name |
+| `409` | the page is not at the expected version, the id belongs to another page, or `create_only` found a page |
+
+The `409` body carries a stable `code`:
+
+```json
+{
+  "error": "precondition failed for notes/plan.md: the page is not at the expected version; nothing was written",
+  "code": "precondition_failed"
+}
+```
+
+The version is checked in the transaction that writes the page, so of two saves
+with the same id one succeeds and the other gets the `409`. A page keeps its id
+when its project is renamed or moved to a new workspace: the same
+`expected_page_id` works under the new name. After a merge of two projects that
+both had the page, neither old id works; read the page again. `null` in
+`expected_page_id` and `false` in `create_only` count as absent, which makes the
+write unconditional. A server from before these fields ignores them and also
+writes unconditionally.
+
 ## Bundled documentation for agents
 
 The documentation catalog is at `GET /api/v1/docs?q=token`. Each entry has an
