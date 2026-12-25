@@ -34,7 +34,10 @@ mod slow {
                 .rfind(|text| text.contains("tool=\"propose_operation\"") && text.contains(mark))
         };
         // Which one stays: the first of the two is the first made.
-        let is = |text: &Value| text.as_str().is_some_and(|one| one.contains("tool=\"projects\""));
+        let is = |text: &Value| {
+            text.as_str()
+                .is_some_and(|one| one.contains("tool=\"projects\""))
+        };
         if messages.iter().any(|message| is(&message["content"])) {
             return json!({"stays": "first"});
         }
