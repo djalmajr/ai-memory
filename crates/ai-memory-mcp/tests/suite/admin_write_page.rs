@@ -1890,6 +1890,7 @@ async fn write_page_conditional_and_plain_writes_store_the_same_page() {
         .await
         .unwrap();
 
+    // Without the time of each write: the two may fall in different seconds.
     let mut stored_pages = Vec::new();
     for (project, expected) in [("plain", None), ("conditional", Some(conditional))] {
         let mut request = json!({
@@ -1930,7 +1931,7 @@ async fn write_page_conditional_and_plain_writes_store_the_same_page() {
             .with_conn(move |conn| {
                 Ok(conn.query_row(
                     "SELECT g.title || '|' || g.tier || '|' || g.pinned || '|' || g.body || '|' \
-                       || g.frontmatter_json || '|' || hex(g.author_id) || '|' || g.trust_class \
+                       || json_remove(g.frontmatter_json, '$.generated.at') || '|' || hex(g.author_id) || '|' || g.trust_class \
                      FROM pages g JOIN projects p ON p.id = g.project_id \
                      WHERE p.name = ?1 AND g.is_latest = 1",
                     [name],
