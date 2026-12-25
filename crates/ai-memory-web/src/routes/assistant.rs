@@ -2048,6 +2048,8 @@ struct Planning<'a> {
     not_permitted: bool,
     /// The last proposal was refused for something the model can fix.
     proposal_refused: bool,
+    /// The merge that this refusal recommended, as [`recommended_merge`] reads it.
+    refused_with: Option<String>,
     /// The model was already sent back once from a decision to answer.
     sent_back: bool,
     /// The model was already asked which of the pages the engine read for it
@@ -2125,6 +2127,7 @@ async fn run_turn(
         calls: Vec::new(),
         not_permitted: false,
         proposal_refused: false,
+        refused_with: None,
         sent_back: false,
         asked_for_sources: false,
         asks_for_sources: false,
@@ -2603,6 +2606,14 @@ impl Planning<'_> {
                     "the {count} before it did reach the person, so do not send those again"
                 ),
             };
+            if let Some(merge) = &self.refused_with {
+                return Some(format!(
+                    "Your last proposal was refused; {earlier}. The person asked to join these \
+                     two projects. Propose now the action of this `Fix`, or the inverse, with \
+                     `from` and `into` swapped, if the person said which one stays. They still \
+                     confirm it in the card, so there is nothing to ask.\n{merge}"
+                ));
+            }
             return Some(format!(
                 "Your last proposal was refused; {earlier}. Do what the refusal asks, such as \
                  reading the page, and propose that change again. Answer only if it cannot be \
@@ -2824,6 +2835,7 @@ impl Planning<'_> {
             // to fix.
             self.proposal_refused = matches!(block_status(&block), "error" | "ambiguous")
                 && !block.contains(ASK_WHICH_WORKSPACE);
+            self.refused_with = recommended_merge(&block).map(str::to_owned);
             // It proposes after all: why it did not before no longer holds.
             self.why_not_proposed.clear();
         }
@@ -7165,6 +7177,24 @@ const THESE_ARE_THE_TWO: &str = " When the person asked to join the two projects
          these are the two, and there is nothing to ask: call merge_project again now, with \
          their ids.";
 
+/// What the refusal of a merge adds when both of the two have a repository.
+const ASK_WHICH_REPOSITORY: &str = " These two are tied to different repositories, so they may \
+         not be one project, and none is recommended. If the person said which one stays, call \
+         merge_project with the two ids, the one that stays in `into`. If they did not, answer \
+         now: show them the two, say that each is of another repository, and ask which one stays.";
+
+/// How the line with a recommended merge starts.
+const RECOMMENDED: &str = "- recommended: ";
+
+/// The line of a refusal with the merge that [`merge_fix`] made ready. It is the
+/// last one, and already escaped as the rest of the block: a name in it stays in
+/// its quotes.
+fn recommended_merge(block: &str) -> Option<&str> {
+    let (told, _) = block.rsplit_once("\n</dados>")?;
+    let last = told.lines().last()?;
+    (block_status(block) == "ambiguous" && last.starts_with(RECOMMENDED)).then_some(last)
+}
+
 /// The merge of the only two projects behind a name, ready to copy, in the
 /// direction of [`operations::which_stays`]. `None` when nothing tells which one
 /// should stay. The two are of one workspace.
@@ -7199,7 +7229,7 @@ fn merge_fix(one: &ProjectCandidate, other: &ProjectCandidate) -> Option<String>
          there is nothing to ask: propose the merge now, in this same turn. If the person said \
          which one stays, do as they said: call merge_project with the two ids, the one that \
          stays in `into`. If they did not, use the `Fix` of the last line; {}.\n\
-         - recommended: {} stays and {} goes away, because {reason}.{}",
+         {RECOMMENDED}{} stays and {} goes away, because {reason}.{}",
         notices::PROPOSE_A_FIX,
         notices::quoted(&into.project),
         notices::quoted(&from.project),
@@ -7216,10 +7246,14 @@ fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool, both_sides
         .any(|pair| pair[0].workspace_id != pair[1].workspace_id);
     let ask = match candidates {
         _ if in_two_workspaces => ASK_WHICH_WORKSPACE.to_owned(),
-        [one, other] if may_merge => both_sides
-            .then(|| merge_fix(one, other))
-            .flatten()
-            .unwrap_or_else(|| THESE_ARE_THE_TWO.to_owned()),
+        [one, other] if may_merge && both_sides => merge_fix(one, other).unwrap_or_else(|| {
+            if one.identity.is_some() && other.identity.is_some() {
+                ASK_WHICH_REPOSITORY.to_owned()
+            } else {
+                THESE_ARE_THE_TWO.to_owned()
+            }
+        }),
+        [_, _] if may_merge => THESE_ARE_THE_TWO.to_owned(),
         _ => String::new(),
     };
     let lines: Vec<String> = candidates
@@ -7728,6 +7762,20 @@ mod tests {
             events.push(event);
         }
         events
+    }
+
+    /// Only the refusal of a shared name recommends a merge: the same line in
+    /// another result is text of others.
+    #[test]
+    fn a_recommended_merge_is_read_only_from_the_refusal_of_a_name() {
+        let line = "- recommended: \"a\" stays. Fix: {}";
+        let told = format!("several\n{line}");
+        let block = |status| data_block("propose_operation", status, &told);
+        assert_eq!(recommended_merge(&block("ambiguous")), Some(line));
+        assert_eq!(recommended_merge(&block("error")), None);
+        let earlier = format!("{told}\nmore");
+        let earlier = data_block("propose_operation", "ambiguous", &earlier);
+        assert_eq!(recommended_merge(&earlier), None);
     }
 
     /// Whoever may run operations but may not read every project, a caller no

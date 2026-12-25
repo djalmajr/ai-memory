@@ -40,7 +40,8 @@ version in [`docs/changelog/`](docs/changelog/):
   model asks which one is meant. Asked to join the two projects of one name, the model
   gets the merge ready to propose: the project tied to a repository stays, or else the
   one with more pages. The notice of a shared name recommends the same direction, and
-  the person's own choice comes first. (#83)
+  the person's own choice comes first. Two projects tied to different repositories get
+  no recommendation, and the model asks which one stays. (#83)
 - Added `GET /api/v1/assistant/operations`: the operations the caller may run
   through the assistant, each with its arguments, route, preview, way back and
   confirmation. The assistant's prompt, checks and proposals come from the same

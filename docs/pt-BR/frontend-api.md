@@ -1407,6 +1407,20 @@ workspace, o `target` traz também `same_name`: uma lista de `{ "name", "workspa
 com os que a pessoa pode ler. Mostre-a, porque só o workspace os distingue. O campo
 não vem quando não há nenhum, e não faz parte do `body`. Para um administrador, o modelo pode propor a união no mesmo turno.
 
+Quando os dois lados de uma chamada de `merge_project` levam aos mesmos dois projetos de
+um workspace, como em "una os dois projetos chamados api", a recusa também entrega ao
+modelo a união pronta para propor, com os ids e o motivo da direção. Fica o projeto
+ligado a um repositório; quando nenhum está, o que tem mais páginas não expiradas. O
+aviso `shared_project_name` segue a mesma regra. Dois projetos ligados a repositórios
+diferentes não são tratados como um só: nada é recomendado, e o modelo é instruído a
+perguntar à pessoa qual fica. Em caso de empate também não há recomendação, e com três
+projetos ou mais, ou com dois em workspaces diferentes, o modelo só recebe a lista. Tudo
+isso considera só os projetos que a pessoa pode ler. Um lado dado por id, ou por um nome
+que leva a um só projeto, já é uma direção e não recebe recomendação, e o modelo é
+avisado de que a escolha da pessoa sobre qual fica vem primeiro. Um modelo que responde
+sem propor a união recomendada a recebe mais uma vez no mesmo turno. A pessoa continua
+recebendo um cartão para confirmar.
+
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
 com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a
 chamada não nomeia nenhum. As outras operações e as propostas de página continuam
@@ -1502,8 +1516,9 @@ não sabe. O texto do erro de um provedor nunca é enviado.
 
 `operation` é uma entrada de `GET /api/v1/assistant/operations` que resolve o aviso, com
 os argumentos. Só vem para quem pode executá-la; para os outros é `null`. Também é `null`
-quando nenhuma operação resolve, como num projeto cujo nome leva também a outro. Nada roda
-sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
+quando nenhuma operação resolve, como num projeto cujo nome leva também a outro, e num
+`shared_project_name` com três projetos ou mais, ou com dois que estão ambos ligados a um
+repositório ou que nada distingue (veja a direção de uma união em 4.21). Nada roda sozinho: mostre-a como proposta e peça a confirmação como em qualquer outra.
 
 **`id`** continua o mesmo enquanto o problema é o mesmo, e assim o cliente pode lembrar
 que a pessoa o dispensou. Renomear um projeto ou resolver qualquer parte do problema,

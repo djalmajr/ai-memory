@@ -1425,14 +1425,16 @@ field is absent when there is none, and is not part of `body`. For an administra
 When both sides of a `merge_project` call lead to the same two projects of one
 workspace, as in "join the two projects called api", the refusal also gives the model
 the merge ready to propose, with the ids and the reason for the direction. The
-project tied to a repository stays; when both or neither are, the one with more pages
-that have not expired. The `shared_project_name` notice follows the same rule. With a
-tie nothing is recommended, and with three or more projects, or two in different
+project tied to a repository stays; when neither is, the one with more pages that have
+not expired. The `shared_project_name` notice follows the same rule. Two projects tied
+to different repositories are not taken for one: nothing is recommended, and the model
+is told to ask the person which one stays. With a tie nothing is recommended either, and with three or more projects, or two in different
 workspaces, the model only gets the list. All of it counts only the projects the
 person may read. A side given by id, or by a name that leads to one project, is
 already a direction and gets no recommendation, and the model is told that the
-person's choice of which one stays comes first. The person still gets a card to
-confirm.
+person's choice of which one stays comes first. A model that answers without
+proposing the recommended merge gets it once more in the same turn. The person still
+gets a card to confirm.
 
 These three operations work from any screen, on the projects the person names: with
 a project open, `target` may name others. The open one is meant only when the call
@@ -1531,7 +1533,7 @@ know. The text of a provider's error is never sent.
 with its arguments. It comes only to a caller who may run it, and is `null`
 otherwise. It is also `null` when no operation can do it, as for a project whose name
 leads to another one too, and in a `shared_project_name` with three or more projects or
-with two that nothing tells apart (see the direction of a merge in 4.21). Nothing runs by itself: show it as a proposal and confirm it
+with two that are both tied to a repository or that nothing tells apart (see the direction of a merge in 4.21). Nothing runs by itself: show it as a proposal and confirm it
 as any other.
 
 **`id`** stays the same while the problem is the same, so a client can remember that
