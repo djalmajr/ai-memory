@@ -1180,7 +1180,9 @@ ignora a lista.
   também pode ter como alvo um projeto mencionado na última pergunta em que a
   pessoa tenha escrita. Mencionar uma página permite propor mudança somente nela:
   em nenhuma outra página do projeto dela, e sem criá-la quando não existe.
-  Operações de administrador ficam no projeto do `scope`.
+  `merge_project`, `rename_project` e `move_project` aceitam um projeto mencionado na
+  última pergunta, de qualquer tela; as outras operações de administrador ficam no
+  projeto do `scope`.
 - **Perguntas anteriores** mantêm suas menções no histórico enviado ao modelo.
   Envie-as em todo turno. Só as da última pergunta guiam o turno.
 
@@ -1393,8 +1395,14 @@ pelo nome quando ele se chama exatamente assim e os outros diferem dele em
 maiúsculas. Um nome antigo com um só projeto por trás é aceito, e o cartão traz o
 nome atual. O mesmo nome em dois workspaces também é listado, seja qual for o projeto
 aberto, a não ser que a chamada informe o workspace, que a última pergunta mencione com
-"@" um só projeto com esse nome, ou que o projeto aberto seja ele mesmo o nomeado. O
-destino de uma união é procurado ao lado da origem. Para um administrador, o modelo pode propor a união no mesmo turno.
+"@" um só projeto com esse nome, ou que o projeto aberto seja ele mesmo o nomeado e a
+conversa não cite outro com esse nome, por uma página ou em pergunta anterior. O
+destino de uma união é procurado ao lado da origem.
+
+Quando o projeto do cartão, ou o destino de uma união, tem um homônimo em outro
+workspace, o `target` traz também `same_name`: uma lista de `{ "name", "workspace" }`
+com os que a pessoa pode ler. Mostre-a, porque só o workspace os distingue. O campo
+não vem quando não há nenhum, e não faz parte do `body`. Para um administrador, o modelo pode propor a união no mesmo turno.
 
 Essas três operações valem de qualquer tela, para os projetos que a pessoa nomeia:
 com um projeto aberto, o `target` pode trazer outros. O aberto só é o alvo quando a

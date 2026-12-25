@@ -1197,7 +1197,9 @@ ignores the list.
   also target a project mentioned in the last question that the person can write.
   Mentioning a page there lets the turn propose a change to that page only: no
   other page of its project, and no creation when the page does not exist.
-  Administrator operations stay in the project of the `scope`.
+  `merge_project`, `rename_project` and `move_project` take a project mentioned in the
+  last question, from any screen; the other administrator operations stay in the
+  project of the `scope`.
 - **Earlier questions** keep their mentions in the history sent to the model. Send
   them on every turn. Only those of the last question guide the turn.
 
@@ -1408,8 +1410,14 @@ by name only when it is called exactly that and the others differ from it in cas
 A former name with one project behind it is accepted, and the card has the name of
 now. The same name in two workspaces is listed too, whatever project is open, unless
 the call says the workspace, the last question mentions with "@" only one project of
-that name, or the open project is itself the one named. The destination of a merge is
-looked for beside its source. For an administrator, the model can propose the merge in the same turn.
+that name, or the open project is itself the one named and the conversation cites no
+other of that name, by a page or in an earlier question. The destination of a merge is
+looked for beside its source.
+
+When the card's project, or the destination of a merge, has a namesake in another
+workspace, `target` also has `same_name`: a list of `{ "name", "workspace" }` with
+the ones the person may read. Show it, since only the workspace tells them apart. The
+field is absent when there is none, and is not part of `body`. For an administrator, the model can propose the merge in the same turn.
 
 These three operations work from any screen, on the projects the person names: with
 a project open, `target` may name others. The open one is meant only when the call

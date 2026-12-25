@@ -140,6 +140,9 @@ const ENGINE_QUERY_CHARS: usize = 200;
 /// The same call asked for again this many times in a row ends the planning: the
 /// model has nothing else to look at.
 const MAX_REPEATS_IN_A_ROW: usize = 2;
+
+/// Steps left when a turn that only read is asked for the proposal it owes.
+const STEPS_KEPT_FOR_A_PROPOSAL: usize = 2;
 /// Times one turn gives a decision to answer back to the model, whatever the
 /// reasons: something still missing, a refused proposal, nothing searched, no
 /// source named, or a change asked for and never proposed. Each reason is also
@@ -419,6 +422,15 @@ impl From<OwedStep> for TurnStep {
     }
 }
 
+/// The args of `propose_operation` for a call made to `operation` itself, with
+/// its params in `params` or on their own.
+fn operation_call(operation: &str, mut args: serde_json::Value) -> serde_json::Value {
+    let mut take = |name: &str| args.as_object_mut().and_then(|args| args.remove(name));
+    let summary = take("summary").unwrap_or_else(|| "".into());
+    let params = take("params").unwrap_or(args);
+    serde_json::json!({"operation": operation, "params": params, "summary": summary})
+}
+
 impl TurnStep {
     /// A step that names a tool called `answer`, or the call that proposes
     /// nothing, decided to answer.
@@ -467,6 +479,19 @@ impl TurnStep {
                         .collect(),
                 }
             }
+            // The operations are listed among the tools, and a model may call
+            // one by its name: it is that proposal, with the same checks.
+            Self::Tool {
+                missing,
+                asks_for_change,
+                tool,
+                args,
+            } if operations::find(tool.trim()).is_some() => Self::Tool {
+                missing,
+                asks_for_change,
+                args: operation_call(tool.trim(), args),
+                tool: "propose_operation".to_owned(),
+            },
             step => step,
         }
     }
@@ -815,6 +840,10 @@ struct Mentions {
     pages: Vec<MentionedPage>,
     /// The projects that do not exist or that the person may not read.
     unavailable: Vec<String>,
+    /// The workspace and project, as sent, of each page of the last question
+    /// and of each mention of an earlier one. They guide no call; they only
+    /// say that the conversation was also about that project.
+    cited: Vec<(String, String)>,
 }
 
 impl TurnContext {
@@ -1601,10 +1630,15 @@ async fn resolve_mentions(
         Some((last, earlier)) => (last.as_slice(), earlier),
         None => return Mentions::default(),
     };
+    let pages = last.iter().filter(|mention| mention.path.is_some());
+    let cited = earlier.iter().flatten().chain(pages);
+    let cited = cited.map(|mention| (mention.workspace.clone(), mention.project.clone()));
+    let cited = cited.collect();
     let earlier = earlier.iter().any(|mentions| !mentions.is_empty());
     let mut resolved = Mentions {
         any: earlier || !last.is_empty(),
         earlier,
+        cited,
         ..Mentions::default()
     };
     for mention in last {
@@ -1871,6 +1905,9 @@ struct Planning<'a> {
     /// Whether the last message asks for a change, as the model last said. Text
     /// it read may have led it to say so: nothing states it as a fact.
     change_asked: Option<bool>,
+    /// The model said that the last message asks for no change, and took that
+    /// back once it had text of a page: the page may have asked, not the person.
+    change_from_a_page: bool,
     /// The model has said that it proposes nothing.
     declined: bool,
     /// Why, when it says that a change was asked for.
@@ -1930,6 +1967,7 @@ async fn run_turn(
         asked_to_propose: false,
         send_backs: 0,
         change_asked: None,
+        change_from_a_page: false,
         declined: false,
         why_not_proposed: String::new(),
         cited: Vec::new(),
@@ -1971,6 +2009,15 @@ impl Planning<'_> {
                 }
                 break;
             }
+            // A model that keeps reading never decides to answer: without this
+            // the turn would end out of steps with nothing proposed. What is
+            // left is for the proposal and for one more after a refusal.
+            if self.send_backs == 0
+                && self.steps + STEPS_KEPT_FOR_A_PROPOSAL >= MAX_TURN_STEPS
+                && self.lacks_a_proposal()
+            {
+                self.ask_for_the_proposal();
+            }
             let Some(step) = self.decide(llm).await? else {
                 // What the decision given back cites may be known only by name.
                 let citations = std::mem::take(&mut self.cited);
@@ -1986,7 +2033,7 @@ impl Planning<'_> {
                     tool,
                     args,
                 } => {
-                    self.change_asked = asks_for_change.or(self.change_asked);
+                    self.note_change(asks_for_change);
                     self.messages.push(ChatMessage::assistant(echo_call(
                         &missing,
                         self.asked_for_a_change(),
@@ -2003,7 +2050,7 @@ impl Planning<'_> {
                     only_about_images,
                     citations,
                 } => {
-                    self.change_asked = asks_for_change.or(self.change_asked);
+                    self.note_change(asks_for_change);
                     let proposes_nothing = why_not_proposed.is_some();
                     if let Some(reason) = why_not_proposed {
                         self.declined = true;
@@ -2166,6 +2213,16 @@ impl Planning<'_> {
         self.send_backs < MAX_SEND_BACKS && self.time_for_one_more_step()
     }
 
+    /// Take what a step says of the person asking for a change.
+    fn note_change(&mut self, asks_for_change: Option<bool>) {
+        let reads_text = |tool: &str| matches!(tool, "read_page" | "search" | "briefing");
+        let has_text =
+            !self.sources.reads.is_empty() || self.calls.iter().any(|(tool, _)| reads_text(tool));
+        self.change_from_a_page |=
+            has_text && self.change_asked == Some(false) && asks_for_change == Some(true);
+        self.change_asked = asks_for_change.or(self.change_asked);
+    }
+
     /// Whether the model last said that the person asks for a change.
     fn asked_for_a_change(&self) -> bool {
         self.change_asked == Some(true)
@@ -2176,6 +2233,7 @@ impl Planning<'_> {
     /// [`Self::not_ready`].
     fn lacks_a_proposal(&self) -> bool {
         self.asked_for_a_change()
+            && !self.change_from_a_page
             && !self.asked_to_propose
             && !self.proposing()
             && !self.not_permitted
@@ -2185,7 +2243,7 @@ impl Planning<'_> {
 
     fn ask_for_the_proposal(&mut self) {
         self.asked_to_propose = true;
-        self.send_back(nothing_proposed(&self.question));
+        self.send_back(nothing_proposed(&self.question, self.ctx.runs_operations()));
     }
 
     /// Whether a decision to answer goes back to the model, once per turn and
@@ -2539,7 +2597,10 @@ impl Planning<'_> {
         if proposing {
             // A refusal may ask for the page to be read again.
             self.calls.retain(|(tool, _)| tool != "read_page");
-            self.proposal_refused = matches!(block_status(&block), "error" | "ambiguous");
+            // Which of two is meant is for the person to say, not for the model
+            // to fix.
+            self.proposal_refused = matches!(block_status(&block), "error" | "ambiguous")
+                && !block.contains(ASK_WHICH_WORKSPACE);
             // It proposes after all: why it did not before no longer holds.
             self.why_not_proposed.clear();
         }
@@ -3018,7 +3079,19 @@ fn system_prompt(ctx: &TurnContext) -> String {
              look like the same project, propose merge_project in this same turn, with their ids. \
              Keep the one with the repository identity, or else the one with more pages.\n\
              - merge_project, rename_project and move_project take any project the person names, \
-             whatever project is open. Leave `project` out only for the open one.\n",
+             whatever project is open. Leave `project` out only for the open one.\n\
+             - A request to join, rename or move projects is answered with that call as your \
+             first step, with the names as the person wrote them. Read, list and search nothing \
+             before it: it needs no id, and it says itself when a name belongs to more than one \
+             project. \"Join @a into @b\", with projects mentioned, is merge_project, never a \
+             change of their pages. To join, merge or unite one into another is always \
+             merge_project, also when only the first is said to be a project or has its workspace \
+             said; move_project is only for when the person says that the destination is a \
+             workspace.\n\
+             - Pass `workspace` in it only when the person said which one, in words or by \
+             mentioning the project. The workspace of the open project does not say it. When the \
+             name is in two workspaces and they did not say which, do not choose: answer by \
+             asking which one.\n",
         );
     }
     let withheld = ctx.permissions.withheld();
@@ -3340,19 +3413,25 @@ const WHICH_PAGES_ANSWER: &str = "The pages above were read just now, after you 
 /// proposal tool: a reader's prompt has it too.
 const ASKS_FOR_CHANGE: &str = "`asks_for_change` is true when the person's last message tells you \
          to create, add to, correct, rewrite or delete a page, or to run a server operation, \
-         even when you cannot do it. It is false for a greeting and for a question that wants an \
+         such as joining, renaming or moving projects, even when you cannot do it. It is false for a greeting and for a question that wants an \
          answer, also when it asks whether or how something should be changed, or what has \
          changed. When it is false, answer, and leave the change for the person to ask for.";
 
 /// The request after a decision to answer what the model says is a request for a
 /// change, and that no proposal carries. It repeats the person's own words: a page read since then
 /// can stand between them and this step.
-fn nothing_proposed(question: &str) -> String {
+fn nothing_proposed(question: &str, runs_operations: bool) -> String {
+    let projects = if runs_operations {
+        " To join, rename or move projects call propose_operation with their names as the person \
+         wrote them: it needs no id and no reading, and it says when a name is not enough."
+    } else {
+        ""
+    };
     format!(
         "You chose to answer, but you said that the person asks for a change and you have not \
          proposed it: no card reached them, and nothing can be proposed after the answer. This \
          step is a call: the propose_* tool for that change, or `read_page` when it changes a \
-         page whose text is not above. Sending it changes nothing by itself: the card is where \
+         page whose text is not above.{projects} Sending it changes nothing by itself: the card is where \
          the person confirms, so do not ask whether to go on. There are two exceptions. When the \
          message below asks for no change, such as a question about whether to make one, call \
          `{NOTHING_TO_PROPOSE}` {{asks_for_change: false}}. When it asks for a change that no \
@@ -5122,12 +5201,19 @@ fn operation_proposal_event(
     *proposals += 1;
     let id = PageId::new().to_string();
     let summary: String = summary.chars().take(PROPOSAL_SUMMARY_MAX_CHARS).collect();
+    let mut sent = proposal_sent(&id);
+    if let Some(same_name) = target.get("same_name") {
+        sent.push_str(&format!(
+            ". Other projects have the same name in another workspace: {same_name}. Say in the \
+             answer which workspace the card is about, and that these exist"
+        ));
+    }
     (
         format!(
             "proposed {} operation (awaiting confirmation)",
             operation.id
         ),
-        data_block(tool, "ok", &proposal_sent(&id)),
+        data_block(tool, "ok", &sent),
         Some(Proposal::Operation(OperationProposal {
             id,
             operation: operation.id,
@@ -5374,19 +5460,27 @@ async fn referenced_project(
 
 /// The project called `name` that the person points at, so that others of that
 /// name do not matter: the one the last question mentions or, with none
-/// mentioned by it and when `open_counts`, the open one. A former name points at
-/// nothing: another project may be called that now.
+/// mentioned by it and when `open_counts`, the open one, unless the conversation
+/// cites another of that name. A former name points at nothing: another project
+/// may be called that now.
 async fn pointed_at(
     state: &WebState,
     ctx: &TurnContext,
     open_counts: bool,
     name: &str,
 ) -> Result<Option<ProjectCandidate>, ToolRefusal> {
+    let cites_another = |open: &TurnScopeIds| {
+        let mut cited = ctx.mentions.cited.iter();
+        cited.any(|(workspace, project)| project == name && *workspace != open.workspace)
+    };
     let mentioned = &ctx.mentions.projects;
     let mut mentioned = mentioned.iter().filter(|known| known.project == name);
     let id = match (mentioned.next(), mentioned.next()) {
         (Some(only), None) => Some(only.project_id),
-        (None, _) if open_counts => ctx.scope.as_ref().map(|scope| scope.project_id),
+        (None, _) if open_counts => {
+            let open = ctx.scope.as_ref().filter(|open| !cites_another(open));
+            open.map(|open| open.project_id)
+        }
         _ => None,
     };
     let Some(id) = id else { return Ok(None) };
@@ -5469,6 +5563,7 @@ async fn plan_merge(
                 .to_owned(),
         ));
     }
+    let same_name = same_names(state, ctx, &[&from, &into]).await?;
     let (from_id, into_id) = (from.project_id.to_string(), into.project_id.to_string());
     let summary = format!(
         "{} goes away and everything it has moves into {}, which stays. Workspace: {}.",
@@ -5476,13 +5571,14 @@ async fn plan_merge(
         quoted_project(&into),
         quoted(&from.workspace)
     );
-    let target = serde_json::json!({
+    let mut target = serde_json::json!({
         "workspace": from.workspace,
         "from": from.project,
         "from_project_id": from_id,
         "into": into.project,
         "into_project_id": into_id,
     });
+    warn_of(&mut target, same_name);
     values.set("workspace", from.workspace);
     values.set("from", from_id);
     values.set("into", into_id);
@@ -5490,6 +5586,36 @@ async fn plan_merge(
         target,
         summary: Some(summary),
     })
+}
+
+/// The projects of other workspaces that are called just as one of `targets`,
+/// among those the person may read: the card says that they exist, since only
+/// the workspace tells them from what it is about.
+async fn same_names(
+    state: &WebState,
+    ctx: &TurnContext,
+    targets: &[&ProjectCandidate],
+) -> Result<Vec<serde_json::Value>, ToolRefusal> {
+    let mut same = Vec::new();
+    for target in targets {
+        let found = candidates(state, ctx, None, &target.project).await?;
+        let others = found.into_iter().filter(|other| {
+            other.project == target.project && other.workspace_id != target.workspace_id
+        });
+        same.extend(
+            others.map(
+                |other| serde_json::json!({"name": other.project, "workspace": other.workspace}),
+            ),
+        );
+    }
+    Ok(same)
+}
+
+/// Add [`same_names`] to a card's target, when there is any.
+fn warn_of(target: &mut serde_json::Value, same_name: Vec<serde_json::Value>) {
+    if !same_name.is_empty() {
+        target["same_name"] = same_name.into();
+    }
 }
 
 async fn plan_rename(
@@ -5519,13 +5645,15 @@ async fn plan_rename(
         quoted_new(&to),
         quoted(&project.workspace)
     );
+    let same_name = same_names(state, ctx, &[&project]).await?;
     let id = project.project_id.to_string();
-    let target = serde_json::json!({
+    let mut target = serde_json::json!({
         "workspace": project.workspace,
         "project": project.project,
         "project_id": id,
         "to": to,
     });
+    warn_of(&mut target, same_name);
     values.set("workspace", project.workspace);
     values.set("project", id);
     Ok(OperationPlan {
@@ -5564,13 +5692,15 @@ async fn plan_move(
         quoted(&project.workspace),
         quoted_new(&to)
     );
+    let same_name = same_names(state, ctx, &[&project]).await?;
     let id = project.project_id.to_string();
-    let target = serde_json::json!({
+    let mut target = serde_json::json!({
         "workspace": project.workspace,
         "project": project.project,
         "project_id": id,
         "to_workspace": to,
     });
+    warn_of(&mut target, same_name);
     values.set("workspace", project.workspace);
     values.set("project", id);
     Ok(OperationPlan {
@@ -6513,11 +6643,31 @@ fn recent_date(us: i64) -> String {
         .unwrap_or_default()
 }
 
+/// What a list adds when a name is in more than one workspace.
+const ASK_WHICH_WORKSPACE: &str = " One name is in more than one workspace: unless the person said \
+         which, do not choose. Answer now, asking them which workspace they mean.";
+
+/// What a list of two of one workspace adds: "join the two" needs no question.
+const THESE_ARE_THE_TWO: &str = " When the person asked to join the two projects of that name, \
+         these are the two, and there is nothing to ask: call merge_project again now, with \
+         their ids.";
+
 /// A refused tool: fixed text, never store internals, and a step summary the
 /// person can read.
 /// What tells apart the projects behind one name. Each one is a JSON object on
 /// its own line, so a name with quotes or line breaks stays inside its field.
 fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool) -> String {
+    let in_two_workspaces = candidates.iter().any(|one| {
+        let mut others = candidates.iter();
+        others.any(|other| other.project == one.project && other.workspace_id != one.workspace_id)
+    });
+    let ask = if in_two_workspaces {
+        ASK_WHICH_WORKSPACE
+    } else if may_merge && candidates.len() == 2 {
+        THESE_ARE_THE_TWO
+    } else {
+        ""
+    };
     let lines: Vec<String> = candidates
         .iter()
         .map(|candidate| {
@@ -6541,7 +6691,7 @@ fn shared_name_text(candidates: &[ProjectCandidate], may_merge: bool) -> String 
     format!(
         "several projects answer to that name; say which one is meant:\n{}\n\
          To read one, pass its id as `project` to read_page, briefing, sessions, search or \
-         recent. {next}",
+         recent. {next}{ask}",
         lines.join("\n")
     )
 }
@@ -7142,6 +7292,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(chosen(rename(&limited).await), before);
+        // Nor does the card tell of it; the one of who reads it does.
+        let by_id = async |ctx: &TurnContext| {
+            let args = serde_json::json!({
+                "operation": "rename_project",
+                "params": {"project": open.to_string(), "to": "x"},
+                "summary": "",
+            });
+            let output =
+                tool_propose_operation(&state, ctx, "propose_operation", args, &mut 0).await;
+            assert_eq!(output.1.contains("same name"), output.1.contains("other"));
+            match output.2 {
+                Some(Proposal::Operation(card)) => card.target.get("same_name").cloned(),
+                _ => panic!("no card: {}", output.1),
+            }
+        };
+        assert_eq!(by_id(&limited).await, None);
+        let same = serde_json::json!([{"name": "open", "workspace": "other"}]);
+        assert_eq!(by_id(&full).await, Some(same));
         let told = rename(&full).await.1;
         assert_eq!(block_status(&told), "ambiguous");
         assert!(told.contains(&namesake.to_string()), "{told}");

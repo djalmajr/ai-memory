@@ -514,7 +514,8 @@ pub(crate) const CATALOG: &[Operation] = &[
         id: "move_project",
         group: Group::Project,
         spoken: "move a project to another workspace",
-        description: "move a project to another workspace",
+        description: "take a project, whole, to another workspace; joining it to a project is \
+                      merge_project",
         arguments: &[
             WORKSPACE,
             Argument::optional("project", Kind::Project, PROJECT_MAX_CHARS),

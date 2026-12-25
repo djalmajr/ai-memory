@@ -11828,6 +11828,9 @@ async fn asked_for_the_sixth(then: Vec<Value>) -> (Vec<String>, Arc<FakeLlm>) {
     }
     let mut first = decided_from(false, &["found/six.md"]);
     first["missing"] = json!(["one", "two", "three", "four", "five"].map(page));
+    // It says nothing of a change: a "no" taken back after reading would be put
+    // down to the pages, and the model would not be asked for a proposal.
+    first.as_object_mut().unwrap().remove("asks_for_change");
     let listing = tool("recent", json!({"folder": "found"}));
     let script = [vec![listing, first], then].concat();
     let (cited, _, fake) = sources_turn(&h, "what?", script).await;
