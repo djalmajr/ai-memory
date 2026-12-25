@@ -3372,7 +3372,7 @@ async fn an_unreadable_target_answers_like_read_page_whatever_the_path() {
 }
 
 #[tokio::test]
-async fn a_step_asks_1000_tokens_and_the_final_phase_8000() {
+async fn a_step_asks_2000_tokens_and_the_final_phase_8000() {
     // F6: the budgets are part of the contract — a step is cut early (the
     // second try of a change has room for a proposed page body, see
     // `a_cut_step_of_a_change_is_asked_once_more_with_room_for_a_page`), and the final
@@ -3385,8 +3385,8 @@ async fn a_step_asks_1000_tokens_and_the_final_phase_8000() {
     let structured = h.llm.as_ref().unwrap().recorded_requests();
     assert!(!structured.is_empty());
     assert!(
-        structured.iter().all(|request| request.max_tokens == 1000),
-        "structured steps ask 1000 tokens first"
+        structured.iter().all(|request| request.max_tokens == 2000),
+        "structured steps ask 2000 tokens first"
     );
     // Word for word: the real model stops asking for tools on this one.
     let system = structured[0].system.as_ref().unwrap();
@@ -7751,7 +7751,7 @@ async fn a_cut_step_of_a_change_is_asked_once_more_with_room_for_a_page() {
     );
     let proposal = events[1].1.as_ref().unwrap();
     assert_eq!(proposal["body"]["content"], body.as_str());
-    assert_eq!(budgets(&fake), [1000, 8000, 1000], "only the retry is wide");
+    assert_eq!(budgets(&fake), [2000, 8000, 2000], "only the retry is wide");
     // The final phase describes the page from the same content, up to the
     // ceiling every tool result has.
     assert!(
@@ -7770,16 +7770,16 @@ async fn a_cut_step_of_a_change_is_asked_once_more_with_room_for_a_page() {
     let listed = known(tool("recent", json!({})));
     let answers = known(answer("", vec![]));
     for (script, asked) in [
-        (vec![cut(CHANGING)], vec![1000, 8000]),
-        (vec![cut(INVENTING), cut(CHANGING)], vec![1000, 1000, 8000]),
-        (vec![listed, json!("cut")], vec![1000, 1000, 8000]),
+        (vec![cut(CHANGING)], vec![2000, 8000]),
+        (vec![cut(INVENTING), cut(CHANGING)], vec![2000, 2000, 8000]),
+        (vec![listed, json!("cut")], vec![2000, 2000, 8000]),
         // It called for a proposal, refused, and never said that one was asked for.
         (
             vec![add_line(DRAFTS_PAGE, None), json!("cut")],
-            vec![1000, 1000, 8000],
+            vec![2000, 2000, 8000],
         ),
         // Asked for the proposal it owes.
-        (vec![answers, json!("cut")], vec![1000, 1000, 8000]),
+        (vec![answers, json!("cut")], vec![2000, 2000, 8000]),
     ] {
         let fake = FakeLlm::new(script.clone());
         let events = scripted_turn(&h, &h.walt, None, &fake).await;
@@ -7804,7 +7804,7 @@ async fn a_step_that_never_ends_is_asked_once_more_and_no_longer() {
         let script = vec![written.clone(), search, answer("", vec![TOPIC])];
         let fake = FakeLlm::new(script);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
-        assert_eq!(budgets(&fake), [1000, 1000, 1000], "{written}");
+        assert_eq!(budgets(&fake), [2000, 2000, 2000], "{written}");
         assert_eq!(cited_paths(&events), [TOPIC], "{written}");
         // The first retry says why; the step after it has nothing of it.
         let retry = "Your last step was cut";
@@ -7847,7 +7847,7 @@ async fn a_step_cut_twice_ends_in_an_answer_from_what_the_engine_finds() {
         assert!(!kinds.contains(&"error"), "{case}: {events:?}");
         assert_eq!(kinds[kinds.len() - 3..], ["delta", "answer", "done"]);
         assert_eq!(fake.call_count(), calls, "{case}");
-        assert_eq!(budgets(&fake), vec![1000; calls], "{case}");
+        assert_eq!(budgets(&fake), vec![2000; calls], "{case}");
         let sent = final_requests(&fake);
         assert_eq!(sent.len(), 1, "{case}");
         let searches = sent[0]

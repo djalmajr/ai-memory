@@ -97,10 +97,11 @@ const TOOL_RESULT_MAX_CHARS: usize = 20_000;
 /// Bounded event queue between the turn task and the SSE stream; a full queue
 /// applies backpressure instead of growing without limit.
 const TURN_EVENT_BUFFER: usize = 64;
-/// A structured step. The largest good one that was measured took 324 tokens; a
-/// model that has not closed the object by this point is usually repeating
-/// itself, so the step is cut here instead of at the wide budget.
-const TURN_STEP_MAX_TOKENS: u32 = 1_000;
+/// A structured step. The largest good one that was measured took 324 tokens, and
+/// a reasoning model thinks first on the same budget; a model that has not closed
+/// the object by this point is usually repeating itself, so the step is cut here
+/// instead of at the wide budget.
+const TURN_STEP_MAX_TOKENS: u32 = 2_000;
 /// Another try of a cut step of a change: wide enough for a proposed page body.
 const TURN_LONG_STEP_MAX_TOKENS: u32 = 8_000;
 /// The final phase writes only prose, but a reasoning model spends the same
@@ -297,17 +298,17 @@ struct TurnRequest<'a> {
 /// leaves standing what the model said before. No doc comments on the fields:
 /// they would reach the schema the model receives.
 //
-// The order of the fields is the order the model writes them in, and nothing
-// required may come after the content, which is `args` or `citations`. Once that
-// is closed the model wants to close the step too: while the schema still asks
-// for something, the only other thing it allows is white space, and the model
-// writes it until its budget ends. So `only_notices` and `kind` are optional,
-// and `StepFields` tells the shapes apart by `tool` and `citations`. Both stay in
-// the schema, where they were: with `kind` before the content, or with none and a
-// prompt that does not name it, the real model went on calling tools when it was
-// ready to answer.
+// The order of the fields is the order the model writes them in, and nothing may
+// come after the content, which is `args` or `citations`. Once that is closed the
+// model wants to close the step too: while the schema still asks for something,
+// the only other thing it allows is white space, and the model writes it until
+// its budget ends. Optional is not enough: strict structured output requires
+// every property. So the flags come before the content, in both shapes: the first
+// property that differs has to be `tool` or `citations`, or the model picks a
+// shape before it says what it does. There is no `kind` to ask for either, and
+// `StepFields` tells the shapes apart.
 #[derive(Debug, schemars::JsonSchema)]
-#[schemars(tag = "kind", rename_all = "lowercase", transform = kind_last_and_optional)]
+#[schemars(untagged, transform = asks_for_only_notices)]
 enum TurnStep {
     Tool {
         #[schemars(length(max = STEP_MISSING), inner(length(max = STEP_MISSING_CHARS)))]
@@ -333,24 +334,31 @@ enum TurnStep {
         // Only a turn with images asks for it: see [`ImageTurnStep`].
         #[schemars(skip)]
         only_about_images: bool,
+        // In the schema of both shapes: see [`asks_for_only_notices`].
+        #[schemars(skip)]
         only_notices: Option<bool>,
     },
 }
 
-/// Put `kind` after the other properties of each shape, and do not require it.
-/// schemars writes the tag of an enum first and requires it.
-fn kind_last_and_optional(schema: &mut schemars::Schema) {
-    let shapes = schema.get_mut("oneOf").and_then(|v| v.as_array_mut());
+/// Ask for `flag` in every shape of a step, right after `asks_for_change`, and
+/// require every property, in order. A call has no use for the flags.
+fn ask_before_the_content(schema: &mut schemars::Schema, name: &str, flag: &serde_json::Value) {
+    let shapes = schema.get_mut("anyOf").and_then(|v| v.as_array_mut());
     for shape in shapes.into_iter().flatten() {
-        if let Some(properties) = shape.get_mut("properties").and_then(|v| v.as_object_mut())
-            && let Some(kind) = properties.shift_remove("kind")
-        {
-            properties.insert("kind".to_owned(), kind);
-        }
-        if let Some(required) = shape.get_mut("required").and_then(|v| v.as_array_mut()) {
-            required.retain(|name| name != "kind");
-        }
+        let properties = shape.get_mut("properties").and_then(|v| v.as_object_mut());
+        let Some(properties) = properties else {
+            continue;
+        };
+        let after = properties.keys().position(|name| name == "asks_for_change");
+        properties.shift_insert(after.map_or(0, |at| at + 1), name.to_owned(), flag.clone());
+        let required: Vec<String> = properties.keys().cloned().collect();
+        shape["required"] = required.into();
     }
+}
+
+fn asks_for_only_notices(schema: &mut schemars::Schema) {
+    let flag = serde_json::json!({"type": ["boolean", "null"]});
+    ask_before_the_content(schema, "only_notices", &flag);
 }
 
 /// A flag that only spares work: a value of another type counts as absent and
@@ -360,8 +368,8 @@ fn true_or_absent<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<b
 }
 
 /// A step as it comes, before its shape is known. Only `tool` and `citations`
-/// say which one it is: `kind` may be missing, and one that says otherwise is
-/// ignored.
+/// say which one it is. A provider may ignore the schema, so a `kind` is accepted
+/// and ignored, and so are the flags and the empty `citations` of a call.
 #[derive(Deserialize)]
 struct StepFields {
     #[serde(default)]
@@ -370,6 +378,7 @@ struct StepFields {
     tool: Option<String>,
     #[serde(default)]
     args: serde_json::Value,
+    #[serde(default, deserialize_with = "true_or_absent")]
     only_about_images: Option<bool>,
     citations: Option<Vec<String>>,
     #[serde(default, deserialize_with = "true_or_absent")]
@@ -379,7 +388,10 @@ struct StepFields {
 impl StepFields {
     fn into_step(self) -> Result<TurnStep, &'static str> {
         match (self.tool, self.citations) {
-            (Some(tool), None) => Ok(TurnStep::Tool {
+            (Some(_), Some(citations)) if !citations.is_empty() => {
+                Err("a step has both `tool` and `citations`")
+            }
+            (Some(tool), _) => Ok(TurnStep::Tool {
                 missing: self.missing,
                 asks_for_change: self.asks_for_change,
                 tool,
@@ -393,7 +405,6 @@ impl StepFields {
                 only_about_images: self.only_about_images == Some(true),
                 only_notices: self.only_notices,
             }),
-            (Some(_), Some(_)) => Err("a step has both `tool` and `citations`"),
             (None, None) => Err("a step has neither `tool` nor `citations`"),
         }
     }
@@ -427,25 +438,11 @@ impl schemars::JsonSchema for ImageTurnStep {
         "ImageTurnStep".into()
     }
 
-    /// The schema of [`TurnStep`] with `only_about_images`, required, right before
-    /// the `citations`: nothing required may come after them.
+    /// The schema of [`TurnStep`] with `only_about_images` before the content.
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
         let mut schema = TurnStep::json_schema(generator);
-        let shapes = schema.get_mut("oneOf").and_then(|v| v.as_array_mut());
-        for shape in shapes.into_iter().flatten() {
-            let properties = shape.get_mut("properties").and_then(|v| v.as_object_mut());
-            let Some(properties) = properties else {
-                continue;
-            };
-            let Some(at) = properties.keys().position(|name| name == "citations") else {
-                continue;
-            };
-            let flag = serde_json::json!({"type": "boolean"});
-            properties.shift_insert(at, "only_about_images".to_owned(), flag);
-            if let Some(required) = shape.get_mut("required").and_then(|v| v.as_array_mut()) {
-                required.insert(at.min(required.len()), "only_about_images".into());
-            }
-        }
+        let flag = serde_json::json!({"type": "boolean"});
+        ask_before_the_content(&mut schema, "only_about_images", &flag);
         schema
     }
 }
@@ -461,6 +458,7 @@ impl From<ImageTurnStep> for TurnStep {
 /// with its reason left blank. Proposing nothing is the call
 /// [`NOTHING_TO_PROPOSE`], which carries the reason.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(extend("required" = ["missing", "tool", "args"]))]
 struct OwedStep {
     #[serde(default)]
     #[schemars(length(max = STEP_MISSING), inner(length(max = STEP_MISSING_CHARS)))]
@@ -10405,65 +10403,133 @@ mod tests {
         assert_eq!(leaving.stream_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// The schema of `T` as a strict OpenAI-compatible server receives it.
+    async fn strict_schema_of<T>() -> serde_json::Value
+    where
+        T: serde::de::DeserializeOwned + schemars::JsonSchema + Send + 'static,
+    {
+        let received = Arc::new(Mutex::new(serde_json::Value::Null));
+        let seen = Arc::clone(&received);
+        let server = axum::Router::new().fallback(move |body: String| async move {
+            *seen.lock().unwrap() = serde_json::from_str(&body).unwrap();
+            axum::Json(serde_json::json!({
+                "model": "m",
+                "choices": [{
+                    "message": {"role": "assistant", "content": "{\"tool\":\"x\"}"},
+                    "finish_reason": "stop",
+                }],
+            }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let serving = tokio::spawn(async move { axum::serve(listener, server).await });
+        let provider = ai_memory_llm::OpenAiCompatProvider::new(url, None, "m")
+            .unwrap()
+            .with_strict(true);
+        let request = ChatRequest::user_prompt("a step");
+        let step = ai_memory_llm::complete_structured::<T>(&provider, request).await;
+        serving.abort();
+        step.map(drop).expect("the step was read");
+        let format = received.lock().unwrap()["response_format"]["json_schema"].take();
+        assert_eq!(format["strict"], true, "{format}");
+        format["schema"].clone()
+    }
+
     /// The model writes a step in the order of the schema and stops only where the
-    /// schema lets it: nothing required comes after `args` or `citations`, and no
-    /// list goes on for ever.
-    #[test]
-    fn the_step_schema_has_an_order_and_an_end() {
+    /// schema lets it: nothing comes after `args` or `citations`, no list goes on
+    /// for ever, and strict structured output, which requires every property,
+    /// changes nothing of it.
+    #[tokio::test]
+    async fn the_step_schema_ends_with_its_content_in_strict_mode_too() {
         let limited = |list: &serde_json::Value, entries: u64, chars: u64| {
             assert_eq!(list["type"], "array", "{list}");
             assert_eq!(list["maxItems"], entries, "{list}");
             assert_eq!(list["items"]["type"], "string", "{list}");
             assert_eq!(list["items"]["maxLength"], chars, "{list}");
         };
-        let tool = ["missing", "asks_for_change", "tool", "args", "kind"];
-        let answer = [
-            "missing",
-            "asks_for_change",
-            "citations",
-            "only_notices",
-            "kind",
-        ];
-        let about_images = [
+        let ours = |schema: schemars::Schema| serde_json::to_value(schema).unwrap();
+        let plain = ["missing", "asks_for_change", "only_notices"];
+        let images = [
             "missing",
             "asks_for_change",
             "only_about_images",
-            "citations",
             "only_notices",
-            "kind",
         ];
-        for (schema, answer) in [
-            (schemars::schema_for!(TurnStep), &answer[..]),
-            (schemars::schema_for!(ImageTurnStep), &about_images[..]),
+        for (ours, strict, orders) in [
+            (
+                ours(schemars::schema_for!(TurnStep)),
+                strict_schema_of::<TurnStep>().await,
+                vec![
+                    [&plain[..], &["tool", "args"]].concat(),
+                    [&plain[..], &["citations"]].concat(),
+                ],
+            ),
+            (
+                ours(schemars::schema_for!(ImageTurnStep)),
+                strict_schema_of::<ImageTurnStep>().await,
+                vec![
+                    [&images[..], &["tool", "args"]].concat(),
+                    [&images[..], &["citations"]].concat(),
+                ],
+            ),
+            (
+                ours(schemars::schema_for!(OwedStep)),
+                strict_schema_of::<OwedStep>().await,
+                vec![vec!["missing", "tool", "args"]],
+            ),
         ] {
-            let schema = serde_json::to_value(schema).unwrap();
-            let shapes = schema["oneOf"].as_array().unwrap();
-            assert_eq!(shapes.len(), 2);
-            let content = answer.len() - 2;
-            // Required up to the content, and the rest optional.
-            for (shape, kind, order, required) in [
-                (&shapes[0], "tool", &tool[..], &tool[..4]),
-                (&shapes[1], "answer", answer, &answer[..content]),
-            ] {
-                let properties = shape["properties"].as_object().unwrap();
-                let names: Vec<&str> = properties.keys().map(String::as_str).collect();
-                assert_eq!(names, order);
-                assert_eq!(shape["required"], serde_json::json!(required));
-                assert_eq!(properties["kind"]["const"], kind);
-                limited(&properties["missing"], 4, 200);
+            for schema in [&ours, &strict] {
+                let shapes = match schema["anyOf"].as_array() {
+                    Some(shapes) => shapes.iter().collect(),
+                    None => vec![schema],
+                };
+                assert_eq!(shapes.len(), orders.len());
+                for (shape, order) in shapes.into_iter().zip(&orders) {
+                    let properties = shape["properties"].as_object().unwrap();
+                    let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+                    assert_eq!(&names, order);
+                    assert_eq!(shape["required"], serde_json::json!(order));
+                    limited(&properties["missing"], 4, 200);
+                    if let Some(citations) = properties.get("citations") {
+                        limited(citations, 8, 300);
+                    }
+                }
             }
-            limited(&shapes[1]["properties"]["citations"], 8, 300);
+            // All that the rewrite adds is that no other property may come.
+            let mut strict = strict;
+            let closed = |shape: &mut serde_json::Value| {
+                let shape = shape.as_object_mut().unwrap();
+                assert_eq!(
+                    shape.shift_remove("additionalProperties"),
+                    Some(false.into())
+                );
+            };
+            match strict.get_mut("anyOf").and_then(|v| v.as_array_mut()) {
+                Some(shapes) => shapes.iter_mut().for_each(closed),
+                None => closed(&mut strict),
+            }
+            assert_eq!(strict, ours);
         }
-        let owed = serde_json::to_value(schemars::schema_for!(OwedStep)).unwrap();
-        limited(&owed["properties"]["missing"], 4, 200);
     }
 
     /// `tool` or `citations` says which step it is, with or without a `kind`, and
-    /// against one that says otherwise. Both or neither is no step.
+    /// against one that says otherwise, in any order. An empty list beside a call
+    /// says nothing; a list with pages does, and both or neither is no step.
     #[test]
     fn a_step_is_what_its_content_says() {
-        let call = serde_json::json!({"tool": "recent", "args": {}});
-        let answer = serde_json::json!({"citations": ["a.md"], "only_about_images": true});
+        let calls = [
+            serde_json::json!({"tool": "recent", "args": {}}),
+            serde_json::json!({"tool": "recent", "args": {}, "citations": []}),
+            serde_json::json!({"tool": "recent", "args": {}, "citations": null}),
+            // The flags of a call are read and ignored, and so is any other field.
+            serde_json::json!({
+                "args": {}, "more": [1], "only_about_images": "yes", "only_notices": 1,
+                "tool": "recent", "asks_for_change": false, "missing": [],
+            }),
+        ];
+        let answer = serde_json::json!({
+            "more": 1, "citations": ["a.md"], "only_about_images": true, "missing": [],
+        });
         for kind in [None, Some("tool"), Some("answer"), Some("nonsense")] {
             let with = |step: &serde_json::Value| {
                 let mut step = step.clone();
@@ -10472,13 +10538,12 @@ mod tests {
                 }
                 step
             };
-            for step in [
-                serde_json::from_value::<TurnStep>(with(&call)).unwrap(),
-                serde_json::from_value::<ImageTurnStep>(with(&call))
-                    .unwrap()
-                    .into(),
-            ] {
-                assert!(matches!(&step, TurnStep::Tool { tool, .. } if tool == "recent"));
+            for call in &calls {
+                let plain = serde_json::from_value::<TurnStep>(with(call)).unwrap();
+                let seeing = serde_json::from_value::<ImageTurnStep>(with(call)).unwrap();
+                for step in [plain, seeing.into()] {
+                    assert!(matches!(&step, TurnStep::Tool { tool, .. } if tool == "recent"));
+                }
             }
             let plain = serde_json::from_value::<TurnStep>(with(&answer)).unwrap();
             let seeing = serde_json::from_value::<ImageTurnStep>(with(&answer)).unwrap();
@@ -10495,7 +10560,7 @@ mod tests {
                 assert_eq!(only_about_images, about_images, "only a turn with images");
             }
             for no_step in [
-                serde_json::json!({"tool": "recent", "args": {}, "citations": []}),
+                serde_json::json!({"tool": "recent", "args": {}, "citations": ["a.md"]}),
                 serde_json::json!({"missing": [], "asks_for_change": false}),
                 serde_json::json!({"tool": null, "citations": null}),
             ] {
@@ -10711,13 +10776,13 @@ mod tests {
             schemars::schema_for!(ImageTurnStep),
         ] {
             let schema = serde_json::to_value(schema).unwrap();
-            let shapes = schema["oneOf"].as_array().unwrap();
+            let shapes = schema["anyOf"].as_array().unwrap();
             assert_eq!(shapes.len(), 2);
             for shape in shapes {
                 let properties = shape["properties"].as_object().unwrap();
                 let first = properties.keys().next();
                 assert_eq!(first.map(String::as_str), Some("missing"), "{shape}");
-                assert!(properties["kind"].is_object(), "{shape}");
+                assert!(!properties.contains_key("kind"), "{shape}");
                 // One more thing to say about proposals here led greetings into
                 // tools that do not exist.
                 assert!(properties["asks_for_change"].is_object());
@@ -10726,7 +10791,7 @@ mod tests {
         }
         // A model that owes a proposal is not offered the answer again.
         let owed = serde_json::to_value(schemars::schema_for!(OwedStep)).unwrap();
-        assert!(owed["oneOf"].is_null() && owed["properties"]["kind"].is_null());
+        assert!(owed["anyOf"].is_null() && owed["properties"]["kind"].is_null());
     }
 
     #[test]

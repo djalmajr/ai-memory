@@ -120,12 +120,12 @@ version in [`docs/changelog/`](docs/changelog/):
   are left alone, and if the second text is stopped after real prose, that prose
   is the answer. Reaching the 8-step limit leads to an answer from what was
   read instead of a `step_limit` error, a repeated call is not run again, and a
-  planning step that never ends is cut at 1000 tokens and asked for once more,
-  with 8000 when the person asked for a change and with 1000 otherwise. The step
-  has limits on its lists and nothing required after its content, so the model can
-  close it, and one that is cut twice outside a change is no longer an error: the server searches
-  with the person's question, if nothing was searched, and answers from what was
-  read. "Nothing found" goes back to the model once, until the turn has
+  planning step that never ends is cut at 2000 tokens and asked for once more,
+  with 8000 when the person asked for a change and with 2000 otherwise. The step
+  has limits on its lists and ends with its content, also in strict structured
+  output, so the model can close it, and one that is cut twice outside a change is
+  no longer an error: the server searches with the person's question, if nothing was
+  searched, and answers from what was read. "Nothing found" goes back to the model once, until the turn has
   both searched and listed. `recent` takes a `folder` such as `decisions/`, a
   project's name works without its workspace when only one readable project has
   it, and from a project's page `recent` and `search` say that they cover that
