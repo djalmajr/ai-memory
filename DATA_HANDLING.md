@@ -75,8 +75,10 @@ ends its period or loses its person:
   a file;
 - what a later program prints from a value that an earlier one stored, or a program that
   builds the name of the tool while it runs;
-- the workstream ledger of an Antigravity session under `ai-memory run`, when the agent
+- the workstream ledger and the `backfill` of an Antigravity session, when the agent
   called the tool from a shell: its transcript has the output and not the command;
+- the workstream ledger, when a program read the case and the `ai-memory` client is
+  older than this tool: the client does that filtering;
 - the output of a shell command that calls the tool through another program and has
   neither the word `call` or `callTool` nor the name after a server and one slash;
 - on the person's computer, the spool of the shell and PowerShell hook scripts, which

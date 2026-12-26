@@ -1757,8 +1757,10 @@ O texto ainda pode estar:
   um resultado grande, e no que outra ferramenta imprime ao ler esse arquivo;
 - no que um programa seguinte imprime de um valor que outro guardou (`load('case')`), porque
   ele não cita a ferramenta, e num programa que monta o nome durante a execução;
-- no registro do workstream de uma sessão do Antigravity com `ai-memory run`, quando o agente
+- no registro do workstream e no `backfill` de uma sessão do Antigravity, quando o agente
   chamou a ferramenta pelo shell: a transcrição dele traz a saída e não o comando;
+- no registro do workstream, quando um programa leu o caso e o cliente `ai-memory` é mais
+  antigo que esta ferramenta: quem filtra é o cliente;
 - na saída de um comando de shell que chama a ferramenta por outro programa, sem nenhum dos
   sinais acima;
 - no provedor do modelo do agente;

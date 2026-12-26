@@ -1772,8 +1772,10 @@ The text can still be in:
   large result to, and what another tool prints when it reads that file;
 - what a later program prints from a value that an earlier one stored (`load('case')`), since
   that program does not name the tool, and a program that builds the name while it runs;
-- the workstream ledger of an Antigravity session under `ai-memory run`, when the agent called
+- the workstream ledger and the `backfill` of an Antigravity session, when the agent called
   the tool from a shell: its transcript has the output and not the command;
+- the workstream ledger, when a program read the case and the `ai-memory` client is older
+  than this tool: the client does that filtering;
 - the output of a shell command that calls the tool through another program with none of the
   signs above;
 - the provider of the agent's model;
