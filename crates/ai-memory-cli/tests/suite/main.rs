@@ -25,6 +25,7 @@ mod completions;
 mod credential_masking_e2e;
 mod cross_origin_e2e;
 mod disconnect_profile;
+mod distinct_projects_e2e;
 mod doctor_e2e;
 mod e2e_support;
 mod external_capture;

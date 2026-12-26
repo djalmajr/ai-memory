@@ -3450,7 +3450,7 @@ O subcomando `serve` também aceita:
 | Flag | Env var | O que faz |
 |---|---|---|
 | `--enable-web` | `AI_MEMORY_ENABLE_WEB=true` | Monta o navegador web somente leitura e a API JSON `/api/v1`. |
-| `--enable-api` | `AI_MEMORY_ENABLE_API=true` | Monta apenas a API JSON protegida e somente leitura `/api/v1` para companheiros e outros clientes não-navegador. |
+| `--enable-api` | `AI_MEMORY_ENABLE_API=true` | Monta apenas a API JSON protegida `/api/v1` para companheiros e outros clientes não-navegador. |
 | `--base-path /wiki` | `AI_MEMORY_BASE_PATH` | Hospeda toda a superfície HTTP (`/mcp`, `/hook`, `/admin/*`, `/api/v1`, `/web`) sob um subcaminho configurável, útil atrás de um proxy reverso que compartilha um nome de host. Segmentos `.` e `..` são rejeitados; caracteres inseguros causam um recuo para a raiz com um aviso. Consulte [`docs/https-via-proxy.md`](https-via-proxy.md#hospedando-sob-um-subcaminho). |
 | `--web-slug /web` | `AI_MEMORY_WEB_SLUG` | Onde a UI web é montada dentro do base-path. Padrão `/web`; defina como `/` para montar a UI na raiz do base-path. |
 | `--web-ui-dir <path>` | `AI_MEMORY_WEB_UI_DIR` | Serve uma SPA personalizada de `<path>` em vez do navegador integrado. O ai-memory injeta `<base href>` e `<meta name="ai-memory-base-path">` para que a SPA possa construir URLs relativas e chamadas de API sob o prefixo configurado. |

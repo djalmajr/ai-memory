@@ -56,6 +56,7 @@ mod assistant_images;
 pub(crate) mod assistant_notices;
 pub(crate) mod assistant_operations;
 mod assistant_page_text;
+mod distinct_projects;
 mod documentation;
 mod graph;
 mod health;
@@ -267,7 +268,7 @@ pub(crate) fn build_public_auth(cfg: Arc<HtmlAuthRedirectConfig>) -> Router {
     )
 }
 
-/// Build the read-only JSON API router from a shared [`WebState`].
+/// Build the JSON API router from a shared [`WebState`].
 pub(crate) fn build_api(state: Arc<WebState>) -> Router {
     api::build(state)
 }

@@ -404,6 +404,10 @@ forwarding header, so a server running without a bearer token cannot tell the
 request came through a proxy and treats it like a local client (see the
 browser-request notes in [`security.md`](security.md)).
 
+On plain HTTP with a port other than 80, use `proxy_set_header Host $http_host;`.
+`$host` has no port, so the server takes its own web UI for another origin and
+refuses the actions that check it, such as saying that two projects are different.
+
 ---
 
 ## Native (non-Docker) Caddy

@@ -234,7 +234,8 @@ pub enum Command {
     DeletePage(DeletePageArgs),
     /// Run the MCP server (with watcher) over stdio or HTTP.
     Serve(ServeArgs),
-    /// Wipe the data directory's wiki/, db/, raw/, cases/ contents.
+    /// Wipe the data directory's wiki/, db/, raw/, cases/, decisions/
+    /// contents.
     Reset(ResetArgs),
     /// Reclaim free database pages. Deletes nothing.
     ///
@@ -1614,7 +1615,7 @@ pub struct UninstallArgs {
     /// exits (dry-run), mirroring `reset` without `--confirm`.
     #[arg(long)]
     pub apply: bool,
-    /// After removing the wiring, wipe wiki/, db/, raw/, cases/ via the reset
+    /// After removing the wiring, wipe wiki/, db/, raw/, cases/, decisions/ via the reset
     /// path (refuses if another ai-memory process is alive). Only
     /// meaningful with `--apply`.
     #[arg(long)]
@@ -4101,7 +4102,7 @@ pub struct ServeArgs {
     #[cfg(feature = "management-ui")]
     #[arg(long, env = "AI_MEMORY_ENABLE_MANAGEMENT_UI")]
     pub enable_management_ui: bool,
-    /// Mount only the read-only `/api/v1` JSON API. Off by default.
+    /// Mount only the `/api/v1` JSON API. Off by default.
     ///
     /// `--enable-web` implies this API as before. Use this flag for
     /// non-browser companions that must not expose the web UI.
@@ -4109,7 +4110,7 @@ pub struct ServeArgs {
     pub enable_api: bool,
     /// Serve this static directory at /web instead of the built-in UI.
     ///
-    /// The read-only /api/v1 frontend API is still mounted when
+    /// The /api/v1 frontend API is still mounted when
     /// --enable-web is set.
     #[arg(long, env = "AI_MEMORY_WEB_UI_DIR")]
     pub web_ui_dir: Option<PathBuf>,
@@ -4123,7 +4124,7 @@ pub struct ServeArgs {
     #[arg(long, env = "AI_MEMORY_BASE_PATH")]
     pub base_path: Option<String>,
     /// Slug the web UI is mounted at, WITHIN `--base-path`. Default `/web`
-    /// (the read-only `/api/v1` API always stays at `<base>/api/v1`). Set
+    /// (the `/api/v1` API always stays at `<base>/api/v1`). Set
     /// `/` to serve the UI at the base root itself (e.g. `/wiki` instead of
     /// `/wiki/web`). The server injects a normalised `<base href>` into the
     /// served HTML so the built-in UI and a custom `--web-ui-dir` SPA both

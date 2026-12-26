@@ -42,6 +42,11 @@ There is no encryption at rest in v1; ai-memory relies on OS filesystem
 permissions (owner-only directories/files on Unix, ACLs on Windows;
 `SECURITY.md`, same section).
 
+The decisions that projects of one name are different are in
+`decisions/distinct-projects.json` in the data directory: ids of projects, when, and
+the id of the user who decided, or the name when there is no user id. No ai-memory backup
+command includes it, except the full copy the server makes before a migration.
+
 ## The opt-in copy of what people ask
 
 `[assistant_cases]`, off by default, keeps on the server's own disk the turns of

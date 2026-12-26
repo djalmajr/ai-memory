@@ -16,6 +16,7 @@ pub(crate) const WIPE_SUBDIRS: &[&str] = &[
     "db",
     "raw",
     ai_memory_store::assistant_cases::CASES_DIR,
+    ai_memory_store::distinct_projects::DECISIONS_DIR,
 ];
 
 /// Paths that WOULD be purged (existing wipe subdirs), for dry-run preview.
@@ -68,6 +69,19 @@ mod tests {
             assert!(tmp.path().join(sub).is_dir());
             assert!(!tmp.path().join(sub).join("f.txt").exists());
         }
+        assert!(tmp.path().join("logs/app.log").exists());
+    }
+
+    #[test]
+    fn purge_data_dirs_wipes_the_decisions_about_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path());
+        let file = tmp.path().join("decisions/distinct-projects.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"{}").unwrap();
+        assert!(purge_preview(tmp.path()).contains(&tmp.path().join("decisions")));
+        purge_data_dirs(tmp.path()).unwrap();
+        assert!(!file.exists());
         assert!(tmp.path().join("logs/app.log").exists());
     }
 

@@ -402,6 +402,10 @@ cabeçalho de encaminhamento, de modo que um servidor executando sem um bearer t
 requisição veio por meio de um proxy e a trata como a de um cliente local (consulte as
 observações sobre requisições de navegadores em [`security.md`](security.md)).
 
+Em HTTP puro numa porta que não seja a 80, use `proxy_set_header Host $http_host;`.
+`$host` não leva a porta, então o servidor toma a própria interface por outra origem e
+recusa as ações que conferem isso, como dizer que dois projetos são diferentes.
+
 ---
 
 ## Caddy nativo (sem Docker)

@@ -26,6 +26,7 @@ mod assistant_images;
 mod assistant_notices;
 mod assistant_operations;
 mod contextual;
+mod distinct_projects;
 
 mod dashboard_api;
 

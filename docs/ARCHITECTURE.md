@@ -752,6 +752,10 @@ prunable rather than only after it ages in place.
   `[assistant_cases]` on; backups leave it out and `reset` wipes it. A turn that
   was answered waits in memory, for `feedback_minutes`, for its person to say
   whether the answer was good; only a bad one goes to the file.
+* `<data_dir>/decisions/distinct-projects.json`: the projects of one name that an
+  administrator said are different, as pairs of ids
+  ([details](frontend-api.md#projects-that-are-different)). The writer actor makes
+  every change to it. Backups leave it out and `reset` wipes it.
 * `<data_dir>/logs/`: rolling daily `tracing` output.
 * `<data_dir>/models/`: cached local embedding models (`all-MiniLM-L6-v2`
   default, `intfloat/multilingual-e5-small`, `BAAI/bge-small-en-v1.5`) and the

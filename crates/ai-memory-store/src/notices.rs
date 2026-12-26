@@ -575,13 +575,13 @@ fn is_private_profile(project: &str) -> bool {
     project.starts_with(ai_memory_core::profile::USER_PROFILE_PROJECT_PREFIX)
 }
 
-fn is_reserved(project: &str) -> bool {
+pub(crate) fn is_reserved(project: &str) -> bool {
     project == ai_memory_core::GLOBAL_SCOPE_PROJECT
         || project == ai_memory_core::profile::WORKSPACE_PROFILE_PROJECT
         || is_private_profile(project)
 }
 
-fn admits(
+pub(crate) fn admits(
     conn: &Connection,
     caller: ScopeCaller,
     (workspace_id, project_id, need): AccessQuestion,

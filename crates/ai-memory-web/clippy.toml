@@ -1,5 +1,6 @@
-# Wiki browsing and /api/v1 stay read-only. The inbox composer is the explicit
-# exception: Wiki::send_agent_message scrubs, admits, attributes and queues mail.
+# Wiki browsing and /api/v1 never write a page. /api/v1 marks an assistant case as
+# analyzed, keeps how an answer was rated and keeps the decisions about projects
+# of one name, each through a handle of its own. The inbox composer is the explicit exception: Wiki::send_agent_message scrubs, admits, attributes and queues mail.
 # It cannot write pages or expose the raw writer; these methods stay forbidden.
 disallowed-methods = [
     { path = "ai_memory_wiki::Wiki::write_page", reason = "the web surface is read-only" },

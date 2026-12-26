@@ -35,10 +35,12 @@
 //! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired),
 //! `GET /api/v1/assistant/operations` (the operations the caller may confirm),
 //! `GET /api/v1/assistant/notices` (the problems the server measured that the
-//! caller may see) and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
+//! caller may see), `GET`, `POST` and `DELETE
+//! /api/v1/assistant/notices/distinct-projects` (which projects of one name an
+//! administrator said are different) and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
 //! answered as SSE), plus `POST /api/v1/assistant/transcribe` (a recording
-//! turned into text by the operator's speech service). It intentionally does
-//! not expose write/admin operations. `clippy.toml` in this crate forbids the
+//! turned into text by the operator's speech service). Those decisions are the
+//! only admin write here; the others are on `/admin`. `clippy.toml` in this crate forbids the
 //! `Wiki` write and destructive methods, keeping wiki mutations outside this
 //! surface.
 //!
@@ -50,6 +52,7 @@ use ai_memory_store::ReaderPool;
 use ai_memory_wiki::Wiki;
 use axum::Router;
 
+pub mod browser_origin;
 mod diff;
 mod documentation;
 pub mod features;
@@ -90,7 +93,7 @@ pub fn router(reader: ReaderPool, wiki: Wiki) -> Router {
     routes::build(state)
 }
 
-/// Build the read-only JSON API router for third-party web UIs.
+/// Build the JSON API router for third-party web UIs. It never writes a wiki page.
 ///
 /// The host should `nest("/api/v1", api_router(...))` behind its normal auth
 /// boundary, with or without `/web`, so external clients can browse memory

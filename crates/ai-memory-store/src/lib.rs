@@ -20,6 +20,7 @@ mod auto_improve;
 pub mod belief;
 mod dashboard;
 pub mod decay;
+pub mod distinct_projects;
 mod error;
 mod fts_query;
 mod grants;

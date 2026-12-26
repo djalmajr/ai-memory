@@ -26,8 +26,12 @@ use ai_memory_mcp::{
     public_auth_router, require_dual_auth, session_auth_router,
 };
 use ai_memory_store::assistant_cases::{AssistantCases, CaseSettings};
+use ai_memory_store::distinct_projects::DistinctProjects;
 use ai_memory_store::{
     ReaderPool, Store, TokenPepper, WriterHandle, hash_session_secret, hash_token,
+};
+use ai_memory_web::browser_origin::{
+    is_cross_origin_browser_request, is_non_script_browser_request,
 };
 use ai_memory_web::{
     AssistantInputs, HtmlAuthRedirectConfig, TranscriptionService, WebMountSpec,
@@ -2485,6 +2489,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     cases: assistant_cases
                         .clone()
                         .filter(|cases| cases.settings().enabled),
+                    distinct_projects: Some(DistinctProjects::new(
+                        &config.data_dir,
+                        store.writer.clone(),
+                    )),
                 },
                 WebMountSpec {
                     enable_api: args.enable_api,
@@ -4932,7 +4940,7 @@ async fn require_same_origin_browser(req: Request<Body>, next: Next) -> Response
             dest = ?headers.get("sec-fetch-dest"),
             "rejected browser request to an unauthenticated server"
         );
-        return (StatusCode::FORBIDDEN, "browser request refused\n").into_response();
+        return ai_memory_web::browser_origin::refusal();
     }
     if handoff_fetch_lacks_client_marker(req.method(), req.uri().path(), headers) {
         tracing::debug!(
@@ -5008,40 +5016,6 @@ fn is_loopback_host(host: &str) -> bool {
         || name
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback())
-}
-
-/// Whether a browser marks this request as issued by a page of another origin.
-///
-/// `Sec-Fetch-Site` is computed by the browser and decides when present. A
-/// browser too old to send it still sends `Origin` on every cross-origin
-/// `POST`, so that falls back to comparing `Origin` with `Host`; `Origin: null`
-/// (sandboxed frames, some redirects) never matches.
-fn is_cross_origin_browser_request(headers: &axum::http::HeaderMap) -> bool {
-    if let Some(site) = headers.get("sec-fetch-site") {
-        return !matches!(site.to_str(), Ok("same-origin" | "none"));
-    }
-    let Some(origin) = headers.get(header::ORIGIN) else {
-        return false;
-    };
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    let authority = origin
-        .to_str()
-        .ok()
-        .and_then(|origin| origin.split_once("://"))
-        .map(|(_, authority)| authority);
-    match (authority, host) {
-        (Some(authority), Some(host)) => !authority.eq_ignore_ascii_case(host),
-        _ => true,
-    }
-}
-
-/// Whether a browser says this request was not issued by script `fetch()` or
-/// XHR (`Sec-Fetch-Dest` other than `empty`). A value that is not valid UTF-8
-/// is refused; an absent header leaves the decision to the origin check.
-fn is_non_script_browser_request(headers: &axum::http::HeaderMap) -> bool {
-    headers
-        .get("sec-fetch-dest")
-        .is_some_and(|dest| !dest.to_str().is_ok_and(|d| d.eq_ignore_ascii_case("empty")))
 }
 
 fn host_allowed(host: &str, allowed_hosts: &[String]) -> bool {

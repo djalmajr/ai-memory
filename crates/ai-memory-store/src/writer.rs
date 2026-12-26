@@ -841,6 +841,12 @@ pub(crate) enum WriteCmd {
         author_id: Option<ai_memory_core::UserId>,
         reply: oneshot::Sender<StoreResult<ops::AdoptedProjectIdentity>>,
     },
+    /// See [`crate::distinct_projects`].
+    ChangeDistinctProjects {
+        file: crate::distinct_projects::DecisionsFile,
+        change: crate::distinct_projects::DistinctChange,
+        reply: oneshot::Sender<StoreResult<crate::distinct_projects::DistinctOutcome>>,
+    },
     RenameProject {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
@@ -4015,6 +4021,21 @@ impl WriterHandle {
             project_id,
             new_name: new_name.into(),
             author_id,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    pub(crate) async fn change_distinct_projects(
+        &self,
+        file: crate::distinct_projects::DecisionsFile,
+        change: crate::distinct_projects::DistinctChange,
+    ) -> StoreResult<crate::distinct_projects::DistinctOutcome> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::ChangeDistinctProjects {
+            file,
+            change,
             reply: tx,
         })
         .await?;
@@ -7205,6 +7226,14 @@ fn worker_loop(
                     author_id,
                 );
                 send_or_warn(reply, result, "adopt_project_identity");
+            }
+            WriteCmd::ChangeDistinctProjects {
+                file,
+                change,
+                reply,
+            } => {
+                let result = crate::distinct_projects::change(&mut conn, &file, &change);
+                send_or_warn(reply, result, "change_distinct_projects");
             }
             WriteCmd::RenameProject {
                 workspace_id,

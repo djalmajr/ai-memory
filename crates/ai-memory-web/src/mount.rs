@@ -428,6 +428,9 @@ pub struct AssistantInputs {
     pub notices: crate::NoticeSettings,
     /// Where the turns that go wrong are kept. `None` keeps none.
     pub cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
+    /// Which projects of one name an administrator said are different. `None`
+    /// leaves the routes that decide it unavailable.
+    pub distinct_projects: Option<ai_memory_store::distinct_projects::DistinctProjects>,
 }
 
 /// [`split_web_routers_with_metrics`] plus the assistant's other inputs.
@@ -471,6 +474,7 @@ fn split_web_routers_unframed(
         .with_recall(spec.recall)
         .with_assistant_images(assistant.images)
         .with_notice_settings(assistant.notices)
+        .with_distinct_projects(assistant.distinct_projects)
         .with_assistant_cases(assistant.cases)
         .with_runtime(spec.runtime);
     if let Some(llm) = spec.llm {

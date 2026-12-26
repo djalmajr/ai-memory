@@ -1,6 +1,6 @@
 # Integração de frontend: `/api/v1`
 
-> API JSON somente leitura e modelo de hospedagem de interface customizada para construir frontends
+> API JSON e modelo de hospedagem de interface customizada para construir frontends
 > de terceiros contra um servidor `ai-memory`. Adicionado na **v0.6.0** (PR #7).
 > Tudo abaixo tem como origem os manipuladores de rotas reais em
 > `crates/ai-memory-web/src/routes/api.rs` e as estruturas de resposta em
@@ -11,7 +11,7 @@
 
 | | O que você pode fazer | O que você não pode fazer |
 |---|---|---|
-| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` é **somente leitura por construção**: os manipuladores contêm zero chamadas ao gravador, e o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
+| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` **nunca grava uma página da wiki, por construção**: o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Três rotas gravam outra coisa: `POST /api/v1/assistant/cases/{id}/analyzed` apaga o texto de um caso (4.23), `POST /api/v1/assistant/turns/{turn_id}/feedback` avalia uma resposta (4.23), e `POST` e `DELETE /api/v1/assistant/notices/distinct-projects` guardam a decisão de um administrador (4.22). As outras gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
 | `--web-ui-dir` | Hospedar qualquer SPA em `/web` (ou `--web-slug`), com a mesma origem da API, sob a mesma autenticação. O navegador `/web` embutido padrão continua como fallback quando a flag estiver ausente. | Hospedar a SPA em uma origem *diferente* sem um proxy reverso. Use hospedagem na mesma origem ou configure CORS deliberadamente (consulte §9). |
 
 ## 2. Modelo de autenticação
@@ -1497,7 +1497,11 @@ problema?" com a mesma lista, pela ferramenta `notices`.
         "id": "merge_project",
         "arguments": { "workspace": "default", "from": "<project id>", "into": "<project id>" }
       },
-      "params": { "name": "api", "projects": ["api-old", "acme-api"] }
+      "params": {
+        "name": "api",
+        "projects": ["api-old", "acme-api"],
+        "project_ids": ["<id do projeto>", "<id do projeto>"]
+      }
     }
   ],
   "more": 0
@@ -1522,7 +1526,7 @@ A interface escreve o texto do aviso a partir de `kind`, `count` e `params`. Os 
 | `failed_summaries` | `warning` | sessões | `days`, `last_failed_at` | administrador |
 | `missing_embeddings` | `warning` | páginas, contadas até 1000 por projeto | `projects`: quantos projetos ele conta, `failed`, `at_least`: se alguma contagem parou em 1000 | administrador |
 | `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrador |
-| `shared_project_name` | `warning` | projetos | `name`, `projects` | quem pode ler dois ou mais deles, e só com esses |
+| `shared_project_name` | `warning` | projetos | `name`, `projects`, e `project_ids` na mesma ordem | quem pode ler dois ou mais deles, e só com esses |
 | `waiting_messages` | `warning` | mensagens | `days` | quem pode ler o projeto |
 | `waiting_handoffs` | `suggestion` | handoffs | `days` | quem pode ler o projeto, e só os próprios e os compartilhados |
 | `waiting_proposals` | `suggestion` | propostas | `days` | quem pode escrever no projeto |
@@ -1574,6 +1578,77 @@ recebe os avisos de projetos e nenhum do servidor.
 
 Os limites ficam em [`[notices]`](../config-properties.md). Com `enabled = false` a resposta
 é `{ "notices": [], "more": 0 }`.
+
+#### Projetos que são diferentes
+
+```
+GET /api/v1/assistant/notices/distinct-projects
+POST /api/v1/assistant/notices/distinct-projects
+DELETE /api/v1/assistant/notices/distinct-projects
+```
+
+Quando os projetos de um `shared_project_name` são mesmo diferentes, um administrador diz
+isso uma vez com `POST`, e ninguém mais recebe o aviso. `DELETE` com o mesmo corpo desfaz.
+
+```json
+{ "workspace_id": "<id do workspace>", "project_ids": ["<id do projeto>", "<id do projeto>"] }
+```
+
+`project_ids` leva de 2 a 10 ids, como os que vêm em `params` do aviso, e a decisão vale
+para todos os pares entre eles. A resposta é `{ "changed": 1 }`: quantos pares ainda não
+estavam assim. Repetir o pedido é seguro: nada muda, e continuam valendo quem decidiu
+primeiro e quando.
+
+`GET` lista as decisões, uma por par, da mais nova para a mais antiga:
+
+```json
+{
+  "decisions": [
+    {
+      "workspace_id": "<id do workspace>",
+      "workspace": "default",
+      "project_ids": ["<id do projeto>", "<id do projeto>"],
+      "projects": ["acme-api", "beta-api"],
+      "decided_by": "root",
+      "decided_at": "2026-12-26T15:04:05.120551Z"
+    }
+  ]
+}
+```
+
+Os nomes são os atuais. `decided_by` é `null` quando o servidor não sabe quem foi ou quando
+o usuário foi excluído.
+
+O aviso some para uma pessoa quando todos os pares entre os projetos que ela pode ler
+naquele nome foram decididos. Um projeto novo com o mesmo nome traz o aviso de volta, com
+todos. A decisão vale já na resposta seguinte, também para a ferramenta `notices` do
+assistente, sem esperar os 30 segundos acima. Ela é sobre os ids, então renomear não a
+desfaz. Ela só cala o aviso: o nome continua ambíguo para quem o usa sozinho, e ainda é
+possível unir os projetos. Um par deixa de valer quando um dos projetos é unido a outro,
+excluído ou movido para outro workspace; ele sai da lista, e do arquivo na próxima mudança.
+
+As três rotas são de quem pode executar `/admin/merge-project`, e recusam os outros do mesmo
+jeito: um administrador com sessão no navegador ou o token raiz, e nunca a chave de API de
+uma pessoa. `POST` e `DELETE` exigem o cabeçalho de CSRF numa sessão do navegador e, quando mudam
+alguma coisa, entram no registro de auditoria como `mark_distinct_projects` e
+`unmark_distinct_projects`. Os dois também são recusados a uma página de outra origem, com o
+`403` em texto simples que `/admin` dá num servidor sem autenticação: aqui ele vem com ou sem
+autenticação, e também para uma origem da lista do CORS. `GET` segue as regras das outras
+leituras.
+
+| Status | Quando |
+|---|---|
+| `400` | menos de 2 ids ou mais de 10, id repetido ou inválido, ou projetos fora do `workspace_id` |
+| `404` | projeto que não existe ou que a pessoa não pode ver, com a mesma resposta; escopo reservado e perfil privado também a recebem |
+| `409` | o arquivo passaria de 1.000 pares |
+| `503`, com `"code": "unavailable"` | o arquivo não pode ser lido ou gravado |
+
+As decisões ficam em `decisions/distinct-projects.json` no diretório de dados, legível só
+pela conta do servidor. Um arquivo cujas permissões alguém abriu à mão continua valendo, e a
+próxima mudança o devolve a `0600`. Um arquivo danificado, grande demais, que é um link ou que veio de
+uma versão mais nova vale como nenhuma decisão: os avisos voltam, o log diz o motivo uma vez,
+e nenhum pedido grava por cima dele. Conserte ou remova o arquivo à mão. Perdê-lo só traz os
+avisos de volta. `ai-memory backup` o deixa de fora, e `reset` o apaga.
 
 ### 4.23 Casos do assistente
 
@@ -2058,10 +2133,13 @@ curinga silenciosamente. A camada permite `GET / POST / OPTIONS`,
 cabeçalhos `Authorization` + `Content-Type`, e credenciais, com um
 cache de preflight de 10 minutos.
 
+Uma origem liberada não alcança as decisões de administrador de 4.22: o `POST` e o
+`DELETE` são recusados a qualquer página de outra origem.
+
 ## 10. Lacunas conhecidas e não-objetivos deliberados
 
-- **Sem superfície de gravação, por design.** Esta não é uma iteração pendente: navegadores
-  não podem mutar e não vão. A wiki é um registro do que um projeto
+- **Sem como gravar na wiki, por design.** Esta não é uma iteração pendente: navegadores
+  não podem mudar uma página, e não vão. A wiki é um registro do que um projeto
   produziu, de autoria de sumarização automatizada sobre observações
   capturadas; recuperação, proveniência e a trilha de auditoria repousam sobre
   ninguém ter voltado e ajustado o conteúdo. Editar uma página manualmente impede que ela
@@ -2085,7 +2163,8 @@ verdade.
 
 ### Exceção da caixa de entrada do navegador
 
-A superfície `/api/v1` e a edição da wiki permanecem somente leitura. A interface web integrada adiciona
+A superfície `/api/v1` não edita a wiki, nem a interface web integrada (o que
+`/api/v1` grava está no §1). A interface web integrada adiciona
 `/web/inbox` e `POST /web/messages` (sob o caminho base e web
 slug configurados). O POST enfileira uma mensagem higienizada e admitida para um projeto e
 harness existentes. Requer acesso de gravação à origem e ao destino, um corpo JSON,
