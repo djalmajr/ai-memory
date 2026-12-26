@@ -584,6 +584,14 @@ em `/admin/*`. Os nomes podem ser substituídos independentemente por `--from-pr
 `--into-project-id`; cada id é resolvido dentro de `--workspace`, portanto um id de
 outro espaço de trabalho retorna 404 e não realiza nenhuma mutação.
 
+Uma mesclagem confirmada grava uma linha `merge_project` no registro de auditoria
+(`GET /admin/audit-log`), arquivada no destino. O autor é a pessoa autenticada, e o
+`detail` guarda o nome (`source_project`) e o id (`source_project_id`) da origem, que
+não existem mais em nenhum outro lugar. As linhas das páginas combinadas levam o mesmo
+autor. O autor fica vazio com a chave raiz, para quem entra pelo proxy confiável e em
+um servidor sem usuários. As páginas em si não ganham essa pessoa como autora: a
+versão combinada fica sem autor. Uma simulação não grava nada.
+
 Após `--confirm`, o comando também atualiza os registros locais deste cliente, assim
 como `repair-split`: o vínculo de checkout arquivado sob o nome da origem passa para
 o destino (um vínculo já existente no destino prevalece), e toda associação salva de
@@ -664,6 +672,17 @@ de trabalho de origem contém algum deles; também recusa `from` quando é
 `default` (#3074), enquanto mesclar outro espaço de trabalho em `default`
 continua permitido. Um `_profile` de espaço de trabalho
 continua podendo ser movido com seu espaço de trabalho.
+
+As duas estratégias gravam uma linha `move_project` no registro de auditoria
+(`GET /admin/audit-log`), na mesma transação da recarimbagem ou do expurgo. Ela é
+arquivada no destino, o autor é a pessoa autenticada, e o `detail` guarda
+`source_project`, `source_project_id`, o nome e o id dos dois espaços de trabalho
+(`from_workspace`, `from_workspace_id`, `to_workspace`, `to_workspace_id`) e
+`moved_via`. Uma cópia com expurgo também põe esse autor nas linhas das páginas
+copiadas e na linha `purge_project` da origem, mas não nas cópias em si, que ficam sem
+autor. O autor das linhas fica vazio com a chave raiz, para quem entra pelo proxy
+confiável e em um servidor sem usuários. `merge-workspace` registra do mesmo modo cada
+projeto que move.
 
 O destino decide qual das duas estratégias é executada, relatada como
 `moved_via` na resposta:

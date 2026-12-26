@@ -231,6 +231,13 @@ pub(crate) enum WriteCmd {
         cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
+    /// A page rewritten by someone who did not write it. See
+    /// [`WriterHandle::upsert_page_as_operator`].
+    UpsertPageAsOperator {
+        page: NewPage,
+        operator: Option<ai_memory_core::UserId>,
+        reply: oneshot::Sender<StoreResult<PageId>>,
+    },
     UpsertPageFromDisk {
         page: NewPage,
         reply: oneshot::Sender<StoreResult<PageId>>,
@@ -683,6 +690,8 @@ pub(crate) enum WriteCmd {
         /// Authenticated operator recorded in the `audit_log` row (NULL when
         /// single-user / unauthenticated).
         author_id: Option<ai_memory_core::UserId>,
+        /// Destination scope when this purge ends a copy-purge move.
+        moved_to: Option<(WorkspaceId, ProjectId)>,
         /// Purge even when a managed workstream still holds a live run lease.
         force: bool,
         /// Whether to reclaim the freed bytes afterwards (`VACUUM`).
@@ -777,6 +786,9 @@ pub(crate) enum WriteCmd {
         project_id: ProjectId,
         from_workspace: WorkspaceId,
         to_workspace: WorkspaceId,
+        /// Authenticated operator recorded in the `audit_log` row (NULL when
+        /// single-user / unauthenticated).
+        operator: Option<ai_memory_core::UserId>,
         reply: oneshot::Sender<StoreResult<MoveSummary>>,
     },
     /// Merge one project id into another in the same workspace. The wiki
@@ -786,6 +798,9 @@ pub(crate) enum WriteCmd {
         source_project: ProjectId,
         target_project: ProjectId,
         pages: Vec<MergeProjectPage>,
+        /// Authenticated operator recorded in the `audit_log` rows (NULL when
+        /// single-user / unauthenticated).
+        operator: Option<ai_memory_core::UserId>,
         commit: bool,
         reply: oneshot::Sender<StoreResult<MergeProjectSummary>>,
     },
@@ -3532,9 +3547,40 @@ impl WriterHandle {
             project_id,
             label: label.into(),
             author_id,
+            moved_to: None,
             force,
             compaction,
             mode,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// Purge the source of a copy-purge move whose pages already sit in
+    /// `target`. Refuses a live managed run and never compacts. Besides the
+    /// `purge_project` audit row, the same transaction records the move as
+    /// `move_project`, with both workspaces and the source project in `detail`.
+    ///
+    /// # Errors
+    /// As [`Self::purge_project`].
+    pub async fn purge_moved_project(
+        &self,
+        source: (WorkspaceId, ProjectId),
+        target: (WorkspaceId, ProjectId),
+        label: impl Into<String>,
+        operator: Option<ai_memory_core::UserId>,
+    ) -> StoreResult<PurgeSummary> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::PurgeProject {
+            workspace_id: source.0,
+            project_id: source.1,
+            label: label.into(),
+            author_id: operator,
+            moved_to: Some(target),
+            force: false,
+            compaction: crate::ops::Compaction::Skip,
+            mode: crate::ops::PurgeMode::Commit,
             reply: tx,
         })
         .await?;
@@ -3799,11 +3845,28 @@ impl WriterHandle {
         from_workspace: WorkspaceId,
         to_workspace: WorkspaceId,
     ) -> StoreResult<MoveSummary> {
+        self.move_project_workspace_attributed(project_id, from_workspace, to_workspace, None)
+            .await
+    }
+
+    /// [`Self::move_project_workspace`], recording `operator` as who did it
+    /// on the `move_project` audit row.
+    ///
+    /// # Errors
+    /// As [`Self::move_project_workspace`].
+    pub async fn move_project_workspace_attributed(
+        &self,
+        project_id: ProjectId,
+        from_workspace: WorkspaceId,
+        to_workspace: WorkspaceId,
+        operator: Option<ai_memory_core::UserId>,
+    ) -> StoreResult<MoveSummary> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::MoveProjectWorkspace {
             project_id,
             from_workspace,
             to_workspace,
+            operator,
             reply: tx,
         })
         .await?;
@@ -3819,12 +3882,39 @@ impl WriterHandle {
         pages: Vec<MergeProjectPage>,
         commit: bool,
     ) -> StoreResult<MergeProjectSummary> {
+        self.merge_project_attributed(
+            workspace_id,
+            source_project,
+            target_project,
+            pages,
+            None,
+            commit,
+        )
+        .await
+    }
+
+    /// [`Self::merge_project`], recording `operator` as who did it on the
+    /// `merge_project` audit row and on that of every combined page. The pages'
+    /// own author is left as the plan says.
+    ///
+    /// # Errors
+    /// As [`Self::merge_project`].
+    pub async fn merge_project_attributed(
+        &self,
+        workspace_id: WorkspaceId,
+        source_project: ProjectId,
+        target_project: ProjectId,
+        pages: Vec<MergeProjectPage>,
+        operator: Option<ai_memory_core::UserId>,
+        commit: bool,
+    ) -> StoreResult<MergeProjectSummary> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::MergeProject {
             workspace_id,
             source_project,
             target_project,
             pages,
+            operator,
             commit,
             reply: tx,
         })
@@ -4284,6 +4374,27 @@ impl WriterHandle {
             page,
             cap_to_prior_lineage: true,
             authority,
+            reply: tx,
+        })
+        .await?;
+        rx.await.map_err(|_| StoreError::WriterClosed)?
+    }
+
+    /// [`Self::upsert_page`] for an operation that rewrites a page its caller
+    /// did not write, such as the copy of a project move. `page.author_id`
+    /// stays who wrote the text; `operator` goes only on the `audit_log` row.
+    ///
+    /// # Errors
+    /// As [`Self::upsert_page`].
+    pub async fn upsert_page_as_operator(
+        &self,
+        page: NewPage,
+        operator: Option<ai_memory_core::UserId>,
+    ) -> StoreResult<PageId> {
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::UpsertPageAsOperator {
+            page,
+            operator,
             reply: tx,
         })
         .await?;
@@ -5977,6 +6088,14 @@ fn worker_loop(
                 };
                 send_or_warn(reply, result, "upsert_page");
             }
+            WriteCmd::UpsertPageAsOperator {
+                page,
+                operator,
+                reply,
+            } => {
+                let result = ops::upsert_page_as_operator(&mut conn, &page, operator, relink);
+                send_or_warn(reply, result, "upsert_page_as_operator");
+            }
             WriteCmd::UpsertPageFromDisk { page, reply } => {
                 let result = ops::upsert_page_from_disk(&mut conn, &page, relink);
                 send_or_warn(reply, result, "upsert_page_from_disk");
@@ -6873,6 +6992,7 @@ fn worker_loop(
                 project_id,
                 label,
                 author_id,
+                moved_to,
                 force,
                 compaction,
                 mode,
@@ -6884,6 +7004,7 @@ fn worker_loop(
                     &project_id,
                     &label,
                     author_id,
+                    moved_to,
                     force,
                     compaction,
                     mode,
@@ -6993,6 +7114,7 @@ fn worker_loop(
                 project_id,
                 from_workspace,
                 to_workspace,
+                operator,
                 reply,
             } => {
                 let result = ops::move_project_workspace(
@@ -7000,6 +7122,7 @@ fn worker_loop(
                     &project_id,
                     &from_workspace,
                     &to_workspace,
+                    operator,
                 );
                 send_or_warn(reply, result, "move_project_workspace");
             }
@@ -7008,6 +7131,7 @@ fn worker_loop(
                 source_project,
                 target_project,
                 pages,
+                operator,
                 commit,
                 reply,
             } => {
@@ -7017,6 +7141,7 @@ fn worker_loop(
                     source_project,
                     target_project,
                     &pages,
+                    operator,
                     commit,
                     relink,
                 );

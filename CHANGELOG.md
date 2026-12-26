@@ -506,6 +506,13 @@ version in [`docs/changelog/`](docs/changelog/):
 - Fixed a session end that failed halfway and was delivered again, or replaced by
   the idle end, more than `min_resummary_interval_secs` later: the rule-based
   page no longer replaces the LLM summary that already covers the session. (#67)
+- Fixed the audit log not saying who merged a project or moved it to another
+  workspace. The `merge_project` row and those of the pages it combined now carry the
+  signed-in user, and its `detail` keeps the name of the removed project beside its id.
+  A move now writes a `move_project` row of its own, with the project and both
+  workspaces by name and id; when it copies the pages and purges the source, those
+  rows carry the author too. With the root key, or for someone who comes in through
+  the trusted proxy, the author stays empty. Rows already written are not changed. (#88)
 
 ### Security
 - Added a sanitizer rule for ai-memory's own `aim_`, `amk_` and `ams_` keys

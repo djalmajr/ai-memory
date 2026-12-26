@@ -2410,7 +2410,9 @@ pub struct AuditEvent {
     pub page_path: Option<String>,
     /// Username, or `None` for anonymous writes and deleted users.
     pub author_username: Option<String>,
-    /// Schema column. The only writer stores the literal `{}`; not a payload.
+    /// JSON object. Most ops store the literal `{}`; the ones whose effect the
+    /// ids alone do not tell (`merge_project`, `move_project`,
+    /// `prune_observations`, ...) describe it here.
     pub detail: String,
 }
 
@@ -17483,8 +17485,7 @@ impl ReaderPool {
     /// first pages instead of shifting this window and duplicating or skipping
     /// rows already seen. `limit` is clamped to `1..=200`.
     ///
-    /// `detail` is the schema column; the only writer currently stores the
-    /// literal `{}`.
+    /// `detail` is the JSON object described on [`AuditEvent::detail`].
     ///
     /// # Errors
     /// Propagates any SQL or pool error.
