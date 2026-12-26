@@ -1734,6 +1734,28 @@ deleted from it; once it opens, that comes first. A case is written after the la
 the turn, one at a time and with at most 16 waiting, so a server that stops at that moment
 may lose some.
 
+An agent reads the same cases over MCP with `memory_assistant_cases`: the list without `id`
+(`limit`, `cursor`), one case with it. The fields are the ones above, after a
+`security_notice`, and who reads what is decided by the same function, from the key the agent
+uses. What differs from the routes:
+
+- An `id`, `cursor` or `limit` that is not valid is refused with the name of the field, also
+  a `limit` out of 1 to 100. A case that does not exist and one of somebody else are both
+  `case not found`.
+- A case whose answer would pass 64,000 characters has its longest texts cut, each with a visible marker. The
+  answer has `truncated` and `total_chars`, the size before the cut; `case.truncated` is
+  still about what was left out when the case was kept. The route has the whole case.
+- The tool only reads. Marking a case as analyzed is done on the web screen.
+- While `[assistant_cases]` is off, the tool is not in `tools/list`, and calling it is an
+  error with `"code": "disabled"`. With the file `unavailable`, the error says so. The `core`
+  tool profile and `serve --transport stdio` do not have it.
+
+Reading a case makes no page, observation or summary in the server. The agent that read it
+has its text, though, and keeps it like any other tool output: in the harness's own
+transcript, and under `ai-memory run` also in the workstream ledger, which has no period. The
+lifecycle hooks keep the name of the tool and not its output, except an OpenCode plugin from
+before the current capture format, which sends an excerpt.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session

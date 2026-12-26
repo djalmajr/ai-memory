@@ -1023,6 +1023,12 @@ long-lived entry there is expected policy behavior, not a fault.
 | `memory_lint` | destructive | Rule-based + LLM contradiction findings → `wiki/_lint/`, including zero-LLM `ungrounded` findings on compiled pages whose `page_sources` observations were all pruned or purged and `code_stale` findings on `source_files` missing or modified since their recorded commit (checked against a local git checkout or a cross-checked `POST /admin/lint` client payload). Also runs a **zero-LLM similarity candidate detector** (design-memory-aging.md A5): cold semantic/procedural pages whose already-stored embeddings sit in the `contradiction_band_min`–`contradiction_band_max` cosine-similarity band (default 0.4–0.75; "same topic, not a near-duplicate"; at/above the max is A3 dedup, below the min unrelated) get an advisory `similarity_candidate` finding. Similarity alone never claims contradiction or supersession; explicit `contradicts` edges still emit `contradiction`. The scan is bounded (one embeddings load over the capped cold set, capped findings, deterministic), a clean no-op with no embedder configured, and advisory-only (never deletes/edits/supersedes a page and persists no edge, invariants #13, #16, #2), so it needs no migration. On a single-language or single-domain store, background similarity between unrelated pages can sit above the default floor; raise `contradiction_band_min` (`config.toml` or `AI_MEMORY_CONTRADICTION_BAND_MIN`) to trim that review queue. |
 | `memory_install_self_routing` | read-only | Return the canonical slim routing snippet plus managed Agent Skill payloads and target hints for CLAUDE.md / AGENTS.md installs. |
 
+A server with `[assistant_cases]` on has one more, outside the count and the `core`
+profile: `memory_assistant_cases` (read-only) lists the kept turns of the web assistant
+that went wrong, or reads one by `id`, for the person whose key is used
+([details](frontend-api.md#423-assistant-cases)). Its router joins the server's only
+then, and so does its line in the handshake; the installed snippet and skills do not name it.
+
 `memory_briefing`, `memory_explore`, `memory_write_page`,
 `memory_install_self_routing`, `memory_read_page`,
 `memory_read_session_observations`, `memory_delete_page`,

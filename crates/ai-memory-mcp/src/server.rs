@@ -42,6 +42,8 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
+mod assistant_cases;
+
 const HANDOFF_SUMMARY_MAX_CHARS: usize = 3_000;
 const HANDOFF_ITEM_MAX_CHARS: usize = 1_500;
 const HANDOFF_FILE_MAX_CHARS: usize = 512;
@@ -861,6 +863,9 @@ pub struct AiMemoryServer {
     /// `scope: "profile"` writes and deletes target and whether a query unions
     /// a workspace or private profile (`docs/design-cross-project-profile.md`).
     profile: ai_memory_core::profile::ProfileSettings,
+    /// The kept turns of the web assistant, only while `[assistant_cases]` is on.
+    /// `None` leaves `memory_assistant_cases` out of the router.
+    assistant_cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
     // Read by the `#[tool_handler]` macro expansion; rustc's dead-code
     // analysis can't see that, so the lint must be allowed explicitly.
     #[allow(dead_code)]
@@ -1593,6 +1598,7 @@ fn tool_call_is_write(tool: &str) -> bool {
             | "memory_handoff_list"
             | "memory_message_list"
             | "memory_install_self_routing"
+            | assistant_cases::TOOL
     )
 }
 
@@ -2831,6 +2837,7 @@ impl AiMemoryServer {
             trusted_proxy_identity: false,
             per_user_slots: false,
             profile: ai_memory_core::profile::ProfileSettings::default(),
+            assistant_cases: None,
             tool_router: Self::tool_router(),
         }
     }
@@ -10431,7 +10438,10 @@ impl ServerHandler for AiMemoryServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(implementation)
             .with_protocol_version(ProtocolVersion::V_2024_11_05)
-            .with_instructions(MEMORY_INSTRUCTIONS.to_string())
+            .with_instructions(match self.assistant_cases {
+                Some(_) => format!("{MEMORY_INSTRUCTIONS}{}", assistant_cases::INSTRUCTIONS),
+                None => MEMORY_INSTRUCTIONS.to_string(),
+            })
     }
 
     // Declared manually so `#[tool_handler]` skips its generated
@@ -10456,6 +10466,9 @@ impl ServerHandler for AiMemoryServer {
                 ),
                 None,
             ));
+        }
+        if request.name == assistant_cases::TOOL && self.assistant_cases.is_none() {
+            return Err(assistant_cases::turned_off());
         }
         // rmcp moves params._meta into RequestContext before dispatch.
         attach_native_session(&mut context.extensions, &context.meta);
@@ -11273,7 +11286,8 @@ impl AiMemoryServer {
         names
     }
 
-    /// All MCP tool definitions compiled into this server.
+    /// All MCP tool definitions every server has. `memory_assistant_cases` is not
+    /// among them: a server has it only with `[assistant_cases]` on.
     ///
     /// Used offline by CLI validation (such as `pi_tool_overrides` in
     /// `install-hooks`) without instantiating a server or opening a store.

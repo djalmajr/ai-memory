@@ -1716,6 +1716,28 @@ dele; quando abre, isso vem primeiro. O caso é gravado depois do último evento
 de cada vez e com no máximo 16 à espera, então um servidor que para nesse instante pode
 perder alguns.
 
+Um agente lê os mesmos casos pelo MCP com `memory_assistant_cases`: a lista sem `id`
+(`limit`, `cursor`), um caso com ele. Os campos são os de cima, depois de um
+`security_notice`, e quem lê o quê é decidido pela mesma função, a partir da chave que o
+agente usa. O que muda em relação às rotas:
+
+- Um `id`, `cursor` ou `limit` inválido é recusado com o nome do campo, inclusive um `limit`
+  fora de 1 a 100. Um caso que não existe e um de outra pessoa são ambos `case not found`.
+- Um caso cuja resposta passaria de 64.000 caracteres tem os textos mais longos cortados, cada um com um
+  marcador visível. A resposta traz `truncated` e `total_chars`, o tamanho antes do corte;
+  `case.truncated` continua sendo sobre o que ficou de fora quando o caso foi guardado. A
+  rota tem o caso inteiro.
+- A ferramenta só lê. Marcar um caso como analisado é feito na tela.
+- Com `[assistant_cases]` desligado, a ferramenta não está em `tools/list`, e chamá-la dá um
+  erro com `"code": "disabled"`. Com o arquivo `unavailable`, o erro diz isso. O perfil de
+  ferramentas `core` e o `serve --transport stdio` não a têm.
+
+Ler um caso não cria página, observação nem resumo no servidor. O agente que leu, porém, fica
+com o texto e o guarda como a saída de qualquer outra ferramenta: na transcrição do próprio
+harness e, com `ai-memory run`, também no registro do workstream, que não tem prazo. Os hooks
+de ciclo de vida guardam o nome da ferramenta e não a saída dela, exceto um plugin do
+OpenCode anterior ao formato atual de captura, que manda um trecho.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

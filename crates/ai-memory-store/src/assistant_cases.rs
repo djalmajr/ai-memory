@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{IdentityKey, Sanitizer, UserId};
+use ai_memory_core::{ActorContext, AuthLevel, Capability, IdentityKey, Sanitizer, UserId};
 use jiff::Timestamp;
 use parking_lot::{Condvar, Mutex};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
@@ -198,6 +198,22 @@ impl CaseOwner {
         let digest: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
         Self(format!("actor:{digest}"))
     }
+
+    /// Whose a case is when this caller asks, from what the sign-in resolved and
+    /// never from what the caller says. The root key has a name that the operator
+    /// chose, and a proxy may name a person the same: its cases are nobody's, and
+    /// administrators read them.
+    #[must_use]
+    pub fn of_caller(
+        level: Option<AuthLevel>,
+        user: Option<UserId>,
+        actor: Option<&ActorContext>,
+    ) -> Option<Self> {
+        let named = actor.filter(|_| level != Some(AuthLevel::Root));
+        let identity = named.and_then(ActorContext::identity_key);
+        user.map(Self::user)
+            .or_else(|| identity.as_ref().map(Self::identity))
+    }
 }
 
 /// Which cases a caller may read and mark.
@@ -212,6 +228,26 @@ pub enum CaseAccess {
 }
 
 impl CaseAccess {
+    /// The one rule of who reads which cases, for the routes and for the MCP tool:
+    /// an administrator all of them, anybody else their own, and a caller without a
+    /// name none. `distinguishes_operators` is
+    /// [`ReaderPool::distinguishes_operators`], read for this request.
+    #[must_use]
+    pub fn of_caller(
+        level: AuthLevel,
+        distinguishes_operators: bool,
+        user: Option<UserId>,
+        actor: Option<&ActorContext>,
+    ) -> Self {
+        if level
+            .authorize(Capability::Admin, distinguishes_operators)
+            .is_ok()
+        {
+            return Self::All;
+        }
+        CaseOwner::of_caller(Some(level), user, actor).map_or(Self::Nothing, Self::Own)
+    }
+
     /// `(all, owner)` for `?1 OR owner = ?2`, where a null owner equals nothing.
     fn bound(&self) -> (bool, Option<&str>) {
         match self {
@@ -505,6 +541,26 @@ pub struct CasePage {
     pub next_cursor: Option<String>,
     /// The count of today, in UTC.
     pub today: CaseDay,
+}
+
+impl CasePage {
+    /// The page as the routes and the MCP tool answer it. How much everybody asked
+    /// is not for everybody, so only an administrator gets the count.
+    #[must_use]
+    pub fn into_answer(self, access: &CaseAccess) -> Value {
+        let mut answer = json!({ "cases": self.cases, "next_cursor": self.next_cursor });
+        if *access == CaseAccess::All {
+            answer["today"] = json!(self.today);
+        }
+        answer
+    }
+}
+
+/// `text` as the id of a case is written, whichever way the UUID came. `None` when it
+/// is not one.
+#[must_use]
+pub fn case_id(text: &str) -> Option<String> {
+    uuid::Uuid::parse_str(text).ok().map(|id| id.to_string())
 }
 
 /// The place of a case in the list.

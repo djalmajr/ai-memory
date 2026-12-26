@@ -2138,6 +2138,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 } else {
                     (None, None)
                 };
+            let assistant_cases =
+                open_assistant_cases(&config.data_dir, config.assistant_cases, &sanitizer);
+            let server = server.with_assistant_cases(assistant_cases.clone());
             let server_clone = server.clone();
             // `Host`-header allowlist for the HTTP DNS-rebinding guard.
             // Sourced from Config (which already handles the
@@ -2255,8 +2258,6 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 // here so the hooks crate keeps making no environment reads.
                 skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
             });
-            let assistant_cases =
-                open_assistant_cases(&config.data_dir, config.assistant_cases, &sanitizer);
             if let Some(cases) = &assistant_cases {
                 maintenance_tasks.push(spawn_case_sweep(
                     Arc::clone(cases),

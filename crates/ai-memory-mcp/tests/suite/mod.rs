@@ -30,6 +30,7 @@ mod agent_messages_scope;
 mod agent_messages_session;
 mod agent_messages_tools;
 mod agent_messages_webhook;
+mod assistant_cases;
 mod autoscope_multiuser;
 mod code_stale_lint;
 mod dual_key_scope;

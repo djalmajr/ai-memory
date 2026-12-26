@@ -10,7 +10,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use ai_memory_core::{ActorContext, AuthLevel, Capability, UserId};
+use ai_memory_core::{ActorContext, AuthLevel, UserId};
 use ai_memory_llm::{ChatMessage, LlmError, Role, Usage};
 use ai_memory_store::StoreError;
 use ai_memory_store::assistant_cases::{
@@ -43,19 +43,13 @@ pub(super) struct Asker {
 }
 
 impl Asker {
-    /// The root key has a name that the operator chose, and a proxy may name a
-    /// person the same: its cases are nobody's, and administrators read them.
     pub(super) fn of(
         level: Option<AuthLevel>,
         user: Option<UserId>,
         actor: Option<&ActorContext>,
     ) -> Self {
-        let named = actor.filter(|_| level != Some(AuthLevel::Root));
-        let identity = named.and_then(ActorContext::identity_key);
         Self {
-            owner: user
-                .map(CaseOwner::user)
-                .or_else(|| identity.as_ref().map(CaseOwner::identity)),
+            owner: CaseOwner::of_caller(level, user, actor),
             name: actor.and_then(|actor| actor.user.clone().or_else(|| actor.sub.clone())),
         }
     }
@@ -369,14 +363,12 @@ async fn opened(
     let permissions = Permissions::of(state, level)
         .await
         .map_err(|response| *response)?;
-    let access = if permissions.allows(Capability::Admin) {
-        CaseAccess::All
-    } else {
-        let actor = actor.map(|Extension(actor)| actor);
-        Asker::of(level, user.map(|Extension(user)| user), actor.as_ref())
-            .owner
-            .map_or(CaseAccess::Nothing, CaseAccess::Own)
-    };
+    let access = CaseAccess::of_caller(
+        permissions.level,
+        permissions.distinguishes_operators,
+        user.map(|Extension(user)| user),
+        actor.map(|Extension(actor)| actor).as_ref(),
+    );
     Ok((Arc::clone(cases), access))
 }
 
@@ -433,17 +425,11 @@ async fn list(
         }
         None => None,
     };
-    let administrator = access == CaseAccess::All;
     let page = cases
-        .list(access, cursor, limit)
+        .list(access.clone(), cursor, limit)
         .await
         .map_err(|error| store_error(&error))?;
-    let mut body = json!({ "cases": page.cases, "next_cursor": page.next_cursor });
-    // How much everybody asked is not for everybody.
-    if administrator {
-        body["today"] = json!(page.today);
-    }
-    Ok(Json(body).into_response())
+    Ok(Json(page.into_answer(&access)).into_response())
 }
 
 /// One answer for a case that does not exist, one that ended its period and one

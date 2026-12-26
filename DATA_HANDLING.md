@@ -51,8 +51,17 @@ pages, of which the answer may keep a short quote. It sends nothing. A case is
 deleted after `retention_days` (30), when its person is deleted, and its text as
 soon as it is marked as analyzed. The person, also after losing access to the
 project, and the administrators can read it, no ai-memory backup includes it,
-and nothing of it reaches search or a model
+and the server puts nothing of it in search or in a prompt of its own
 ([`docs/frontend-api.md`](docs/frontend-api.md#423-assistant-cases)).
+
+With it on, an agent reads the same cases, with the key of a person and as far
+as that person may, through the MCP tool `memory_assistant_cases`. From there the
+text of the case goes to the model of that agent and stays in the transcript of
+its harness. Under `ai-memory run` it also enters the workstream ledger, which
+`workstream-search` reads. Neither copy is erased when the case is marked as
+analyzed, ends its period or loses its person. The lifecycle hooks store that the
+tool was called and not what it returned; only an OpenCode plugin from before the
+current capture format sends an excerpt.
 
 ## The opt-in paths that send data externally
 
