@@ -56,6 +56,9 @@ pub struct WebState {
     pub(crate) image_uploads: Slots,
     /// See [`IMAGE_UPLOAD_LIMIT`].
     pub(crate) image_upload_limit: Duration,
+    /// Where the turns of the assistant that go wrong are kept. `None` (the
+    /// default) keeps none.
+    pub assistant_cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
@@ -81,6 +84,7 @@ impl WebState {
             assistant_images: false,
             image_uploads: Slots::new(IMAGE_UPLOADS),
             image_upload_limit: IMAGE_UPLOAD_LIMIT,
+            assistant_cases: None,
             health: None,
             notice_settings: NoticeSettings::default(),
             notices: NoticeCache::default(),
@@ -132,6 +136,16 @@ impl WebState {
     #[must_use]
     pub fn with_assistant_images(mut self, assistant_images: bool) -> Self {
         self.assistant_images = assistant_images;
+        self
+    }
+
+    /// Keep the turns of the assistant that go wrong.
+    #[must_use]
+    pub fn with_assistant_cases(
+        mut self,
+        cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
+    ) -> Self {
+        self.assistant_cases = cases;
         self
     }
 

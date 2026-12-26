@@ -238,7 +238,7 @@ cli-help-root-serve-web-slug-help = { "Slug the web UI is mounted at, WITHIN `--
 cli-help-root-serve-http-stateful-help = { "Run the HTTP transport in stateful (session) mode: the server issues an `Mcp-Session-Id` on `initialize` and requires it on every later request, with SSE-framed responses. Off by default — the HTTP transport is stateless and returns plain JSON, so stateless clients (OpenCode `type: \"remote\"`, `curl`) work without an `mcp-remote` stdio shim (issue #3). Enable this only for clients that need session continuity or server-initiated SSE streams. No effect on `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origin allowed to call /api/v1 cross-origin (CORS). Repeat the flag for multiple origins, or set AI_MEMORY_CORS_ALLOW_ORIGINS to a comma-separated list. Must be a fully-qualified origin (e.g. https://app.example.com); `*` is rejected (CORS spec forbids credentials + wildcard). Empty = same-origin only" }
 cli-help-root-serve-mcp-tool-profile-help = { "Restrict the server-wide MCP tool surface (`core` exposes only the 12-tool daily profile on stdio and `/mcp`, and `?profile=full` cannot widen it)" }
-cli-help-root-reset-about = { "Wipe the data directory's wiki/, db/, raw/ contents" }
+cli-help-root-reset-about = { "Wipe the data directory's wiki/, db/, raw/, cases/ contents" }
 cli-help-root-reset-confirm-help = { "Required to actually wipe data. Without this we just dry-run" }
 cli-help-root-compact-about = { "Reclaim free database pages. Deletes nothing" }
 cli-help-root-compact-long-about = { "Reclaim free database pages. Deletes nothing.\u000A\u000ARebuilds the FTS indexes and VACUUMs, returning free pages to the filesystem. `ai-memory status` reports how much there is to reclaim — check it first: this takes an exclusive lock and rewrites the whole database, so every write blocks until it finishes and it needs free disk space of roughly the database's own size." }
@@ -515,7 +515,7 @@ cli-help-root-move-session-force-help = { "Skip the live-session guards (open se
 cli-help-root-move-session-create-help = { "Create the destination workspace/project when it does not exist yet" }
 cli-help-root-uninstall-about = { "Remove ai-memory's wiring (hooks, MCP, instructions, and default-root managed skills) from all detected agents. Dry-run unless `--apply`" }
 cli-help-root-uninstall-apply-help = { "Actually modify files. Without it, prints the removal plan and exits (dry-run), mirroring `reset` without `--confirm`" }
-cli-help-root-uninstall-purge-data-help = { "After removing the wiring, wipe wiki/, db/, raw/ via the reset path (refuses if another ai-memory process is alive). Only meaningful with `--apply`" }
+cli-help-root-uninstall-purge-data-help = { "After removing the wiring, wipe wiki/, db/, raw/, cases/ via the reset path (refuses if another ai-memory process is alive). Only meaningful with `--apply`" }
 cli-help-root-uninstall-only-help = { "Limit to one concern. Omitted = hooks + mcp + instructions + skills" }
 cli-help-root-uninstall-mcp-name-help = { "Optional MCP server entry-name filter. Uninstall never matches by name alone; when this is set, the entry must match both name and `--mcp-url`" }
 cli-help-root-uninstall-mcp-url-help = { "MCP endpoint URL used to identify ai-memory server entries. Defaults to the standard local endpoint; pass this when you installed with a custom `install-mcp --server-url`" }

@@ -1,7 +1,7 @@
 //! `ai-memory uninstall` — the symmetric inverse of install-hooks /
 //! install-mcp / install-instructions. Detects ai-memory's wiring in
 //! every supported agent's config and removes only that, never
-//! third-party entries. Optional `--purge-data` wipes wiki/db/raw via
+//! third-party entries. Optional `--purge-data` wipes wiki/db/raw/cases via
 //! the reset path. Docker teardown is printed, never executed.
 //!
 //! Design: docs/superpowers/specs/2026-05-24-uninstall-command-design.md

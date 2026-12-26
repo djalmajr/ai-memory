@@ -5,6 +5,7 @@
 mod access_breadth;
 mod access_mode;
 mod agent_messages;
+mod assistant_cases;
 mod audit_contamination;
 mod audit_log;
 mod auto_improve_staging;

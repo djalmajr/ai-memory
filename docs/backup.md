@@ -191,7 +191,8 @@ cadence):
 5. Run `ai-memory backup --to
    $TARBALL_DIR/ai-memory-$(date +%F).tar.gz` so SQLite is copied through its
    online backup API rather than racing the live WAL. Models are not included;
-   redownload them after recovery.
+   redownload them after recovery. Neither are the assistant's cases (`cases/`),
+   which must not outlast their period.
 6. Rotate old tarballs and old script logs on a retention window (30 days by
    default).
 

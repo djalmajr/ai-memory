@@ -238,7 +238,7 @@ cli-help-root-serve-web-slug-help = { "Caminho da interface web DENTRO de `--bas
 cli-help-root-serve-http-stateful-help = { "Executar o transporte HTTP com estado de sessão: o servidor emite `Mcp-Session-Id` em `initialize` e o exige nas solicitações posteriores, com respostas SSE. Desabilitado por padrão — HTTP é sem estado e retorna JSON simples, permitindo clientes sem estado (OpenCode `type: \"remote\"`, `curl`) sem ponte stdio `mcp-remote` (issue #3). Habilite somente para clientes que precisam de continuidade de sessão ou fluxos SSE iniciados pelo servidor. Sem efeito em `--transport stdio`" }
 cli-help-root-serve-cors-allow-origin-help = { "Origem autorizada a chamar /api/v1 entre origens (CORS). Repita para várias origens ou defina AI_MEMORY_CORS_ALLOW_ORIGINS como lista separada por vírgulas. Exige origem completa (ex.: https://app.example.com); `*` é recusado (CORS proíbe credenciais com curinga). Vazio = somente mesma origem" }
 cli-help-root-serve-mcp-tool-profile-help = { "Restringir a superfície global de ferramentas MCP do servidor (`core` expõe apenas o perfil diário de 12 ferramentas em stdio e `/mcp`, e `?profile=full` não pode ampliá-lo)" }
-cli-help-root-reset-about = { "Apagar o conteúdo de wiki/, db/ e raw/ do diretório de dados" }
+cli-help-root-reset-about = { "Apagar o conteúdo de wiki/, db/, raw/ e cases/ do diretório de dados" }
 cli-help-root-reset-confirm-help = { "Obrigatório para realmente apagar os dados. Sem esta opção, apenas simula" }
 cli-help-root-compact-about = { "Recuperar páginas livres do banco de dados. Não exclui nada" }
 cli-help-root-compact-long-about = { "Recuperar páginas livres do banco de dados. Não exclui nada.\u000A\u000AReconstrói os índices FTS e executa VACUUM, devolvendo páginas livres ao sistema de arquivos. `ai-memory status` informa o espaço recuperável — verifique primeiro: exige bloqueio exclusivo e reescreve todo o banco, bloqueando todas as gravações até terminar e exigindo espaço livre aproximadamente igual ao tamanho do banco." }
@@ -515,7 +515,7 @@ cli-help-root-move-session-force-help = { "Ignorar proteções de sessão ativa 
 cli-help-root-move-session-create-help = { "Criar o espaço de trabalho/projeto de destino se ainda não existir" }
 cli-help-root-uninstall-about = { "Remover a configuração do ai-memory (hooks, MCP, instruções e skills gerenciadas na raiz padrão) de todos os agentes detectados. Simulação, exceto com `--apply`" }
 cli-help-root-uninstall-apply-help = { "Modificar efetivamente os arquivos. Sem esta opção, exibe o plano de remoção e encerra (simulação), como `reset` sem `--confirm`" }
-cli-help-root-uninstall-purge-data-help = { "Após remover a configuração, apagar wiki/, db/ e raw/ pelo caminho de reset (recusa se outro processo ai-memory estiver ativo). Só faz sentido com `--apply`" }
+cli-help-root-uninstall-purge-data-help = { "Após remover a configuração, apagar wiki/, db/, raw/ e cases/ pelo caminho de reset (recusa se outro processo ai-memory estiver ativo). Só faz sentido com `--apply`" }
 cli-help-root-uninstall-only-help = { "Limitar a uma categoria. Omitida = hooks + mcp + instructions + skills" }
 cli-help-root-uninstall-mcp-name-help = { "Filtro opcional de nome de entrada MCP. A desinstalação nunca seleciona só pelo nome; quando definido, a entrada deve corresponder ao nome e a `--mcp-url`" }
 cli-help-root-uninstall-mcp-url-help = { "URL do endpoint MCP usada para identificar entradas ai-memory. Padrão: endpoint local padrão; informe se a instalação usou `install-mcp --server-url` personalizado" }

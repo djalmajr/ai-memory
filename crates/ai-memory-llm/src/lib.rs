@@ -207,8 +207,8 @@ pub use opencode::{
 };
 pub use outage::noting_earlier_outage;
 pub use provider::{
-    DeltaStream, LlmProvider, complete_structured, complete_structured_with_operation_id,
-    interactive_lane,
+    DeltaStream, LlmProvider, complete_structured, complete_structured_counted,
+    complete_structured_with_operation_id, interactive_lane,
 };
 pub use rerank_api::RerankApiReranker;
 pub use reranker::{

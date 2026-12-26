@@ -182,6 +182,12 @@ impl FakeLlm {
         }
     }
 
+    /// Answer from here on with these, in order.
+    pub(super) fn script(&self, responses: Vec<Value>) {
+        *self.responses.lock().unwrap() = responses;
+        self.set_deltas(vec!["done".to_owned()]);
+    }
+
     pub(super) fn accept_images(&self) {
         self.images.store(true, Ordering::SeqCst);
     }
@@ -217,7 +223,7 @@ impl FakeLlm {
     }
 
     /// Scripted final-phase stream where an `Err(())` piece fails mid-stream.
-    fn set_delta_stream(&self, deltas: Vec<Result<String, ()>>) {
+    pub(super) fn set_delta_stream(&self, deltas: Vec<Result<String, ()>>) {
         *self.deltas.lock().unwrap() = deltas;
     }
 
@@ -233,11 +239,11 @@ impl FakeLlm {
 
     /// Serve a drop-recording stream that stays IDLE: no delta ever arrives,
     /// so only watching the client channel can notice a disconnect.
-    fn record_idle_stream_drops(&self) {
+    pub(super) fn record_idle_stream_drops(&self) {
         self.idle_drop.store(true, Ordering::SeqCst);
     }
 
-    fn stream_dropped(&self) -> bool {
+    pub(super) fn stream_dropped(&self) -> bool {
         self.dropped.load(Ordering::SeqCst)
     }
 
@@ -354,6 +360,20 @@ impl LlmProvider for FakeLlm {
             *self.last_merge.lock().unwrap() = params.clone();
         }
         Self::given(response)
+    }
+
+    async fn complete_structured_with_usage(
+        &self,
+        request: ChatRequest,
+        schema: Value,
+        _operation_id: Option<ai_memory_llm::LlmOperationId>,
+    ) -> LlmResult<ai_memory_llm::StructuredResponse> {
+        let value = self.complete_structured_raw(request, schema).await?;
+        let usage = Some(ai_memory_llm::Usage {
+            input_tokens: 11,
+            output_tokens: 7,
+        });
+        Ok(ai_memory_llm::StructuredResponse { value, usage })
     }
 
     async fn complete_stream(&self, request: ChatRequest) -> LlmResult<ai_memory_llm::DeltaStream> {

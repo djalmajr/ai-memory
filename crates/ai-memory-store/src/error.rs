@@ -189,6 +189,11 @@ pub enum StoreError {
         bound: ai_memory_core::AgentKind,
     },
 
+    /// The file of the assistant's cases cannot be used now: it does not open,
+    /// or somebody else holds it. The server tries again by itself.
+    #[error("the assistant cases file is unavailable")]
+    AssistantCasesUnavailable,
+
     /// A `spawn_blocking` task panicked or was cancelled.
     #[error("reader pool task did not complete: {0}")]
     PoolPanic(String),

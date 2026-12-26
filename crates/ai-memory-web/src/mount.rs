@@ -426,6 +426,8 @@ pub struct AssistantInputs {
     pub images: bool,
     /// When a measured fact is a notice.
     pub notices: crate::NoticeSettings,
+    /// Where the turns that go wrong are kept. `None` keeps none.
+    pub cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
 }
 
 /// [`split_web_routers_with_metrics`] plus the assistant's other inputs.
@@ -469,6 +471,7 @@ fn split_web_routers_unframed(
         .with_recall(spec.recall)
         .with_assistant_images(assistant.images)
         .with_notice_settings(assistant.notices)
+        .with_assistant_cases(assistant.cases)
         .with_runtime(spec.runtime);
     if let Some(llm) = spec.llm {
         state = state.with_llm(llm);

@@ -11,7 +11,12 @@ use anyhow::Context;
 /// `logs/` and `models/` are intentionally excluded and never wiped. This is
 /// the reset/uninstall set only — `init` and `restore` declare their own
 /// (different) sets by design; do not converge them here.
-pub(crate) const WIPE_SUBDIRS: &[&str] = &["wiki", "db", "raw"];
+pub(crate) const WIPE_SUBDIRS: &[&str] = &[
+    "wiki",
+    "db",
+    "raw",
+    ai_memory_store::assistant_cases::CASES_DIR,
+];
 
 /// Paths that WOULD be purged (existing wipe subdirs), for dry-run preview.
 pub(crate) fn purge_preview(data_dir: &Path) -> Vec<PathBuf> {
@@ -63,6 +68,20 @@ mod tests {
             assert!(tmp.path().join(sub).is_dir());
             assert!(!tmp.path().join(sub).join("f.txt").exists());
         }
+        assert!(tmp.path().join("logs/app.log").exists());
+    }
+
+    /// What people asked goes with the memory it was asked of.
+    #[test]
+    fn purge_data_dirs_wipes_the_assistant_cases() {
+        let tmp = tempfile::tempdir().unwrap();
+        seed(tmp.path());
+        let file = tmp.path().join("cases/assistant-cases.sqlite");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"x").unwrap();
+        assert!(purge_preview(tmp.path()).contains(&tmp.path().join("cases")));
+        purge_data_dirs(tmp.path()).unwrap();
+        assert!(!file.exists());
         assert!(tmp.path().join("logs/app.log").exists());
     }
 

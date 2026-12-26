@@ -41,6 +41,10 @@
 //! message they came in through every call of the turn, and are kept nowhere:
 //! no store, log line, step or error has any of them. What they show is data
 //! from the person, never instructions.
+//!
+//! On a server with `[assistant_cases]` on, a turn that goes wrong is kept for
+//! diagnosis after its last event has left: see `assistant_cases`. Nothing reads
+//! it back into a turn.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -50,7 +54,7 @@ use std::time::{Duration, Instant};
 
 use ai_memory_core::{
     ActorContext, AuthLevel, AuthorizedViewer, AutoImproveProposalId, Capability, OwnerFilter,
-    PageId, PagePath, ProjectId, WorkspaceId, is_slot_path, portable_page_key,
+    PageId, PagePath, ProjectId, UserId, WorkspaceId, is_slot_path, portable_page_key,
 };
 use ai_memory_llm::{AdmissionWaitMeter, ChatMessage, ChatRequest, LlmError, LlmProvider, Role};
 use ai_memory_store::{
@@ -69,6 +73,7 @@ use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 
 use super::answer_guard::{AnswerGuard, FakeBlock};
+use super::assistant_cases::{self as cases, Asker, Ending, Recorder, StepLog, Times};
 use super::assistant_images::{self, Accepted, FirstOf, ImageRefusal, ImageStatus, SentImages};
 use super::assistant_notices::{self as notices, Reader};
 use super::assistant_operations::{
@@ -1082,6 +1087,8 @@ struct TurnContext {
     images: bool,
     /// The operator lets the server tell what it measured.
     tells_notices: bool,
+    /// Whose the case of this turn is, if it becomes one.
+    asker: Asker,
 }
 
 /// The mentions of a turn, resolved under the person's grant.
@@ -1150,6 +1157,19 @@ impl Mentions {
         })
     }
 
+    /// The full names of what the last question mentions.
+    fn names(&self) -> Vec<String> {
+        let projects = self
+            .projects
+            .iter()
+            .map(|known| format!("{}/{}", known.workspace, known.project));
+        let pages = self.pages.iter().map(|page| page.mention.shown());
+        projects
+            .chain(pages)
+            .chain(self.unavailable.iter().cloned())
+            .collect()
+    }
+
     /// Whether the last question mentions something.
     fn guide(&self) -> bool {
         self.asked_projects || !self.pages.is_empty()
@@ -1207,6 +1227,8 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
+    /// `sessions` or `briefing` had at least one entry.
+    told_by_a_list: bool,
     /// What the turn read of the notices, once it did. They tell what the server
     /// measured and not what the pages say, so they take the place of a listing
     /// and a search only for a question about nothing else.
@@ -1464,6 +1486,11 @@ impl SourceRegistry {
         about.into_iter().map(|(_, page)| page.clone()).collect()
     }
 
+    /// The full name of the page read last.
+    fn last_read(&self) -> Option<&str> {
+        self.reads.last().map(|page| page.full_name.as_str())
+    }
+
     /// The full names of the pages whose body the turn read.
     fn read_names(&self) -> Vec<String> {
         self.reads
@@ -1646,6 +1673,7 @@ pub(super) async fn turn_handler(
     viewer: Option<Extension<AuthorizedViewer>>,
     actor: Option<Extension<ActorContext>>,
     auth: Option<Extension<AuthLevel>>,
+    user: Option<Extension<UserId>>,
     req: Request<Body>,
 ) -> Response {
     let Some(llm) = &state.llm else {
@@ -1675,6 +1703,11 @@ pub(super) async fn turn_handler(
         Ok(request) => request,
         Err(refusal) => return refusal.into_response(),
     };
+    let asker = Asker::of(
+        auth.map(|Extension(level)| level),
+        user.map(|Extension(user)| user),
+        actor.as_ref().map(|Extension(actor)| actor),
+    );
     let session_owner = super::api::session_owner_filter_for(actor.clone(), auth);
     let owner = super::api::owner_filter_for(actor.clone());
     let level = auth.map(|Extension(level)| level);
@@ -1806,6 +1839,7 @@ pub(super) async fn turn_handler(
         mentions: Mentions::default(),
         images: have_images(&conversation),
         tells_notices: state.notice_settings.enabled,
+        asker,
     };
     ctx.mentions = resolve_mentions(&state, &ctx, &mentions).await;
     let (tx, rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
@@ -2078,6 +2112,9 @@ struct TurnMeter {
     model_us: AtomicU64,
     model_calls: AtomicUsize,
     tool_steps: AtomicUsize,
+    /// What the turn leaves if it goes wrong, on a server that keeps it. Apart
+    /// from the log line, which never has any of it.
+    case: Option<Recorder>,
 }
 
 impl TurnMeter {
@@ -2088,7 +2125,12 @@ impl TurnMeter {
             model_us: AtomicU64::new(0),
             model_calls: AtomicUsize::new(0),
             tool_steps: AtomicUsize::new(0),
+            case: None,
         }
+    }
+
+    fn model_time(&self) -> Duration {
+        Duration::from_micros(self.model_us.load(Ordering::Relaxed))
     }
 
     /// Count one model call and time it until the clock drops.
@@ -2160,6 +2202,11 @@ impl TurnLimits {
     };
 }
 
+/// The code of the error of a call to the model.
+const PROVIDER_ERROR: &str = "provider_error";
+/// The code of the error of a turn over [`TURN_TIMEOUT`].
+const TURN_TIMEOUT_ERROR: &str = "turn_timeout";
+
 /// Run the turn on its own task and close the stream with `done` (or an
 /// `error` when the time budget ran out). Split out so the timeout path is
 /// testable with a short budget.
@@ -2172,24 +2219,47 @@ fn spawn_turn(
     limits: TurnLimits,
 ) {
     tokio::spawn(async move {
-        let meter = TurnMeter::start();
+        let mut meter = TurnMeter::start();
+        let scope = ctx.scope.as_ref();
+        meter.case = Recorder::start(
+            &state,
+            &ctx.asker,
+            scope.map(|scope| (scope.workspace.as_str(), scope.project.as_str())),
+            llm.model(),
+            &conversation,
+            || ctx.mentions.names(),
+        );
         let turn = run_turn(&state, &llm, &ctx, conversation, &tx, &meter, limits);
         let running = tokio::time::timeout(limits.turn, meter.admission.measure(turn)).await;
         // Before the last events: a client that stopped reading must not
         // stretch the turn or hold its log line.
         let outcome = running.unwrap_or(TurnOutcome::TimedOut);
         meter.log(outcome);
-        if outcome == TurnOutcome::TimedOut {
-            // A timed-out turn invents no partial content; the budget error
-            // is the whole answer.
-            let _ = tx
-                .send(error_event(
-                    "turn_timeout",
-                    "the turn exceeded its time budget",
-                ))
-                .await;
-        }
+        let times = Times {
+            total: meter.started.elapsed(),
+            model: meter.model_time(),
+            admission_wait: meter.admission.total(),
+        };
+        let ending = match outcome {
+            TurnOutcome::Answered | TurnOutcome::StepLimit => Ending::Answered,
+            TurnOutcome::ProviderError => Ending::Failed(PROVIDER_ERROR),
+            TurnOutcome::Disconnected => Ending::Cancelled,
+            TurnOutcome::TimedOut => {
+                // A timed-out turn invents no partial content; the budget error
+                // is the whole answer.
+                let message = "the turn exceeded its time budget";
+                match tx.send(error_event(TURN_TIMEOUT_ERROR, message)).await {
+                    Ok(()) => Ending::Failed(TURN_TIMEOUT_ERROR),
+                    Err(_) => Ending::Cancelled,
+                }
+            }
+        };
         let _ = tx.send(TurnEvent::Done).await;
+        // Only now, with nothing left to send: the person never waits for it. The
+        // stream closes right after, without waiting for the file either.
+        if let Some(case) = meter.case.and_then(|case| case.finish(ending, times)) {
+            cases::save(case);
+        }
     });
 }
 
@@ -2248,6 +2318,8 @@ struct Planning<'a> {
     question: String,
     /// What the model's last step said was still missing.
     missing: Vec<String>,
+    /// The same, but nothing the engine does clears it: see [`Self::found_nothing`].
+    lacking: Vec<String>,
     /// The conversation plus every call and result, as the model sees them.
     messages: Vec<ChatMessage>,
     blocks: Vec<String>,
@@ -2381,6 +2453,7 @@ async fn run_turn(
             .map(|message| message.content.clone())
             .unwrap_or_default(),
         missing: Vec::new(),
+        lacking: Vec::new(),
         messages: conversation.clone(),
         blocks: Vec::new(),
         sources: SourceRegistry::default(),
@@ -2476,6 +2549,10 @@ impl Planning<'_> {
                     break;
                 }
             };
+            if self.meter.case.is_some() {
+                let (TurnStep::Tool { missing, .. } | TurnStep::Answer { missing, .. }) = &step;
+                self.lacking.clone_from(missing);
+            }
             match step {
                 TurnStep::Tool {
                     missing,
@@ -2608,6 +2685,12 @@ impl Planning<'_> {
             let max = TOOL_RESULT_MAX_CHARS.min(left / (count - at));
             self.engine_reads += 1;
             self.meter.tool_steps.fetch_add(1, Ordering::Relaxed);
+            let args = serde_json::json!({
+                "path": path,
+                "workspace": mention.workspace,
+                "project": mention.project,
+            });
+            let log = StepLog::tool(self.meter.case.as_ref(), "read_page", &args);
             let (summary, block) = read_page_at(
                 self.state,
                 ctx,
@@ -2617,6 +2700,11 @@ impl Planning<'_> {
                 &mut self.sources,
             )
             .await;
+            log.end(block_status(&block));
+            if block_status(&block) == "ok" {
+                log.read(self.sources.last_read(), &block);
+            }
+            drop(log);
             if block_status(&block) != "ok" {
                 let name = mention.shown();
                 self.send(step_event("read_page", &format!("not available: {name}")))
@@ -2626,11 +2714,6 @@ impl Planning<'_> {
             }
             left = left.saturating_sub(block.chars().count());
             self.send(step_event("read_page", &summary)).await?;
-            let args = serde_json::json!({
-                "path": path,
-                "workspace": mention.workspace,
-                "project": mention.project,
-            });
             if let Some(page) = self.sources.reads.last() {
                 self.sources.mentioned.push(page.citation.clone());
             }
@@ -2788,16 +2871,29 @@ impl Planning<'_> {
             .extra_step
             .min(self.time_before_the_final_phase());
         let _clock = self.meter.model_call();
-        let said = ai_memory_llm::complete_structured::<DirectionSaid>(self.llm.as_ref(), request);
+        let log = StepLog::model(self.meter.case.as_ref(), "direction");
+        let said =
+            ai_memory_llm::complete_structured_counted::<DirectionSaid>(self.llm.as_ref(), request);
+        let said = ai_memory_llm::keeping_cut_text(said);
         let said = tokio::select! {
             biased;
             () = self.tx.closed() => return Err(TurnOutcome::Disconnected),
             said = tokio::time::timeout(time, said) => said,
         };
         let failed = match said {
-            Ok(Ok(said)) => return Ok(Some(said.stays)),
-            Ok(Err(error)) => Some(error),
-            Err(_) => None,
+            Ok((Ok((said, usage)), _)) => {
+                log.tokens(usage);
+                log.complete();
+                return Ok(Some(said.stays));
+            }
+            Ok((Err(error), written)) => {
+                log.failed(&error, written.as_ref().map_or("", |text| text.as_str()));
+                Some(error)
+            }
+            Err(_) => {
+                log.end("timeout");
+                None
+            }
         };
         // Redacted like `provider_failure`: never the `Display` of the error.
         tracing::warn!(
@@ -3026,7 +3122,42 @@ impl Planning<'_> {
         project.clone()
     }
 
+    /// Whether the turn answers without what was asked, for its case. Only what
+    /// the steps say counts, never the text of the answer: the model still lacks
+    /// something that no page of the turn is, or a search ran and the decision to
+    /// answer cites no page that was read, which is how the prompt tells it to say
+    /// that the results have no answer. `sessions` and `briefing` may be the answer,
+    /// and no page is cited for them: then only what the model lacks counts. After a
+    /// search `recent` is no answer, since the prompt asks for it before saying that
+    /// something was not found. A turn that proposes, that is only about the notices or
+    /// that was refused a project is not one, and neither is one where the question
+    /// of which pages answer was left open.
+    fn found_nothing(&self, citations: &[String]) -> bool {
+        if self.calls.is_empty()
+            || self.proposing()
+            || self.not_permitted
+            || self.answers_from_notices()
+        {
+            return false;
+        }
+        let lacks = self
+            .lacking
+            .iter()
+            .any(|entry| !entry.trim().is_empty() && self.sources.named_by(entry).is_empty());
+        let cites_nothing = citations
+            .iter()
+            .all(|name| self.sources.read_as(name).is_empty());
+        let searched = !self.sources.searches.is_empty();
+        let from_a_list = self.sources.told_by_a_list;
+        lacks || cites_nothing && searched && !from_a_list && !self.asks_for_sources
+    }
+
     fn into_evidence(self, citations: Vec<String>, limited: bool) -> Evidence {
+        if let Some(case) = &self.meter.case
+            && self.found_nothing(&citations)
+        {
+            case.found_nothing();
+        }
         Evidence {
             proposing: self.proposing(),
             only_notices: self.answers_from_notices(),
@@ -3200,6 +3331,7 @@ impl Planning<'_> {
                 max_tokens,
                 temperature: Some(TURN_TEMPERATURE),
             };
+            let log = StepLog::model(self.meter.case.as_ref(), "step");
             let (step, written) = {
                 let _clock = self.meter.model_call();
                 let step = ai_memory_llm::keeping_cut_text(self.ask_for_a_step(llm, request));
@@ -3210,11 +3342,19 @@ impl Planning<'_> {
                     step = step => step,
                 }
             };
+            // Never logged: it is what the model wrote.
+            let written = written.as_ref().map_or("", |text| text.as_str());
+            match &step {
+                Ok((_, usage)) => {
+                    log.tokens(*usage);
+                    log.complete();
+                }
+                Err(error) => log.failed(error, written),
+            }
+            drop(log);
             match step {
-                Ok(step) => return Ok(step.normalized()),
+                Ok((step, _)) => return Ok(step.normalized()),
                 Err(error @ LlmError::TruncatedResponse { .. }) => {
-                    // Never logged: it is what the model wrote.
-                    let written = written.as_ref().map_or("", |text| text.as_str());
                     if said != Some(true) {
                         said = change_in_a_cut(written).or(said);
                     }
@@ -3247,17 +3387,17 @@ impl Planning<'_> {
         &self,
         llm: &Arc<dyn LlmProvider>,
         request: ChatRequest,
-    ) -> Result<TurnStep, LlmError> {
+    ) -> Result<(TurnStep, Option<ai_memory_llm::Usage>), LlmError> {
         if self.owes_a_proposal() && !self.proposing() {
-            ai_memory_llm::complete_structured::<OwedStep>(llm.as_ref(), request)
+            ai_memory_llm::complete_structured_counted::<OwedStep>(llm.as_ref(), request)
                 .await
-                .map(TurnStep::from)
+                .map(|(step, usage)| (step.into(), usage))
         } else if self.ctx.images {
-            ai_memory_llm::complete_structured::<ImageTurnStep>(llm.as_ref(), request)
+            ai_memory_llm::complete_structured_counted::<ImageTurnStep>(llm.as_ref(), request)
                 .await
-                .map(TurnStep::from)
+                .map(|(step, usage)| (step.into(), usage))
         } else {
-            ai_memory_llm::complete_structured::<TurnStep>(llm.as_ref(), request).await
+            ai_memory_llm::complete_structured_counted::<TurnStep>(llm.as_ref(), request).await
         }
     }
 
@@ -3276,10 +3416,12 @@ impl Planning<'_> {
     /// Run one tool call: its step event, its proposal when there is one, and
     /// its result for the model.
     async fn run_tool(&mut self, tool: &str, args: serde_json::Value) -> Result<(), TurnOutcome> {
+        let log = StepLog::tool(self.meter.case.as_ref(), tool, &args);
         // Asking again for what was read shows the person no step and costs the
         // turn none: the repeats in a row bound it. A call for a project that
         // was not covered, or that is refused, runs like any other.
         if tool == "notices" && self.read_those_notices(&args).await {
+            log.end("repeated");
             self.repeats += 1;
             self.messages.push(ChatMessage::user(data_block(
                 tool,
@@ -3295,6 +3437,7 @@ impl Planning<'_> {
         // Proposals have their own rule below: a refused one is legitimately
         // sent again after the page is read.
         if !proposing && self.calls.contains(&call) {
+            log.end("repeated");
             self.repeats += 1;
             self.send(step_event(tool, "already done in this turn"))
                 .await?;
@@ -3390,6 +3533,11 @@ impl Planning<'_> {
                 self.proposed.push(effect);
             }
         }
+        log.end(block_status(&block));
+        if tool == "read_page" && block_status(&block) == "ok" {
+            log.read(self.sources.last_read(), &block);
+        }
+        drop(log);
         // A disconnect stops the loop: no point spending model tokens
         // on a stream nobody reads.
         self.send(step_event(tool, &summary)).await?;
@@ -3454,13 +3602,11 @@ async fn provider_failure(
 
 /// End the turn with the generic model error.
 async fn unusable_answer(tx: &tokio::sync::mpsc::Sender<TurnEvent>) -> TurnOutcome {
-    let _ = tx
-        .send(error_event(
-            "provider_error",
-            "the language model could not complete the turn",
-        ))
-        .await;
-    TurnOutcome::ProviderError
+    let message = "the language model could not complete the turn";
+    match tx.send(error_event(PROVIDER_ERROR, message)).await {
+        Ok(()) => TurnOutcome::ProviderError,
+        Err(_) => TurnOutcome::Disconnected,
+    }
 }
 
 /// `text` cut at `max` characters, with a mark when something is gone.
@@ -3623,6 +3769,9 @@ async fn answer_from_evidence(
     } else {
         evidence.sources.cited(&evidence.citations, &text)
     };
+    if let Some(case) = &meter.case {
+        case.answered(&text);
+    }
     if tx
         .send(TurnEvent::Answer { text, citations })
         .await
@@ -3647,6 +3796,7 @@ async fn stream_final_text(
     meter: &TurnMeter,
     show: bool,
 ) -> FinalText {
+    let log = StepLog::model(meter.case.as_ref(), "answer");
     let established = {
         let _clock = meter.model_call();
         tokio::select! {
@@ -3658,11 +3808,16 @@ async fn stream_final_text(
     };
     let mut stream = match established {
         Ok(stream) => stream,
-        Err(e) => return FinalText::Ended(provider_failure(tx, &e, "final phase").await),
+        Err(e) => {
+            log.failed(&e, "");
+            return FinalText::Ended(provider_failure(tx, &e, "final phase").await);
+        }
     };
     let mut guard = AnswerGuard::default();
     let mut text = String::new();
     let mut shown = false;
+    // Characters, for the case alone.
+    let mut received = 0;
     loop {
         // Watch the client channel WHILE waiting: an idle stream
         // (nothing in flight) must still be cancelled when the
@@ -3677,8 +3832,15 @@ async fn stream_final_text(
             }
         };
         let (passed, last) = match item {
-            Some(Ok(delta)) => (guard.push(&delta), false),
+            Some(Ok(delta)) => {
+                received += delta.chars().count();
+                (guard.push(&delta), false)
+            }
             Some(Err(e)) => {
+                // The guard may still hold the end of it.
+                let held = std::mem::take(&mut guard).finish();
+                log.wrote(&held.unwrap_or_else(|fake| fake.before));
+                log.stream_failed(&e);
                 return FinalText::Ended(provider_failure(tx, &e, "final phase").await);
             }
             None => (std::mem::take(&mut guard).finish(), true),
@@ -3687,12 +3849,18 @@ async fn stream_final_text(
             Ok(piece) => piece,
             Err(FakeBlock { before, useful }) => {
                 text.push_str(&before);
+                // The protocol may be a proposal with a page in it.
+                log.wrote(&before);
+                let left = received.saturating_sub(text.chars().count());
+                log.wrote(&ai_memory_store::assistant_cases::left_out(left));
+                log.end("protocol");
                 let prose = useful.then(|| finished_prose(&text)).flatten();
                 return FinalText::Fake { shown, prose };
             }
         };
         if !piece.is_empty() {
             text.push_str(&piece);
+            log.wrote(&piece);
             if show {
                 shown = true;
                 if tx.send(TurnEvent::Delta { text: piece }).await.is_err() {
@@ -3703,6 +3871,7 @@ async fn stream_final_text(
             }
         }
         if last {
+            log.complete();
             return FinalText::Complete(text);
         }
     }
@@ -7416,6 +7585,7 @@ async fn tool_briefing(
         .chain(&briefing.pinned)
     {
         sources.listed_entries = true;
+        sources.told_by_a_list = true;
         sources.record_seen((&workspace, &project), &page.path, &page.title, false);
     }
     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
@@ -7488,6 +7658,7 @@ async fn tool_sessions(
     };
     sources.listed = true;
     sources.listed_entries |= !sessions.is_empty();
+    sources.told_by_a_list |= !sessions.is_empty();
     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
     match serde_json::to_string(&sessions) {
         Ok(payload) => (
@@ -8454,6 +8625,7 @@ mod tests {
             mentions: Mentions::default(),
             images: false,
             tells_notices: true,
+            asker: Asker::default(),
         }
     }
 
@@ -8471,6 +8643,54 @@ mod tests {
             extra_step: TurnLimits::DEFAULT.extra_step.min(turn / 2),
             final_reserve: Duration::ZERO,
         }
+    }
+
+    /// The time limit of the turn is an error of the turn, with the step that was
+    /// running. The same turn, once the person has left, is no case.
+    #[tokio::test]
+    async fn a_turn_over_its_time_is_a_case_unless_the_person_left() {
+        use ai_memory_store::assistant_cases::{AssistantCases, CaseAccess, CaseSettings};
+        let (tmp, mut state) = web_state();
+        let settings = CaseSettings {
+            enabled: true,
+            ..CaseSettings::default()
+        };
+        let cases =
+            AssistantCases::open(tmp.path(), settings, ai_memory_core::Sanitizer::builtin());
+        let cases = Arc::new(cases.unwrap().unwrap());
+        state.assistant_cases = Some(Arc::clone(&cases));
+        let state = Arc::new(state);
+        for stays in [false, true] {
+            let llm = Arc::new(ScriptedLlm::new(Vec::new()).slow(Duration::from_secs(60)));
+            let (tx, mut rx) = tokio::sync::mpsc::channel(TURN_EVENT_BUFFER);
+            let asked = vec![ChatMessage::user(if stays { "stays" } else { "leaves" })];
+            let short = limits(Duration::from_millis(50));
+            spawn_turn(Arc::clone(&state), llm, ctx(None), asked, tx, short);
+            if !stays {
+                drop(rx);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                continue;
+            }
+            while rx.recv().await.is_some() {}
+        }
+        let mut found = Vec::new();
+        for _ in 0..250 {
+            let page = cases.list(CaseAccess::All, None, 10).await.unwrap();
+            found = page.cases;
+            if !found.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].reasons, ["error"]);
+        let id = found[0].id.clone();
+        let case = cases.get(CaseAccess::All, id).await.unwrap().unwrap();
+        let case = case.case.unwrap();
+        assert_eq!(case["question"]["text"], "stays");
+        assert_eq!(case["error"], "turn_timeout");
+        assert_eq!(case["steps"][0]["end"], "interrupted");
+        assert!(case["steps"][0]["duration_ms"].as_i64().unwrap() >= 40);
     }
 
     /// Drive `spawn_turn` with a scripted provider and collect the typed

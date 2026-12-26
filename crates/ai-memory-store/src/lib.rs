@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, TransactionBehavior};
 
 mod api_credentials;
+pub mod assistant_cases;
 mod auto_improve;
 pub mod belief;
 mod dashboard;
