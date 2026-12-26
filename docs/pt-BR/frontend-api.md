@@ -1716,6 +1716,57 @@ dele; quando abre, isso vem primeiro. O caso é gravado depois do último evento
 de cada vez e com no máximo 16 à espera, então um servidor que para nesse instante pode
 perder alguns.
 
+Um agente lê os mesmos casos pelo MCP com `memory_assistant_cases`: a lista sem `id`
+(`limit`, `cursor`), um caso com ele. Os campos são os de cima, depois de um
+`security_notice`, e quem lê o quê é decidido pela mesma função, a partir da chave que o
+agente usa. O que muda em relação às rotas:
+
+- Um `id`, `cursor` ou `limit` inválido é recusado com o nome do campo, inclusive um `limit`
+  fora de 1 a 100. Um caso que não existe e um de outra pessoa são ambos `case not found`.
+- Um caso cuja resposta passaria de 64.000 caracteres tem os textos mais longos cortados, cada um com um
+  marcador visível. A resposta traz `truncated` e `total_chars`, o tamanho antes do corte;
+  `case.truncated` continua sendo sobre o que ficou de fora quando o caso foi guardado. A
+  rota tem o caso inteiro.
+- A ferramenta só lê. Marcar um caso como analisado é feito na tela.
+- Com `[assistant_cases]` desligado, a ferramenta não está em `tools/list`, e chamá-la dá um
+  erro com `"code": "disabled"`. Com o arquivo `unavailable`, o erro diz isso. O perfil de
+  ferramentas `core` e o `serve --transport stdio` não a têm.
+
+Ler um caso não cria página, observação nem resumo no servidor, e as capturas da sessão
+deixam o texto dele de fora, menos nos lugares listados abaixo. Os hooks, o registro do workstream do `ai-memory run` e o `backfill`
+registram a chamada e como ela terminou, com `[assistant case withheld; N bytes]` no lugar do
+que a ferramenta devolveu, seja qual for o nome que o agente dá ao servidor.
+
+O mesmo vale para um programa que chama a ferramenta (Code Mode: `exec`, `execute`,
+`run_code`, `execute_code`, `browser_exec`, `codemode` e `REPL`). Toda a saída dele é retida
+quando o nome está no texto como palavra inteira, então um programa que só cita o nome, como
+uma busca por ele no código, também perde a saída. Um comando de shell conta quando cita a
+ferramenta e tem a palavra `call` ou `callTool`, como em `ai-memory call memory_assistant_cases`,
+ou quando o nome vem logo depois de um servidor e uma barra, como em
+`mcp-cli ai-memory/memory_assistant_cases`; uma busca pelo nome no shell e o caminho de um
+arquivo que o contenha continuam como estão. Um resultado que o `REPL` devolve depois
+como mensagem não diz de qual programa veio e não é guardado, seja qual for o conteúdo. Um
+resultado de ferramenta sem id da chamada só é retido quando não dá para distingui-lo do
+resultado do caso.
+
+O texto ainda pode estar:
+
+- no que o agente escreve com as próprias palavras, numa resposta, num arquivo ou numa página
+  de memória;
+- na transcrição que o harness guarda no computador da pessoa, com o arquivo em que ele salva
+  um resultado grande, e no que outra ferramenta imprime ao ler esse arquivo;
+- no que um programa seguinte imprime de um valor que outro guardou (`load('case')`), porque
+  ele não cita a ferramenta, e num programa que monta o nome durante a execução;
+- no registro do workstream e no `backfill` de uma sessão do Antigravity, quando o agente
+  chamou a ferramenta pelo shell: a transcrição dele traz a saída e não o comando;
+- no registro do workstream, quando um programa leu o caso e o cliente `ai-memory` é mais
+  antigo que esta ferramenta: quem filtra é o cliente;
+- na saída de um comando de shell que chama a ferramenta por outro programa, sem nenhum dos
+  sinais acima;
+- no provedor do modelo do agente;
+- na fila local dos scripts de hook em shell e PowerShell, no computador da pessoa, enquanto
+  um evento espera o servidor. O hook nativo e os plugins gravam o marcador ali.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

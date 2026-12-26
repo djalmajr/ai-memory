@@ -956,6 +956,12 @@ entrada de longa duração ali é o comportamento esperado da política, não um
 | `memory_lint` | destrutiva | Constatações de contradição baseadas em regras + LLM → `wiki/_lint/`, incluindo constatações sem LLM `ungrounded` em páginas compiladas cujas observações em `page_sources` foram todas podadas ou expurgadas e `code_stale` em `source_files` ausentes ou modificados desde o commit registrado (verificados contra um checkout git local ou payload validado de cliente em `POST /admin/lint`). Também executa um **detector de candidatos de similaridade sem LLM** (design-memory-aging.md A5): páginas semânticas/procedurais frias cujos embeddings já armazenados estejam na faixa de similaridade de cosseno de `contradiction_band_min`–`contradiction_band_max` (padrão 0.4–0.75; "mesmo tópico, não uma quase duplicata"; no/acima do máximo é desduplicação A3, abaixo do mínimo não relacionado) recebem uma constatação consultiva `similarity_candidate`. Similaridade por si só nunca alega contradição ou substituição; arestas explícitas de `contradicts` ainda emitem `contradiction`. A varredura é limitada (uma carga de embeddings sobre o conjunto frio limitado, constatações limitadas, determinística), uma operação sem efeito limpa quando nenhum embedder estiver configurado e apenas consultiva (nunca exclui/edita/substitui uma página e não persiste arestas, invariantes #13, #16, #2), não necessitando de migração. Em um armazenamento de idioma único ou domínio único, a similaridade de fundo entre páginas não relacionadas pode ficar acima do piso padrão; eleve `contradiction_band_min` (`config.toml` ou `AI_MEMORY_CONTRADICTION_BAND_MIN`) para reduzir essa fila de revisão. |
 | `memory_install_self_routing` | somente leitura | Retorna o trecho canônico e enxuto de roteamento mais os payloads de Agent Skills gerenciadas e dicas de destino para instalações em CLAUDE.md / AGENTS.md. |
 
+Um servidor com `[assistant_cases]` ligado tem mais uma, fora da contagem e do perfil
+`core`: `memory_assistant_cases` (somente leitura) lista os turnos do assistente web que
+deram errado e foram guardados, ou lê um por `id`, para a pessoa da chave usada
+([detalhes](frontend-api.md#423-casos-do-assistente)). O roteador dela só então se junta ao
+do servidor, assim como a linha dela no handshake; o snippet e as skills instaladas não a citam.
+
 `memory_briefing`, `memory_explore`, `memory_write_page`,
 `memory_install_self_routing`, `memory_read_page`,
 `memory_read_session_observations`, `memory_delete_page`,

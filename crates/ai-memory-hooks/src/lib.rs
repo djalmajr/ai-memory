@@ -23,6 +23,7 @@
 
 pub mod antigravity;
 mod assistant_capture;
+mod assistant_cases;
 mod brief_tiers;
 pub mod capture_policy;
 pub mod drop_list;
@@ -59,6 +60,7 @@ pub use assistant_capture::{
     ASSISTANT_EXCERPT_MAX_BYTES, ClientAssistantTransform, strip_assistant_message_raw,
     transform_for_client,
 };
+pub use assistant_cases::withhold_code_mode_result;
 pub use capture_policy::{
     CaptureConfig, CaptureDecision, CaptureDisposition, CaptureMode, CapturePolicy,
     CaptureProtocol, CaptureSource, ExtractionState, FileTarget, GlobStep, GlobWalk,

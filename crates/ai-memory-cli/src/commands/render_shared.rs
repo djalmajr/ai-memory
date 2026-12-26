@@ -636,6 +636,14 @@ const CAPTURE_INLINE_CODE_TOOLS: string[] = __AI_MEMORY_INLINE_CODE_TOOLS__;
 const CAPTURE_OUTPUT_READER_TOOLS: string[] = __AI_MEMORY_OUTPUT_READER_TOOLS__;
 const CAPTURE_OMP_PATH_TOOLS: string[] = __AI_MEMORY_OMP_PATH_TOOLS__;
 const CAPTURE_MAX_COMMAND_CHARS = __AI_MEMORY_MAX_COMMAND_CHARS__;
+// The MCP tool whose result no capture may keep, by name and as a program calls it, the tools that run such a program, the arguments that hold a shell command instead and what such a command has when it calls it, and where a tool that calls another names it and its server; generated from `ai_memory_core::assistant_cases`.
+const CAPTURE_CASES_TOOL = new RegExp(__AI_MEMORY_CASES_TOOL__);
+const CAPTURE_CASES_CODE = new RegExp(__AI_MEMORY_CASES_CODE__);
+const CAPTURE_CODE_MODE_TOOLS: string[] = __AI_MEMORY_CODE_MODE_TOOLS__;
+const CAPTURE_SHELL_ARGUMENTS: string[] = __AI_MEMORY_SHELL_ARGUMENTS__;
+const CAPTURE_SHELL_CALL = new RegExp(__AI_MEMORY_SHELL_CALL__);
+const CAPTURE_WRAPPED_TOOL_ARGUMENTS: string[] = __AI_MEMORY_WRAPPED_TOOL_ARGUMENTS__;
+const CAPTURE_WRAPPED_SERVER_ARGUMENTS: string[] = __AI_MEMORY_WRAPPED_SERVER_ARGUMENTS__;
 // Longest checkout-relative path the file index keeps; generated from `ai_memory_core::FILE_PATH_MAX_CHARS`.
 const CAPTURE_FILE_PATH_MAX_CHARS = __AI_MEMORY_FILE_PATH_MAX_CHARS__;
 // Bounds on the other markers one call may make the policy read; mirror `capture_lookup_locations` and `foreign_capture_decision`.
@@ -965,7 +973,11 @@ function captureOmpTarget(path: string, readings: string[] | undefined, base: st
 // Pi always uses its normalized path, even if the literal spelling also exists. Only OMP uses existence to choose a reading.
 // The reserved `_ai_memory_file` field of a kept file-tool post (#1843): the one file the call names, relative to the checkout root of the lexical cwd, or why it has none; undefined when the call names no single file. An event without a cwd has no checkout to key the path to, so it is `no_checkout` rather than an absent field, which the server would count as an older client. The key is relative to the event's own checkout: these integrations do not reroute a tool event into the checkout an absolute target names, as the native `tool_location_routing_cwd` does, so such a target is `outside_checkout` here. Lexical like the policy, so a symlinked cwd is not resolved, and relative to the nearest `.git` rather than the marker, so two worktrees produce the same key. The path rules follow the OS the plugin runs on, as the native client's `Path` does, not the cwd's spelling (a POSIX `//home/u` is no share), and the base is the cwd as spelled, not the policy's Windows respelling (`\\?\C:\repo` stays verbatim); mirrors `file_path_field`.
 function captureFileField(tool: CaptureTool, cwd: string | undefined): { version: 1; path?: string; skipped?: string } | undefined { const targets = tool.paths ?? tool.patch; if (tool.family !== "file" || targets?.length !== 1 || tool.globs) return undefined; const base = cwd && resolve(cwd); const root = base ? captureCheckoutRoot(base) : undefined; const agent: string = typeof AGENT === "string" ? AGENT : ""; return { version: 1, ...(root === undefined ? { skipped: "no_checkout" } : captureFileRelative(agent === "pi" ? (tool.readings?.[0] ?? targets[0]) : captureOmpTarget(targets[0], tool.readings, base), base, root, typeof process !== "undefined" && process.platform === "win32")) }; }
-function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined, event?: string): { disposition: CaptureDisposition; protocol?: CaptureProtocol; serverRoutedProfile?: string; payload: Record<string, unknown> } { if (captureOwnedExternally()) return { disposition: "drop", payload }; const serverRoute = captureServerRouted(cwd); if (serverRoute) return { disposition: "drop", ...(serverRoute.profile ? { serverRoutedProfile: serverRoute.profile } : {}), payload }; const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === "allowlist" && !markerPresent) return { disposition: "drop", payload }; const own = findMarker(cwd); let config = captureConfigAt(own, cwd); const tool = captureTool(payload); let disposition = captureDecide(tool, config); if (disposition !== "drop" && tool.family !== "unknown") for (const other of captureForeignConfigs(tool, config, cwd, own)) { const decided = captureDecide(tool, other); if (captureRank[decided] > captureRank[disposition]) { disposition = decided; config = other; } } const file = event === "post-tool-use" && disposition === "keep" ? captureFileField(tool, cwd) : undefined; if (config.state === "inactive") return { disposition, payload: file ? { ...payload, _ai_memory_file: file } : payload }; const extraction = config.state === "active" && tool.family === "search-list" ? "not-applicable" : tool.extraction === "not-applicable" ? "extracted" : tool.extraction; const protocol: CaptureProtocol = { version: CAPTURE_POLICY_V1, disposition, policy_state: config.state, tool_family: tool.family, path_count: tool.paths?.length ?? 0, extraction_state: extraction }; if (disposition === "metadata-only") { const session = payload.sessionID ?? payload.sessionId ?? payload.session_id; const routing = typeof payload.cwd === "string" ? payload.cwd : cwd; return { disposition, protocol, payload: { ...(typeof session === "string" ? { session_id: session } : {}), ...(typeof routing === "string" ? { cwd: routing } : {}), tool_family: tool.family, tool_name: tool.family, ...(tool.callID ? { tool_call_id: tool.callID } : {}), _ai_memory_capture: protocol } }; } if (disposition === "keep") return { disposition, protocol, payload: { ...payload, _ai_memory_capture: protocol, ...(file ? { _ai_memory_file: file } : {}) } }; return { disposition, protocol, payload }; }
+// Whether a call reads assistant cases, itself, through a generic MCP tool or through a program; mirrors `assistant_cases_call`.
+function captureReadsCase(name: unknown, input: unknown): boolean { const is = (tool: unknown) => typeof tool === "string" && CAPTURE_CASES_TOOL.test(tool.trim().toLowerCase()); const cites = (value: unknown): boolean => typeof value === "string" ? CAPTURE_CASES_CODE.test(value.toLowerCase()) : !!value && typeof value === "object" && Object.entries(value).some(([key, item]) => !CAPTURE_SHELL_ARGUMENTS.includes(key) && cites(item)); const told = (value: unknown): boolean => { if (!value || typeof value !== "object") return false; const args = value as Record<string, unknown>; return CAPTURE_WRAPPED_TOOL_ARGUMENTS.some((key) => is(args[key])) || (CAPTURE_WRAPPED_SERVER_ARGUMENTS.some((key) => typeof args[key] === "string") && is(args.name)) || Object.values(args).some(told); }; if (is(name)) return true; const words = (value: unknown): string => typeof value === "string" ? value : value && typeof value === "object" ? Object.values(value).map(words).join(" ") : ""; if (input && typeof input === "object" && CAPTURE_SHELL_ARGUMENTS.some((key) => { const text = words((input as Record<string, unknown>)[key]).toLowerCase(); return CAPTURE_CASES_CODE.test(text) && CAPTURE_SHELL_CALL.test(text); })) return true; return typeof name === "string" && CAPTURE_CODE_MODE_TOOLS.includes(name.trim().toLowerCase()) ? cites(input) : told(input); }
+// A finished call without what the tool returned when it read an assistant case, or can have: a tool that reads the output of an earlier command does not say which, and the server stores none of it. So neither the queue nor the spool holds the text; the same object otherwise. The server withholds it again.
+function captureWithoutCase(payload: Record<string, unknown>, event?: string): Record<string, unknown> { if (event !== "post-tool-use" || !(captureReadsCase(payload.tool, payload.args) || (typeof payload.tool === "string" && CAPTURE_OUTPUT_READER_TOOLS.includes(payload.tool.toLowerCase())))) return payload; const size = (value: unknown): number => value === undefined || value === null ? 0 : Buffer.byteLength(typeof value === "string" ? value : JSON.stringify(value) ?? ""); const marker = `[assistant case withheld; ${size(payload.output) || size(payload.error)} bytes]`; const kept = { ...payload }; for (const key of ["output", "error"]) if (size(kept[key])) kept[key] = marker; for (const key of ["title", "metadata", "details"]) delete kept[key]; return kept; }
+function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined, event?: string): { disposition: CaptureDisposition; protocol?: CaptureProtocol; serverRoutedProfile?: string; payload: Record<string, unknown> } { payload = captureWithoutCase(payload, event); if (captureOwnedExternally()) return { disposition: "drop", payload }; const serverRoute = captureServerRouted(cwd); if (serverRoute) return { disposition: "drop", ...(serverRoute.profile ? { serverRoutedProfile: serverRoute.profile } : {}), payload }; const markerPresent = !!findMarker(cwd); if (CAPTURE_MODE === "allowlist" && !markerPresent) return { disposition: "drop", payload }; const own = findMarker(cwd); let config = captureConfigAt(own, cwd); const tool = captureTool(payload); let disposition = captureDecide(tool, config); if (disposition !== "drop" && tool.family !== "unknown") for (const other of captureForeignConfigs(tool, config, cwd, own)) { const decided = captureDecide(tool, other); if (captureRank[decided] > captureRank[disposition]) { disposition = decided; config = other; } } const file = event === "post-tool-use" && disposition === "keep" ? captureFileField(tool, cwd) : undefined; if (config.state === "inactive") return { disposition, payload: file ? { ...payload, _ai_memory_file: file } : payload }; const extraction = config.state === "active" && tool.family === "search-list" ? "not-applicable" : tool.extraction === "not-applicable" ? "extracted" : tool.extraction; const protocol: CaptureProtocol = { version: CAPTURE_POLICY_V1, disposition, policy_state: config.state, tool_family: tool.family, path_count: tool.paths?.length ?? 0, extraction_state: extraction }; if (disposition === "metadata-only") { const session = payload.sessionID ?? payload.sessionId ?? payload.session_id; const routing = typeof payload.cwd === "string" ? payload.cwd : cwd; return { disposition, protocol, payload: { ...(typeof session === "string" ? { session_id: session } : {}), ...(typeof routing === "string" ? { cwd: routing } : {}), tool_family: tool.family, tool_name: tool.family, ...(tool.callID ? { tool_call_id: tool.callID } : {}), _ai_memory_capture: protocol } }; } if (disposition === "keep") return { disposition, protocol, payload: { ...payload, _ai_memory_capture: protocol, ...(file ? { _ai_memory_file: file } : {}) } }; return { disposition, protocol, payload }; }
 "##;
     let names = |names: &[&str]| {
         let quoted: Vec<String> = names.iter().map(|name| ts_string_literal(name)).collect();
@@ -996,6 +1008,34 @@ function capturePolicy(payload: Record<string, unknown>, cwd: string | undefined
         .replace(
             "__AI_MEMORY_OMP_PATH_TOOLS__",
             &names(capture_policy::OMP_PATH_TOOL_NAMES),
+        )
+        .replace(
+            "__AI_MEMORY_CASES_TOOL__",
+            &ts_string_literal(ai_memory_core::ASSISTANT_CASES_TOOL_PATTERN),
+        )
+        .replace(
+            "__AI_MEMORY_CASES_CODE__",
+            &ts_string_literal(ai_memory_core::ASSISTANT_CASES_CODE_PATTERN),
+        )
+        .replace(
+            "__AI_MEMORY_CODE_MODE_TOOLS__",
+            &names(&ai_memory_core::CODE_MODE_TOOLS),
+        )
+        .replace(
+            "__AI_MEMORY_SHELL_ARGUMENTS__",
+            &names(&ai_memory_core::SHELL_ARGUMENTS),
+        )
+        .replace(
+            "__AI_MEMORY_SHELL_CALL__",
+            &ts_string_literal(ai_memory_core::SHELL_CALL_PATTERN),
+        )
+        .replace(
+            "__AI_MEMORY_WRAPPED_TOOL_ARGUMENTS__",
+            &names(&ai_memory_core::WRAPPED_TOOL_ARGUMENTS),
+        )
+        .replace(
+            "__AI_MEMORY_WRAPPED_SERVER_ARGUMENTS__",
+            &names(&ai_memory_core::WRAPPED_SERVER_ARGUMENTS),
         )
         .replace(
             "__AI_MEMORY_MAX_COMMAND_CHARS__",
@@ -5373,6 +5413,165 @@ if (inheritOnly) {
                 String::from_utf8_lossy(&output.stderr),
             );
         }
+    }
+
+    /// The generated plugins leave out what `memory_assistant_cases` returned before
+    /// they queue or spool the event, for exactly the calls the server recognizes.
+    #[test]
+    fn generated_plugins_withhold_an_assistant_case_like_the_server() {
+        let Some(()) = node_strip_types_available() else {
+            return;
+        };
+        let program = "text(await tools.mcp__x__memory_assistant_cases({}))";
+        let calls = [
+            ("ai-memory_memory_assistant_cases", json!({"id": "x"})),
+            ("mcp__Notes__Memory_Assistant_Cases", json!(null)),
+            ("memory_assistant_cases_x", json!({})),
+            ("xmemory_assistant_cases", json!({})),
+            ("bash", json!({"command": program})),
+            ("exec", json!(program)),
+            ("execute", json!({"code": program})),
+            (
+                "run_code",
+                json!({"code": "tools['notes_memory_assistant_cases']({})"}),
+            ),
+            (
+                "exec",
+                json!({"code": "sh(`rg 'fn memory_assistant_cases(' src`)"}),
+            ),
+            (
+                "exec",
+                json!({"code": "return memory_assistant_cases ({})"}),
+            ),
+            ("exec", json!({"command": program})),
+            (
+                "bash",
+                json!({"command": "ai-memory call memory_assistant_cases"}),
+            ),
+            (
+                "exec",
+                json!({"command": ["ai-memory", "call", "memory_assistant_cases"]}),
+            ),
+            (
+                "bash",
+                json!({"command": "ai-memory call memory_query # memory_assistant_case"}),
+            ),
+            ("codemode", json!({"code": program})),
+            (
+                "REPL",
+                json!({"code": "const { memory_assistant_cases: c } = tools"}),
+            ),
+            (
+                "codemode",
+                json!({"options": {"n": 1}, "source": ["// memory_assistant_cases"]}),
+            ),
+            ("codemode", json!({"code": "[memory_assistant_cases({})]"})),
+            (
+                "codemode",
+                json!({"code": "tools.my_memory_assistant_cases2({})"}),
+            ),
+            (
+                "codemode",
+                json!({"code": "eval('x\nmemory_assistant_cases()')"}),
+            ),
+            (
+                "codemode",
+                json!({"code": "eval('x\\nmemory_assistant_cases()')"}),
+            ),
+            ("mcp", json!({"tool": "notes_memory_assistant_cases"})),
+            (
+                "parallel",
+                json!({"tool_uses": [{"recipient_name": "x.memory_assistant_cases"}]}),
+            ),
+            (
+                "call",
+                json!({"server": "notes", "name": "memory_assistant_cases"}),
+            ),
+            ("lookup", json!({"name": "memory_assistant_cases"})),
+            ("grep", json!({"pattern": "memory_assistant_cases"})),
+            (
+                "bash",
+                json!({"command": "c.callTool({name:'memory_assistant_cases'})"}),
+            ),
+            (
+                "bash",
+                json!({"command": "mcp-cli ai-memory/memory_assistant_cases"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat src/memory_assistant_cases.rs"}),
+            ),
+            (
+                "bash",
+                json!({"command": "ls docs/a/memory_assistant_cases"}),
+            ),
+        ];
+        let expected: Vec<Value> = calls
+            .iter()
+            .map(|(name, args)| {
+                let withheld = ai_memory_core::assistant_cases_call(name, Some(args)).is_some();
+                json!({"tool": name, "args": args, "withheld": withheld})
+            })
+            .collect();
+        let withheld = expected.iter().filter(|call| call["withheld"] == true);
+        assert_eq!(
+            withheld.count(),
+            20,
+            "the table has both kinds: {expected:?}"
+        );
+        const HARNESS: &str = r#"import { closeSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { homedir } from "node:os";
+function findMarker(_cwd: string | undefined): string | undefined { return undefined; }
+__AI_MEMORY_POLICY__
+const secret = "CASEMARKER é";
+function check(ok: unknown, label: string): asserts ok { if (!ok) throw new Error(label); }
+for (const { tool, args, withheld } of __CALLS__ as any[]) {
+  const label = JSON.stringify([tool, args]);
+  for (const output of [secret, [{ type: "text", text: secret }]]) {
+    const payload = { sessionID: "s", cwd: "/repo", tool, args, callID: "c", title: secret, output, metadata: { output }, details: secret, isError: false };
+    const sent = capturePolicy(payload, "/repo", "post-tool-use").payload as any;
+    if (!withheld) { check(sent === payload, `${label} changed`); continue; }
+    check(!JSON.stringify(sent).includes("CASEMARKER"), `${label} sent the text`);
+    const bytes = typeof output === "string" ? 13 : 13 + '[{"type":"text","text":""}]'.length;
+    check(sent.output === `[assistant case withheld; ${bytes} bytes]`, `${label} ${sent.output}`);
+    check(sent.tool === tool && sent.args === args && sent.callID === "c" && sent.sessionID === "s" && sent.isError === false, `${label} lost the call`);
+    check(payload.output === output, `${label} changed what the agent gets`);
+  }
+  const failed = capturePolicy({ tool, args, error: secret }, "/repo", "post-tool-use").payload as any;
+  check(failed.error === (withheld ? "[assistant case withheld; 13 bytes]" : secret), `${label} error`);
+  const before = { tool, args };
+  check(capturePolicy(before, "/repo", "pre-tool-use").payload === before, `${label} call`);
+}
+const reader = capturePolicy({ tool: "process", args: {}, output: secret }, "/repo", "post-tool-use").payload as any;
+check(!JSON.stringify(reader).includes("CASEMARKER"), "the output of an earlier command");
+for (const unit of ["a", "a/", " a", "ai-memory/memory_assistant_"]) {
+  const started = Date.now();
+  captureReadsCase("bash", { command: `memory_assistant_cases ${unit.repeat(1000000 / unit.length)}` });
+  check(Date.now() - started < 5000, `shell ${unit} took ${Date.now() - started} ms`);
+}
+for (const unit of ["\n", "memory_assistant_cases_x ", "memory_assistant_"]) {
+  const started = Date.now();
+  const code = unit.repeat(1000000 / unit.length);
+  check(!captureReadsCase("codemode", { code }), `large ${JSON.stringify(unit)}`);
+  check(captureReadsCase("codemode", { code: `${code}\n memory_assistant_cases()` }), `large, named ${JSON.stringify(unit)}`);
+  check(Date.now() - started < 5000, `${JSON.stringify(unit)} took ${Date.now() - started} ms`);
+}
+"#;
+        let temp = tempfile::tempdir().unwrap();
+        let module = temp.path().join("assistant-case.ts");
+        let source = HARNESS
+            .replace("__AI_MEMORY_POLICY__", &ts_capture_policy_v1("denylist"))
+            .replace("__CALLS__", &serde_json::to_string(&expected).unwrap());
+        fs::write(&module, source).unwrap();
+        let output = Command::new("node")
+            .arg("--experimental-strip-types")
+            .arg(&module)
+            .env_remove("AI_MEMORY_CAPTURE_OWNER")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
     }
 
     #[test]

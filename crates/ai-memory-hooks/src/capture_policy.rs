@@ -1757,7 +1757,7 @@ fn agent_family(agent: AgentKind, name: &str) -> ToolFamily {
 /// Whether a tool returns output of a command started by an earlier call
 /// ([`OUTPUT_READER_TOOL_NAMES`]). That command's own event may have been
 /// dropped, so its output must not come back through these.
-fn reads_earlier_output(name: &str) -> bool {
+pub(crate) fn reads_earlier_output(name: &str) -> bool {
     OUTPUT_READER_TOOL_NAMES.contains(&name.to_ascii_lowercase().as_str())
 }
 

@@ -1008,6 +1008,9 @@ impl HookEnvelope {
         // nothing below may read them as the prompt.
         crate::gemini::strip_gemini_prompt_expansion(agent, &mut raw);
         let context = hook_payload_context_for_agent(agent, &raw);
+        // The text of an assistant case has a period of its own, which no
+        // observation has: from here on only its marker exists.
+        let case = crate::assistant_cases::withhold_assistant_case(&mut raw, agent, event);
         let session_id = context
             .session_id
             .or_else(|| query.session_id.filter(|s| !s.is_empty()));
@@ -1116,11 +1119,13 @@ impl HookEnvelope {
             })
         };
         let body_excerpt = if closed_tool_event {
-            safe_tool_body(event, tool_metadata.as_ref(), agent, &raw).or_else(|| {
-                (event == HookEvent::PostToolUse && agent == AgentKind::OpenCode)
-                    .then(|| legacy_tool_body(event, agent, &raw))
-                    .flatten()
-            })
+            safe_tool_body(event, tool_metadata.as_ref(), agent, &raw, case.as_deref()).or_else(
+                || {
+                    (event == HookEvent::PostToolUse && agent == AgentKind::OpenCode)
+                        .then(|| legacy_tool_body(event, agent, &raw))
+                        .flatten()
+                },
+            )
         } else if matches!(event, HookEvent::PreToolUse | HookEvent::PostToolUse) {
             legacy_tool_body(event, agent, &raw)
         } else {
@@ -1504,6 +1509,7 @@ fn safe_tool_body(
     metadata: Option<&ToolObservationMetadata>,
     agent: AgentKind,
     raw: &serde_json::Value,
+    case: Option<&str>,
 ) -> Option<String> {
     let metadata = metadata?;
     let mut summary = format!(
@@ -1527,6 +1533,11 @@ fn safe_tool_body(
         HookEvent::PostToolUse => {
             summary.push_str(TOOL_OUTCOME_LINE_PREFIX);
             summary.push_str(tool_observation_outcome(agent, raw).as_str());
+            if let Some(marker) = case {
+                summary.push_str(TOOL_BODY_SEPARATOR);
+                summary.push_str(marker);
+                return Some(summary);
+            }
             if metadata.tool_family == crate::capture_policy::ToolFamily::Unknown {
                 return Some(summary);
             }
@@ -1840,32 +1851,31 @@ fn value_at_path<'a>(
     Some(value)
 }
 
-fn extraction_candidates(value: &serde_json::Value) -> Vec<&serde_json::Value> {
-    let mut out = Vec::new();
-    push_candidates(&mut out, value);
-    if let Some(payload) = value.get("payload") {
-        push_candidates(&mut out, payload);
-    }
-    if let Some(event) = value.get("event") {
-        push_candidates(&mut out, event);
-    }
-    out
-}
+/// The objects an event can keep its fields in, from the event itself: the one list for
+/// what is recorded and for what is withheld ([`crate::assistant_cases`]).
+pub(crate) const CANDIDATE_OBJECTS: [&[&str]; 15] = [
+    &[],
+    &["properties"],
+    &["properties", "info"],
+    &["info"],
+    &["path"],
+    &["payload"],
+    &["payload", "properties"],
+    &["payload", "properties", "info"],
+    &["payload", "info"],
+    &["payload", "path"],
+    &["event"],
+    &["event", "properties"],
+    &["event", "properties", "info"],
+    &["event", "info"],
+    &["event", "path"],
+];
 
-fn push_candidates<'a>(out: &mut Vec<&'a serde_json::Value>, value: &'a serde_json::Value) {
-    out.push(value);
-    if let Some(properties) = value.get("properties") {
-        out.push(properties);
-        if let Some(info) = properties.get("info") {
-            out.push(info);
-        }
-    }
-    if let Some(info) = value.get("info") {
-        out.push(info);
-    }
-    if let Some(path) = value.get("path") {
-        out.push(path);
-    }
+pub(crate) fn extraction_candidates(
+    value: &serde_json::Value,
+) -> impl Iterator<Item = &serde_json::Value> {
+    let at = move |path: &&[&str]| path.iter().try_fold(value, |value, key| value.get(*key));
+    CANDIDATE_OBJECTS.iter().filter_map(at)
 }
 
 fn best_title_hint(event: HookEvent, agent: AgentKind, raw: &serde_json::Value) -> Option<String> {
@@ -2179,7 +2189,7 @@ pub fn compact_tool_payload_for_client(
     if !matches!(event, HookEvent::PostToolUse | HookEvent::PreToolUse) {
         return false;
     }
-    let mut changed = false;
+    let mut changed = crate::assistant_cases::withhold_for_client(raw, agent, event);
     if event == HookEvent::PostToolUse {
         changed |= compact_post_tool_output(raw, agent, sanitizer);
     }

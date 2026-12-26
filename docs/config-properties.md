@@ -380,7 +380,7 @@ The turns of the web assistant that go wrong, kept for diagnosis in `cases/assis
 
 | Key | Default | Env equivalent | Purpose |
 | --- | --- | --- | --- |
-| `enabled` | `false` | `AI_MEMORY_ASSISTANT_CASES__ENABLED` | Keep the turns that end in an error, have a step cut at its token limit, take longer than `slow_ms`, or answer without having found what was asked. While it is `false` nothing is kept and no file is created. Turned off later, the server still deletes on time the cases it has. |
+| `enabled` | `false` | `AI_MEMORY_ASSISTANT_CASES__ENABLED` | Keep the turns that end in an error, have a step cut at its token limit, take longer than `slow_ms`, or answer without having found what was asked. While it is `false` nothing is kept, no file is created and the MCP tool `memory_assistant_cases` does not exist. Turned off later, the server still deletes on time the cases it has. |
 | `retention_days` | `30` | `AI_MEMORY_ASSISTANT_CASES__RETENTION_DAYS` | Days after which a case is deleted. 1 to 3650. |
 | `max_per_day` | `50` | `AI_MEMORY_ASSISTANT_CASES__MAX_PER_DAY` | The most cases one day (UTC) keeps, for the whole server. Those that are only slow or without what was asked take at most half of it. The others are only counted. 1 to 10000. |
 | `slow_ms` | `20000` | `AI_MEMORY_ASSISTANT_CASES__SLOW_MS` | Milliseconds a turn may take before it is a case. 1 to 3600000. |

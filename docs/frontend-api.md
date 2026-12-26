@@ -1734,6 +1734,54 @@ deleted from it; once it opens, that comes first. A case is written after the la
 the turn, one at a time and with at most 16 waiting, so a server that stops at that moment
 may lose some.
 
+An agent reads the same cases over MCP with `memory_assistant_cases`: the list without `id`
+(`limit`, `cursor`), one case with it. The fields are the ones above, after a
+`security_notice`, and who reads what is decided by the same function, from the key the agent
+uses. What differs from the routes:
+
+- An `id`, `cursor` or `limit` that is not valid is refused with the name of the field, also
+  a `limit` out of 1 to 100. A case that does not exist and one of somebody else are both
+  `case not found`.
+- A case whose answer would pass 64,000 characters has its longest texts cut, each with a visible marker. The
+  answer has `truncated` and `total_chars`, the size before the cut; `case.truncated` is
+  still about what was left out when the case was kept. The route has the whole case.
+- The tool only reads. Marking a case as analyzed is done on the web screen.
+- While `[assistant_cases]` is off, the tool is not in `tools/list`, and calling it is an
+  error with `"code": "disabled"`. With the file `unavailable`, the error says so. The `core`
+  tool profile and `serve --transport stdio` do not have it.
+
+Reading a case makes no page, observation or summary in the server, and the captures of the
+session leave its text out, except in the places listed below. The hooks, the workstream ledger of `ai-memory run` and `backfill`
+record the call and how it ended, with `[assistant case withheld; N bytes]` in the place of
+what the tool returned, whatever name the agent gives the server.
+
+The same holds for a program that calls the tool (Code Mode: `exec`, `execute`, `run_code`,
+`execute_code`, `browser_exec`, `codemode` and `REPL`). Its whole output is withheld when the
+name is in its text as a whole word, so a program that only mentions it, such as a search for
+it in code, loses its output too. A shell command counts when it names the tool and has the
+word `call` or `callTool`, as in `ai-memory call memory_assistant_cases`, or when the name
+follows a server and one slash, as in `mcp-cli ai-memory/memory_assistant_cases`; a search for
+the name in a shell and the path of a file that has it stay. A result that `REPL` hands back later as a message names no
+program and is not stored, whatever it holds. A tool result without a call id is withheld
+only when it cannot be told apart from the case's.
+
+The text can still be in:
+
+- what the agent writes in its own words, in an answer, a file or a memory page;
+- the transcript that the harness keeps on the person's computer, with any file it saves a
+  large result to, and what another tool prints when it reads that file;
+- what a later program prints from a value that an earlier one stored (`load('case')`), since
+  that program does not name the tool, and a program that builds the name while it runs;
+- the workstream ledger and the `backfill` of an Antigravity session, when the agent called
+  the tool from a shell: its transcript has the output and not the command;
+- the workstream ledger, when a program read the case and the `ai-memory` client is older
+  than this tool: the client does that filtering;
+- the output of a shell command that calls the tool through another program with none of the
+  signs above;
+- the provider of the agent's model;
+- the spool of the shell and PowerShell hook scripts, on the person's computer, while an
+  event waits for the server. The native hook and the plugins write the marker there.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session

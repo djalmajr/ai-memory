@@ -51,8 +51,39 @@ pages, of which the answer may keep a short quote. It sends nothing. A case is
 deleted after `retention_days` (30), when its person is deleted, and its text as
 soon as it is marked as analyzed. The person, also after losing access to the
 project, and the administrators can read it, no ai-memory backup includes it,
-and nothing of it reaches search or a model
+and the server puts nothing of it in search or in a prompt of its own
 ([`docs/frontend-api.md`](docs/frontend-api.md#423-assistant-cases)).
+
+With it on, an agent reads the same cases, with the key of a person and as far
+as that person may, through the MCP tool `memory_assistant_cases`. From there the
+text of the case goes to the provider of that agent's model and stays in the
+transcript that its harness keeps on the person's computer. ai-memory captures the
+session without it, except in the places listed below: the hooks, the workstream ledger of `ai-memory run` and
+`backfill` record which tool ran and how it ended, and put a marker with the size in
+the place of what it returned.
+
+When a program calls the tool (Code Mode), its whole output is withheld, and so is
+that of a program that only mentions the name, such as a search for it in code.
+A shell command that calls it, as `ai-memory call` or `mcp-cli server/tool` does,
+counts as well.
+
+These copies can still exist, and none is erased when the case is marked as analyzed,
+ends its period or loses its person:
+
+- what the agent writes in its own words, in an answer, a file or a memory page;
+- what another tool prints from a copy, such as a large result that the harness saved to
+  a file;
+- what a later program prints from a value that an earlier one stored, or a program that
+  builds the name of the tool while it runs;
+- the workstream ledger and the `backfill` of an Antigravity session, when the agent
+  called the tool from a shell: its transcript has the output and not the command;
+- the workstream ledger, when a program read the case and the `ai-memory` client is
+  older than this tool: the client does that filtering;
+- the output of a shell command that calls the tool through another program and has
+  neither the word `call` or `callTool` nor the name after a server and one slash;
+- on the person's computer, the spool of the shell and PowerShell hook scripts, which
+  keep an event as the harness sent it until the server receives it. The native hook and
+  the plugins write the marker there.
 
 ## The opt-in paths that send data externally
 

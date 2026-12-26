@@ -1,5 +1,6 @@
 //! `[assistant_cases]` through the shipped binary: off it leaves nothing, on it
-//! keeps a turn that fails, and neither the log nor a backup has what was asked.
+//! keeps a turn that fails, and neither the log nor a backup has what was asked. An
+//! agent reads that case over MCP with the key of its person, and nobody else's.
 
 /// Spawns servers: seconds, not milliseconds, so the slow tier.
 mod slow {
@@ -153,6 +154,127 @@ mod slow {
         ask(&client, &base).await;
         let (status, body) = get(&client, &format!("{base}/api/v1/assistant/cases")).await;
         assert_eq!((status, &body["code"]), (503, &json!("unavailable")));
+        provider.abort();
+    }
+
+    const ROOT_KEY: &str = "root-key-of-the-cases-e2e";
+
+    /// One MCP request of an agent that has `key`. Its answer.
+    async fn mcp(
+        client: &reqwest::Client,
+        base: &str,
+        key: &str,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let response = client
+            .post(format!("{base}/mcp"))
+            .bearer_auth(key)
+            .header("accept", "application/json, text/event-stream")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        response.json().await.unwrap()
+    }
+
+    /// What the tool of the cases answers to `arguments`.
+    async fn cases(client: &reqwest::Client, base: &str, key: &str, arguments: Value) -> Value {
+        let call = json!({"name": "memory_assistant_cases", "arguments": arguments});
+        let mut answer = mcp(client, base, key, "tools/call", call).await;
+        match answer["result"]["content"][0]["text"].as_str() {
+            Some(text) => serde_json::from_str(text).unwrap(),
+            None => answer["error"].take(),
+        }
+    }
+
+    async fn admin(client: &reqwest::Client, url: String, body: Value) -> Value {
+        let request = client.post(url).bearer_auth(ROOT_KEY).json(&body);
+        let response = request.send().await.unwrap();
+        let status = response.status();
+        let text = response.text().await.unwrap();
+        assert!(status.is_success(), "{status} {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_agent_reads_over_mcp_the_case_of_its_person_and_of_nobody_else() {
+        // A refusal that no retry waits for.
+        let router = Router::new().fallback(|| async { StatusCode::BAD_REQUEST });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+        let provider = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let client = reqwest::Client::new();
+        let start = |port, enabled: &str| {
+            let mut cmd = serve(root, port, &upstream);
+            cmd.env("AI_MEMORY_AUTH_TOKEN", ROOT_KEY)
+                .env("AI_MEMORY_AUTH__TOKEN_PEPPER", "pepper-of-the-cases-e2e")
+                .env("AI_MEMORY_ASSISTANT_CASES__ENABLED", enabled);
+            cmd
+        };
+
+        let log = root.join("off.log");
+        let (server, base) = start_serve(&client, &log, |port| start(port, "false")).await;
+        let list = mcp(&client, &base, ROOT_KEY, "tools/list", json!({})).await;
+        assert!(list["result"]["tools"].is_array(), "{list}");
+        assert!(!list.to_string().contains("memory_assistant_cases"));
+        let refused = cases(&client, &base, ROOT_KEY, json!({})).await;
+        assert_eq!(refused["data"]["code"], "disabled", "{refused}");
+        drop(server);
+
+        let log = root.join("on.log");
+        let (_server, base) = start_serve(&client, &log, |port| start(port, "true")).await;
+        let mut keys = Vec::new();
+        for name in ["alice", "walt"] {
+            let person = json!({"username": name});
+            admin(&client, format!("{base}/admin/human-users"), person).await;
+            let key = json!({"username": name, "label": "agent"});
+            let key = admin(&client, format!("{base}/admin/api-credentials"), key).await;
+            keys.push(key["token"].as_str().unwrap().to_owned());
+        }
+        let list = mcp(&client, &base, &keys[0], "tools/list", json!({})).await;
+        assert!(list.to_string().contains("memory_assistant_cases"));
+
+        let turn = json!({"messages": [{"role": "user", "text": ASKED}]});
+        let turn = client
+            .post(format!("{base}/api/v1/assistant/turn"))
+            .bearer_auth(&keys[0])
+            .json(&turn);
+        let said = turn.send().await.unwrap().text().await.unwrap();
+        assert!(said.contains("provider_error"), "{said}");
+        let mut hers = Value::Null;
+        for _ in 0..200 {
+            hers = cases(&client, &base, &keys[0], json!({})).await;
+            if hers["cases"][0].is_object() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(hers["cases"][0]["reasons"], json!(["error"]), "{hers}");
+        assert!(hers["security_notice"].is_string());
+        let id = &hers["cases"][0]["id"];
+        let case = cases(&client, &base, &keys[0], json!({"id": id})).await;
+        assert_eq!(case["case"]["question"]["text"], ASKED);
+        assert!(case["security_notice"].is_string());
+
+        // Somebody else has nothing, and an administrator has it.
+        let his = cases(&client, &base, &keys[1], json!({})).await;
+        assert_eq!(his["cases"], json!([]), "{his}");
+        let other = json!({"id": id});
+        let other = cases(&client, &base, &keys[1], other).await;
+        let missing = json!({"id": "019b0000-0000-7000-8000-000000000000"});
+        let missing = cases(&client, &base, &keys[1], missing).await;
+        assert_eq!(other["message"], "case not found");
+        assert_eq!(other, missing);
+        let all = cases(&client, &base, ROOT_KEY, json!({"id": id})).await;
+        assert_eq!(all["case"]["question"]["text"], ASKED);
+        assert_eq!(all["analyzed_at"], Value::Null, "reading marked it");
         provider.abort();
     }
 }

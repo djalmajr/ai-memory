@@ -8,6 +8,13 @@
 pub mod active_project;
 pub mod actor;
 pub mod agent_backup;
+mod assistant_cases;
+pub use assistant_cases::{
+    ASSISTANT_CASES_CODE_PATTERN, ASSISTANT_CASES_TOOL, ASSISTANT_CASES_TOOL_PATTERN,
+    AssistantCasesCall, CODE_MODE_TOOLS, SHELL_ARGUMENTS, SHELL_CALL_PATTERN,
+    WRAPPED_SERVER_ARGUMENTS, WRAPPED_TOOL_ARGUMENTS, assistant_cases_call,
+    is_assistant_cases_tool, is_withheld_case_marker, runs_programs, withheld_case_marker,
+};
 pub mod auto_improve_approval;
 pub mod compaction_recap;
 pub mod error;

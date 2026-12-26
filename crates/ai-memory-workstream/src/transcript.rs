@@ -23,7 +23,8 @@ use uuid::Uuid;
 use crate::{ManagedHarness, clean_path};
 
 const MAX_SCAN_FILES: usize = 50_000;
-const MAX_EVENT_BYTES: usize = 128 * 1024;
+/// The longest content an exported event keeps; the rest is cut.
+pub const MAX_EVENT_BYTES: usize = 128 * 1024;
 const MAX_SESSION_HEADER_BYTES: usize = 128 * 1024;
 const MAX_SOURCE_RECORD_BYTES: usize = 1024 * 1024;
 const MAX_EXPORTED_EVENTS: usize = 4_096;

@@ -2589,9 +2589,7 @@ fn is_harness_self_maintenance(env: &HookEnvelope) -> bool {
 /// code made arrive as their own tool events, so it is accepted (202) and
 /// stored nowhere. A typed prompt carries no `source`.
 fn is_code_mode_poll_event(env: &HookEnvelope) -> bool {
-    env.agent == AgentKind::ClaudeCode
-        && env.event == HookEvent::UserPrompt
-        && env.raw.get("source").and_then(serde_json::Value::as_str) == Some("poll_event")
+    crate::assistant_cases::is_code_mode_result(env.agent, env.event, &env.raw)
 }
 
 /// Decide whether to accept-but-drop this event under `drop_subagent_captures`,
