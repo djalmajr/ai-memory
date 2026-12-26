@@ -372,7 +372,9 @@ fn store(
             let db = root.join(format!("conversations/{UUID}.db"));
             std::fs::create_dir_all(db.parent().unwrap()).unwrap();
             let slashed = cwd.to_string_lossy().replace('\\', "/");
-            let uri = format!("file:///{}", slashed.trim_start_matches('/'));
+            // A canonical path on Windows starts with `\\?\`, which `agy` never records.
+            let slashed = slashed.trim_start_matches("//?/").trim_start_matches('/');
+            let uri = format!("file:///{slashed}");
             let blob = protobuf(1, &protobuf(1, uri.as_bytes()));
             let connection = Connection::open(&db).unwrap();
             connection
