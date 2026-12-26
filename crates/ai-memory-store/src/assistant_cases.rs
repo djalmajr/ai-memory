@@ -18,10 +18,16 @@
 //! One thread has the file open and does all the work on it, so that a file that
 //! somebody else holds makes nobody but that thread wait. The turns that wait for
 //! it are few and counted: see [`AssistantCases::submit`].
+//!
+//! A person may also say that an answer was good or bad. For that the turns that
+//! ended with an answer stay a while in memory ([`AssistantCases::remember`]), and
+//! [`AssistantCases::rate`] makes a case of a bad one, on the same thread, so that
+//! two votes, a vote and a sweep, or a vote and a mark never meet half way.
 
 mod page_text;
+mod recent;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,13 +43,15 @@ use tokio::sync::oneshot;
 
 use self::page_text::Pages;
 pub use self::page_text::left_out;
+use self::recent::{Counted, Recent, RecentTurn, Votes};
+pub use self::recent::{RECENT_MAX_BYTES, RECENT_PER_PERSON};
 use crate::{ReaderPool, StoreError, StoreResult};
 
 /// The directory of the file, directly under the data directory. Backups leave
 /// it out and a reset wipes it.
 pub const CASES_DIR: &str = "cases";
 const CASES_FILE: &str = "assistant-cases.sqlite";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// Turns that wait for the file. The others are only counted.
 const WAITING_TURNS: usize = 16;
 /// Requests that wait for the file.
@@ -51,10 +59,18 @@ const WAITING_REQUESTS: usize = 32;
 /// How long a request waits for its answer, and the file for whoever holds it.
 const PATIENCE: Duration = Duration::from_secs(5);
 const DAY_US: i64 = 24 * 60 * 60 * 1_000_000;
+/// How many days, today included, the longer count of the votes covers.
+const VOTE_DAYS: i64 = 30;
+/// How often the thread looks for turns in memory that are past their period, at
+/// least. The machine may sleep, and then the wait takes longer than the clock.
+const EXPIRY_CHECK: Duration = Duration::from_secs(60);
 
 /// The most bytes the text of one case takes, as the JSON that is stored.
 pub const CASE_MAX_BYTES: usize = 256 * 1024;
-/// What [`CASE_MAX_BYTES`] keeps for names, numbers and punctuation of the JSON.
+/// The most characters of the comment of a vote.
+pub const COMMENT_MAX_CHARS: usize = 1_000;
+/// What [`CASE_MAX_BYTES`] keeps for names, numbers and punctuation of the JSON, and
+/// for the comment, which comes after the rest was measured.
 const STRUCTURE_BYTES: usize = 48 * 1024;
 /// The most entries of each list of a case.
 const MAX_ENTRIES: usize = 64;
@@ -84,16 +100,25 @@ CREATE TABLE days (
     day TEXT PRIMARY KEY,
     recorded INTEGER NOT NULL DEFAULT 0,
     minor INTEGER NOT NULL DEFAULT 0,
-    discarded INTEGER NOT NULL DEFAULT 0
+    discarded INTEGER NOT NULL DEFAULT 0,
+    good INTEGER NOT NULL DEFAULT 0,
+    bad INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE removed_owners (owner TEXT PRIMARY KEY, at_us INTEGER NOT NULL);
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 ";
 
 /// What the first version lacked.
 const FROM_THE_FIRST: &str = "
 ALTER TABLE days ADD COLUMN minor INTEGER NOT NULL DEFAULT 0;
 PRAGMA user_version = 2;
+";
+
+/// What the second version lacked.
+const FROM_THE_SECOND: &str = "
+ALTER TABLE days ADD COLUMN good INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE days ADD COLUMN bad INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 3;
 ";
 
 /// `[assistant_cases]`: whether the server keeps the turns of the web assistant
@@ -113,6 +138,9 @@ pub struct CaseSettings {
     pub max_per_day: u32,
     /// A turn that takes longer than this is a case.
     pub slow_ms: u64,
+    /// Minutes a person has to say that an answer was good or bad, in which the turn
+    /// stays in memory. 0 turns that off.
+    pub feedback_minutes: u32,
 }
 
 impl Default for CaseSettings {
@@ -122,6 +150,7 @@ impl Default for CaseSettings {
             retention_days: 30,
             max_per_day: 50,
             slow_ms: 20_000,
+            feedback_minutes: 60,
         }
     }
 }
@@ -132,18 +161,35 @@ impl CaseSettings {
     /// # Errors
     /// The message names the key and what it takes.
     pub fn validate(&self) -> Result<(), String> {
-        for (key, value, max) in [
-            ("retention_days", u64::from(self.retention_days), 3_650),
-            ("max_per_day", u64::from(self.max_per_day), 10_000),
-            ("slow_ms", self.slow_ms, 3_600_000),
+        for (key, value, min, max) in [
+            ("retention_days", u64::from(self.retention_days), 1, 3_650),
+            ("max_per_day", u64::from(self.max_per_day), 1, 10_000),
+            ("slow_ms", self.slow_ms, 1, 3_600_000),
+            // No longer than the shortest period of a case.
+            (
+                "feedback_minutes",
+                u64::from(self.feedback_minutes),
+                0,
+                1_440,
+            ),
         ] {
-            if !(1..=max).contains(&value) {
+            if !(min..=max).contains(&value) {
                 return Err(format!(
-                    "assistant_cases.{key} must be from 1 to {max}; got {value}"
+                    "assistant_cases.{key} must be from {min} to {max}; got {value}"
                 ));
             }
         }
         Ok(())
+    }
+
+    /// How long a turn may be rated. Zero when it may not.
+    fn feedback_period(&self) -> Duration {
+        let minutes = if self.enabled {
+            self.feedback_minutes
+        } else {
+            0
+        };
+        Duration::from_secs(u64::from(minutes) * 60)
     }
 }
 
@@ -158,6 +204,8 @@ pub enum CaseReason {
     Slow,
     /// The turn answered without having found what was asked.
     NotFound,
+    /// The person said that the answer was bad.
+    BadAnswer,
 }
 
 impl CaseReason {
@@ -169,6 +217,7 @@ impl CaseReason {
             Self::StepCut => "step_cut",
             Self::Slow => "slow",
             Self::NotFound => "not_found",
+            Self::BadAnswer => "bad_answer",
         }
     }
 
@@ -181,7 +230,7 @@ impl CaseReason {
 /// Whose a case is, as it is compared. A person of the database is their id,
 /// which a new person of the same name does not have. Any other identity is a
 /// digest, so that no name stays in the file once the text is erased.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CaseOwner(String);
 
 impl CaseOwner {
@@ -214,6 +263,66 @@ impl CaseOwner {
         user.map(Self::user)
             .or_else(|| identity.as_ref().map(Self::identity))
     }
+}
+
+/// Who may rate a turn: exactly who asked. The root key and a server without
+/// sign-in are somebody here, while their cases have no owner; nobody else, an
+/// administrator included, is the same one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaseVoter(String);
+
+impl CaseVoter {
+    /// Who this caller is, from what the sign-in resolved. `None` for one that the
+    /// server cannot tell from others, as a proxy that names nobody.
+    #[must_use]
+    pub fn of_caller(
+        level: Option<AuthLevel>,
+        user: Option<UserId>,
+        actor: Option<&ActorContext>,
+    ) -> Option<Self> {
+        if let Some(CaseOwner(owner)) = CaseOwner::of_caller(level, user, actor) {
+            return Some(Self(owner));
+        }
+        match level.unwrap_or(AuthLevel::Anonymous) {
+            AuthLevel::Root => Some(Self("root".to_owned())),
+            AuthLevel::Anonymous => Some(Self("nobody signs in".to_owned())),
+            AuthLevel::User => None,
+        }
+    }
+}
+
+/// What a person says of an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Rating {
+    /// It only counts.
+    Good,
+    /// The turn is a case.
+    Bad,
+}
+
+/// What became of a vote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rated {
+    /// It counts.
+    Kept {
+        /// The case of the turn, if there is one after this vote.
+        case_id: Option<String>,
+        /// Whether the case has the comment. Never when it was already analyzed.
+        comment_kept: bool,
+    },
+    /// The day has no room for the case of a bad answer. The vote before stays.
+    DayFull,
+    /// The turn is not there, or not of who asks.
+    Gone,
+}
+
+/// A turn that waits in memory for what its person says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rateable {
+    /// What the person rates it by. Nobody can guess it.
+    pub turn_id: String,
+    case_id: String,
 }
 
 /// Which cases a caller may read and mark.
@@ -473,6 +582,71 @@ impl CaseDraft {
     }
 }
 
+/// A case but for its text, which was already filtered.
+struct Turn {
+    case_id: String,
+    owner: Option<CaseOwner>,
+    at_us: i64,
+    /// What the server found by itself.
+    reasons: Vec<CaseReason>,
+    version: &'static str,
+    model: String,
+    duration_ms: i64,
+    model_ms: i64,
+    admission_wait_ms: i64,
+}
+
+impl Turn {
+    /// The turn and its text, both without secrets.
+    fn of(draft: CaseDraft, case_id: String, sanitizer: &Sanitizer) -> (Self, String) {
+        let millis = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let mut model = sanitizer.scrub(&draft.model);
+        model.truncate(model.floor_char_boundary(NAME_BYTES));
+        let turn = Self {
+            case_id,
+            owner: draft.owner.clone(),
+            at_us: draft.at.as_microsecond(),
+            reasons: draft.reasons.clone(),
+            version: draft.version,
+            model,
+            duration_ms: millis(draft.duration_ms),
+            model_ms: millis(draft.model_ms),
+            admission_wait_ms: millis(draft.admission_wait_ms),
+        };
+        (turn, draft.into_body(sanitizer).to_string())
+    }
+
+    fn owner(&self) -> Option<&str> {
+        self.owner.as_ref().map(|CaseOwner(owner)| owner.as_str())
+    }
+
+    fn insert(&self, conn: &Connection, reasons: &str, body: &str) -> StoreResult<()> {
+        conn.execute(
+            "INSERT INTO cases (id, at_us, owner, reasons, version, model, duration_ms, \
+                 model_ms, admission_wait_ms, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                self.case_id,
+                self.at_us,
+                self.owner(),
+                reasons,
+                self.version,
+                self.model,
+                self.duration_ms,
+                self.model_ms,
+                self.admission_wait_ms,
+                body
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn names(reasons: &[CaseReason]) -> String {
+    let names: Vec<&str> = reasons.iter().map(|reason| reason.as_str()).collect();
+    names.join(",")
+}
+
 /// What became of a case that was handed over.
 enum CaseOutcome {
     /// It is in the file.
@@ -532,6 +706,24 @@ pub struct CaseDay {
     pub discarded: i64,
 }
 
+/// How many answers people called good and bad, for the whole server.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct VoteCount {
+    /// Good answers.
+    pub good: i64,
+    /// Bad answers.
+    pub bad: i64,
+}
+
+/// The votes as an administrator sees them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Feedback {
+    /// Of today, in UTC.
+    pub today: VoteCount,
+    /// Of the last 30 days, today included.
+    pub last_30_days: VoteCount,
+}
+
 /// One page of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CasePage {
@@ -541,16 +733,19 @@ pub struct CasePage {
     pub next_cursor: Option<String>,
     /// The count of today, in UTC.
     pub today: CaseDay,
+    /// What people said of the answers.
+    pub feedback: Feedback,
 }
 
 impl CasePage {
     /// The page as the routes and the MCP tool answer it. How much everybody asked
-    /// is not for everybody, so only an administrator gets the count.
+    /// is not for everybody, so only an administrator gets the counts.
     #[must_use]
     pub fn into_answer(self, access: &CaseAccess) -> Value {
         let mut answer = json!({ "cases": self.cases, "next_cursor": self.next_cursor });
         if *access == CaseAccess::All {
             answer["today"] = json!(self.today);
+            answer["feedback"] = json!(self.feedback);
         }
         answer
     }
@@ -581,6 +776,7 @@ impl CaseCursor {
 /// when this is dropped, after the turns that were waiting.
 pub struct AssistantCases {
     settings: CaseSettings,
+    sanitizer: Sanitizer,
     shared: Arc<Shared>,
 }
 
@@ -599,10 +795,11 @@ impl Drop for AssistantCases {
     }
 }
 
-/// What waits for the thread.
-#[derive(Default)]
+/// What the thread shares with who asks it for something. Only the thread takes both
+/// locks, `waiting` first.
 struct Shared {
     waiting: Mutex<Waiting>,
+    recent: Mutex<Recent>,
     wake: Condvar,
 }
 
@@ -610,7 +807,8 @@ struct Shared {
 struct Waiting {
     /// Before the turns: somebody waits for each of them.
     requests: VecDeque<Request>,
-    turns: VecDeque<CaseDraft>,
+    /// Each with the id its case is to have.
+    turns: VecDeque<(CaseDraft, String)>,
     /// Turns that were left out and are in no day of the file yet.
     discarded: i64,
     /// Who waits for everything above to be done.
@@ -646,11 +844,15 @@ impl AssistantCases {
         if !settings.enabled && !path.exists() {
             return Ok(None);
         }
-        let shared = Arc::<Shared>::default();
+        let shared = Arc::new(Shared {
+            waiting: Mutex::default(),
+            recent: Mutex::new(Recent::new(settings.feedback_period())),
+            wake: Condvar::new(),
+        });
         let mut keeper = Keeper {
             path,
             settings,
-            sanitizer,
+            sanitizer: sanitizer.clone(),
             conn: None,
             owed: Vec::new(),
             shared: Arc::clone(&shared),
@@ -658,7 +860,11 @@ impl AssistantCases {
         std::thread::Builder::new()
             .name("assistant-cases".to_owned())
             .spawn(move || keeper.run())?;
-        Ok(Some(Self { settings, shared }))
+        Ok(Some(Self {
+            settings,
+            sanitizer,
+            shared,
+        }))
     }
 
     /// What the operator set.
@@ -670,12 +876,90 @@ impl AssistantCases {
     /// Hand a case over. It never waits: a turn that finds too many others
     /// waiting for the file is only counted.
     pub fn submit(&self, draft: CaseDraft) {
+        self.submit_as(draft, new_case_id());
+    }
+
+    /// [`Self::submit`] of a turn that [`Self::remember`] has: a vote that comes
+    /// before or after it is about the same case.
+    pub fn submit_rateable(&self, draft: CaseDraft, rateable: &Rateable) {
+        self.submit_as(draft, rateable.case_id.clone());
+    }
+
+    /// Whether a person may rate the answers.
+    #[must_use]
+    pub fn takes_feedback(&self) -> bool {
+        !self.settings.feedback_period().is_zero()
+    }
+
+    /// Keep a turn that ended with an answer in memory, for as long as its person may
+    /// rate it. Its text goes through the filter here, on the thread of the caller.
+    /// `None` when it was not kept.
+    #[must_use]
+    pub fn remember(&self, draft: CaseDraft, voter: CaseVoter) -> Option<Rateable> {
+        if !self.takes_feedback() {
+            return None;
+        }
+        // Of random numbers alone, while the id of a case tells its time.
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let (turn, body) = Turn::of(draft, new_case_id(), &self.sanitizer);
+        let case_id = turn.case_id.clone();
+        let (id, now) = (turn_id.clone(), Timestamp::now());
+        let kept = self
+            .shared
+            .recent
+            .lock()
+            .keep(id, voter, Arc::new(turn), body.into(), now);
+        // The thread lets go of it when its period ends, and may be waiting for good.
+        self.wake();
+        kept.then_some(Rateable { turn_id, case_id })
+    }
+
+    /// Say that the answer of a turn was good or bad. Each vote replaces the one
+    /// before, with its comment. A bad one makes the turn a case, or adds the reason
+    /// to the case it already is; a good one takes both back.
+    ///
+    /// # Errors
+    /// The file cannot be written; the vote before stays.
+    pub async fn rate(
+        &self,
+        voter: CaseVoter,
+        turn_id: String,
+        rating: Rating,
+        comment: Option<String>,
+    ) -> StoreResult<Rated> {
+        let comment = comment.map(|comment| self.sanitizer.scrub(&comment));
+        self.ask_keeper(move |keeper| {
+            let recent = keeper
+                .shared
+                .recent
+                .lock()
+                .of(&turn_id, &voter, Timestamp::now());
+            let Some(recent) = recent else {
+                return Ok(Rated::Gone);
+            };
+            let settings = keeper.settings;
+            let (rated, votes) = keeper
+                .work(move |conn, cutoff| vote(conn, cutoff, settings, recent, rating, comment))?;
+            keeper.shared.recent.lock().voted(&turn_id, votes);
+            Ok(rated)
+        })
+        .await
+    }
+
+    /// Have the thread look again at what waits. Under its lock, or it could miss it
+    /// between looking and sleeping.
+    fn wake(&self) {
+        let _waiting = self.shared.waiting.lock();
+        self.shared.wake.notify_one();
+    }
+
+    fn submit_as(&self, draft: CaseDraft, case_id: String) {
         if !self.settings.enabled {
             return;
         }
         let mut waiting = self.shared.waiting.lock();
         if waiting.turns.len() < WAITING_TURNS {
-            waiting.turns.push_back(draft);
+            waiting.turns.push_back((draft, case_id));
             drop(waiting);
             self.shared.wake.notify_one();
         } else {
@@ -731,6 +1015,7 @@ impl AssistantCases {
                 next_cursor: last.map(|(case, at)| format!("{at}.{}", case.id)),
                 cases: found.into_iter().map(|(case, _)| case).collect(),
                 today: day_of(conn, &today())?.0,
+                feedback: feedback(conn)?,
             })
         })
         .await
@@ -755,7 +1040,7 @@ impl AssistantCases {
         access: CaseAccess,
         id: String,
     ) -> StoreResult<Option<CaseDetail>> {
-        self.ask(move |conn, cutoff| {
+        let mark = move |conn: &mut Connection, cutoff: i64, id: &str| {
             let tx = conn.transaction()?;
             let (all, owner) = access.bound();
             tx.execute(
@@ -763,8 +1048,16 @@ impl AssistantCases {
                  WHERE id = ?1 AND (?2 OR owner = ?3) AND at_us >= ?4",
                 params![id, all, owner, cutoff, Timestamp::now().as_microsecond()],
             )?;
-            let marked = find(&tx, cutoff, &access, &id)?;
+            let marked = find(&tx, cutoff, &access, id)?;
             tx.commit()?;
+            Ok(marked)
+        };
+        self.ask_keeper(move |keeper| {
+            let marked = keeper.work(|conn, cutoff| mark(conn, cutoff, &id))?;
+            if marked.is_some() {
+                // Or the next vote would bring the text back.
+                keeper.shared.recent.lock().analyzed(&id);
+            }
             Ok(marked)
         })
         .await
@@ -785,9 +1078,12 @@ impl AssistantCases {
 
     async fn forget(&self, owners: Vec<(CaseOwner, bool)>) -> StoreResult<()> {
         let (reply, answer) = oneshot::channel();
+        // Before the file, which may not open. A vote that is being written is
+        // deleted from it below.
+        self.shared.recent.lock().forget(&owners);
         {
             let mut waiting = self.shared.waiting.lock();
-            waiting.turns.retain(|turn| {
+            waiting.turns.retain(|(turn, _)| {
                 let whose = turn.owner.as_ref();
                 !owners.iter().any(|(owner, _)| Some(owner) == whose)
             });
@@ -815,14 +1111,28 @@ impl AssistantCases {
             }
             let _ = reply.send(keeper.work(purge));
         }))?;
-        for owner in answered(answer).await? {
+        let purged = answered(answer).await;
+        // Those who only have a turn in memory leave too, whatever the file does.
+        let in_memory: BTreeSet<String> = {
+            let recent = self.shared.recent.lock();
+            recent.people().map(str::to_owned).collect()
+        };
+        let (mut owners, mut failed) = match purged {
+            Ok(owners) => (owners, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        owners.extend(in_memory);
+        for owner in owners {
             let id = owner.strip_prefix("id:").and_then(|id| id.parse().ok());
             let Some(id) = id else { continue };
             if users.find_user_by_id(id).await?.is_none() {
-                self.forget(vec![(CaseOwner(owner), true)]).await?;
+                // The others leave the memory also when the file fails for this one.
+                if let Err(error) = self.forget(vec![(CaseOwner(owner), true)]).await {
+                    failed.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// [`Self::sweep`] now and then every `period`, for as long as it is polled.
@@ -842,11 +1152,18 @@ impl AssistantCases {
         &self,
         work: impl FnOnce(&mut Connection, i64) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
+        self.ask_keeper(move |keeper| keeper.work(work)).await
+    }
+
+    async fn ask_keeper<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Keeper) -> StoreResult<T> + Send + 'static,
+    ) -> StoreResult<T> {
         let (reply, answer) = oneshot::channel();
         self.request(Box::new(move |keeper: &mut Keeper| {
             // Not when nobody waits for it any more.
             if !reply.is_closed() {
-                let _ = reply.send(keeper.work(work));
+                let _ = reply.send(work(keeper));
             }
         }))?;
         answered(answer).await
@@ -910,9 +1227,9 @@ impl Keeper {
             if let Some(request) = waiting.requests.pop_front() {
                 drop(waiting);
                 request(self);
-            } else if let Some(turn) = waiting.turns.pop_front() {
+            } else if let Some((turn, case_id)) = waiting.turns.pop_front() {
                 drop(waiting);
-                self.keep(turn);
+                self.keep(turn, case_id);
             } else {
                 for settled in waiting.settled.drain(..) {
                     let _ = settled.send(());
@@ -920,7 +1237,18 @@ impl Keeper {
                 if waiting.closed {
                     return;
                 }
-                shared.wake.wait(&mut waiting);
+                // With `waiting` held, so that a turn that comes now wakes the thread.
+                let expiry = {
+                    let (mut recent, now) = (shared.recent.lock(), Timestamp::now());
+                    recent.expire(now);
+                    recent.next_expiry(now)
+                };
+                match expiry {
+                    Some(left) => {
+                        shared.wake.wait_for(&mut waiting, left.min(EXPIRY_CHECK));
+                    }
+                    None => shared.wake.wait(&mut waiting),
+                }
             }
         }
     }
@@ -990,9 +1318,17 @@ impl Keeper {
 
     /// Filter a turn and write it. Nobody waits for it: a failure is a warning,
     /// which has nothing of what was said, and one more in the count.
-    fn keep(&mut self, draft: CaseDraft) {
+    fn keep(&mut self, draft: CaseDraft, case_id: String) {
         let (settings, sanitizer) = (self.settings, self.sanitizer.clone());
-        let kept = self.work(move |conn, cutoff| record(conn, cutoff, settings, &sanitizer, draft));
+        let discarded = self.shared.recent.lock().was_discarded(&case_id);
+        let id = case_id.clone();
+        let kept = self.work(move |conn, cutoff| {
+            let (turn, body) = Turn::of(draft, id, &sanitizer);
+            record(conn, cutoff, settings, &turn, &body, discarded)
+        });
+        if matches!(kept, Ok(CaseOutcome::Discarded)) {
+            self.shared.recent.lock().discarded(&case_id, &today());
+        }
         match kept {
             Ok(CaseOutcome::Recorded) => tracing::info!("assistant case recorded"),
             Ok(CaseOutcome::Discarded) => {
@@ -1026,7 +1362,11 @@ fn open_file(path: &Path, create: bool) -> StoreResult<Connection> {
     let tx = conn.transaction()?;
     match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
         0 => tx.execute_batch(SCHEMA)?,
-        1 => tx.execute_batch(FROM_THE_FIRST)?,
+        1 => {
+            tx.execute_batch(FROM_THE_FIRST)?;
+            tx.execute_batch(FROM_THE_SECOND)?;
+        }
+        2 => tx.execute_batch(FROM_THE_SECOND)?,
         SCHEMA_VERSION => {}
         newer => {
             return Err(StoreError::InvalidState(format!(
@@ -1045,75 +1385,221 @@ fn open_file(path: &Path, create: bool) -> StoreResult<Connection> {
     Ok(conn)
 }
 
+/// Write a case that the server found. `discarded` when a vote on the turn already
+/// counted it as left out.
 fn record(
     conn: &mut Connection,
     cutoff: i64,
     settings: CaseSettings,
-    sanitizer: &Sanitizer,
-    draft: CaseDraft,
+    turn: &Turn,
+    body: &str,
+    discarded: bool,
 ) -> StoreResult<CaseOutcome> {
-    let at_us = draft.at.as_microsecond();
-    if at_us < cutoff {
-        return Ok(CaseOutcome::Refused);
-    }
-    let owner = draft.owner.clone().map(|CaseOwner(owner)| owner);
-    let minor = draft.reasons.iter().all(|reason| reason.is_minor());
-    let reasons: Vec<&str> = draft.reasons.iter().map(|reason| reason.as_str()).collect();
-    let version = draft.version;
-    let millis = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
-    let (duration, model_time, wait) = (
-        millis(draft.duration_ms),
-        millis(draft.model_ms),
-        millis(draft.admission_wait_ms),
-    );
-    let mut model = sanitizer.scrub(&draft.model);
-    model.truncate(model.floor_char_boundary(NAME_BYTES));
-    let body = draft.into_body(sanitizer).to_string();
-
     let tx = conn.transaction()?;
-    let removed: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM removed_owners WHERE owner = ?1)",
-        params![owner],
-        |row| row.get(0),
-    )?;
-    if removed {
+    if refused(&tx, cutoff, turn)? {
         return Ok(CaseOutcome::Refused);
     }
-    let today = today();
-    let (day, minors) = day_of(&tx, &today)?;
-    let most = i64::from(settings.max_per_day);
-    let kept = day.recorded < most && (!minor || minors < most / 2);
+    if row_of(&tx, &turn.case_id)?.is_some() {
+        // A vote was faster, and its case has these reasons too.
+        return Ok(CaseOutcome::Recorded);
+    }
+    let minor = turn.reasons.iter().all(|reason| reason.is_minor());
+    let kept = has_room(&tx, settings, minor)?;
     count(
         &tx,
-        &today,
+        &today(),
         i64::from(kept),
         i64::from(kept && minor),
-        i64::from(!kept),
+        i64::from(!kept && !discarded),
     )?;
     if kept {
-        tx.execute(
-            "INSERT INTO cases (id, at_us, owner, reasons, version, model, duration_ms, \
-                 model_ms, admission_wait_ms, body) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![
-                uuid::Uuid::now_v7().to_string(),
-                at_us,
-                owner,
-                reasons.join(","),
-                version,
-                model,
-                duration,
-                model_time,
-                wait,
-                body
-            ],
-        )?;
+        turn.insert(&tx, &names(&turn.reasons), body)?;
     }
     tx.commit()?;
     Ok(if kept {
         CaseOutcome::Recorded
     } else {
         CaseOutcome::Discarded
+    })
+}
+
+/// Whether the period of the turn ended or its person was deleted.
+fn refused(conn: &Connection, cutoff: i64, turn: &Turn) -> StoreResult<bool> {
+    if turn.at_us < cutoff {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM removed_owners WHERE owner = ?1)",
+        params![turn.owner()],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether today takes one more case.
+fn has_room(conn: &Connection, settings: CaseSettings, minor: bool) -> StoreResult<bool> {
+    let (day, minors) = day_of(conn, &today())?;
+    let most = i64::from(settings.max_per_day);
+    Ok(day.recorded < most && (!minor || minors < most / 2))
+}
+
+/// Whether the case is in the file, and then whether it was analyzed.
+fn row_of(conn: &Connection, id: &str) -> StoreResult<Option<bool>> {
+    Ok(conn
+        .query_row(
+            "SELECT analyzed_at_us IS NOT NULL FROM cases WHERE id = ?1",
+            params![id],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Do what a vote says, all of it or nothing. What became of it, and what the votes
+/// on the turn did until now.
+fn vote(
+    conn: &mut Connection,
+    cutoff: i64,
+    settings: CaseSettings,
+    recent: RecentTurn,
+    rating: Rating,
+    comment: Option<String>,
+) -> StoreResult<(Rated, Votes)> {
+    let RecentTurn {
+        turn,
+        body,
+        mut votes,
+    } = recent;
+    let id = turn.case_id.as_str();
+    let tx = conn.transaction()?;
+    if refused(&tx, cutoff, &turn)? {
+        return Ok((Rated::Gone, votes));
+    }
+    let row = row_of(&tx, id)?;
+    let mut comment_kept = false;
+    let mut case_id = None;
+    match rating {
+        Rating::Bad => {
+            let mut reasons = turn.reasons.clone();
+            reasons.push(CaseReason::BadAnswer);
+            let reasons = names(&reasons);
+            // An analyzed case takes the reason and no text.
+            if row == Some(true) {
+                tx.execute(
+                    "UPDATE cases SET reasons = ?2 WHERE id = ?1",
+                    params![id, reasons],
+                )?;
+            } else {
+                let Some(body) = &body else {
+                    return Ok((Rated::Gone, votes));
+                };
+                comment_kept = comment.is_some();
+                let body = commented(body, comment)?;
+                if row.is_some() {
+                    tx.execute(
+                        "UPDATE cases SET reasons = ?2, body = ?3 WHERE id = ?1",
+                        params![id, reasons, body],
+                    )?;
+                } else {
+                    let today = today();
+                    if !has_room(&tx, settings, false)? {
+                        // However often the person tries, it is one turn.
+                        if votes.discarded_on.is_none() {
+                            count(&tx, &today, 0, 0, 1)?;
+                            tx.commit()?;
+                            votes.discarded_on = Some(today);
+                        }
+                        return Ok((Rated::DayFull, votes));
+                    }
+                    count(&tx, &today, 1, 0, 0)?;
+                    if let Some(day) = votes.discarded_on.take() {
+                        count(&tx, &day, 0, 0, -1)?;
+                    }
+                    turn.insert(&tx, &reasons, &body)?;
+                    votes.recorded_on = Some(today);
+                }
+            }
+            case_id = Some(id.to_owned());
+        }
+        // The case stays only for what the server found, without what the person
+        // wrote. An analyzed one has no text to erase, and stays as the mark that no
+        // text comes back.
+        Rating::Good if row == Some(false) => {
+            if turn.reasons.is_empty() {
+                tx.execute("DELETE FROM cases WHERE id = ?1", params![id])?;
+                // Its place too, or votes back and forth would use up the day.
+                if let Some(day) = votes.recorded_on.take() {
+                    count(&tx, &day, -1, 0, 0)?;
+                }
+            } else {
+                let reasons = names(&turn.reasons);
+                tx.execute(
+                    "UPDATE cases SET reasons = ?2, body = json_remove(body, '$.comment') \
+                     WHERE id = ?1",
+                    params![id, reasons],
+                )?;
+                case_id = Some(id.to_owned());
+            }
+        }
+        Rating::Good => case_id = row.map(|_| id.to_owned()),
+    }
+    if votes.counted.as_ref().map(|counted| counted.rating) != Some(rating) {
+        let day = match votes.counted.take() {
+            Some(before) => {
+                count_vote(&tx, &before.day, before.rating, -1)?;
+                before.day
+            }
+            None => today(),
+        };
+        count_vote(&tx, &day, rating, 1)?;
+        votes.counted = Some(Counted { rating, day });
+    }
+    tx.commit()?;
+    let kept = Rated::Kept {
+        case_id,
+        comment_kept,
+    };
+    Ok((kept, votes))
+}
+
+/// The text of a case with what the person said of the answer.
+fn commented(body: &str, comment: Option<String>) -> StoreResult<String> {
+    let mut body: Value = serde_json::from_str(body)
+        .map_err(|error| StoreError::InvalidState(format!("the text of a case: {error}")))?;
+    body["comment"] = json!(comment);
+    Ok(body.to_string())
+}
+
+fn count_vote(conn: &Connection, day: &str, rating: Rating, by: i64) -> StoreResult<()> {
+    let (good, bad) = match rating {
+        Rating::Good => (by, 0),
+        Rating::Bad => (0, by),
+    };
+    conn.execute(
+        "INSERT INTO days (day, good, bad) VALUES (?1, MAX(?2, 0), MAX(?3, 0)) \
+         ON CONFLICT (day) DO UPDATE SET good = MAX(good + ?2, 0), bad = MAX(bad + ?3, 0)",
+        params![day, good, bad],
+    )?;
+    Ok(())
+}
+
+/// What people said today and in the last [`VOTE_DAYS`].
+fn feedback(conn: &Connection) -> StoreResult<Feedback> {
+    let since = |days: i64| {
+        let first = Timestamp::now().as_microsecond() - (days - 1) * DAY_US;
+        let first = Timestamp::from_microsecond(first).map_or_else(|_| today(), day);
+        conn.query_row(
+            "SELECT COALESCE(SUM(good), 0), COALESCE(SUM(bad), 0) FROM days WHERE day >= ?1",
+            params![first],
+            |row| {
+                Ok(VoteCount {
+                    good: row.get(0)?,
+                    bad: row.get(1)?,
+                })
+            },
+        )
+    };
+    Ok(Feedback {
+        today: since(1)?,
+        last_30_days: since(VOTE_DAYS)?,
     })
 }
 
@@ -1126,7 +1612,10 @@ fn purge(conn: &mut Connection, cutoff: i64) -> StoreResult<Vec<String>> {
         "DELETE FROM removed_owners WHERE at_us < ?1",
         params![cutoff],
     )?;
-    let oldest = Timestamp::from_microsecond(cutoff).map_or_else(|_| today(), day);
+    // The counts have nobody in them, and those of the votes go back further than a
+    // short period.
+    let oldest = cutoff.min(Timestamp::now().as_microsecond() - VOTE_DAYS * DAY_US);
+    let oldest = Timestamp::from_microsecond(oldest).map_or_else(|_| today(), day);
     tx.execute("DELETE FROM days WHERE day < ?1", params![oldest])?;
     tx.commit()?;
     let owners = conn
@@ -1212,6 +1701,11 @@ fn day(at: Timestamp) -> String {
     at.strftime("%Y-%m-%d").to_string()
 }
 
+/// The id of a new case, which sorts by its time.
+fn new_case_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
 /// Today, in UTC.
 fn today() -> String {
     day(Timestamp::now())
@@ -1239,9 +1733,10 @@ fn day_of(conn: &Connection, day: &str) -> StoreResult<(CaseDay, i64)> {
 mod tests {
     use super::*;
 
-    /// The name of the model is outside the text, and has a limit of its own.
+    /// Past its period a turn leaves the memory by itself: nobody asks, no sweep runs
+    /// and the thread was already asleep when it came. Its vote then finds nothing.
     #[tokio::test]
-    async fn a_long_name_of_a_model_is_cut() {
+    async fn a_turn_leaves_the_memory_without_anybody_asking() {
         let tmp = tempfile::tempdir().unwrap();
         let settings = CaseSettings {
             enabled: true,
@@ -1249,14 +1744,67 @@ mod tests {
         };
         let cases = AssistantCases::open(tmp.path(), settings, Sanitizer::builtin());
         let cases = cases.unwrap().unwrap();
-        cases.submit(CaseDraft {
+        cases.settle().await;
+        cases.shared.recent.lock().period = Duration::from_millis(300);
+        let voter = CaseVoter("alice".to_owned());
+        let turn = cases.remember(asked("fake".to_owned()), voter.clone());
+        let turn = turn.unwrap();
+        let held = || {
+            // From now on the clock of the thread alone.
+            cases.shared.recent.lock().next_expiry(Timestamp::now())
+        };
+        assert!(held().is_some());
+        let started = std::time::Instant::now();
+        while held().is_some() {
+            assert!(started.elapsed() < Duration::from_secs(5), "still there");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let rated = cases.rate(voter, turn.turn_id, Rating::Bad, None).await;
+        assert_eq!(rated.unwrap(), Rated::Gone);
+        let page = cases.list(CaseAccess::All, None, 1).await.unwrap();
+        assert!(page.cases.is_empty());
+    }
+
+    /// The mark takes the text out of the memory too, and of no other turn.
+    #[tokio::test]
+    async fn an_analyzed_case_has_no_text_in_the_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = CaseSettings {
+            enabled: true,
+            ..CaseSettings::default()
+        };
+        let cases = AssistantCases::open(tmp.path(), settings, Sanitizer::builtin());
+        let cases = cases.unwrap().unwrap();
+        let voter = CaseVoter("alice".to_owned());
+        let turns = [(); 2].map(|()| {
+            let turn = cases.remember(asked("fake".to_owned()), voter.clone());
+            turn.unwrap()
+        });
+        for turn in &turns {
+            let id = turn.turn_id.clone();
+            let rated = cases.rate(voter.clone(), id, Rating::Bad, None).await;
+            assert!(matches!(rated, Ok(Rated::Kept { .. })));
+        }
+        let id = turns[0].case_id.clone();
+        let marked = cases.mark_analyzed(CaseAccess::All, id).await.unwrap();
+        assert!(marked.is_some());
+        let mut recent = cases.shared.recent.lock();
+        let held = turns.map(|turn| {
+            let turn = recent.of(&turn.turn_id, &voter, Timestamp::now());
+            turn.unwrap().body.is_some()
+        });
+        assert_eq!(held, [false, true]);
+    }
+
+    fn asked(model: String) -> CaseDraft {
+        CaseDraft {
             owner: None,
             asker: None,
             scope: None,
             at: Timestamp::now(),
             reasons: vec![CaseReason::Error],
             version: "test",
-            model: format!("a{}", "é".repeat(1_000)),
+            model,
             duration_ms: 1,
             model_ms: 1,
             admission_wait_ms: 0,
@@ -1271,7 +1819,20 @@ mod tests {
             answer: None,
             error: None,
             page_texts: Vec::new(),
-        });
+        }
+    }
+
+    /// The name of the model is outside the text, and has a limit of its own.
+    #[tokio::test]
+    async fn a_long_name_of_a_model_is_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = CaseSettings {
+            enabled: true,
+            ..CaseSettings::default()
+        };
+        let cases = AssistantCases::open(tmp.path(), settings, Sanitizer::builtin());
+        let cases = cases.unwrap().unwrap();
+        cases.submit(asked(format!("a{}", "é".repeat(1_000))));
         cases.settle().await;
         let page = cases.list(CaseAccess::All, None, 1).await.unwrap();
         assert_eq!(page.cases[0].model, format!("a{}", "é".repeat(99)));

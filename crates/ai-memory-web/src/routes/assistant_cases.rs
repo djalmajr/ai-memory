@@ -3,7 +3,9 @@
 //!
 //! A [`Recorder`] exists only on a server that keeps cases. It gathers in memory
 //! what the turn does, and [`Recorder::finish`] decides whether that is a case.
-//! The turn writes nothing: [`save`] does, once its last event has left. The
+//! The turn writes nothing: [`Case::save`] does, once its last event has left. A turn
+//! that ended with an answer is also kept a while in memory, for its person to say
+//! whether the answer was good ([`feedback_handler`]). The
 //! filter of secrets and the size limit are of
 //! [`ai_memory_store::assistant_cases`], through which every text goes.
 
@@ -14,10 +16,11 @@ use ai_memory_core::{ActorContext, AuthLevel, UserId};
 use ai_memory_llm::{ChatMessage, LlmError, Role, Usage};
 use ai_memory_store::StoreError;
 use ai_memory_store::assistant_cases::{
-    AssistantCases, CaseAccess, CaseCursor, CaseDetail, CaseDraft, CaseMessage, CaseOwner,
-    CaseReason, CaseStep,
+    AssistantCases, COMMENT_MAX_CHARS, CaseAccess, CaseCursor, CaseDetail, CaseDraft, CaseMessage,
+    CaseOwner, CaseReason, CaseStep, CaseVoter, Rateable, Rated, Rating, case_id,
 };
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -30,15 +33,19 @@ use crate::state::WebState;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
+/// More than the longest comment takes in JSON, every character escaped.
+const MAX_FEEDBACK_BYTES: usize = 64 * 1024;
 
 // ---------------------------------------------------------------------------
 // Recording
 // ---------------------------------------------------------------------------
 
-/// Who asked: whose the case is, and the name a person reads.
+/// Who asked: whose the case is, who may rate the answer, and the name a person
+/// reads.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Asker {
     owner: Option<CaseOwner>,
+    voter: Option<CaseVoter>,
     name: Option<String>,
 }
 
@@ -50,6 +57,7 @@ impl Asker {
     ) -> Self {
         Self {
             owner: CaseOwner::of_caller(level, user, actor),
+            voter: CaseVoter::of_caller(level, user, actor),
             name: actor.and_then(|actor| actor.user.clone().or_else(|| actor.sub.clone())),
         }
     }
@@ -90,6 +98,7 @@ pub(super) struct Recorder {
     /// What is known before the first step. Its times, reasons and steps are
     /// filled in by [`Self::finish`].
     draft: CaseDraft,
+    voter: Option<CaseVoter>,
     told: Mutex<Told>,
 }
 
@@ -137,6 +146,7 @@ impl Recorder {
                 error: None,
                 page_texts: Vec::new(),
             },
+            voter: asker.voter.clone(),
             told: Mutex::default(),
         })
     }
@@ -160,8 +170,8 @@ impl Recorder {
         told.steps.len() - 1
     }
 
-    /// The case of this turn, with every reason it has. `None` when it has none
-    /// or the person left.
+    /// This turn as a case, with every reason it has, which may be none. `None` when
+    /// the person left.
     pub(super) fn finish(self, ending: Ending, times: Times) -> Option<Case> {
         let told = self
             .told
@@ -182,11 +192,10 @@ impl Recorder {
         .into_iter()
         .filter_map(|(holds, reason)| holds.then_some(reason))
         .collect();
-        if reasons.is_empty() {
-            return None;
-        }
         Some(Case {
             store: self.store,
+            voter: self.voter.filter(|_| error.is_none()),
+            rateable: None,
             draft: CaseDraft {
                 reasons,
                 duration_ms: millis(times.total),
@@ -206,15 +215,43 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// A turn that goes to the file.
+/// A turn that ended.
 pub(super) struct Case {
     store: Arc<AssistantCases>,
     draft: CaseDraft,
+    /// Who may rate it. `None` when there is no answer, or nobody to tell from others.
+    voter: Option<CaseVoter>,
+    rateable: Option<Rateable>,
 }
 
-/// Hand a case over to the thread that writes the file. It never waits.
-pub(super) fn save(case: Case) {
-    case.store.submit(case.draft);
+impl Case {
+    /// Keep the turn in memory for its person to rate, and tell by which id. The
+    /// person waits for the filter of its text and never for the file.
+    pub(super) async fn remember(&mut self) -> Option<String> {
+        let voter = self.voter.take()?;
+        if !self.store.takes_feedback() {
+            return None;
+        }
+        let (store, draft) = (Arc::clone(&self.store), self.draft.clone());
+        let kept = tokio::task::spawn_blocking(move || store.remember(draft, voter)).await;
+        self.rateable = kept.unwrap_or_else(|error| {
+            tracing::warn!(%error, "an assistant turn could not be kept for its rating");
+            None
+        });
+        self.rateable.as_ref().map(|kept| kept.turn_id.clone())
+    }
+
+    /// Hand the turn over to the thread that writes the file, if it went wrong. It
+    /// never waits.
+    pub(super) fn save(self) {
+        if self.draft.reasons.is_empty() {
+            return;
+        }
+        match &self.rateable {
+            Some(rateable) => self.store.submit_rateable(self.draft, rateable),
+            None => self.store.submit(self.draft),
+        }
+    }
 }
 
 /// One step while it runs. Dropping it takes its time, also when the turn drops
@@ -469,4 +506,101 @@ pub(super) async fn analyzed_handler(
         Ok((cases, access)) => one_case(cases.mark_analyzed(access, id).await),
         Err(refusal) => refusal,
     })
+}
+
+/// What a person says of an answer, or the message that names the field that is
+/// wrong.
+fn feedback_of(body: &[u8]) -> Result<(Rating, Option<String>), String> {
+    let body: Value =
+        serde_json::from_slice(body).map_err(|_| "the body must be a JSON object".to_owned())?;
+    let rating = match body.get("rating").and_then(Value::as_str) {
+        Some("good") => Rating::Good,
+        Some("bad") => Rating::Bad,
+        _ => return Err("rating must be \"good\" or \"bad\"".to_owned()),
+    };
+    let comment = match body.get("comment") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(comment)) if comment.chars().count() > COMMENT_MAX_CHARS => {
+            return Err(comment_too_long());
+        }
+        Some(Value::String(comment)) => Some(comment.trim()).filter(|text| !text.is_empty()),
+        Some(_) => return Err("comment must be a text".to_owned()),
+    };
+    Ok((rating, comment.map(str::to_owned)))
+}
+
+fn comment_too_long() -> String {
+    format!("comment must have at most {COMMENT_MAX_CHARS} characters")
+}
+
+/// `POST /api/v1/assistant/turns/{turn_id}/feedback`: the person who asked says
+/// whether the answer was good. Sign-in and CSRF are the host's `/api/v1` layers.
+pub(super) async fn feedback_handler(
+    State(state): State<Arc<WebState>>,
+    auth: Option<Extension<AuthLevel>>,
+    user: Option<Extension<UserId>>,
+    actor: Option<Extension<ActorContext>>,
+    Path(turn_id): Path<String>,
+    body: Body,
+) -> Response {
+    let voter = CaseVoter::of_caller(
+        auth.map(|Extension(level)| level),
+        user.map(|Extension(user)| user),
+        actor.as_ref().map(|Extension(actor)| actor),
+    );
+    super::api::with_no_store(
+        feedback(&state, voter, &turn_id, body)
+            .await
+            .unwrap_or_else(|refusal| refusal),
+    )
+}
+
+async fn feedback(
+    state: &WebState,
+    voter: Option<CaseVoter>,
+    turn_id: &str,
+    body: Body,
+) -> Result<Response, Response> {
+    let cases = state.assistant_cases.as_ref();
+    let Some(cases) = cases.filter(|cases| cases.takes_feedback()) else {
+        return Err(not_now("disabled", "rating the answers is turned off"));
+    };
+    let bad = |message: String| super::api::json_error(StatusCode::BAD_REQUEST, message);
+    let turn_id =
+        case_id(turn_id).ok_or_else(|| bad("turn_id must be the UUID of a turn".to_owned()))?;
+    let body = axum::body::to_bytes(body, MAX_FEEDBACK_BYTES).await;
+    let body = body.map_err(|_| bad(comment_too_long()))?;
+    let (rating, comment) = feedback_of(&body).map_err(bad)?;
+    let rated = match voter {
+        Some(voter) => cases.rate(voter, turn_id, rating, comment).await,
+        None => Ok(Rated::Gone),
+    };
+    let refused = |status: StatusCode, code: &str, message: &str| {
+        (status, Json(json!({ "error": message, "code": code }))).into_response()
+    };
+    match rated.map_err(|error| store_error(&error))? {
+        Rated::Kept {
+            case_id,
+            comment_kept,
+        } => {
+            let kept = json!({
+                "rating": rating,
+                "case_id": case_id,
+                "comment_kept": comment_kept,
+            });
+            Ok(Json(kept).into_response())
+        }
+        Rated::DayFull => Err(refused(
+            StatusCode::TOO_MANY_REQUESTS,
+            "day_full",
+            "the server keeps no more cases today, so the rating was not kept",
+        )),
+        // One answer for a turn that never was, one that left the memory and one of
+        // somebody else.
+        Rated::Gone => Err(refused(
+            StatusCode::NOT_FOUND,
+            "turn_gone",
+            "this answer can no longer be rated",
+        )),
+    }
 }

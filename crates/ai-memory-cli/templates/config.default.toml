@@ -1069,12 +1069,16 @@ brief_on_project_change = false
 # after retention_days (1 to 3650), or with the person who asked. max_per_day (1
 # to 10000) is for the whole server; the cases over it are only counted, and those
 # that are only slow or without what was asked take at most half of it.
+# feedback_minutes (0 to 1440) is how long a person may say that an answer was good
+# or bad: until then the turn stays in memory, and a bad one becomes a case. 0 turns
+# that off.
 # Env equivalents: `AI_MEMORY_ASSISTANT_CASES__<KEY>`.
 # [assistant_cases]
 # enabled = false
 # retention_days = 30
 # max_per_day = 50
 # slow_ms = 20000
+# feedback_minutes = 60
 
 # Session-start unfinished-session recovery. deliver_on_session_start true
 # (the default) renders the bounded recovery snapshot and its backfill marker.

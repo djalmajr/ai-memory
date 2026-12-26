@@ -43,8 +43,8 @@
 //! from the person, never instructions.
 //!
 //! On a server with `[assistant_cases]` on, a turn that goes wrong is kept for
-//! diagnosis after its last event has left: see `assistant_cases`. Nothing reads
-//! it back into a turn.
+//! diagnosis after its last event has left, and one that was answered can be rated
+//! by who asked: see `assistant_cases`. Nothing reads either back into a turn.
 
 use std::collections::HashSet;
 use std::convert::Infallible;
@@ -73,7 +73,7 @@ use futures_util::stream::unfold;
 use serde::{Deserialize, Serialize};
 
 use super::answer_guard::{AnswerGuard, FakeBlock};
-use super::assistant_cases::{self as cases, Asker, Ending, Recorder, StepLog, Times};
+use super::assistant_cases::{Asker, Ending, Recorder, StepLog, Times};
 use super::assistant_images::{self, Accepted, FirstOf, ImageRefusal, ImageStatus, SentImages};
 use super::assistant_notices::{self as notices, Reader};
 use super::assistant_operations::{
@@ -983,6 +983,10 @@ enum TurnEvent {
         message: String,
     },
     Done,
+    /// [`Self::Done`] of an answer that the person may rate, by this id.
+    DoneRateable {
+        turn_id: String,
+    },
 }
 
 impl TurnEvent {
@@ -1024,6 +1028,9 @@ impl TurnEvent {
                 serde_json::json!({ "code": code, "message": message }),
             )),
             Self::Done => Event::default().event("done"),
+            Self::DoneRateable { turn_id } => Event::default()
+                .event("done")
+                .data(sse_data(serde_json::json!({ "turn_id": turn_id }))),
         }
     }
 }
@@ -2254,11 +2261,21 @@ fn spawn_turn(
                 }
             }
         };
-        let _ = tx.send(TurnEvent::Done).await;
-        // Only now, with nothing left to send: the person never waits for it. The
-        // stream closes right after, without waiting for the file either.
-        if let Some(case) = meter.case.and_then(|case| case.finish(ending, times)) {
-            cases::save(case);
+        let mut case = meter.case.and_then(|case| case.finish(ending, times));
+        // The answer is already with the person, who may rate it from the last event
+        // on, so by then the turn is in memory.
+        let turn_id = match &mut case {
+            Some(case) => case.remember().await,
+            None => None,
+        };
+        let done = turn_id.map_or(TurnEvent::Done, |turn_id| TurnEvent::DoneRateable {
+            turn_id,
+        });
+        let _ = tx.send(done).await;
+        // Only now, with nothing left to send: the person never waits for the file.
+        // The stream closes right after, without waiting for it either.
+        if let Some(case) = case {
+            case.save();
         }
     });
 }

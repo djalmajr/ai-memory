@@ -13357,11 +13357,15 @@ fn assistant_cases_are_off_by_default_and_refuse_a_value_out_of_range() {
     assert_eq!(cases.retention_days, 30);
     assert_eq!(cases.max_per_day, 50);
     assert_eq!(cases.slow_ms, 20_000);
+    assert_eq!(cases.feedback_minutes, 60);
 
     let changed = load("[assistant_cases]\nenabled = true\nretention_days = 7\n").unwrap();
     assert!(changed.assistant_cases.enabled);
     assert_eq!(changed.assistant_cases.retention_days, 7);
     assert_eq!(changed.assistant_cases.max_per_day, 50);
+    // Zero is how the rating is turned off.
+    let off = load("[assistant_cases]\nfeedback_minutes = 0\n").unwrap();
+    assert_eq!(off.assistant_cases.feedback_minutes, 0);
 
     for (key, value) in [
         ("retention_days", 0),
@@ -13370,6 +13374,7 @@ fn assistant_cases_are_off_by_default_and_refuse_a_value_out_of_range() {
         ("max_per_day", 10_001),
         ("slow_ms", 0),
         ("slow_ms", 3_600_001),
+        ("feedback_minutes", 1_441),
     ] {
         let error = load(&format!("[assistant_cases]\n{key} = {value}\n")).unwrap_err();
         let error = format!("{error:#}");

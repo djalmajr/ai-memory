@@ -749,7 +749,9 @@ prunable rather than only after it ages in place.
   FTS5; lifecycle HookEnvelope JSON is not a complete transcript archive.
 * `<data_dir>/cases/assistant-cases.sqlite`: the turns of the web assistant that
   went wrong, with a schema of its own. Only on a server that turned
-  `[assistant_cases]` on; backups leave it out and `reset` wipes it.
+  `[assistant_cases]` on; backups leave it out and `reset` wipes it. A turn that
+  was answered waits in memory, for `feedback_minutes`, for its person to say
+  whether the answer was good; only a bad one goes to the file.
 * `<data_dir>/logs/`: rolling daily `tracing` output.
 * `<data_dir>/models/`: cached local embedding models (`all-MiniLM-L6-v2`
   default, `intfloat/multilingual-e5-small`, `BAAI/bge-small-en-v1.5`) and the
@@ -1025,7 +1027,7 @@ long-lived entry there is expected policy behavior, not a fault.
 
 A server with `[assistant_cases]` on has one more, outside the count and the `core`
 profile: `memory_assistant_cases` (read-only) lists the kept turns of the web assistant
-that went wrong, or reads one by `id`, for the person whose key is used
+that went wrong or whose answer was called bad, or reads one by `id`, for the person whose key is used
 ([details](frontend-api.md#423-assistant-cases)). Its router joins the server's only
 then, and so does its line in the handshake; the installed snippet and skills do not name it.
 

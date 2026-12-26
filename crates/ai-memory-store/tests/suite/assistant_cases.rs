@@ -6,10 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ai_memory_core::{IdentityKey, Sanitizer, UserId};
+use ai_memory_core::{ActorContext, AuthLevel, IdentityKey, Sanitizer, UserId};
 use ai_memory_store::assistant_cases::{
-    AssistantCases, CaseAccess, CaseDay, CaseDraft, CaseMessage, CaseOwner, CasePage, CaseReason,
-    CaseSettings,
+    AssistantCases, CASE_MAX_BYTES, COMMENT_MAX_CHARS, CaseAccess, CaseDay, CaseDraft, CaseMessage,
+    CaseOwner, CasePage, CaseReason, CaseSettings, CaseStep, CaseVoter, Rateable, Rated, Rating,
 };
 use ai_memory_store::{Store, StoreError};
 use jiff::{SignedDuration, Timestamp};
@@ -20,6 +20,7 @@ const KEPT: CaseSettings = CaseSettings {
     retention_days: 30,
     max_per_day: 1_000,
     slow_ms: 60_000,
+    feedback_minutes: 60,
 };
 
 fn draft(at: Timestamp) -> CaseDraft {
@@ -423,4 +424,235 @@ async fn turns_that_wait_when_the_server_stops_are_written() {
         assert!(started.elapsed() < Duration::from_secs(5));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Votes
+// ---------------------------------------------------------------------------
+
+fn voter(name: &str) -> CaseVoter {
+    let actor = ActorContext {
+        user: Some(name.into()),
+        ..ActorContext::default()
+    };
+    CaseVoter::of_caller(Some(AuthLevel::User), None, Some(&actor)).unwrap()
+}
+
+async fn rate(cases: &AssistantCases, who: &str, turn: &Rateable, rating: Rating) -> Rated {
+    let said = (rating == Rating::Bad).then(|| "SAID".to_owned());
+    let rated = cases.rate(voter(who), turn.turn_id.clone(), rating, said);
+    rated.await.unwrap()
+}
+
+/// Who may rate is who asked: the root key and a server without sign-in are somebody,
+/// and a proxy that names nobody is not.
+#[test]
+fn a_voter_is_exactly_one_caller() {
+    let named = |name: &str| ActorContext {
+        user: Some(name.into()),
+        ..ActorContext::default()
+    };
+    let (alice, root) = (named("alice"), named("root"));
+    let of = CaseVoter::of_caller;
+    let all = [
+        of(Some(AuthLevel::User), Some(UserId::new()), Some(&alice)),
+        of(Some(AuthLevel::User), Some(UserId::new()), Some(&alice)),
+        of(Some(AuthLevel::User), None, Some(&alice)),
+        of(Some(AuthLevel::User), None, Some(&root)),
+        of(Some(AuthLevel::Root), None, Some(&root)),
+        of(Some(AuthLevel::Anonymous), None, None),
+    ];
+    for (at, one) in all.iter().enumerate() {
+        assert!(one.is_some(), "{at}");
+        for (other_at, other) in all.iter().enumerate() {
+            assert_eq!(one == other, at == other_at, "{at} and {other_at}");
+        }
+    }
+    let nobody = ActorContext::default();
+    assert_eq!(of(Some(AuthLevel::User), None, Some(&nobody)), None);
+    // Without sign-in there is one person, whichever way the server says it.
+    assert_eq!(
+        of(None, None, None),
+        of(Some(AuthLevel::Anonymous), None, None)
+    );
+}
+
+/// The comment comes after the rest was measured, and fits all the same.
+#[tokio::test]
+async fn the_longest_comment_fits_the_limit_of_a_case() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cases = open(tmp.path(), KEPT);
+    // Each letter takes two bytes in JSON, and no field takes as many.
+    let long = "\"".repeat(30_000);
+    let message = CaseMessage {
+        role: "assistant",
+        text: "\"".repeat(1_000),
+        images: 1_000,
+    };
+    let step = CaseStep {
+        kind: "model",
+        name: long.clone(),
+        arguments: Some(long.clone()),
+        duration_ms: u64::MAX,
+        end: long.clone(),
+        error_class: Some("truncated-response"),
+        input_tokens: Some(u32::MAX),
+        output_tokens: Some(u32::MAX),
+        written: Some(long.clone()),
+        page: Some(long.clone()),
+    };
+    let largest = CaseDraft {
+        asker: Some(long.clone()),
+        scope: Some((long.clone(), long.clone())),
+        conversation: vec![message; 100],
+        mentions: vec![long.clone(); 100],
+        steps: vec![step; 100],
+        answer: Some(long),
+        ..draft(Timestamp::now())
+    };
+    let turn = cases.remember(largest, voter("alice")).unwrap();
+    let comment = "😀".repeat(COMMENT_MAX_CHARS);
+    let rated = cases.rate(
+        voter("alice"),
+        turn.turn_id,
+        Rating::Bad,
+        Some(comment.clone()),
+    );
+    assert!(matches!(
+        rated.await,
+        Ok(Rated::Kept {
+            comment_kept: true,
+            ..
+        })
+    ));
+    let db = Connection::open(AssistantCases::path(tmp.path())).unwrap();
+    let size = "SELECT length(CAST(body AS BLOB)), json_extract(body, '$.comment') FROM cases";
+    let (size, kept): (usize, String) = db
+        .query_row(size, [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap();
+    assert_eq!(kept, comment);
+    // It is a full one, or this would prove nothing.
+    assert!(size > CASE_MAX_BYTES - 48 * 1024, "{size}");
+    assert!(size <= CASE_MAX_BYTES, "{size}");
+}
+
+/// The votes of the last 30 days are counted also where a case stays less than that.
+/// Those before are not, and leave the file.
+#[tokio::test]
+async fn the_votes_count_for_thirty_days() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let settings = CaseSettings {
+        retention_days: 1,
+        ..KEPT
+    };
+    let cases = open(tmp.path(), settings);
+    let turn = cases
+        .remember(draft(Timestamp::now()), voter("alice"))
+        .unwrap();
+    let good = rate(&cases, "alice", &turn, Rating::Good).await;
+    assert!(matches!(good, Rated::Kept { case_id: None, .. }));
+    let db = Connection::open(AssistantCases::path(tmp.path())).unwrap();
+    for (days, bad) in [(1, 2), (29, 4), (30, 8), (31, 16)] {
+        let day = Timestamp::now() - SignedDuration::from_hours(24 * days);
+        let day = day.strftime("%Y-%m-%d").to_string();
+        db.execute("INSERT INTO days (day, bad) VALUES (?1, ?2)", (day, bad))
+            .unwrap();
+    }
+    cases.sweep(&store.reader).await.unwrap();
+    let feedback = all(&cases).await.feedback;
+    assert_eq!((feedback.today.good, feedback.today.bad), (1, 0));
+    let month = feedback.last_30_days;
+    assert_eq!((month.good, month.bad), (1, 6));
+    let old: i64 = db
+        .query_row("SELECT COUNT(*) FROM days WHERE bad = 16", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(old, 0);
+}
+
+/// A file of the second version keeps its cases, analyzed ones and counts, and takes
+/// votes.
+#[tokio::test]
+async fn a_file_of_the_second_version_is_brought_up_to_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = AssistantCases::path(tmp.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let old = Connection::open(&path).unwrap();
+    let today = Timestamp::now().strftime("%Y-%m-%d").to_string();
+    old.execute_batch(&format!(
+        "PRAGMA auto_vacuum = FULL; \
+         CREATE TABLE cases (id TEXT PRIMARY KEY, at_us INTEGER NOT NULL, owner TEXT, \
+             reasons TEXT NOT NULL, version TEXT NOT NULL, model TEXT NOT NULL, \
+             duration_ms INTEGER NOT NULL, model_ms INTEGER NOT NULL, \
+             admission_wait_ms INTEGER NOT NULL, analyzed_at_us INTEGER, body TEXT); \
+         CREATE INDEX cases_by_time ON cases (at_us DESC, id DESC); \
+         CREATE INDEX cases_by_owner ON cases (owner); \
+         CREATE TABLE days (day TEXT PRIMARY KEY, recorded INTEGER NOT NULL DEFAULT 0, \
+             minor INTEGER NOT NULL DEFAULT 0, discarded INTEGER NOT NULL DEFAULT 0); \
+         CREATE TABLE removed_owners (owner TEXT PRIMARY KEY, at_us INTEGER NOT NULL); \
+         INSERT INTO cases VALUES ('old', {now}, NULL, 'slow', 'v', 'm', 1, 1, 0, NULL, \
+             '{{\"answer\":\"kept\"}}'); \
+         INSERT INTO cases VALUES ('read', {now}, NULL, 'error', 'v', 'm', 1, 1, 0, {now}, NULL); \
+         INSERT INTO days VALUES ('{today}', 2, 1, 3); \
+         PRAGMA user_version = 2;",
+        now = Timestamp::now().as_microsecond(),
+    ))
+    .unwrap();
+    drop(old);
+    for _ in 0..2 {
+        let cases = open(tmp.path(), KEPT);
+        let page = all(&cases).await;
+        assert_eq!(page.cases.len(), 2);
+        assert_eq!((page.today.recorded, page.today.discarded), (2, 3));
+        let kept = cases.get(CaseAccess::All, "old".into()).await.unwrap();
+        assert_eq!(kept.unwrap().case.unwrap()["answer"], "kept");
+        let turn = cases
+            .remember(draft(Timestamp::now()), voter("alice"))
+            .unwrap();
+        let good = rate(&cases, "alice", &turn, Rating::Good).await;
+        assert!(matches!(good, Rated::Kept { .. }));
+    }
+    assert_eq!(all(&open(tmp.path(), KEPT)).await.feedback.today.good, 2);
+}
+
+/// Whoever leaves the database by any way leaves the memory at the next sweep, also
+/// while the file of the cases does not open, and whoever stays keeps their turn.
+#[tokio::test]
+async fn the_sweep_takes_the_turns_in_memory_of_who_is_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let path = AssistantCases::path(tmp.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, [b'x'; 4096]).unwrap();
+    let new = |name: &str| ai_memory_core::NewUser {
+        username: name.into(),
+        name: None,
+        email: None,
+    };
+    let role = ai_memory_core::UserRole::User;
+    let stays = store
+        .writer
+        .create_human_user(new("walt"), role, Some("phc".into()), false)
+        .await
+        .unwrap();
+    let cases = open(tmp.path(), KEPT);
+    let as_user = |id| CaseVoter::of_caller(Some(AuthLevel::User), Some(id), None).unwrap();
+    let mut turns = Vec::new();
+    for id in [UserId::new(), stays, UserId::new()] {
+        let turn = cases.remember(of(&CaseOwner::user(id)), as_user(id));
+        turns.push((id, turn.unwrap()));
+    }
+    let failed = cases.sweep(&store.reader).await;
+    assert!(matches!(failed, Err(StoreError::AssistantCasesUnavailable)));
+    std::fs::remove_file(&path).unwrap();
+    cases.sweep(&store.reader).await.unwrap();
+    for (id, turn) in turns {
+        let rated = cases
+            .rate(as_user(id), turn.turn_id, Rating::Bad, None)
+            .await;
+        assert_eq!(rated.unwrap() != Rated::Gone, id == stays);
+    }
+    assert_eq!(all(&cases).await.cases.len(), 1);
 }

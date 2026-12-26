@@ -1,6 +1,7 @@
 //! `[assistant_cases]` through the shipped binary: off it leaves nothing, on it
 //! keeps a turn that fails, and neither the log nor a backup has what was asked. An
-//! agent reads that case over MCP with the key of its person, and nobody else's.
+//! agent reads that case over MCP with the key of its person, and nobody else's. A
+//! good answer that its person calls bad is a case too, until they change their mind.
 
 /// Spawns servers: seconds, not milliseconds, so the slow tier.
 mod slow {
@@ -275,6 +276,159 @@ mod slow {
         let all = cases(&client, &base, ROOT_KEY, json!({"id": id})).await;
         assert_eq!(all["case"]["question"]["text"], ASKED);
         assert_eq!(all["analyzed_at"], Value::Null, "reading marked it");
+        provider.abort();
+    }
+
+    /// A model that reads one page and answers, over the wire of a real provider.
+    async fn model(axum::Json(asked): axum::Json<Value>) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        if asked["stream"] == json!(true) {
+            let piece = json!({"choices": [{"delta": {"content": "THEANSWER is here"}}]});
+            let body = format!("data: {piece}\n\ndata: [DONE]\n\n");
+            return ([("content-type", "text/event-stream")], body).into_response();
+        }
+        let read = asked.to_string().contains("THEPAGETEXT");
+        let step = if read {
+            let page = "default/scratch/notes/topic.md";
+            json!({"missing": [], "asks_for_change": false, "citations": [page]})
+        } else {
+            let args = json!({
+                "workspace": "default", "project": "scratch", "path": "notes/topic.md",
+            });
+            json!({
+                "missing": [], "asks_for_change": false, "tool": "read_page", "args": args,
+            })
+        };
+        let message = json!({"role": "assistant", "content": step.to_string()});
+        axum::Json(json!({"model": "m", "choices": [{"message": message}]})).into_response()
+    }
+
+    /// What `root` has with `text` in it, the log and the main database included.
+    fn files_with(root: &Path, text: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                if bytes
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+                {
+                    found.push(path.file_name().unwrap().display().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn an_answer_called_bad_is_a_case_until_its_person_calls_it_good() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = format!("http://{}/v1", listener.local_addr().unwrap());
+        let router = Router::new().fallback(axum::routing::post(model));
+        let provider = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let client = reqwest::Client::new();
+        let traced = "ai_memory_web=trace,ai_memory_store=trace,ai_memory_mcp=trace";
+        let log = root.join("on.log");
+        let (server, base) = start_serve_logging(&client, &log, traced, |port| {
+            let mut cmd = serve(root, port, &upstream);
+            cmd.env("AI_MEMORY_AUTH_TOKEN", ROOT_KEY)
+                .env("AI_MEMORY_AUTH__TOKEN_PEPPER", "pepper-of-the-cases-e2e")
+                .env("AI_MEMORY_ASSISTANT_CASES__ENABLED", "true");
+            cmd
+        })
+        .await;
+        let page = json!({
+            "workspace": "default", "project": "scratch", "path": "notes/topic.md",
+            "body": "THEPAGETEXT is long gone",
+        });
+        admin(&client, format!("{base}/admin/write-page"), page).await;
+        let person = json!({"username": "alice"});
+        admin(&client, format!("{base}/admin/human-users"), person).await;
+        let key = json!({"username": "alice", "label": "agent"});
+        let key = admin(&client, format!("{base}/admin/api-credentials"), key).await;
+        let key = key["token"].as_str().unwrap();
+
+        let question = json!({
+            "messages": [{"role": "user", "text": ASKED}],
+            "scope": {"workspace": "default", "project": "scratch"},
+        });
+        let turn = client
+            .post(format!("{base}/api/v1/assistant/turn"))
+            .bearer_auth(key)
+            .json(&question);
+        let said = turn.send().await.unwrap().text().await.unwrap();
+        assert!(said.contains("THEANSWER"), "{said}");
+        let done = said.rsplit_once("event: done\ndata: ").expect(&said).1;
+        let done: Value = serde_json::from_str(done.trim()).unwrap();
+        let turn = done["turn_id"].as_str().unwrap();
+        assert!(files_with(root, "QUESTIONMARKER").is_empty());
+
+        let vote = async |key: &str, body: Value| -> (u16, Value) {
+            let route = format!("{base}/api/v1/assistant/turns/{turn}/feedback");
+            let sent = client.post(route).bearer_auth(key).json(&body).send();
+            let answer = sent.await.unwrap();
+            (answer.status().as_u16(), answer.json().await.unwrap())
+        };
+        let bad = json!({"rating": "bad", "comment": "THECOMMENT: it moved"});
+        let (status, refused) = vote(ROOT_KEY, bad.clone()).await;
+        assert_eq!((status, &refused["code"]), (404, &json!("turn_gone")));
+        let (status, voted) = vote(key, bad).await;
+        assert_eq!(status, 200, "{voted}");
+
+        let list = cases(&client, &base, ROOT_KEY, json!({})).await;
+        assert_eq!(list["cases"].as_array().unwrap().len(), 1, "{list}");
+        assert_eq!(list["cases"][0]["reasons"], json!(["bad_answer"]));
+        assert_eq!(list["cases"][0]["id"], voted["case_id"]);
+        assert_eq!(list["feedback"]["today"], json!({"good": 0, "bad": 1}));
+        let one = json!({"id": voted["case_id"]});
+        let case = cases(&client, &base, key, one.clone()).await;
+        let text = &case["case"];
+        assert_eq!(text["question"]["text"], ASKED);
+        assert_eq!(text["comment"], "THECOMMENT: it moved");
+        assert_eq!(text["answer"], "THEANSWER is here");
+        let steps = text["steps"].as_array().unwrap();
+        let names: Vec<&str> = steps
+            .iter()
+            .filter_map(|step| step["name"].as_str())
+            .collect();
+        assert_eq!(names, ["step", "read_page", "step", "answer"]);
+        assert!(
+            steps
+                .iter()
+                .all(|step| step["end"] == "complete" || step["end"] == "ok")
+        );
+        for text in ["QUESTIONMARKER", "THECOMMENT"] {
+            assert_eq!(files_with(root, text), ["assistant-cases.sqlite"]);
+        }
+
+        let (status, voted) = vote(key, json!({"rating": "good"})).await;
+        assert_eq!((status, &voted["case_id"]), (200, &Value::Null));
+        let list = cases(&client, &base, ROOT_KEY, json!({})).await;
+        assert_eq!(list["cases"], json!([]), "{list}");
+        assert_eq!(
+            list["feedback"]["last_30_days"],
+            json!({"good": 1, "bad": 0})
+        );
+        assert_eq!(
+            cases(&client, &base, key, one).await["message"],
+            "case not found"
+        );
+        // Nowhere under the data directory, nor in the log.
+        for text in ["QUESTIONMARKER", "THECOMMENT", "THEANSWER"] {
+            assert!(files_with(root, text).is_empty(), "{text}");
+        }
+        assert!(!files_with(root, "assistant turn finished").is_empty());
+        drop(server);
         provider.abort();
     }
 }
