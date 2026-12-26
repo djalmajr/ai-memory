@@ -1,7 +1,7 @@
 //! The file of the projects said to be different: what it keeps, what it
 //! refuses, and that it is never lost or written over.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use ai_memory_core::{NewUser, ProjectId, UserId, UserRole, WorkspaceId};
 use ai_memory_store::distinct_projects::{
@@ -513,6 +513,7 @@ async fn a_name_without_a_user_id_is_cut_at_a_hundred_characters() {
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::path::Path;
 
     use super::*;
 
