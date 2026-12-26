@@ -1214,6 +1214,7 @@ async fn the_list_has_pages_from_the_newest() {
 #[tokio::test]
 async fn a_file_that_cannot_be_written_costs_the_person_nothing() {
     let s = server(not_found_script(), kept()).await;
+    s.cases.settle().await;
     let holder = Connection::open(file(&s)).unwrap();
     holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
     let started = Instant::now();
@@ -1320,6 +1321,8 @@ fn a_server_that_stops_leaves_no_half_case() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let s = runtime.block_on(async {
         let s = server(vec![json!("down")], kept()).await;
+        // The file is made in the background: the stop under test comes after it.
+        s.cases.settle().await;
         ask(&s, As::Person(&s.h.alice), asked()).await;
         s
     });
@@ -1343,6 +1346,7 @@ fn a_server_that_stops_leaves_no_half_case() {
 async fn the_file_has_the_permissions_of_the_main_database() {
     use std::os::unix::fs::PermissionsExt as _;
     let s = server(Vec::new(), kept()).await;
+    s.cases.settle().await;
     let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
     let main = s.h.store.db_path();
     assert_eq!(mode(&file(&s)), mode(main));
