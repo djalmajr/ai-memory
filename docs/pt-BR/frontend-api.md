@@ -1603,9 +1603,10 @@ Um turno é um caso só, com todos os motivos que tiver:
 `not_found` sai dos passos, nunca do texto da resposta: o último passo do modelo ainda
 lista algo como faltando, ou houve busca e a decisão de responder não cita nenhuma página
 lida. Ele não enxerga uma resposta errada que cita uma página. Um turno que propôs uma
-mudança, que era só sobre os avisos ou que teve um projeto recusado não é `not_found`. Uma
-listagem de páginas ou sessões que trouxe algo pode ser a resposta; depois dela, só conta o
-que o modelo lista como faltando. Um turno que a pessoa cancela não é um caso.
+mudança, que era só sobre os avisos ou que teve um projeto recusado não é `not_found`. O
+que `sessions` ou `briefing` trouxe pode ser a resposta; depois de um deles com algum item,
+só conta o que o modelo lista como faltando. `recent` só é a resposta num turno sem busca.
+Um turno que a pessoa cancela não é um caso.
 
 A lista traz os mais recentes primeiro, sem o que foi escrito:
 
@@ -1689,7 +1690,9 @@ O que ele pode citar de uma página:
   citações curtas. Onde repetem 200 letras ou algarismos seguidos, ou mais, de uma página
   que o turno leu ou ia gravar, fica só o tamanho. Uma página lida num turno anterior não é
   comparada.
-- Os argumentos de uma chamada mantêm nomes, buscas e motivos de até 300 caracteres.
+- Uma chamada, inteira ou cortada, mantém nomes, buscas e motivos: até 300 caracteres por
+  campo, somando as listas e as repetições dele. De um texto ou de uma lista que passa disso
+  fica só o tamanho.
 
 Todo texto passa pelo filtro de segredos das sessões capturadas, que é de melhor esforço. Um
 caso ocupa no máximo 256 KiB; `truncated` avisa quando algo ficou de fora. Tudo isso é

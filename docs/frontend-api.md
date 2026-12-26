@@ -1621,8 +1621,9 @@ A turn is one case, with every reason it has:
 step still lists something as missing, or a search ran and the decision to answer cites
 no page that was read. It does not see a wrong answer that cites a page. A turn that
 proposed a change, that was only about the notices, or that was refused a project is not
-`not_found`. A list of pages or sessions that had something may be the answer, so after one
-only what the model lists as missing counts. A turn that the person cancels is no case.
+`not_found`. What `sessions` or `briefing` returned may be the answer, so after one that had
+something only what the model lists as missing counts. `recent` is the answer only of a turn
+without a search. A turn that the person cancels is no case.
 
 The list has the newest first, without what was written:
 
@@ -1706,7 +1707,9 @@ What it may quote of a page:
   quotes. Where they repeat 200 letters or digits in a row, or more, of a page that the turn
   read or was about to write, only the size stays. A page that an earlier turn read is not
   compared.
-- The arguments of a call keep names, searches and reasons of up to 300 characters.
+- A call, whole or cut, keeps names, searches and reasons: up to 300 characters for each
+  field, counted over its lists and its repetitions. Of a text or a list that goes over that
+  only the size stays.
 
 Every text goes through the filter of secrets that captured sessions go through, which is
 best effort. A case takes at most 256 KiB; `truncated` says when something was left out. All of

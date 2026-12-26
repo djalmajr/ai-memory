@@ -444,12 +444,7 @@ async fn an_answer_without_what_was_asked_is_a_case() {
     assert!(search["arguments"].as_str().unwrap().contains("zzyzx"));
 }
 
-/// A list has no page to cite, and may be the answer. What the model says that it
-/// lacks counts all the same.
-#[tokio::test]
-async fn an_answer_from_a_list_is_a_case_only_when_something_is_missing() {
-    let search = || tool("search", json!({"query": "zzyzx"}));
-    let s = server(Vec::new(), kept()).await;
+async fn end_a_session(s: &Server) {
     let session = ai_memory_core::NewSession {
         occurred_at: None,
         id: ai_memory_core::SessionId::new(),
@@ -464,33 +459,89 @@ async fn an_answer_from_a_list_is_a_case_only_when_something_is_missing() {
     let id = session.id;
     s.h.store.writer.begin_session(session).await.unwrap();
     s.h.store.writer.end_session(id, None).await.unwrap();
-    for list in ["recent", "sessions", "briefing"] {
-        s.llm
-            .script(vec![search(), tool(list, json!({})), answer("", vec![])]);
+}
+
+/// The prompt asks for `recent` before saying that something was not found, and
+/// the engine for an empty `missing` when no tool can give it. A model that does as
+/// it is told still did not find it.
+#[tokio::test]
+async fn a_list_that_the_engine_asks_for_does_not_hide_that_nothing_was_found() {
+    let search = |words: &str| tool("search", json!({ "query": words }));
+    let recent = || tool("recent", json!({}));
+    let none = || answer("", vec![]);
+    let lacks = || json!({"missing": ["the zzyzx key"], "citations": []});
+    for (name, script, tools) in [
+        ("no list", vec![search("zzyzx"), none()], vec!["search"]),
+        (
+            "as the prompt asks",
+            vec![search("zzyzx"), search("qqxqq"), recent(), none()],
+            vec!["search", "search", "recent"],
+        ),
+        (
+            "as the engine asks",
+            vec![search("zzyzx"), none(), recent(), none()],
+            vec!["search", "recent"],
+        ),
+        (
+            "missing, and then empty",
+            vec![search("zzyzx"), lacks(), recent(), none()],
+            vec!["search", "recent"],
+        ),
+        (
+            "missing until the end",
+            vec![search("zzyzx"), recent(), lacks()],
+            vec!["search", "recent"],
+        ),
+        // The search found something, and the answer still cites nothing of it.
+        (
+            "with results",
+            vec![search("widget"), recent(), none()],
+            vec!["search", "recent"],
+        ),
+    ] {
+        let s = server(script, kept()).await;
+        ask(&s, As::Person(&s.h.alice), asked()).await;
+        let case = the_case(&s).await;
+        assert_eq!(case["reasons"], json!(["not_found"]), "{name}");
+        let steps = case["case"]["steps"].as_array().unwrap();
+        let ran = steps.iter().filter(|step| step["kind"] == "tool");
+        let ran: Vec<&str> = ran.map(|step| step["name"].as_str().unwrap()).collect();
+        assert_eq!(ran, tools, "{name}");
+        assert!(ran.len() == 1 || steps.iter().all(|step| step["end"] != "failed"));
+    }
+}
+
+/// `sessions` and `briefing` may be the answer, and have no page to cite. So may
+/// `recent` when nothing was searched. What the model lacks counts all the same.
+#[tokio::test]
+async fn an_answer_from_a_list_is_a_case_only_when_something_is_missing() {
+    let search = || tool("search", json!({"query": "zzyzx"}));
+    let list = |name: &str| tool(name, json!({}));
+    let none = || answer("", vec![]);
+    let s = server(Vec::new(), kept()).await;
+    end_a_session(&s).await;
+    for (name, script) in [
+        ("the recent pages", vec![list("recent"), none()]),
+        ("the sessions", vec![list("sessions"), none()]),
+        ("sessions", vec![search(), list("sessions"), none()]),
+        ("briefing", vec![search(), list("briefing"), none()]),
+    ] {
+        s.llm.script(script);
         ask(&s, As::Person(&s.h.root), asked()).await;
         s.cases.settle().await;
         let (_, body) = get(&s.router, ROUTE, As::Person(&s.h.root)).await;
-        assert_eq!(body["cases"], json!([]), "{list}");
+        assert_eq!(body["cases"], json!([]), "{name}");
     }
     let lacking = json!({"missing": ["the date of the change"], "citations": []});
-    s.llm
-        .script(vec![search(), tool("recent", json!({})), lacking]);
+    s.llm.script(vec![search(), list("sessions"), lacking]);
     ask(&s, As::Person(&s.h.root), asked()).await;
     assert_eq!(the_case(&s).await["reasons"], json!(["not_found"]));
 
-    // A list that had nothing, or that was refused, answers nothing.
-    let empty = json!({"folder": "nowhere"});
+    // One that was refused answers nothing.
     let hidden = json!({"workspace": "default", "project": "nothing-here"});
-    for (list, args) in [("recent", empty), ("sessions", hidden)] {
-        let script = vec![search(), tool(list, args), answer("", vec![])];
-        let s = server(script, kept()).await;
-        ask(&s, As::Person(&s.h.alice), asked()).await;
-        assert_eq!(
-            the_case(&s).await["reasons"],
-            json!(["not_found"]),
-            "{list}"
-        );
-    }
+    let s = server(vec![search(), tool("sessions", hidden), none()], kept()).await;
+    ask(&s, As::Person(&s.h.alice), asked()).await;
+    assert_eq!(the_case(&s).await["reasons"], json!(["not_found"]));
 }
 
 /// The model read a page and still says what it lacks.
@@ -760,6 +811,63 @@ async fn a_page_the_model_repeats_is_left_out_wherever_it_is() {
         assert!(case.contains(LONG), "{name}: {case}");
         assert!(case.contains("characters left out]"), "{name}: {case}");
         assert_eq!(page_on_disk(&s, &page), None, "{name}: {case}");
+    }
+}
+
+/// The page in short pieces, in a call that is whole and in one that was cut.
+#[tokio::test]
+async fn a_page_in_a_list_of_short_texts_is_left_out() {
+    let lines: Vec<String> = (0..80).map(|line| format!("piece {line} of it")).collect();
+    let queries = json!({"query": "zzyzx", "queries": lines});
+    let missing = json!({ "missing": lines }).to_string();
+    let step = json!({"missing": [], "tool": "search", "args": queries}).to_string();
+    for (name, first) in [
+        ("whole", tool("search", queries)),
+        ("cut", json!({"cut": &step[..step.len() - 3]})),
+        ("missing", json!({"cut": &missing[..missing.len() - 1]})),
+    ] {
+        let s = server(vec![first, json!("down")], kept()).await;
+        ask(&s, As::Person(&s.h.alice), asked()).await;
+        let case = the_case(&s).await["case"].to_string();
+        assert!(case.contains("characters left out]"), "{name}: {case}");
+        for line in &lines {
+            assert!(!on_disk(&s, line), "{name}: {line}");
+        }
+    }
+}
+
+/// The page has its accents after the letters, and the answer in them, or the other
+/// way around. What stays has the form it came in.
+#[tokio::test]
+async fn a_copy_with_the_accents_written_otherwise_is_left_out() {
+    const LONG: &str = "notes/long.md";
+    let composed: String = (0..20)
+        .map(|line| format!("- A \u{e1}rvore {line} j\u{e1} n\u{e3}o \u{e9} a \u{fa}nica.\n"))
+        .collect();
+    let mut decomposed = composed.clone();
+    for (one, two) in [
+        ("\u{e1}", "a\u{301}"),
+        ("\u{e3}", "a\u{303}"),
+        ("\u{e9}", "e\u{301}"),
+        ("\u{fa}", "u\u{301}"),
+    ] {
+        decomposed = decomposed.replace(one, two);
+    }
+    for (page, copy) in [(&composed, &decomposed), (&decomposed, &composed)] {
+        let ready = answer("", vec![&format!("default/scratch/{LONG}")]);
+        let script = cut_then(vec![tool("read_page", json!({"path": LONG})), ready]);
+        let s = server(script, kept()).await;
+        seed_page(&s.h.wiki, s.h.ws, s.h.scratch, LONG, page).await;
+        let around = "e\u{301} \u{e9} 77";
+        let said = format!("{around}: {copy}{around}");
+        s.llm.set_delta_stream(vec![Ok(said)]);
+        ask(&s, As::Person(&s.h.alice), asked()).await;
+        let case = the_case(&s).await;
+        let kept = case["case"]["answer"].as_str().unwrap();
+        assert!(kept.contains("characters left out]"), "{kept}");
+        assert!(kept.starts_with(around) && kept.ends_with(around), "{kept}");
+        assert_eq!(page_on_disk(&s, page), None);
+        assert_eq!(page_on_disk(&s, copy), None);
     }
 }
 

@@ -1227,6 +1227,8 @@ struct SourceRegistry {
     listed: bool,
     /// A listing had at least one entry.
     listed_entries: bool,
+    /// `sessions` or `briefing` had at least one entry.
+    told_by_a_list: bool,
     /// What the turn read of the notices, once it did. They tell what the server
     /// measured and not what the pages say, so they take the place of a listing
     /// and a search only for a question about nothing else.
@@ -3124,9 +3126,10 @@ impl Planning<'_> {
     /// the steps say counts, never the text of the answer: the model still lacks
     /// something that no page of the turn is, or a search ran and the decision to
     /// answer cites no page that was read, which is how the prompt tells it to say
-    /// that the results have no answer. A list of pages or sessions that had
-    /// something may be the answer, and no page is cited for it: then only what the
-    /// model lacks counts. A turn that proposes, that is only about the notices or
+    /// that the results have no answer. `sessions` and `briefing` may be the answer,
+    /// and no page is cited for them: then only what the model lacks counts. After a
+    /// search `recent` is no answer, since the prompt asks for it before saying that
+    /// something was not found. A turn that proposes, that is only about the notices or
     /// that was refused a project is not one, and neither is one where the question
     /// of which pages answer was left open.
     fn found_nothing(&self, citations: &[String]) -> bool {
@@ -3145,7 +3148,7 @@ impl Planning<'_> {
             .iter()
             .all(|name| self.sources.read_as(name).is_empty());
         let searched = !self.sources.searches.is_empty();
-        let from_a_list = self.sources.listed_entries;
+        let from_a_list = self.sources.told_by_a_list;
         lacks || cites_nothing && searched && !from_a_list && !self.asks_for_sources
     }
 
@@ -7582,6 +7585,7 @@ async fn tool_briefing(
         .chain(&briefing.pinned)
     {
         sources.listed_entries = true;
+        sources.told_by_a_list = true;
         sources.record_seen((&workspace, &project), &page.path, &page.title, false);
     }
     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
@@ -7654,6 +7658,7 @@ async fn tool_sessions(
     };
     sources.listed = true;
     sources.listed_entries |= !sessions.is_empty();
+    sources.told_by_a_list |= !sessions.is_empty();
     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
     match serde_json::to_string(&sessions) {
         Ok(payload) => (

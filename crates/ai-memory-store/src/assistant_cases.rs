@@ -1010,7 +1010,8 @@ fn record(
         millis(draft.model_ms),
         millis(draft.admission_wait_ms),
     );
-    let model = sanitizer.scrub(&draft.model);
+    let mut model = sanitizer.scrub(&draft.model);
+    model.truncate(model.floor_char_boundary(NAME_BYTES));
     let body = draft.into_body(sanitizer).to_string();
 
     let tx = conn.transaction()?;
@@ -1176,4 +1177,47 @@ fn day_of(conn: &Connection, day: &str) -> StoreResult<(CaseDay, i64)> {
         )
         .optional()?;
     Ok(found.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name of the model is outside the text, and has a limit of its own.
+    #[tokio::test]
+    async fn a_long_name_of_a_model_is_cut() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = CaseSettings {
+            enabled: true,
+            ..CaseSettings::default()
+        };
+        let cases = AssistantCases::open(tmp.path(), settings, Sanitizer::builtin());
+        let cases = cases.unwrap().unwrap();
+        cases.submit(CaseDraft {
+            owner: None,
+            asker: None,
+            scope: None,
+            at: Timestamp::now(),
+            reasons: vec![CaseReason::Error],
+            version: "test",
+            model: format!("a{}", "é".repeat(1_000)),
+            duration_ms: 1,
+            model_ms: 1,
+            admission_wait_ms: 0,
+            question: CaseMessage {
+                role: "user",
+                text: "asked".into(),
+                images: 0,
+            },
+            conversation: Vec::new(),
+            mentions: Vec::new(),
+            steps: Vec::new(),
+            answer: None,
+            error: None,
+            page_texts: Vec::new(),
+        });
+        cases.settle().await;
+        let page = cases.list(CaseAccess::All, None, 1).await.unwrap();
+        assert_eq!(page.cases[0].model, format!("a{}", "é".repeat(99)));
+    }
 }

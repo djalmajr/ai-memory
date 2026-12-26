@@ -4,6 +4,8 @@
 //! What stays is named here, not what goes: a field with another name, a text
 //! where an object belongs, or a shape that is not of a step may all be the page.
 
+use std::collections::HashMap;
+
 use ai_memory_store::assistant_cases::left_out;
 use serde_json::Value;
 
@@ -44,19 +46,41 @@ const FLAGS: &[&str] = &[
 ];
 /// The fields that hold others.
 const HOLDERS: &[&str] = &["args", "edits", "params"];
-/// A text longer than this is no name nor sentence.
+/// What one field of a call may keep, in all: more is no name nor sentence.
 const TEXT_CHARS: usize = 300;
+/// Where the numbers and the names of fields that do not exist are counted.
+const OTHERS: &str = "";
 /// How deep a step goes: `args`, `edits`, an edit, and some to spare.
 const DEPTH: usize = 8;
+
+/// How much each field of one call has kept, whether as one text, as a list or in
+/// several edits: a page may come in pieces that are each short.
+#[derive(Default)]
+struct Kept(HashMap<&'static str, usize>);
+
+impl Kept {
+    /// Whether `field` has room for `characters` more, which it then takes.
+    fn fits(&mut self, field: &'static str, characters: usize) -> bool {
+        let used = self.0.entry(field).or_default();
+        let fits = *used + characters <= TEXT_CHARS;
+        if fits {
+            *used += characters;
+        }
+        fits
+    }
+}
+
+fn known(name: &str) -> Option<&'static str> {
+    let mut names = [TEXTS, FLAGS, HOLDERS].into_iter().flatten();
+    names.find(|known| **known == name).copied()
+}
 
 /// The arguments of a call as JSON, with the size in the place of every text that
 /// may be of a page. Those texts go to `pages`.
 pub(super) fn call(args: &Value, pages: &mut Vec<String>) -> String {
     let mut args = args.clone();
-    match &mut args {
-        Value::Object(_) => clean("args", &mut args, pages),
-        other => clean("", other, pages),
-    }
+    let name = if args.is_object() { "args" } else { "" };
+    clean(name, &mut args, &mut Kept::default(), pages);
     args.to_string()
 }
 
@@ -70,22 +94,27 @@ pub(super) fn tool_name(name: &str) -> String {
     }
 }
 
-fn clean(name: &str, value: &mut Value, pages: &mut Vec<String>) {
+fn clean(name: &'static str, value: &mut Value, kept: &mut Kept, pages: &mut Vec<String>) {
     let holder = HOLDERS.contains(&name);
+    let text = TEXTS.contains(&name);
     match value {
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        Value::String(text) if TEXTS.contains(&name) && text.chars().count() <= TEXT_CHARS => {}
-        Value::Array(items) if holder || TEXTS.contains(&name) => {
-            items.iter_mut().for_each(|item| clean(name, item, pages));
+        Value::Null | Value::Bool(_) => {}
+        Value::Number(number) if kept.fits(OTHERS, number.to_string().len()) => {}
+        Value::String(content) if text && kept.fits(name, content.chars().count()) => {}
+        Value::Array(items) if text && only_texts(items) && kept.fits(name, list_length(items)) => {
+        }
+        Value::Array(items) if holder => {
+            for item in items {
+                clean(name, item, kept, pages);
+            }
         }
         Value::Object(fields) if holder => {
             for (at, (name, mut field)) in std::mem::take(fields).into_iter().enumerate() {
-                clean(&name, &mut field, pages);
-                let known = [TEXTS, FLAGS, HOLDERS]
-                    .iter()
-                    .any(|names| names.contains(&name.as_str()));
+                let known = known(&name);
+                clean(known.unwrap_or_default(), &mut field, kept, pages);
                 // The name of a field the model made up may be a text too.
-                let name = if known || name.chars().count() <= 20 {
+                let length = name.chars().count();
+                let name = if known.is_some() || length <= 20 && kept.fits(OTHERS, length) {
                     name
                 } else {
                     format!("field {at}")
@@ -104,6 +133,22 @@ fn clean(name: &str, value: &mut Value, pages: &mut Vec<String>) {
     }
 }
 
+/// The length of a list as JSON.
+fn list_length(items: &[Value]) -> usize {
+    items
+        .iter()
+        .map(|item| item.to_string().chars().count() + 1)
+        .sum::<usize>()
+        + 1
+}
+
+fn only_texts(items: &[Value]) -> bool {
+    items.iter().all(|item| match item {
+        Value::Array(items) => only_texts(items),
+        item => !item.is_object(),
+    })
+}
+
 /// What a step that was cut had written, up to the first thing that may be of a
 /// page, and the size of the rest. The rest goes to `pages`.
 pub(super) fn cut_step(written: &str, pages: &mut Vec<String>) -> String {
@@ -111,6 +156,7 @@ pub(super) fn cut_step(written: &str, pages: &mut Vec<String>) -> String {
         text: written,
         at: 0,
         safe: 0,
+        kept: Kept::default(),
     };
     // `None` only says that it stopped, there or at the end.
     let _ = scan.object(0);
@@ -128,6 +174,7 @@ struct Scan<'a> {
     at: usize,
     /// Up to where the text may be kept.
     safe: usize,
+    kept: Kept,
 }
 
 impl Scan<'_> {
@@ -173,13 +220,21 @@ impl Scan<'_> {
                 return None;
             }
             let name = &self.text[self.at + 1..end - 1];
-            let known = [TEXTS, FLAGS, HOLDERS].iter().find_map(|names| {
-                let name = names.iter().find(|known| **known == name)?;
-                Some(*name)
-            })?;
+            let known = known(name)?;
             self.at = end;
             self.mark(b':')?;
-            self.value(known, depth)?;
+            self.next()?;
+            let (from, before) = (self.at, self.safe);
+            let read = self.value(known, depth);
+            if TEXTS.contains(&known) {
+                // Of a text or a list that is too long nothing stays.
+                let characters = self.text[from..self.safe.max(from)].chars().count();
+                if !self.kept.fits(known, characters) {
+                    self.safe = before;
+                    return None;
+                }
+            }
+            read?;
             if self.next()? != b',' {
                 return self.mark(b'}');
             }
@@ -187,7 +242,7 @@ impl Scan<'_> {
         }
     }
 
-    fn value(&mut self, name: &str, depth: usize) -> Option<()> {
+    fn value(&mut self, name: &'static str, depth: usize) -> Option<()> {
         if depth >= DEPTH {
             return None;
         }
@@ -212,7 +267,7 @@ impl Scan<'_> {
                 let (end, whole) = self.string();
                 // In a call, a text without an end may be the start of a page. What
                 // the model lacks comes before the call, and stays.
-                if self.text[self.at..end].chars().count() > TEXT_CHARS || !whole && depth > 1 {
+                if !whole && depth > 1 {
                     return None;
                 }
                 (self.at, self.safe) = (end, end);
@@ -391,5 +446,87 @@ mod tests {
         }
         let search = json!({"query": "zzyzx", "queries": ["a", "b"], "all_projects": true});
         assert_eq!(call(&search, &mut Vec::new()), search.to_string());
+    }
+
+    /// The page in pieces that are each short enough for a field.
+    fn lines() -> Vec<String> {
+        (0..2_000).map(|line| format!("piece{line}")).collect()
+    }
+
+    /// The characters of the pieces of [`lines`] that were kept, as JSON has them.
+    fn pieces_kept(kept: &str) -> usize {
+        kept.split(|letter: char| !letter.is_alphanumeric())
+            .filter(|word| word.starts_with("piece"))
+            .map(str::len)
+            .sum()
+    }
+
+    #[test]
+    fn a_page_in_short_pieces_is_left_out_like_one_in_one_text() {
+        let lines = lines();
+        let edits: Vec<Value> = lines
+            .iter()
+            .map(|line| json!({"op": "append", "anchor": line}))
+            .collect();
+        let nested = json!([[lines[..1_000]], [[lines[1_000..]]]]);
+        let names: serde_json::Map<String, Value> =
+            lines.iter().map(|line| (line.clone(), json!(1))).collect();
+        let calls = [
+            json!({"query": "short", "queries": lines}),
+            json!({"query": "short", "queries": nested}),
+            json!({"query": "short", "queries": ["ok", lines.join(" ")]}),
+            json!({"query": "short", "edits": edits}),
+            json!({"query": "short", "edits": [lines]}),
+            json!({"query": "short", "params": names}),
+        ];
+        for args in calls {
+            let kept = call(&args, &mut Vec::new());
+            assert!(pieces_kept(&kept) <= 300, "{kept}");
+            assert!(
+                kept.contains("left out]") || kept.contains("field 1999"),
+                "{kept}"
+            );
+            assert!(kept.contains("\"query\":\"short\""), "{kept}");
+            assert!(pieces_kept(&args.to_string()) > 10_000);
+
+            // The same call in a step that was cut, wherever that was.
+            let step = json!({"missing": [], "tool": "search", "args": args}).to_string();
+            for at in (0..4_000).chain((4_000..step.len()).step_by(997)) {
+                let kept = cut_step(&step[..at.min(step.len())], &mut Vec::new());
+                assert!(pieces_kept(&kept) <= 300, "{at}: {kept}");
+            }
+        }
+        // A field given again and again, and the list that is no part of a call.
+        let again: String = lines
+            .iter()
+            .map(|line| format!("\"summary\":\"{line}\","))
+            .collect();
+        for step in [
+            format!("{{\"args\":{{{again}"),
+            json!({ "missing": lines }).to_string(),
+        ] {
+            let mut pages = Vec::new();
+            let kept = cut_step(&step, &mut pages);
+            assert!(pieces_kept(&kept) <= 300, "{kept}");
+            assert_eq!(pages.len(), 1);
+        }
+        // Numbers may be the page as well.
+        let numbers: Vec<u32> = (0..2_000).collect();
+        let kept = call(&json!({"edits": numbers, "limit": 5}), &mut Vec::new());
+        assert!(!kept.contains("1234"), "{kept}");
+    }
+
+    #[test]
+    fn a_common_list_of_searches_stays() {
+        let args = json!({
+            "query": "where is the port set",
+            "queries": ["listen address", "port configuration", "bind \"0.0.0.0\"", "firewall"],
+            "limit": 5,
+        });
+        assert_eq!(call(&args, &mut Vec::new()), args.to_string());
+        let step = json!({"missing": ["the port", "the host"], "tool": "search", "args": args});
+        let step = step.to_string();
+        let until = step.find(",\"limit\"").unwrap_or(step.len());
+        assert_eq!(cut_step(&step[..until], &mut Vec::new()), step[..until]);
     }
 }

@@ -6,6 +6,9 @@
 
 use std::collections::HashSet;
 
+use icu_normalizer::properties::CanonicalCombiningClassMap;
+use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
+
 /// Letters that have to match in a row before anything is taken for a copy.
 const WINDOW: usize = 32;
 /// Letters between two copies that belong to one: a word that was changed.
@@ -19,15 +22,44 @@ pub fn left_out(characters: usize) -> String {
     format!("[{characters} characters left out]")
 }
 
-/// The letters and digits of a text, each with where it starts and ends.
+/// The letters and digits of a text, each with where it starts and ends. They are
+/// in the decomposed form of Unicode without its marks, which is the same for an
+/// accent that is part of its letter and for one that comes after it.
 fn letters(text: &str) -> Vec<(usize, usize, char)> {
-    text.char_indices()
-        .filter(|(_, letter)| letter.is_alphanumeric())
-        .map(|(at, letter)| {
-            let lower = letter.to_lowercase().next().unwrap_or(letter);
-            (at, at + letter.len_utf8(), lower)
-        })
-        .collect()
+    let decomposed = DecomposingNormalizer::new_nfd();
+    let classes = CanonicalCombiningClassMap::new();
+    let mut letters: Vec<(usize, usize, char)> = Vec::new();
+    for (at, letter) in text.char_indices() {
+        let end = at + letter.len_utf8();
+        if letter.is_ascii() {
+            if letter.is_alphanumeric() {
+                letters.push((at, end, letter.to_ascii_lowercase()));
+            }
+        } else if classes.get_u8(letter) != 0 {
+            // A mark leaves with its letter.
+            if let Some((_, last, _)) = letters.last_mut()
+                && *last == at
+            {
+                *last = end;
+            }
+        } else {
+            let parts = decomposed.normalize_iter(std::iter::once(letter));
+            letters.extend(
+                parts
+                    .filter(|part| part.is_alphanumeric() && classes.get_u8(*part) == 0)
+                    .map(|part| (at, end, part.to_lowercase().next().unwrap_or(part))),
+            );
+        }
+    }
+    letters
+}
+
+/// How many letters and digits a person would count, whichever form it is in.
+fn length(text: &str) -> usize {
+    ComposingNormalizer::new_nfc()
+        .normalize_iter(text.chars())
+        .filter(|letter| letter.is_alphanumeric())
+        .count()
 }
 
 /// One hash for each [`WINDOW`] letters in a row, in order.
@@ -81,10 +113,10 @@ impl Pages {
         let mut kept = String::with_capacity(text.len());
         let mut from = 0;
         for (start, end) in copies {
-            if end - start < QUOTE_LETTERS {
+            let (start, end) = (letters[start].0, letters[end - 1].1);
+            if length(&text[start..end]) < QUOTE_LETTERS {
                 continue;
             }
-            let (start, end) = (letters[start].0, letters[end - 1].1);
             kept.push_str(&text[from..start]);
             kept.push_str(&left_out(text[start..end].chars().count()));
             from = end;
@@ -132,5 +164,58 @@ mod tests {
         let page: String = ('\u{4e00}'..'\u{4f00}').collect();
         let kept = Pages::of(std::slice::from_ref(&page)).left_out_of(format!("é {page} ü"));
         assert_eq!(kept, "é [256 characters left out] ü");
+    }
+
+    /// Two forms of the same text: the accents in their letters, and after them.
+    fn forms(text: &str) -> [String; 2] {
+        [
+            ComposingNormalizer::new_nfc().normalize(text).into_owned(),
+            DecomposingNormalizer::new_nfd()
+                .normalize(text)
+                .into_owned(),
+        ]
+    }
+
+    #[test]
+    fn a_copy_in_the_other_form_of_unicode_goes_and_the_rest_keeps_its_form() {
+        let accents: String = (0..30)
+            .map(|line| {
+                format!("- A função {line} já não é única: põe à mão o pão da avó {line}é\n")
+            })
+            .collect();
+        // Vowels in the syllable or after it, marks in two orders, and points.
+        let korean: String = ('\u{ac00}'..'\u{ad00}').collect();
+        let marks: String = (0..30)
+            .map(|line| format!("ệ{line} ḍ̇x{line} ổ{line} שָּׁ{line} কো{line} "))
+            .collect();
+        for page in [accents, korean, marks] {
+            let forms = forms(&page);
+            assert_ne!(forms[0], forms[1]);
+            for (kept_page, copy) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
+                let pages = Pages::of(&forms[kept_page..=kept_page]);
+                let copy = &forms[copy];
+                let [before, after] = ["Não é e\u{301} isto: ", " Só isto."];
+                let kept = pages.left_out_of(format!("{before}{copy}{after}"));
+                let middle = kept
+                    .strip_prefix(before)
+                    .and_then(|kept| kept.strip_suffix(after));
+                let middle = middle.unwrap_or_else(|| panic!("{kept}"));
+                assert!(middle.contains("characters left out]"), "{kept}");
+                assert!(middle.chars().count() < 40, "{kept}");
+                // The accent of the last letter leaves with it.
+                assert!(!middle.contains('\u{301}'), "{kept}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_has_the_same_length_in_both_forms() {
+        let page: String = ('\u{ac00}'..'\u{ad00}').collect();
+        for page in forms(&page) {
+            let pages = Pages::of(std::slice::from_ref(&page));
+            for quote in forms(&('\u{ac00}'..'\u{ac90}').collect::<String>()) {
+                assert_eq!(pages.left_out_of(quote.clone()), quote);
+            }
+        }
     }
 }
