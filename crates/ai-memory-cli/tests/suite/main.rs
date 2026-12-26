@@ -5,6 +5,7 @@
 //! as the single `suite` target and never builds the sibling files on their own,
 //! so a new file must be declared here (`scripts/check-test-suites.*` enforces it).
 
+mod assistant_cases_capture_e2e;
 mod assistant_cases_e2e;
 mod assistant_images_e2e;
 mod assistant_operations_e2e;

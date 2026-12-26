@@ -14,7 +14,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
-use ai_memory_core::{AgentKind, NewWorkstreamEvent, WorkstreamEventKind};
+use ai_memory_core::{
+    AgentKind, CODE_MODE_TOOLS, NewWorkstreamEvent, WorkstreamEventKind, assistant_cases_call,
+    is_assistant_cases_tool, is_withheld_case_marker, withheld_case_marker,
+};
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CapturePolicy, PolicyState, ToolFamily, tool_call_payload,
     valid_call_id,
@@ -40,6 +43,10 @@ pub(crate) enum EventCapture {
     /// for an unknown-family tool, plus an MCP tool's validated server and
     /// tool names, whatever the policy, so an import must not store more.
     Unrecognized,
+    /// What `memory_assistant_cases` returned, which the server erases after a
+    /// time this import does not have: record its size and how the call ended.
+    /// Only a result gets this, and only one the policy did not already strip.
+    AssistantCase,
     /// Record that the tool ran, never its arguments or output.
     MetadataOnly(CaptureDecision),
 }
@@ -49,8 +56,9 @@ impl EventCapture {
         match self {
             Self::Keep => 0,
             Self::Unrecognized => 1,
-            Self::MetadataOnly(_) => 2,
-            Self::Drop => 3,
+            Self::AssistantCase => 2,
+            Self::MetadataOnly(_) => 3,
+            Self::Drop => 4,
         }
     }
 
@@ -79,9 +87,20 @@ const MAX_TRACKED_CALL_IDS: usize = 8_192;
 pub(crate) struct TranscriptCaptureState {
     dropped_codex_memory_agent: bool,
     elsewhere: HashMap<String, bool>,
-    by_id: HashMap<String, EventCapture>,
+    by_id: HashMap<String, CallCapture>,
     by_id_order: VecDeque<String>,
     turn_strictest: Option<EventCapture>,
+    /// Whether a call of this turn read an assistant case.
+    turn_read_case: bool,
+    /// Whether the event just before this one was such a call.
+    after_case_call: bool,
+}
+
+/// A call's decision, and whether its result can hold an assistant case.
+#[derive(Clone)]
+struct CallCapture {
+    capture: EventCapture,
+    reads_case: bool,
 }
 
 impl TranscriptCaptureState {
@@ -91,7 +110,7 @@ impl TranscriptCaptureState {
         self.dropped_codex_memory_agent
     }
 
-    fn record_call_id(&mut self, id: &str, capture: EventCapture) {
+    fn record_call_id(&mut self, id: &str, capture: CallCapture) {
         if self.by_id.contains_key(id) {
             self.by_id.insert(id.to_owned(), capture);
             return;
@@ -153,6 +172,8 @@ impl TranscriptCapture {
             by_id: HashMap::new(),
             by_id_order: VecDeque::new(),
             turn_strictest: None,
+            turn_read_case: false,
+            after_case_call: false,
         }
     }
 
@@ -178,6 +199,10 @@ impl TranscriptCapture {
     /// one. A record the exporter skipped as oversized could have been one of
     /// the turn's calls, so its marker counts as an orphan call there and an
     /// id-less result of that turn fails closed with it.
+    ///
+    /// What the call of an assistant case returned becomes a marker
+    /// ([`EventCapture::AssistantCase`]), also without an id when it could be the
+    /// case's.
     pub(crate) fn decide(&self, events: &[NewWorkstreamEvent]) -> Vec<EventCapture> {
         let mut state = self.session_state();
         self.decide_stateful(&mut state, events)
@@ -205,6 +230,7 @@ impl TranscriptCapture {
         for event in events {
             let cwd = record_cwd(event).unwrap_or(&self.cwd);
             let admitted = cwd == self.cwd || self.admits_elsewhere(cwd, &mut state.elsewhere);
+            let after_case_call = std::mem::take(&mut state.after_case_call);
             let capture = match event.kind {
                 WorkstreamEventKind::ToolCall => {
                     let capture = if admitted {
@@ -212,27 +238,48 @@ impl TranscriptCapture {
                     } else {
                         EventCapture::Drop
                     };
+                    let reads_case = reads_assistant_case(event);
                     if let Some(id) = call_id(event) {
-                        state.record_call_id(id, capture.clone());
+                        let capture = capture.clone();
+                        let call = CallCapture {
+                            capture,
+                            reads_case,
+                        };
+                        state.record_call_id(id, call);
                     }
                     state.record_turn_decision(capture.clone());
+                    state.turn_read_case |= reads_case;
+                    state.after_case_call = reads_case;
                     capture
                 }
                 WorkstreamEventKind::ToolResult if !admitted => EventCapture::Drop,
-                WorkstreamEventKind::ToolResult => match call_id(event) {
-                    Some(id) => state
-                        .by_id
-                        .get(id)
-                        .cloned()
-                        .unwrap_or_else(|| self.orphan_result()),
-                    None => state
-                        .turn_strictest
-                        .clone()
-                        .unwrap_or_else(|| self.orphan_result()),
-                },
+                WorkstreamEventKind::ToolResult => {
+                    let (capture, reads_case) = match call_id(event) {
+                        Some(id) => state.by_id.get(id).map_or_else(
+                            || (self.orphan_result(), false),
+                            |call| (call.capture.clone(), call.reads_case),
+                        ),
+                        None => {
+                            let capture = state.turn_strictest.clone();
+                            let capture = capture.unwrap_or_else(|| self.orphan_result());
+                            // Nothing says which call of the turn it answers, so an
+                            // output about to be kept could be the case's.
+                            let could_be = state.turn_read_case
+                                && matches!(capture, EventCapture::Keep)
+                                && may_answer_case_call(event);
+                            (capture, after_case_call || could_be)
+                        }
+                    };
+                    if reads_case || names_assistant_cases(event) {
+                        capture.stricter(EventCapture::AssistantCase)
+                    } else {
+                        capture
+                    }
+                }
                 WorkstreamEventKind::Message => {
                     if matches!(event.role.as_deref(), Some("user" | "human")) {
                         state.turn_strictest = None;
+                        state.turn_read_case = false;
                     }
                     if admitted && !shell_mode_output(event) {
                         EventCapture::Keep
@@ -283,6 +330,7 @@ impl TranscriptCapture {
                 EventCapture::Keep => Some(event),
                 EventCapture::Drop => None,
                 EventCapture::Unrecognized => Some(withheld(event, ToolFamily::Unknown)),
+                EventCapture::AssistantCase => Some(withheld_case(event)),
                 EventCapture::MetadataOnly(decision) => {
                     Some(withheld(event, decision.protocol().tool_family()))
                 }
@@ -641,6 +689,68 @@ fn withheld(mut event: NewWorkstreamEvent, family: ToolFamily) -> NewWorkstreamE
     event
 }
 
+/// The size the ledger and `backfill` record in place of an assistant case.
+pub(crate) fn case_marker(event: &NewWorkstreamEvent) -> String {
+    if is_withheld_case_marker(&event.content) {
+        return event.content.clone();
+    }
+    withheld_case_marker(event.content.len())
+}
+
+/// The result of a call that read an assistant case: its size, its call id and how
+/// it ended.
+fn withheld_case(event: NewWorkstreamEvent) -> NewWorkstreamEvent {
+    let content = case_marker(&event);
+    let mut kept = serde_json::Map::new();
+    for key in ["tool", "is_error", "success", "status"] {
+        let value = event.metadata.get(key).filter(|value| match value {
+            Value::Bool(_) => true,
+            Value::String(word) if key == "tool" => is_assistant_cases_tool(word),
+            Value::String(word) => valid_call_id(word),
+            _ => false,
+        });
+        if let Some(value) = value {
+            kept.insert(key.into(), value.clone());
+        }
+    }
+    let mut event = withheld(event, ToolFamily::Unknown);
+    event.content = content;
+    if let Some(metadata) = event.metadata.as_object_mut() {
+        metadata.append(&mut kept);
+    }
+    event
+}
+
+/// Whether a recorded call reads assistant cases, itself or through a program.
+fn reads_assistant_case(event: &NewWorkstreamEvent) -> bool {
+    let (name, args) = recorded_call(event);
+    // Codex records the program of its Code Mode as text, not JSON.
+    let args = args.or_else(|| {
+        let text = event.content.strip_prefix(name)?.strip_prefix(':')?;
+        Some(Value::String(text.trim().to_owned()))
+    });
+    assistant_cases_call(name, args.as_ref()).is_some()
+}
+
+/// The tool a result names itself, which Crush records and most do not.
+fn named_tool(event: &NewWorkstreamEvent) -> Option<&str> {
+    event.metadata.get("tool").and_then(Value::as_str)
+}
+
+fn names_assistant_cases(event: &NewWorkstreamEvent) -> bool {
+    named_tool(event).is_some_and(is_assistant_cases_tool)
+}
+
+/// Whether a result with no id can be a program's: one that names another tool
+/// cannot.
+fn may_answer_case_call(event: &NewWorkstreamEvent) -> bool {
+    named_tool(event)
+        .is_none_or(|name| CODE_MODE_TOOLS.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+#[cfg(test)]
+mod assistant_case_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -701,6 +811,7 @@ mod tests {
             .map(|capture| match capture {
                 EventCapture::Keep => "keep",
                 EventCapture::Drop => "drop",
+                EventCapture::AssistantCase => "case",
                 EventCapture::Unrecognized => "unrecognized",
                 EventCapture::MetadataOnly(_) => "metadata",
             })

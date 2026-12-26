@@ -1732,11 +1732,23 @@ agente usa. O que muda em relação às rotas:
   erro com `"code": "disabled"`. Com o arquivo `unavailable`, o erro diz isso. O perfil de
   ferramentas `core` e o `serve --transport stdio` não a têm.
 
-Ler um caso não cria página, observação nem resumo no servidor. O agente que leu, porém, fica
-com o texto e o guarda como a saída de qualquer outra ferramenta: na transcrição do próprio
-harness e, com `ai-memory run`, também no registro do workstream, que não tem prazo. Os hooks
-de ciclo de vida guardam o nome da ferramenta e não a saída dela, exceto um plugin do
-OpenCode anterior ao formato atual de captura, que manda um trecho.
+Ler um caso não cria página, observação nem resumo no servidor, e nenhuma captura da sessão
+guarda o texto dele. Os hooks, o registro do workstream do `ai-memory run` e o `backfill`
+registram a chamada e como ela terminou, com `[assistant case withheld; N bytes]` no lugar do
+que a ferramenta devolveu, seja qual for o nome que o agente dá ao servidor. O mesmo vale para
+um programa que chama a ferramenta (Code Mode), do qual não fica nada da saída.
+
+O texto ainda pode estar:
+
+- no que o agente escreve com as próprias palavras, numa resposta, num arquivo ou numa página
+  de memória;
+- na transcrição que o harness guarda no computador da pessoa, com o arquivo em que ele salva
+  um resultado grande, e no que outra ferramenta imprime ao ler esse arquivo;
+- no provedor do modelo do agente;
+- na fila local dos scripts de hook em shell e PowerShell, no computador da pessoa, enquanto
+  um evento espera o servidor. O hook nativo e os plugins gravam o marcador ali.
+
+Um programa que monta o nome da ferramenta durante a execução não é reconhecido.
 
 ## 5. Limites e paginação
 

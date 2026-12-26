@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::{AiMemoryServer, OptionalParts, ok_json};
 
 /// The name of the tool.
-pub(super) const TOOL: &str = "memory_assistant_cases";
+pub(super) const TOOL: &str = ai_memory_core::ASSISTANT_CASES_TOOL;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;

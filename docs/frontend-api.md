@@ -1750,11 +1750,22 @@ uses. What differs from the routes:
   error with `"code": "disabled"`. With the file `unavailable`, the error says so. The `core`
   tool profile and `serve --transport stdio` do not have it.
 
-Reading a case makes no page, observation or summary in the server. The agent that read it
-has its text, though, and keeps it like any other tool output: in the harness's own
-transcript, and under `ai-memory run` also in the workstream ledger, which has no period. The
-lifecycle hooks keep the name of the tool and not its output, except an OpenCode plugin from
-before the current capture format, which sends an excerpt.
+Reading a case makes no page, observation or summary in the server, and no capture of the
+session keeps its text. The hooks, the workstream ledger of `ai-memory run` and `backfill`
+record the call and how it ended, with `[assistant case withheld; N bytes]` in the place of
+what the tool returned, whatever name the agent gives the server. The same holds for a
+program that calls the tool (Code Mode), whose whole output is withheld.
+
+The text can still be in:
+
+- what the agent writes in its own words, in an answer, a file or a memory page;
+- the transcript that the harness keeps on the person's computer, with any file it saves a
+  large result to, and what another tool prints when it reads that file;
+- the provider of the agent's model;
+- the spool of the shell and PowerShell hook scripts, on the person's computer, while an
+  event waits for the server. The native hook and the plugins write the marker there.
+
+A program that builds the name of the tool while it runs is not recognized.
 
 ## 5. Limits and pagination
 

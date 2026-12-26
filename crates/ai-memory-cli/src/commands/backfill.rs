@@ -1211,7 +1211,8 @@ struct MappedEvent {
 /// be judged against the wrong schema and stripped; the server never receives
 /// the ignore patterns, so the client's decision is the only one possible.
 /// An unrecognized tool's event carries only its family, as the live server
-/// stores for an unknown-family tool, never its arguments or output.
+/// stores for an unknown-family tool, never its arguments or output. The result
+/// of an assistant case adds the marker of its size, as the live server does.
 fn map_event(
     recovery_interval_id: Option<&str>,
     session_id: &str,
@@ -1226,7 +1227,7 @@ fn map_event(
     let decision = match capture {
         EventCapture::Drop => return None,
         EventCapture::MetadataOnly(decision) => Some(decision),
-        EventCapture::Keep | EventCapture::Unrecognized => None,
+        EventCapture::Keep | EventCapture::Unrecognized | EventCapture::AssistantCase => None,
     };
     let role = event.role.as_deref().unwrap_or("");
     let ingest_key = replay_ingest_key(
@@ -1263,12 +1264,15 @@ fn map_event(
                     }
                     body
                 }
-                None if matches!(capture, EventCapture::Unrecognized) => {
-                    let outcome = if event.kind == WorkstreamEventKind::ToolResult {
-                        "\noutcome: unknown"
-                    } else {
-                        ""
-                    };
+                None if !matches!(capture, EventCapture::Keep) => {
+                    let mut outcome = String::new();
+                    if event.kind == WorkstreamEventKind::ToolResult {
+                        outcome.push_str("\noutcome: unknown");
+                    }
+                    if matches!(capture, EventCapture::AssistantCase) {
+                        outcome.push_str(ai_memory_core::TOOL_BODY_SEPARATOR);
+                        outcome.push_str(&super::transcript_capture::case_marker(event));
+                    }
                     serde_json::json!({
                         "session_id": session_id,
                         "title": "tool unknown",
@@ -3547,6 +3551,31 @@ mod tests {
             "control: {posted}"
         );
         assert!(posted.contains("read the notes"), "prompt kept: {posted}");
+    }
+
+    /// The import of a session that read an assistant case has its size only.
+    #[test]
+    fn an_assistant_case_is_posted_as_its_size() {
+        let result = NewWorkstreamEvent {
+            event_id: "event-1".into(),
+            agent: ai_memory_core::AgentKind::Codex,
+            native_session_id: "session-1".into(),
+            source_record_id: None,
+            kind: WorkstreamEventKind::ToolResult,
+            role: Some("tool".into()),
+            content: "CASEMARKER".into(),
+            occurred_at: None,
+            metadata: serde_json::json!({"tool_use_id": "call-1"}),
+        };
+        let post = |capture| map_event(None, "session-1", &result, None, &capture).unwrap();
+        let kept = post(EventCapture::Keep).body.to_string();
+        assert!(kept.contains("CASEMARKER"), "the control: {kept}");
+        let body = post(EventCapture::AssistantCase).body;
+        assert!(!body.to_string().contains("CASEMARKER"), "{body}");
+        let message =
+            "tool_family: unknown\noutcome: unknown\n---\n[assistant case withheld; 10 bytes]";
+        assert_eq!(body["message"], message);
+        assert_eq!(body["title"], "tool unknown");
     }
 
     /// The live server stores only the family of an unknown-family tool, with

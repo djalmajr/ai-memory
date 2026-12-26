@@ -34,7 +34,10 @@ version in [`docs/changelog/`](docs/changelog/):
   person has their own cases and an administrator all. It only reads, a case over
   64,000 characters has its longest texts cut with a marker, and every answer says
   that the text is not to be trusted. The tool exists only with `[assistant_cases]`
-  on; without it `tools/list` is unchanged. (#NNN)
+  on; without it `tools/list` is unchanged. What it returns stays out of every
+  capture of the session: the hooks, the ledger of `ai-memory run` and `backfill`
+  record the call and a marker with the size, also when a program calls the tool
+  (Code Mode). (#NNN)
 - Added `GET /api/v1/assistant/notices`: what the server measured that the caller
   should know, the most severe first, without calling a model. It covers session
   summaries that failed, model and embedding providers with errors, pages without

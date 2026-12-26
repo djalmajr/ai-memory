@@ -56,12 +56,19 @@ and the server puts nothing of it in search or in a prompt of its own
 
 With it on, an agent reads the same cases, with the key of a person and as far
 as that person may, through the MCP tool `memory_assistant_cases`. From there the
-text of the case goes to the model of that agent and stays in the transcript of
-its harness. Under `ai-memory run` it also enters the workstream ledger, which
-`workstream-search` reads. Neither copy is erased when the case is marked as
-analyzed, ends its period or loses its person. The lifecycle hooks store that the
-tool was called and not what it returned; only an OpenCode plugin from before the
-current capture format sends an excerpt.
+text of the case goes to the provider of that agent's model and stays in the
+transcript that its harness keeps on the person's computer. ai-memory captures the
+session without it: the hooks, the workstream ledger of `ai-memory run` and
+`backfill` record which tool ran and how it ended, and put a marker with the size in
+the place of what it returned.
+
+What ai-memory can still store is what the agent writes in its own words, in an
+answer, a file or a memory page, and what another tool prints when it reads a copy,
+such as a large result that the harness saved to a file. Until the server receives
+an event, the shell and PowerShell hook scripts keep it as the harness sent it, in
+the spool of the person's computer; the native hook and the plugins do not. None of
+these copies is erased when the case is marked as analyzed, ends its period or loses
+its person.
 
 ## The opt-in paths that send data externally
 

@@ -23,6 +23,7 @@
 
 pub mod antigravity;
 mod assistant_capture;
+mod assistant_cases;
 mod brief_tiers;
 pub mod capture_policy;
 pub mod drop_list;
