@@ -62,13 +62,21 @@ session without it: the hooks, the workstream ledger of `ai-memory run` and
 `backfill` record which tool ran and how it ended, and put a marker with the size in
 the place of what it returned.
 
-What ai-memory can still store is what the agent writes in its own words, in an
-answer, a file or a memory page, and what another tool prints when it reads a copy,
-such as a large result that the harness saved to a file. Until the server receives
-an event, the shell and PowerShell hook scripts keep it as the harness sent it, in
-the spool of the person's computer; the native hook and the plugins do not. None of
-these copies is erased when the case is marked as analyzed, ends its period or loses
-its person.
+When a program calls the tool (Code Mode), its whole output is withheld, and so is
+that of a program that only mentions the name, such as a search for it in code.
+A shell command that calls it, as `ai-memory call` does, counts as well.
+
+These copies can still exist, and none is erased when the case is marked as analyzed,
+ends its period or loses its person:
+
+- what the agent writes in its own words, in an answer, a file or a memory page;
+- what another tool prints from a copy, such as a large result that the harness saved to
+  a file;
+- what a later program prints from a value that an earlier one stored, or a program that
+  builds the name of the tool while it runs;
+- on the person's computer, the spool of the shell and PowerShell hook scripts, which
+  keep an event as the harness sent it until the server receives it. The native hook and
+  the plugins write the marker there.
 
 ## The opt-in paths that send data externally
 

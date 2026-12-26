@@ -5,7 +5,7 @@
 //! every path that stores a session replaces what the tool returned with a marker.
 //! Which call is one is decided here alone: the hook server, the native hook
 //! client, the import of native transcripts and the generated TypeScript plugins
-//! (which embed the two patterns) all ask this module.
+//! (which embed the patterns and the names below) all ask this module.
 
 use std::sync::LazyLock;
 
@@ -22,27 +22,52 @@ pub const ASSISTANT_CASES_TOOL: &str = "memory_assistant_cases";
 pub const ASSISTANT_CASES_TOOL_PATTERN: &str =
     r"^(?:[^\n]*[^a-z0-9\n])?memory[_-]assistant[_-]cases$";
 
-/// The tool named by a program: a member (`tools.mcp__x__…`), an index
-/// (`tools["…"]`), a call, or a quoted name with its server. A name that is only
-/// part of another string, such as a search for it, is not one. In lower case, and
-/// read the same by Rust and by JavaScript.
-pub const ASSISTANT_CASES_CODE_PATTERN: &str = concat!(
-    r"\.\s*(?:[a-z0-9_$]*_)?memory_assistant_cases(?:[^a-z0-9_$]|$)",
-    r#"|\[\s*["'`](?:[^"'`\s]*[^a-z0-9"'`\s])?memory[_-]assistant[_-]cases["'`]"#,
-    r#"|["'`][^"'`\s]*[^a-z0-9"'`\s]memory[_-]assistant[_-]cases["'`]"#,
-    r"|(?:^|[;{}(,=\n]|\bawait|\breturn)\s*(?:[a-z0-9_$]*_)?memory_assistant_cases\s*\(",
-);
+/// The name of the tool as a whole word anywhere in a program, in lower case: called,
+/// renamed, quoted or in a comment, with or without the name of the server. A program
+/// has too many ways to reach a tool to list them, so one that only mentions it counts
+/// too. An escaped line break inside a string (`\n`) ends a word. Nothing in it
+/// repeats, so it is linear also where JavaScript backtracks.
+pub const ASSISTANT_CASES_CODE_PATTERN: &str =
+    r"(?:^|[^a-z0-9]|\\[nrtbfv])memory[_-]assistant[_-]cases(?:[^a-z0-9_$]|$)";
 
-/// Tools that run a program which can call other tools (Code Mode), and the
-/// arguments that hold it. A shell is not one: its text only mentions names.
-pub const CODE_MODE_TOOLS: [&str; 4] = ["exec", "execute", "run_code", "execute_code"];
-/// See [`CODE_MODE_TOOLS`].
-pub const CODE_MODE_ARGUMENTS: [&str; 4] = ["code", "input", "script", "source"];
+/// Tools that run a program which can call other tools (Code Mode), in lower case:
+/// Codex and OpenClaw `exec`, OpenCode 2 `execute`, DSH and MiniMax Code `run_code`,
+/// Hermes `execute_code` and `browser_exec`, Pi `codemode`, Claude Code `REPL`.
+pub const CODE_MODE_TOOLS: [&str; 7] = [
+    "exec",
+    "execute",
+    "run_code",
+    "execute_code",
+    "browser_exec",
+    "codemode",
+    "repl",
+];
+/// The arguments that hold a shell command, not a program, in any tool: some harnesses
+/// name their shell `exec` or `execute`. A command that only mentions the tool, such as
+/// a search for it, is not a call.
+pub const SHELL_ARGUMENTS: [&str; 4] = ["command", "cmd", "CommandLine", "commands"];
+/// What a shell command that names the tool also has when it calls it: the word `call`,
+/// as in `ai-memory call …`, `tools/call` or `call_tool`. In lower case and linear, like
+/// the pattern above.
+pub const SHELL_CALL_PATTERN: &str = r"(?:^|[^a-z0-9])call(?:[^a-z0-9]|$)";
+/// Where a tool that calls another one names it, and where it names the server.
+pub const WRAPPED_TOOL_ARGUMENTS: [&str; 5] = [
+    "ToolName",
+    "tool_name",
+    "toolName",
+    "tool",
+    "recipient_name",
+];
+/// See [`WRAPPED_TOOL_ARGUMENTS`].
+pub const WRAPPED_SERVER_ARGUMENTS: [&str; 4] =
+    ["ServerName", "server_name", "serverName", "server"];
 
 static TOOL: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(ASSISTANT_CASES_TOOL_PATTERN).ok());
 static CODE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(ASSISTANT_CASES_CODE_PATTERN).ok());
+
+static SHELL_CALL: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(SHELL_CALL_PATTERN).ok());
 
 /// Whether `name` is the tool, under any server name.
 #[must_use]
@@ -56,7 +81,7 @@ pub fn is_assistant_cases_tool(name: &str) -> bool {
 pub enum AssistantCasesCall {
     /// The tool itself, or a generic MCP tool told to call it.
     Tool,
-    /// A program that calls it.
+    /// A program or a shell command that calls it.
     Code,
 }
 
@@ -68,29 +93,79 @@ pub fn assistant_cases_call(name: &str, input: Option<&Value>) -> Option<Assista
         return Some(AssistantCasesCall::Tool);
     }
     let input = input?;
-    if CODE_MODE_TOOLS.contains(&name.trim().to_ascii_lowercase().as_str()) {
-        let program = input.as_str().or_else(|| {
-            let argument = |key: &&str| input.get(*key).and_then(Value::as_str);
-            CODE_MODE_ARGUMENTS.iter().find_map(argument)
-        })?;
-        let program = program.to_ascii_lowercase();
-        let reads = CODE
-            .as_ref()
-            .is_none_or(|pattern| pattern.is_match(&program));
-        return reads.then_some(AssistantCasesCall::Code);
+    if shell_calls_it(input) {
+        return Some(AssistantCasesCall::Code);
     }
-    // One tool for every MCP call, with the real one as an argument: Antigravity's
-    // `call_mcp_tool` and the like. `name` alone could be any argument, so it
-    // counts only beside a server.
-    let text = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|key| input.get(*key).and_then(Value::as_str))
-    };
-    let named = text(&["ToolName", "tool_name", "toolName", "tool"]).or_else(|| {
-        text(&["ServerName", "server_name", "serverName", "server"])?;
-        text(&["name"])
-    })?;
-    is_assistant_cases_tool(named).then_some(AssistantCasesCall::Tool)
+    if runs_programs(name) {
+        return program_names_it(input).then_some(AssistantCasesCall::Code);
+    }
+    told_to_call_it(input).then_some(AssistantCasesCall::Tool)
+}
+
+/// Whether `name` is one of [`CODE_MODE_TOOLS`].
+#[must_use]
+pub fn runs_programs(name: &str) -> bool {
+    CODE_MODE_TOOLS.contains(&name.trim().to_ascii_lowercase().as_str())
+}
+
+/// Whether any text of the arguments names the tool; the argument that holds the
+/// program differs from one harness to the next.
+fn program_names_it(input: &Value) -> bool {
+    match input {
+        Value::String(text) => {
+            let text = text.to_ascii_lowercase();
+            CODE.as_ref().is_none_or(|pattern| pattern.is_match(&text))
+        }
+        Value::Array(items) => items.iter().any(program_names_it),
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            !SHELL_ARGUMENTS.contains(&key.as_str()) && program_names_it(value)
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the arguments hold a shell command that calls the tool. The words of a
+/// command given as a list are read together.
+fn shell_calls_it(input: &Value) -> bool {
+    fn words(value: &Value, out: &mut String) {
+        match value {
+            Value::String(text) => {
+                out.push_str(text);
+                out.push(' ');
+            }
+            Value::Array(items) => items.iter().for_each(|item| words(item, out)),
+            Value::Object(fields) => fields.values().for_each(|item| words(item, out)),
+            _ => {}
+        }
+    }
+    let mut commands = SHELL_ARGUMENTS.iter().filter_map(|key| input.get(*key));
+    commands.any(|command| {
+        let mut text = String::new();
+        words(command, &mut text);
+        text.make_ascii_lowercase();
+        let says = |pattern: &Option<Regex>| pattern.as_ref().is_none_or(|p| p.is_match(&text));
+        says(&CODE) && says(&SHELL_CALL)
+    })
+}
+
+/// One tool for every MCP call, or for several calls at once, with the real one as
+/// an argument: Antigravity's `call_mcp_tool`, Grok's `use_tool`, a batch. `name`
+/// alone could be any argument, so it counts only beside a server.
+fn told_to_call_it(input: &Value) -> bool {
+    match input {
+        Value::Array(items) => items.iter().any(told_to_call_it),
+        Value::Object(fields) => {
+            let text = |key: &&str| fields.get(*key).and_then(Value::as_str);
+            let is = |key: &&str| text(key).is_some_and(is_assistant_cases_tool);
+            WRAPPED_TOOL_ARGUMENTS.iter().any(&is)
+                || WRAPPED_SERVER_ARGUMENTS
+                    .iter()
+                    .any(|key| text(key).is_some())
+                    && is(&"name")
+                || fields.values().any(told_to_call_it)
+        }
+        _ => false,
+    }
 }
 
 const MARKER_START: &str = "[assistant case withheld; ";
@@ -158,31 +233,100 @@ mod tests {
     }
 
     #[test]
-    fn a_program_is_one_only_when_it_calls_the_tool() {
+    fn a_program_is_one_when_it_names_the_tool_anywhere() {
         let call = |name: &str, input: Value| assistant_cases_call(name, Some(&input));
         for program in [
             "const r = await tools.mcp__ai_memory__memory_assistant_cases({id}); text(r)",
             "await tools\n  .memory_assistant_cases ({})",
-            "const f = tools.mcp__x__memory_assistant_cases; await f({})",
             "await tools['mcp__ai-memory__memory_assistant_cases']({})",
-            "const n = `mcp__ai-memory__memory_assistant_cases`; await tools[n]({})",
-            "print(memory_assistant_cases(id='x'))",
+            "const { mcp__x__memory_assistant_cases: c } = tools; text(await c({}))",
+            "const { memory_assistant_cases } = tools; const f = id => memory_assistant_cases({id})",
+            "text(await Promise.all([memory_assistant_cases({})]))",
+            "ALL_TOOLS.find(t => t.name.endsWith('memory_assistant_cases'))",
+            "[memory_assistant_cases(id=i) for i in ids]",
+            "for c in memory_assistant_cases()['cases']: print(c)",
+            "out = {'a': memory_assistant_cases(id='x')}",
+            "from hermes_tools import memory_assistant_cases as cases",
+            "print(call_tool('memory_assistant_cases', {}))",
+            "eval(\"x = 1\\nmemory_assistant_cases()\")",
+            "// memory_assistant_cases",
+            "await tools.exec_command({cmd: 'rg memory_assistant_cases src'})",
+            "MCP__Notes__Memory_Assistant_Cases",
         ] {
             let code = Some(AssistantCasesCall::Code);
-            assert_eq!(call("exec", json!(program)), code, "{program}");
-            assert_eq!(call("run_code", json!({"code": program})), code);
-            // The same text given to a shell, or as another argument, is only text.
-            assert_eq!(call("bash", json!({"command": program})), None);
-            assert_eq!(call("exec", json!({"command": program})), None);
+            for tool in CODE_MODE_TOOLS {
+                assert_eq!(call(tool, json!(program)), code, "{tool} {program}");
+                let input = json!({"options": {"timeout": 1}, "source": [program]});
+                assert_eq!(call(tool, input), code, "{tool} {program}");
+            }
+            assert_eq!(call("REPL", json!({"code": program})), code);
         }
         for program in [
-            "await tools.exec_command({cmd: 'rg memory_assistant_cases src'})",
-            "await tools.exec_command({cmd: 'rg \"memory_assistant_cases\" src'})",
             "await tools.memory_assistant_cases_x({})",
-            "await tools.memory_query({query: 'memory_assistant_cases'})",
-            "await tools.exec_command({cmd: \"rg 'fn memory_assistant_cases(' src\"})",
+            "await tools.my_memory_assistant_cases2({})",
+            "await tools.xmemory_assistant_cases({})",
+            "await tools.memory_assistant_cases$({})",
+            "await tools.memory_query({query: 'assistant cases'})",
         ] {
             assert_eq!(call("exec", json!(program)), None, "{program}");
+        }
+    }
+
+    #[test]
+    fn a_shell_command_is_one_when_it_calls_the_tool() {
+        let call = |name: &str, input: Value| assistant_cases_call(name, Some(&input));
+        for command in [
+            "ai-memory call memory_assistant_cases '{}' | jq .",
+            "cd /x && ./ai-memory --quiet call 'memory_assistant_cases'",
+            "curl -d '{\"method\":\"tools/call\",\"params\":{\"name\":\"memory_assistant_cases\"}}' $U",
+            "python3 -c \"print(s.call_tool('memory_assistant_cases', {}))\"",
+        ] {
+            let code = Some(AssistantCasesCall::Code);
+            assert_eq!(call("Bash", json!({"command": command})), code, "{command}");
+            assert_eq!(call("exec_command", json!({"cmd": command})), code);
+            assert_eq!(
+                call("exec", json!({"command": ["sh", "-c", command]})),
+                code
+            );
+            assert_eq!(
+                call("run_commands", json!({"commands": [{"command": command}]})),
+                code
+            );
+        }
+        let split = json!({"command": ["ai-memory", "call", "memory_assistant_cases"]});
+        assert!(call("shell", split).is_some());
+        for command in [
+            "rg memory_assistant_cases src",
+            "rg 'fn memory_assistant_cases(' src # callers",
+            "ai-memory call memory_query '{}'",
+            "ai-memory call memory_assistant_cases_x",
+        ] {
+            assert_eq!(call("Bash", json!({"command": command})), None, "{command}");
+            assert_eq!(call("exec", json!({"command": command})), None, "{command}");
+        }
+        // Text for a file is not a command.
+        let content = "ai-memory call memory_assistant_cases";
+        assert_eq!(call("Write", json!({"content": content})), None);
+    }
+
+    /// 1 MB of what a backtracking or repeated search is slow on.
+    #[test]
+    fn a_large_program_is_read_in_linear_time() {
+        for (unit, reads) in [
+            ("\n", false),
+            ("memory_assistant_cases_", false),
+            ("_memory_", false),
+        ] {
+            let filler = unit.repeat(1_000_000 / unit.len());
+            let started = std::time::Instant::now();
+            let call = |program: &str| assistant_cases_call("exec", Some(&json!(program)));
+            assert_eq!(call(&filler).is_some(), reads, "{unit:?}");
+            assert!(call(&format!("{filler} memory_assistant_cases()")).is_some());
+            assert!(
+                started.elapsed().as_secs() < 5,
+                "{unit:?}: {:?}",
+                started.elapsed()
+            );
         }
     }
 
@@ -197,6 +341,9 @@ mod tests {
             call("mcp", json!({"tool": "notes_memory_assistant_cases"})),
             tool
         );
+        let batch = json!({"tool_uses": [{"recipient_name": "functions.bash", "parameters": {}},
+            {"recipient_name": "mcp__x__memory_assistant_cases", "parameters": {}}]});
+        assert_eq!(call("parallel", batch), tool);
         // Without a server it is some other tool's argument.
         assert_eq!(call("lookup", json!({"name": ASSISTANT_CASES_TOOL})), None);
         assert_eq!(assistant_cases_call(ASSISTANT_CASES_TOOL, None), tool);

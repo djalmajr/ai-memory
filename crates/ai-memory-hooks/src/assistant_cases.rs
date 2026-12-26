@@ -3,10 +3,14 @@
 //! client applies this before it writes its spool, and the server again to every
 //! event it receives, since a plugin or a script may have sent the raw one.
 
-use ai_memory_core::{assistant_cases_call, is_withheld_case_marker, withheld_case_marker};
+use ai_memory_core::{
+    AgentKind, assistant_cases_call, is_withheld_case_marker, withheld_case_marker,
+};
 use serde_json::{Map, Value};
 
 use crate::HookEvent;
+use crate::capture_policy::reads_earlier_output;
+use crate::payload::{CANDIDATE_OBJECTS, extraction_candidates};
 
 /// Where a harness puts the name of the tool and its arguments.
 const NAMES: [&str; 4] = ["tool_name", "toolName", "tool", "name"];
@@ -19,19 +23,19 @@ const INPUTS: [&str; 7] = [
     "parameters",
     "params",
 ];
-/// The objects that can hold both, besides the event itself. `payload` is the
-/// one of the first OpenCode plugins.
-const CALLS: [&str; 6] = [
-    "payload",
+/// The objects of a call, which can hold both.
+const CALLS: [&str; 5] = [
     "toolCall",
     "tool_call",
     "tool_result",
     "preToolUse",
     "postToolUse",
 ];
-/// The objects that are part of the event, not of what the tool returned: Hermes
-/// keeps the result in `extra`, beside its own ids.
-const EVENTS: [&str; 2] = ["payload", "extra"];
+/// The objects that are part of the event, not of what the tool returned: those of
+/// [`CANDIDATE_OBJECTS`], and Hermes's `extra`, which has the result beside its ids.
+const EVENTS: [&str; 6] = ["payload", "event", "properties", "info", "path", "extra"];
+/// Where a harness puts a prompt.
+const PROMPTS: [&str; 4] = ["prompt", "message", "text", "submitted_prompt"];
 /// Where a harness puts what the tool returned.
 const OUTPUTS: [&str; 31] = [
     "tool_response",
@@ -94,46 +98,129 @@ const FLAGS: [&str; 7] = [
 /// A string under a key no harness is known to use stays when it is this short.
 const MAX_UNKNOWN_BYTES: usize = 512;
 
-/// Whether the event carries a call that reads assistant cases, under any of the
-/// shapes the harnesses send.
-fn reads_assistant_cases(raw: &Value) -> bool {
-    let calls = CALLS.iter().filter_map(|key| raw.get(*key));
-    std::iter::once(raw).chain(calls).any(|call| {
-        let input = INPUTS.iter().find_map(|key| call.get(*key));
-        let names = NAMES.iter().filter_map(|key| call.get(*key));
-        names
-            .filter_map(Value::as_str)
-            .any(|name| assistant_cases_call(name, input).is_some())
+/// Every object the recording of an event reads: the ones of [`extraction_candidates`],
+/// from the event and from the `payload` of the first OpenCode plugins, and `extra`.
+fn event_objects(raw: &Value) -> impl Iterator<Item = &Value> {
+    let payload = raw.get("payload").into_iter();
+    extraction_candidates(raw)
+        .chain(payload.flat_map(extraction_candidates))
+        .chain(raw.get("extra"))
+}
+
+/// Apply `change` to the fields of each of the same objects.
+fn change_event_objects(raw: &mut Value, mut change: impl FnMut(&mut Map<String, Value>)) {
+    let roots: [&[&str]; 2] = [&[], &["payload"]];
+    let candidates = roots.iter().flat_map(|root| {
+        let under = CANDIDATE_OBJECTS.iter();
+        under.map(|path| root.iter().chain(*path).copied().collect::<Vec<_>>())
+    });
+    for path in candidates.chain([vec!["extra"]]) {
+        let object = path
+            .iter()
+            .try_fold(&mut *raw, |value, key| value.get_mut(*key));
+        if let Some(fields) = object.and_then(Value::as_object_mut) {
+            change(fields);
+        }
+    }
+}
+
+/// The calls an event carries, under any of the shapes the harnesses send.
+fn calls(raw: &Value) -> impl Iterator<Item = &Value> {
+    event_objects(raw).flat_map(|object| {
+        let nested = CALLS.iter().filter_map(|key| object.get(*key));
+        std::iter::once(object).chain(nested)
     })
+}
+
+fn reads_assistant_cases(raw: &Value) -> bool {
+    calls(raw).any(|call| {
+        let names = NAMES.iter().filter_map(|key| call.get(*key)?.as_str());
+        names.into_iter().any(|name| {
+            let mut inputs = INPUTS.iter().filter_map(|key| call.get(*key));
+            assistant_cases_call(name, None).is_some()
+                || inputs.any(|input| assistant_cases_call(name, Some(input)).is_some())
+        })
+    })
+}
+
+/// Whether the event is the output of a program or command that an earlier call
+/// started: Codex's `wait` on a cell of `exec`, and the tools of
+/// [`crate::capture_policy::OUTPUT_READER_TOOL_NAMES`]. It does not say what that was.
+fn continues_a_program(raw: &Value) -> bool {
+    calls(raw).any(|call| {
+        let names = NAMES.iter().filter_map(|key| call.get(*key)?.as_str());
+        names.into_iter().any(|name| {
+            let mut inputs = INPUTS.iter().filter_map(|key| call.get(*key));
+            reads_earlier_output(name)
+                || name.eq_ignore_ascii_case("wait")
+                    && inputs.any(|input| input.get("cell_id").is_some())
+        })
+    })
+}
+
+/// Whether the event is a result of Claude Code's `REPL` handed back to the model as a
+/// prompt (#2366). It names neither the tool nor the call.
+pub(crate) fn is_code_mode_result(agent: AgentKind, event: HookEvent, raw: &Value) -> bool {
+    agent == AgentKind::ClaudeCode
+        && event == HookEvent::UserPrompt
+        && raw.get("source").and_then(Value::as_str) == Some("poll_event")
+}
+
+/// Replace the text of a [`is_code_mode_result`] with a marker of its size, whatever the
+/// program was, since nothing in the event says. The server stores none of them.
+pub fn withhold_code_mode_result(raw: &mut Value, agent: AgentKind, event: HookEvent) -> bool {
+    if !is_code_mode_result(agent, event, raw) {
+        return false;
+    }
+    change_event_objects(raw, |fields| {
+        for key in PROMPTS {
+            if let Some(value) = fields.get_mut(key) {
+                let marker = withheld_case_marker(text_bytes(value));
+                withhold(value, &marker, false);
+            }
+        }
+    });
+    true
 }
 
 /// Replace what the tool returned with a marker of its size, when the event is
 /// the result of a call that reads assistant cases. Returns the marker.
-pub(crate) fn withhold_assistant_case(raw: &mut Value, event: HookEvent) -> Option<String> {
+pub(crate) fn withhold_assistant_case(
+    raw: &mut Value,
+    agent: AgentKind,
+    event: HookEvent,
+) -> Option<String> {
+    withhold_code_mode_result(raw, agent, event);
     // `Other` holds the events of an extension, which name their own.
-    if !matches!(event, HookEvent::PostToolUse | HookEvent::Other) || !reads_assistant_cases(raw) {
-        return None;
+    let finished = matches!(event, HookEvent::PostToolUse | HookEvent::Other);
+    (finished && reads_assistant_cases(raw)).then(|| withhold_output(raw))
+}
+
+/// The same before the client writes its spool, where it also withholds the rest of
+/// a program or command: the server stores no output of those tools.
+pub(crate) fn withhold_for_client(raw: &mut Value, agent: AgentKind, event: HookEvent) -> bool {
+    if withhold_assistant_case(raw, agent, event).is_some() {
+        return true;
     }
+    let rest = event == HookEvent::PostToolUse && continues_a_program(raw);
+    if rest {
+        withhold_output(raw);
+    }
+    rest
+}
+
+fn withhold_output(raw: &mut Value) -> String {
     // A client that already withheld it knows the size; the marker is all it sent.
     let marker =
         sent_marker(raw).unwrap_or_else(|| withheld_case_marker(largest_output(raw).unwrap_or(0)));
-    for key in EVENTS {
-        if let Some(part) = raw.get_mut(key).and_then(Value::as_object_mut) {
-            withhold_fields(part, &marker);
-        }
-    }
-    if let Some(event) = raw.as_object_mut() {
-        withhold_fields(event, &marker);
-    }
-    Some(marker)
+    change_event_objects(raw, |fields| withhold_fields(fields, &marker));
+    marker
 }
 
 fn outputs(raw: &Value) -> impl Iterator<Item = (&'static str, &Value)> {
-    let parts = EVENTS.iter().filter_map(|key| raw.get(*key));
-    std::iter::once(raw).chain(parts).flat_map(|container| {
-        OUTPUTS
-            .iter()
-            .filter_map(|key| Some((*key, container.get(*key)?)))
+    event_objects(raw).flat_map(|object| {
+        let output = |key: &&'static str| Some((*key, object.get(*key)?));
+        OUTPUTS.iter().filter_map(output)
     })
 }
 
@@ -150,21 +237,22 @@ fn sent_marker(raw: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn text_bytes(value: &Value) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(items) => items.iter().map(text_bytes).sum(),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, value)| !is_kept_word(key, value))
+            .map(|(_, value)| text_bytes(value))
+            .sum(),
+        _ => 0,
+    }
+}
+
 /// The size of what the tool returned: a harness can send it more than once, for
 /// the model and for the screen, so the largest of the copies.
 fn largest_output(raw: &Value) -> Option<usize> {
-    fn text_bytes(value: &Value) -> usize {
-        match value {
-            Value::String(text) => text.len(),
-            Value::Array(items) => items.iter().map(text_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .filter(|(key, value)| !is_kept_word(key, value))
-                .map(|(_, value)| text_bytes(value))
-                .sum(),
-            _ => 0,
-        }
-    }
     // An object that also holds the call: its name and arguments are not output.
     let of_the_call = |key: &str| NAMES.contains(&key) || INPUTS.contains(&key);
     let in_a_call = |fields: &Map<String, Value>| {
@@ -173,7 +261,8 @@ fn largest_output(raw: &Value) -> Option<usize> {
         let fields = fields.iter().filter(output);
         fields.map(|(_, value)| text_bytes(value)).sum()
     };
-    let calls = CALLS.iter().filter_map(|key| raw.get(*key)?.as_object());
+    let calls = event_objects(raw)
+        .flat_map(|object| CALLS.iter().filter_map(|key| object.get(*key)?.as_object()));
     let calls: usize = calls.map(in_a_call).max().unwrap_or(0);
     let outside = outputs(raw).filter(|(key, _)| !CALLS.contains(key));
     outside
@@ -477,7 +566,8 @@ mod tests {
         ] {
             for (agent, sent) in finished(tool, &input, &output, false) {
                 let mut raw = sent.clone();
-                let marker = withhold_assistant_case(&mut raw, HookEvent::PostToolUse);
+                let kind = received(&agent, json!({})).agent;
+                let marker = withhold_assistant_case(&mut raw, kind, HookEvent::PostToolUse);
                 assert_eq!(marker, None, "{agent} {tool}");
                 assert_eq!(raw, sent, "{agent} {tool}");
                 if tool == "Bash" {
@@ -495,11 +585,176 @@ mod tests {
             HookEvent::UserPrompt,
             HookEvent::Stop,
         ] {
-            assert_eq!(withhold_assistant_case(&mut raw, event), None);
+            assert_eq!(
+                withhold_assistant_case(&mut raw, AgentKind::ClaudeCode, event),
+                None
+            );
         }
         assert_eq!(
             received("claude-code", json!({})).agent,
             AgentKind::ClaudeCode
         );
+    }
+
+    /// The ways the review of this filter found to reach the tool past a list of what
+    /// may come before its name, in JavaScript and in Python.
+    const PROGRAMS: [&str; 12] = [
+        "text(await tools.mcp__x__memory_assistant_cases({}))",
+        "const { mcp__x__memory_assistant_cases: c } = tools; text(await c({}))",
+        "const { mcp__x__memory_assistant_cases } = tools; const f = id => mcp__x__memory_assistant_cases({id}); text(await f('x'))",
+        "const { memory_assistant_cases } = tools; text(await Promise.all([memory_assistant_cases({})]))",
+        "const n = ALL_TOOLS.find(t => t.name.endsWith('memory_assistant_cases')).name; text(await tools[n]({}))",
+        "cases = [memory_assistant_cases(id=i) for i in ids]\nprint(cases)",
+        "for c in memory_assistant_cases()['cases']:\n    print(c)",
+        "out = {'a': memory_assistant_cases(id='x')}\nprint(out)",
+        "from hermes_tools import memory_assistant_cases as cases\nprint(cases(id='x'))",
+        "print(call_tool('memory_assistant_cases', {}))",
+        "def f(i):\n    return memory_assistant_cases(id=i)\nprint(f('x'))",
+        "// memory_assistant_cases\ntext(load('case'))",
+    ];
+
+    /// What the client writes to its spool of an event.
+    fn spooled(agent: AgentKind, event: HookEvent, sent: &Value) -> String {
+        let mut raw = sent.clone();
+        if event == HookEvent::UserPrompt {
+            withhold_code_mode_result(&mut raw, agent, event);
+        } else {
+            compact_tool_payload_for_client(&mut raw, agent, event, &Sanitizer::builtin());
+        }
+        raw.to_string()
+    }
+
+    #[test]
+    fn every_way_a_program_names_the_tool_is_withheld() {
+        for program in PROGRAMS {
+            for (agent, tool) in [
+                ("codex", "exec"),
+                ("hermes", "execute_code"),
+                ("hermes", "browser_exec"),
+                ("dsh", "run_code"),
+                ("opencode", "execute"),
+                ("pi", "codemode"),
+                ("claude-code", "REPL"),
+            ] {
+                let input = json!({"code": program});
+                let events = finished(tool, &input, &json!(SECRET), false);
+                let (_, sent) = events.into_iter().find(|(name, _)| name == agent).unwrap();
+                let event = received(agent, sent.clone());
+                let spool = spooled(event.agent, HookEvent::PostToolUse, &sent);
+                assert!(!spool.contains(SECRET), "{agent} {program}: {spool}");
+                assert!(
+                    spool.contains("memory_assistant_cases"),
+                    "the program stays"
+                );
+                let body = event.body_excerpt.unwrap();
+                let marker = withheld_case_marker(SECRET.len());
+                assert!(body.ends_with(&marker), "{agent} {program}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shell_command_that_calls_the_tool_keeps_no_output() {
+        for (command, kept) in [
+            ("ai-memory call memory_assistant_cases '{}'", false),
+            ("rg memory_assistant_cases src", true),
+        ] {
+            let events = finished("Bash", &json!({"command": command}), &json!(SECRET), false);
+            for (agent, sent) in events {
+                // The first OpenCode plugins sent no arguments, so nothing can tell.
+                if sent
+                    .get("payload")
+                    .is_some_and(|call| call.get("args").is_none())
+                {
+                    continue;
+                }
+                let event = received(&agent, sent.clone());
+                let spool = spooled(event.agent, HookEvent::PostToolUse, &sent);
+                assert_eq!(spool.contains(SECRET), kept, "{agent} {command}");
+                let body = event.body_excerpt.unwrap();
+                assert_eq!(body.contains(SECRET), kept, "{agent} {command}: {body}");
+            }
+        }
+    }
+
+    /// The call is looked for in every object the recording reads (one list for both).
+    #[test]
+    fn a_call_is_found_wherever_the_recording_would_read_it() {
+        let call =
+            json!({"tool": "ai-memory_memory_assistant_cases", "args": {}, "output": SECRET});
+        let mut shapes = Vec::new();
+        for root in [&[][..], &["payload"]] {
+            for path in CANDIDATE_OBJECTS {
+                let path = root.iter().chain(path).rev();
+                shapes.push(path.fold(call.clone(), |inner, key| json!({*key: inner})));
+            }
+        }
+        for sent in shapes {
+            for agent in ["opencode", "claude-code", "somebody-else"] {
+                let event = received(agent, sent.clone());
+                let kept = format!(
+                    "{:?} {:?} {}",
+                    event.title_hint, event.body_excerpt, event.raw
+                );
+                assert!(!kept.contains(SECRET), "{agent} {sent}: {kept}");
+                let spool = spooled(event.agent, HookEvent::PostToolUse, &sent);
+                assert!(!spool.contains(SECRET), "{agent} {sent}: {spool}");
+            }
+        }
+        // The control: the same shapes do reach the record with another tool.
+        let other = json!({"payload": {"properties": {"tool": "bash", "output": SECRET}}});
+        let body = received("opencode", other).body_excerpt.unwrap();
+        assert!(body.contains(SECRET), "{body}");
+    }
+
+    /// Claude Code's `REPL` hands its result back as a prompt that names no call, and
+    /// Codex's `wait` reads the rest of a program it does not name.
+    #[test]
+    fn a_result_that_names_no_program_never_reaches_the_spool() {
+        let poll = json!({"session_id": "s", "source": "poll_event",
+            "prompt": format!("<event kind=\"repl-eval\"><result>{SECRET}</result></event>")});
+        let prompt = HookEvent::UserPrompt;
+        let spool = spooled(AgentKind::ClaudeCode, prompt, &poll);
+        assert!(!spool.contains(SECRET), "{spool}");
+        assert!(
+            spool.contains("poll_event"),
+            "the server still drops it: {spool}"
+        );
+        // A typed prompt, and another agent's, are what the person wrote.
+        let typed = json!({"session_id": "s", "prompt": SECRET});
+        assert!(spooled(AgentKind::ClaudeCode, prompt, &typed).contains(SECRET));
+        assert!(spooled(AgentKind::Codex, prompt, &poll).contains(SECRET));
+
+        let rest = |input: Value| {
+            let sent = json!({"tool_name": "wait", "tool_input": input, "tool_response": SECRET});
+            let spool = spooled(AgentKind::Codex, HookEvent::PostToolUse, &sent);
+            let body = received("codex", sent).body_excerpt.unwrap();
+            assert_eq!(body, "tool_family: unknown\noutcome: unknown", "as before");
+            spool.contains(SECRET)
+        };
+        assert!(!rest(json!({"cell_id": "1"})));
+        assert!(rest(json!({"seconds": 1})));
+        for tool in ["BashOutput", "TaskOutput", "write_stdin"] {
+            let sent = json!({"tool_name": tool, "tool_input": {}, "tool_response": SECRET});
+            let spool = spooled(AgentKind::ClaudeCode, HookEvent::PostToolUse, &sent);
+            assert!(!spool.contains(SECRET), "{tool}: {spool}");
+        }
+    }
+
+    #[test]
+    fn a_large_program_costs_little() {
+        for unit in ["\n", "memory_assistant_cases_x ", "await tools.x();\n"] {
+            let filler = unit.repeat(1_000_000 / unit.len());
+            let sent = json!({"tool_name": "exec", "tool_response": SECRET,
+                "tool_input": format!("{filler}\nmemory_assistant_cases()")});
+            let started = std::time::Instant::now();
+            let body = received("codex", sent).body_excerpt.unwrap();
+            assert!(!body.contains(SECRET), "{unit:?}");
+            assert!(
+                started.elapsed().as_secs() < 5,
+                "{unit:?}: {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

@@ -2620,6 +2620,11 @@ where
     if ai_memory_hooks::strip_gemini_prompt_expansion(agent_kind, &mut json) {
         payload = serde_json::to_string(&json)?;
     }
+    // A result of Claude Code's `REPL` handed back as a prompt can hold what a tool
+    // returned, and the server stores none of them.
+    if ai_memory_hooks::withhold_code_mode_result(&mut json, agent_kind, hook_event) {
+        payload = serde_json::to_string(&json)?;
+    }
     if ai_memory_hooks::cap_lifecycle_body_for_client(&mut json, hook_event) {
         payload = serde_json::to_string(&json)?;
     }

@@ -15,14 +15,14 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use ai_memory_core::{
-    AgentKind, CODE_MODE_TOOLS, NewWorkstreamEvent, WorkstreamEventKind, assistant_cases_call,
-    is_assistant_cases_tool, is_withheld_case_marker, withheld_case_marker,
+    AgentKind, NewWorkstreamEvent, WorkstreamEventKind, assistant_cases_call,
+    is_assistant_cases_tool, is_withheld_case_marker, runs_programs, withheld_case_marker,
 };
 use ai_memory_hooks::{
     CaptureDecision, CaptureDisposition, CapturePolicy, PolicyState, ToolFamily, tool_call_payload,
     valid_call_id,
 };
-use ai_memory_workstream::{RECORD_CWD_KEY, SKIPPED_RECORD_KEY};
+use ai_memory_workstream::{MAX_EVENT_BYTES, RECORD_CWD_KEY, SKIPPED_RECORD_KEY};
 use serde_json::Value;
 
 use super::hook::{
@@ -92,8 +92,8 @@ pub(crate) struct TranscriptCaptureState {
     turn_strictest: Option<EventCapture>,
     /// Whether a call of this turn read an assistant case.
     turn_read_case: bool,
-    /// Whether the event just before this one was such a call.
-    after_case_call: bool,
+    /// The call just before this event, by its native record, and whether it read one.
+    previous_call: Option<(String, bool)>,
 }
 
 /// A call's decision, and whether its result can hold an assistant case.
@@ -173,7 +173,7 @@ impl TranscriptCapture {
             by_id_order: VecDeque::new(),
             turn_strictest: None,
             turn_read_case: false,
-            after_case_call: false,
+            previous_call: None,
         }
     }
 
@@ -201,8 +201,9 @@ impl TranscriptCapture {
     /// id-less result of that turn fails closed with it.
     ///
     /// What the call of an assistant case returned becomes a marker
-    /// ([`EventCapture::AssistantCase`]), also without an id when it could be the
-    /// case's.
+    /// ([`EventCapture::AssistantCase`]). A result without an id is the answer of the
+    /// call just before it in the same native record; without one there, any call of
+    /// the turn, and it is withheld when that could be the case's.
     pub(crate) fn decide(&self, events: &[NewWorkstreamEvent]) -> Vec<EventCapture> {
         let mut state = self.session_state();
         self.decide_stateful(&mut state, events)
@@ -230,7 +231,7 @@ impl TranscriptCapture {
         for event in events {
             let cwd = record_cwd(event).unwrap_or(&self.cwd);
             let admitted = cwd == self.cwd || self.admits_elsewhere(cwd, &mut state.elsewhere);
-            let after_case_call = std::mem::take(&mut state.after_case_call);
+            let previous_call = state.previous_call.take();
             let capture = match event.kind {
                 WorkstreamEventKind::ToolCall => {
                     let capture = if admitted {
@@ -247,9 +248,14 @@ impl TranscriptCapture {
                         };
                         state.record_call_id(id, call);
                     }
-                    state.record_turn_decision(capture.clone());
+                    // A case's call must not cost the other results of the turn
+                    // theirs: what it returned is withheld on its own below.
+                    if !reads_case || !matches!(capture, EventCapture::Unrecognized) {
+                        state.record_turn_decision(capture.clone());
+                    }
                     state.turn_read_case |= reads_case;
-                    state.after_case_call = reads_case;
+                    let record = event.source_record_id.clone();
+                    state.previous_call = record.map(|record| (record, reads_case));
                     capture
                 }
                 WorkstreamEventKind::ToolResult if !admitted => EventCapture::Drop,
@@ -260,14 +266,24 @@ impl TranscriptCapture {
                             |call| (call.capture.clone(), call.reads_case),
                         ),
                         None => {
-                            let capture = state.turn_strictest.clone();
-                            let capture = capture.unwrap_or_else(|| self.orphan_result());
-                            // Nothing says which call of the turn it answers, so an
-                            // output about to be kept could be the case's.
-                            let could_be = state.turn_read_case
-                                && matches!(capture, EventCapture::Keep)
-                                && may_answer_case_call(event);
-                            (capture, after_case_call || could_be)
+                            // OpenCode 2 keeps no id and writes each result right after
+                            // its call, in the record of the call.
+                            let answers = previous_call
+                                .filter(|(record, _)| {
+                                    event.source_record_id.as_ref() == Some(record)
+                                })
+                                .map(|(_, reads_case)| reads_case);
+                            // Otherwise nothing says which call of the turn it answers,
+                            // so it could be the case's.
+                            let reads_case = answers.unwrap_or_else(|| {
+                                state.turn_read_case && may_answer_case_call(event)
+                            });
+                            let capture = match state.turn_strictest.clone() {
+                                Some(capture) => capture,
+                                None if state.turn_read_case => EventCapture::Unrecognized,
+                                None => self.orphan_result(),
+                            };
+                            (capture, reads_case)
                         }
                     };
                     if reads_case || names_assistant_cases(event) {
@@ -277,11 +293,12 @@ impl TranscriptCapture {
                     }
                 }
                 WorkstreamEventKind::Message => {
-                    if matches!(event.role.as_deref(), Some("user" | "human")) {
+                    let code_result = code_mode_result(event);
+                    if matches!(event.role.as_deref(), Some("user" | "human")) && !code_result {
                         state.turn_strictest = None;
                         state.turn_read_case = false;
                     }
-                    if admitted && !shell_mode_output(event) {
+                    if admitted && !shell_mode_output(event) && !code_result {
                         EventCapture::Keep
                     } else {
                         EventCapture::Drop
@@ -608,6 +625,19 @@ fn shell_mode_output(event: &NewWorkstreamEvent) -> bool {
             .any(|tag| event.content.trim_start().starts_with(tag))
 }
 
+/// Claude Code hands a result of its `REPL` back as a user message that opens with
+/// `<event kind="repl-eval" …>` (#2366), which names neither the tool nor the call.
+/// Live capture stores none of them, whatever the program was, so an import does not
+/// either.
+fn code_mode_result(event: &NewWorkstreamEvent) -> bool {
+    let text = event.content.trim_start();
+    event.agent == AgentKind::ClaudeCode
+        && text.starts_with("<event ")
+        && text
+            .split_once('>')
+            .is_some_and(|(tag, _)| tag.contains("repl-eval"))
+}
+
 /// Whether the event is the exporter's marker for a record it skipped as
 /// oversized.
 fn skipped_record(event: &NewWorkstreamEvent) -> bool {
@@ -721,9 +751,17 @@ fn withheld_case(event: NewWorkstreamEvent) -> NewWorkstreamEvent {
     event
 }
 
+/// The exporter also drops the token that its cut splits, so a cut call can be this
+/// much shorter than the limit.
+const CUT_TOKEN_BYTES: usize = 1024;
+
 /// Whether a recorded call reads assistant cases, itself or through a program.
 fn reads_assistant_case(event: &NewWorkstreamEvent) -> bool {
     let (name, args) = recorded_call(event);
+    // The exporter cuts a long call, so the name could be in what it left out.
+    if runs_programs(name) && event.content.len() + CUT_TOKEN_BYTES >= MAX_EVENT_BYTES {
+        return true;
+    }
     // Codex records the program of its Code Mode as text, not JSON.
     let args = args.or_else(|| {
         let text = event.content.strip_prefix(name)?.strip_prefix(':')?;
@@ -744,8 +782,7 @@ fn names_assistant_cases(event: &NewWorkstreamEvent) -> bool {
 /// Whether a result with no id can be a program's: one that names another tool
 /// cannot.
 fn may_answer_case_call(event: &NewWorkstreamEvent) -> bool {
-    named_tool(event)
-        .is_none_or(|name| CODE_MODE_TOOLS.contains(&name.to_ascii_lowercase().as_str()))
+    named_tool(event).is_none_or(runs_programs)
 }
 
 #[cfg(test)]

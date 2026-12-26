@@ -221,6 +221,21 @@ fn an_undelivered_event_holds_only_the_size_of_a_case() {
         ),
         (
             "claude-code",
+            "REPL",
+            json!({"code": "const { memory_assistant_cases: c } = tools; await c({})"}),
+            SECRET,
+        ),
+        (
+            "claude-code",
+            "Bash",
+            json!({"command": "ai-memory call memory_assistant_cases"}),
+            SECRET,
+        ),
+        // A result of `REPL` handed back as a prompt, and what a person typed.
+        ("claude-code", "poll_event", json!({}), SECRET),
+        ("claude-code", "typed", json!({}), CONTROL),
+        (
+            "claude-code",
             "Bash",
             json!({"command": "rg memory_assistant_cases"}),
             CONTROL,
@@ -231,12 +246,25 @@ fn an_undelivered_event_holds_only_the_size_of_a_case() {
         for dir in ["home", "data", "project"] {
             fs::create_dir(root.join(dir)).unwrap();
         }
-        let event = json!({"session_id": "a0d5ac62-2501-4780-b783-76d159c56cb3",
+        let mut event = json!({"session_id": "a0d5ac62-2501-4780-b783-76d159c56cb3",
             "cwd": root.join("project"), "tool_name": tool, "tool_input": input,
             "tool_use_id": "call-1", "tool_response": [{"type": "text", "text": text}]});
+        let prompt = matches!(tool, "poll_event" | "typed");
+        if prompt {
+            event = json!({"session_id": "a0d5ac62-2501-4780-b783-76d159c56cb3",
+                "cwd": root.join("project"), "prompt": format!("call-1 {text}")});
+            if tool == "poll_event" {
+                event["source"] = json!(tool);
+            }
+        }
+        let kind = if prompt {
+            "user-prompt-submit"
+        } else {
+            "post-tool-use"
+        };
         let mut hook = command(&root);
         // Reserved and never listening.
-        hook.args(["hook", "--event", "post-tool-use", "--agent", agent])
+        hook.args(["hook", "--event", kind, "--agent", agent])
             .args(["--server-url", "http://127.0.0.1:1"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null());
@@ -245,7 +273,7 @@ fn an_undelivered_event_holds_only_the_size_of_a_case() {
         serde_json::to_writer(stdin, &event).unwrap();
         assert!(child.wait().unwrap().success());
         let mut found = Vec::new();
-        files_with(&root.join("data"), "call-1", &mut found);
+        files_with(&root.join("data"), "a0d5ac62", &mut found);
         assert!(!found.is_empty(), "{agent}: the event was left on disk");
         let mut found = Vec::new();
         files_with(&root.join("data"), text, &mut found);

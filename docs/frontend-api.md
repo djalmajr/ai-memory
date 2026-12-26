@@ -1753,19 +1753,27 @@ uses. What differs from the routes:
 Reading a case makes no page, observation or summary in the server, and no capture of the
 session keeps its text. The hooks, the workstream ledger of `ai-memory run` and `backfill`
 record the call and how it ended, with `[assistant case withheld; N bytes]` in the place of
-what the tool returned, whatever name the agent gives the server. The same holds for a
-program that calls the tool (Code Mode), whose whole output is withheld.
+what the tool returned, whatever name the agent gives the server.
+
+The same holds for a program that calls the tool (Code Mode: `exec`, `execute`, `run_code`,
+`execute_code`, `browser_exec`, `codemode` and `REPL`). Its whole output is withheld when the
+name is in its text as a whole word, so a program that only mentions it, such as a search for
+it in code, loses its output too. A shell command counts when it names the tool and has the
+word `call`, as in `ai-memory call memory_assistant_cases`; a search for the name in a shell
+stays. A result that `REPL` hands back later as a message names no
+program and is not stored, whatever it holds. A tool result without a call id is withheld
+only when it cannot be told apart from the case's.
 
 The text can still be in:
 
 - what the agent writes in its own words, in an answer, a file or a memory page;
 - the transcript that the harness keeps on the person's computer, with any file it saves a
   large result to, and what another tool prints when it reads that file;
+- what a later program prints from a value that an earlier one stored (`load('case')`), since
+  that program does not name the tool, and a program that builds the name while it runs;
 - the provider of the agent's model;
 - the spool of the shell and PowerShell hook scripts, on the person's computer, while an
   event waits for the server. The native hook and the plugins write the marker there.
-
-A program that builds the name of the tool while it runs is not recognized.
 
 ## 5. Limits and pagination
 

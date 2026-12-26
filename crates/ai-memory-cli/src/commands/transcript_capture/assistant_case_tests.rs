@@ -682,7 +682,7 @@ async fn another_tool_that_mentions_it_is_kept_whole() {
 async fn a_program_that_reads_a_case_keeps_no_output() {
     let codex = ManagedHarness::Codex;
     let reads = json!("const r = await tools.mcp__notes__memory_assistant_cases({}); text(r)");
-    let other = json!("text(await tools.exec_command({cmd: 'rg memory_assistant_cases'}))");
+    let other = json!("text(await tools.exec_command({cmd: 'rg memory_query'}))");
     let steps = [
         step("call-1", "exec", reads, SECRET),
         step("call-2", "exec", other, MENTION),
@@ -801,4 +801,145 @@ fn a_dropped_result_stays_dropped() {
         json!({"tool": ASSISTANT_CASES_TOOL}),
     );
     assert!(capture.filter_ledger_events(vec![orphan]).is_empty());
+}
+
+/// The forms of a program the review tried, in the ledger of every harness whose tool
+/// it is.
+#[tokio::test]
+async fn every_way_a_program_names_the_tool_is_withheld_from_the_ledger() {
+    let secret = format!("{SECRET} ").repeat(9);
+    for program in [
+        "text(await tools.mcp__x__memory_assistant_cases({}))",
+        "const { mcp__x__memory_assistant_cases: c } = tools; text(await c({}))",
+        "const { memory_assistant_cases } = tools; const f = id => memory_assistant_cases({id})",
+        "const { memory_assistant_cases } = tools; text(await Promise.all([memory_assistant_cases({})]))",
+        "ALL_TOOLS.find(t => t.name.endsWith('memory_assistant_cases'))",
+        "[memory_assistant_cases(id=i) for i in ids]",
+        "for c in memory_assistant_cases(): print(c)",
+        "out = {'a': memory_assistant_cases()}",
+        "from tools import memory_assistant_cases as c",
+        "call_tool('memory_assistant_cases')",
+    ] {
+        for (harness, tool, input) in [
+            (ManagedHarness::Codex, "exec", json!(program)),
+            (
+                ManagedHarness::OpenCode2,
+                "execute",
+                json!({"code": program}),
+            ),
+            (
+                ManagedHarness::OpenCode,
+                "execute",
+                json!({"code": program}),
+            ),
+            (ManagedHarness::Pi, "codemode", json!({"code": program})),
+            (ManagedHarness::Claude, "REPL", json!({"code": program})),
+            (
+                ManagedHarness::Claude,
+                "Bash",
+                json!({"command": format!("ai-memory call memory_assistant_cases # {program}")}),
+            ),
+        ] {
+            let session = exported(harness, &[step("call-1", tool, input, &secret)]).await;
+            assert!(json_of(&session.events).contains(SECRET), "the control");
+            let kept = kept_in(&session.checkout, &session.events, 1);
+            assert!(!json_of(&kept).contains(SECRET), "{harness:?} {program}");
+            let marked = is_withheld_case_marker(results(&kept)[0]);
+            assert!(marked, "{harness:?} {program}");
+        }
+    }
+}
+
+/// One prompt, one program that read a case, and two commands: OpenCode 2 records no id
+/// and still each result answers the call beside it.
+#[tokio::test]
+async fn the_other_results_of_the_turn_stay() {
+    for (tool, input) in [
+        (
+            "execute",
+            json!({"code": "return await tools.x_memory_assistant_cases({})"}),
+        ),
+        ("ai-memory_memory_assistant_cases", json!({})),
+    ] {
+        for harness in [
+            ManagedHarness::OpenCode2,
+            ManagedHarness::OpenCode,
+            ManagedHarness::Claude,
+        ] {
+            let steps = [
+                step("call-1", tool, input.clone(), SECRET),
+                step("call-2", "bash", json!({"command": "ls"}), "listing"),
+                step("call-3", "bash", json!({"command": "cat a"}), "contents"),
+            ];
+            let session = exported(harness, &steps).await;
+            let mut asked = false;
+            let mut turn = session.events.clone();
+            turn.retain(|event| {
+                event.kind != WorkstreamEventKind::Message || !std::mem::replace(&mut asked, true)
+            });
+            let kept = kept_in(&session.checkout, &turn, 1);
+            let (kept, read) = (results(&kept), results(&turn));
+            assert!(is_withheld_case_marker(kept[0]), "{harness:?}: {kept:?}");
+            assert_eq!(kept[1..], read[1..], "{harness:?} {tool}");
+        }
+    }
+}
+
+/// Claude Code hands a result of its `REPL` back as a user message (#2366), which live
+/// capture stores nowhere.
+#[test]
+fn a_repl_result_handed_back_as_a_message_is_dropped() {
+    let mut messages = Vec::new();
+    for text in [
+        format!(
+            "<event kind=\"repl-eval\" eval=\"1\" status=\"settled\">\n<result>{SECRET}</result>\n</event>"
+        ),
+        "<event kind=\"other\">typed</event>".to_owned(),
+        "see <event kind=\"repl-eval\"> in the log".to_owned(),
+    ] {
+        let mut message = event(WorkstreamEventKind::Message, &text, json!({}));
+        message.role = Some("user".into());
+        message.agent = AgentKind::ClaudeCode;
+        messages.push(message);
+    }
+    let kept = kept(&messages, 1);
+    assert!(!json_of(&kept).contains(SECRET), "{kept:?}");
+    assert_eq!(kept.len(), 2, "what a person typed stays");
+}
+
+/// The exporter cuts a call at its limit, and the name can be past the cut. A record
+/// past the limit of a line is not read at all, and its result answers no call.
+#[tokio::test]
+async fn a_program_too_long_to_be_read_whole_keeps_no_output() {
+    let secret = format!("{SECRET} ").repeat(9);
+    for (bytes, cut) in [(200_000, true), (1_000_000, false)] {
+        let filler = "await tools.x();\n".repeat(bytes / 17);
+        let long = json!(format!("{filler}await tools.memory_assistant_cases({{}})"));
+        let steps = [
+            step("call-1", "exec", long, &secret),
+            step(
+                "call-2",
+                "exec",
+                json!("await tools.x();\n".repeat(1_000)),
+                "short",
+            ),
+        ];
+        let session = exported(ManagedHarness::Codex, &steps).await;
+        let read = json_of(&session.events);
+        assert!(read.contains(SECRET), "the control");
+        assert!(
+            !read.contains("memory_assistant_cases"),
+            "the name was left out"
+        );
+        let kept = kept_in(&session.checkout, &session.events, 1);
+        assert!(!json_of(&kept).contains(SECRET), "{bytes}");
+        let (kept, read) = (results(&kept), results(&session.events));
+        assert_eq!(
+            is_withheld_case_marker(kept[0]),
+            cut,
+            "{bytes}: {}",
+            kept[0]
+        );
+        assert_eq!(kept[1], read[1]);
+    }
 }
