@@ -231,6 +231,18 @@ fn an_undelivered_event_holds_only_the_size_of_a_case() {
             json!({"command": "ai-memory call memory_assistant_cases"}),
             SECRET,
         ),
+        (
+            "claude-code",
+            "Bash",
+            json!({"command": "mcp-cli ai-memory/memory_assistant_cases"}),
+            SECRET,
+        ),
+        (
+            "codex",
+            "Bash",
+            json!({"command": "node -e \"c.callTool({name: 'memory_assistant_cases'})\""}),
+            SECRET,
+        ),
         // A result of `REPL` handed back as a prompt, and what a person typed.
         ("claude-code", "poll_event", json!({}), SECRET),
         ("claude-code", "typed", json!({}), CONTROL),

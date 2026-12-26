@@ -1732,8 +1732,8 @@ agente usa. O que muda em relação às rotas:
   erro com `"code": "disabled"`. Com o arquivo `unavailable`, o erro diz isso. O perfil de
   ferramentas `core` e o `serve --transport stdio` não a têm.
 
-Ler um caso não cria página, observação nem resumo no servidor, e nenhuma captura da sessão
-guarda o texto dele. Os hooks, o registro do workstream do `ai-memory run` e o `backfill`
+Ler um caso não cria página, observação nem resumo no servidor, e as capturas da sessão
+deixam o texto dele de fora, menos nos lugares listados abaixo. Os hooks, o registro do workstream do `ai-memory run` e o `backfill`
 registram a chamada e como ela terminou, com `[assistant case withheld; N bytes]` no lugar do
 que a ferramenta devolveu, seja qual for o nome que o agente dá ao servidor.
 
@@ -1741,8 +1741,10 @@ O mesmo vale para um programa que chama a ferramenta (Code Mode: `exec`, `execut
 `run_code`, `execute_code`, `browser_exec`, `codemode` e `REPL`). Toda a saída dele é retida
 quando o nome está no texto como palavra inteira, então um programa que só cita o nome, como
 uma busca por ele no código, também perde a saída. Um comando de shell conta quando cita a
-ferramenta e tem a palavra `call`, como em `ai-memory call memory_assistant_cases`; uma busca
-pelo nome no shell continua como está. Um resultado que o `REPL` devolve depois
+ferramenta e tem a palavra `call` ou `callTool`, como em `ai-memory call memory_assistant_cases`,
+ou quando o nome vem logo depois de um servidor e uma barra, como em
+`mcp-cli ai-memory/memory_assistant_cases`; uma busca pelo nome no shell e o caminho de um
+arquivo que o contenha continuam como estão. Um resultado que o `REPL` devolve depois
 como mensagem não diz de qual programa veio e não é guardado, seja qual for o conteúdo. Um
 resultado de ferramenta sem id da chamada só é retido quando não dá para distingui-lo do
 resultado do caso.
@@ -1755,6 +1757,10 @@ O texto ainda pode estar:
   um resultado grande, e no que outra ferramenta imprime ao ler esse arquivo;
 - no que um programa seguinte imprime de um valor que outro guardou (`load('case')`), porque
   ele não cita a ferramenta, e num programa que monta o nome durante a execução;
+- no registro do workstream de uma sessão do Antigravity com `ai-memory run`, quando o agente
+  chamou a ferramenta pelo shell: a transcrição dele traz a saída e não o comando;
+- na saída de um comando de shell que chama a ferramenta por outro programa, sem nenhum dos
+  sinais acima;
 - no provedor do modelo do agente;
 - na fila local dos scripts de hook em shell e PowerShell, no computador da pessoa, enquanto
   um evento espera o servidor. O hook nativo e os plugins gravam o marcador ali.

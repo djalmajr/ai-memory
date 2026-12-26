@@ -58,13 +58,14 @@ With it on, an agent reads the same cases, with the key of a person and as far
 as that person may, through the MCP tool `memory_assistant_cases`. From there the
 text of the case goes to the provider of that agent's model and stays in the
 transcript that its harness keeps on the person's computer. ai-memory captures the
-session without it: the hooks, the workstream ledger of `ai-memory run` and
+session without it, except in the places listed below: the hooks, the workstream ledger of `ai-memory run` and
 `backfill` record which tool ran and how it ended, and put a marker with the size in
 the place of what it returned.
 
 When a program calls the tool (Code Mode), its whole output is withheld, and so is
 that of a program that only mentions the name, such as a search for it in code.
-A shell command that calls it, as `ai-memory call` does, counts as well.
+A shell command that calls it, as `ai-memory call` or `mcp-cli server/tool` does,
+counts as well.
 
 These copies can still exist, and none is erased when the case is marked as analyzed,
 ends its period or loses its person:
@@ -74,6 +75,10 @@ ends its period or loses its person:
   a file;
 - what a later program prints from a value that an earlier one stored, or a program that
   builds the name of the tool while it runs;
+- the workstream ledger of an Antigravity session under `ai-memory run`, when the agent
+  called the tool from a shell: its transcript has the output and not the command;
+- the output of a shell command that calls the tool through another program and has
+  neither the word `call` or `callTool` nor the name after a server and one slash;
 - on the person's computer, the spool of the shell and PowerShell hook scripts, which
   keep an event as the harness sent it until the server receives it. The native hook and
   the plugins write the marker there.

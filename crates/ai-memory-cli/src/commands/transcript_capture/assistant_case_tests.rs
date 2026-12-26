@@ -943,3 +943,55 @@ async fn a_program_too_long_to_be_read_whole_keeps_no_output() {
         assert_eq!(kept[1], read[1]);
     }
 }
+
+/// The ways a shell reaches the tool, in the ledger of every harness that records the
+/// command. Antigravity's transcript leaves it out, which the documentation says.
+#[tokio::test]
+async fn a_shell_command_that_calls_the_tool_is_withheld_from_the_ledger() {
+    let secret = format!("{SECRET} ").repeat(9);
+    for (command, reads) in [
+        ("ai-memory call memory_assistant_cases", true),
+        (
+            "node -e \"c.callTool({name: 'memory_assistant_cases'})\"",
+            true,
+        ),
+        ("mcp-cli ai-memory/memory_assistant_cases", true),
+        ("cat src/memory_assistant_cases.rs", false),
+        ("ls docs/a/memory_assistant_cases", false),
+    ] {
+        for harness in HARNESSES {
+            // Crush keeps no output of any tool.
+            if matches!(harness, ManagedHarness::Antigravity | ManagedHarness::Crush) {
+                continue;
+            }
+            let input = json!({"command": command});
+            let session = exported(harness, &[step("call-1", "bash", input, &secret)]).await;
+            let kept = kept_in(&session.checkout, &session.events, 1);
+            let leaks = json_of(&kept).contains(SECRET);
+            assert_eq!(leaks, !reads, "{harness:?} {command}");
+        }
+    }
+}
+
+/// Two calls at once, each in a record of its own, and a result that says neither which
+/// it answers nor its tool: it is not the last call's just for coming after it.
+#[test]
+fn a_result_without_an_id_answers_only_a_call_of_its_own_record() {
+    use WorkstreamEventKind::{ToolCall, ToolResult};
+    let in_record = |record: &str, kind, content: &str, metadata| NewWorkstreamEvent {
+        source_record_id: Some(record.into()),
+        ..event(kind, content, metadata)
+    };
+    let bash = "bash: {\"command\":\"ls\"}";
+    let events = [
+        in_record("1", ToolCall, PROGRAM, json!({"tool": "exec"})),
+        in_record("2", ToolCall, bash, json!({"tool": "bash"})),
+        in_record("3", ToolResult, SECRET, json!({})),
+        // The control: in the record of its call, a result is that call's.
+        in_record("4", ToolCall, bash, json!({"tool": "bash"})),
+        in_record("4", ToolResult, "listing", json!({})),
+    ];
+    let kept = kept(&events, 1);
+    let marker = withheld_case_marker(SECRET.len());
+    assert_eq!(results(&kept), [marker.as_str(), "listing"]);
+}

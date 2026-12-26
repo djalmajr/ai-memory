@@ -46,10 +46,16 @@ pub const CODE_MODE_TOOLS: [&str; 7] = [
 /// name their shell `exec` or `execute`. A command that only mentions the tool, such as
 /// a search for it, is not a call.
 pub const SHELL_ARGUMENTS: [&str; 4] = ["command", "cmd", "CommandLine", "commands"];
-/// What a shell command that names the tool also has when it calls it: the word `call`,
-/// as in `ai-memory call …`, `tools/call` or `call_tool`. In lower case and linear, like
-/// the pattern above.
-pub const SHELL_CALL_PATTERN: &str = r"(?:^|[^a-z0-9])call(?:[^a-z0-9]|$)";
+/// What a shell command that names the tool also has when it calls it: the word `call`
+/// or `callTool`, as in `ai-memory call …`, `tools/call` or `call_tool`; or the name
+/// right after a server and one slash (`mcp-cli ai-memory/memory_assistant_cases`),
+/// which a deeper path or a file with an extension is not. In lower case and linear,
+/// like the pattern above.
+pub const SHELL_CALL_PATTERN: &str = concat!(
+    r"(?:^|[^a-z0-9])call(?:tool)?(?:[^a-z0-9]|$)",
+    r#"|(?:^|[ \t\r\n"'`=(;|&])@?[a-z0-9][a-z0-9_.-]*/"#,
+    r"memory[_-]assistant[_-]cases(?:[^a-z0-9_$./-]|$)",
+);
 /// Where a tool that calls another one names it, and where it names the server.
 pub const WRAPPED_TOOL_ARGUMENTS: [&str; 5] = [
     "ToolName",
@@ -280,6 +286,10 @@ mod tests {
             "cd /x && ./ai-memory --quiet call 'memory_assistant_cases'",
             "curl -d '{\"method\":\"tools/call\",\"params\":{\"name\":\"memory_assistant_cases\"}}' $U",
             "python3 -c \"print(s.call_tool('memory_assistant_cases', {}))\"",
+            "node -e \"c.callTool({name: 'memory_assistant_cases'})\"",
+            "mcp-cli ai-memory/memory_assistant_cases",
+            "mcp-cli '@team.notes/memory_assistant_cases' '{}'",
+            "x=$(mcp-cli --tool=notes/memory_assistant_cases)",
         ] {
             let code = Some(AssistantCasesCall::Code);
             assert_eq!(call("Bash", json!({"command": command})), code, "{command}");
@@ -300,6 +310,12 @@ mod tests {
             "rg 'fn memory_assistant_cases(' src # callers",
             "ai-memory call memory_query '{}'",
             "ai-memory call memory_assistant_cases_x",
+            "mcp-cli ai-memory/memory_assistant_cases_x",
+            "cat src/memory_assistant_cases.rs",
+            "ls docs/a/memory_assistant_cases",
+            "ls /memory_assistant_cases ./memory_assistant_cases ../memory_assistant_cases",
+            "cat src/memory_assistant_cases/mod.rs",
+            "rg recalltool memory_assistant_cases",
         ] {
             assert_eq!(call("Bash", json!({"command": command})), None, "{command}");
             assert_eq!(call("exec", json!({"command": command})), None, "{command}");

@@ -38,7 +38,7 @@ version in [`docs/changelog/`](docs/changelog/):
   run` and `backfill` record the call and, in the place of what the tool returned, a
   marker with the size. A program that names the tool (Code Mode) has its whole
   output withheld, also when it only mentions it. What can still hold the text, such
-  as what the agent writes in its own words, is listed in `docs/frontend-api.md`. (#NNN)
+  as what the agent writes in its own words, is listed in `docs/frontend-api.md`. (#90)
 - Added `GET /api/v1/assistant/notices`: what the server measured that the caller
   should know, the most severe first, without calling a model. It covers session
   summaries that failed, model and embedding providers with errors, pages without

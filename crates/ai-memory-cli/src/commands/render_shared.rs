@@ -5489,6 +5489,22 @@ if (inheritOnly) {
             ),
             ("lookup", json!({"name": "memory_assistant_cases"})),
             ("grep", json!({"pattern": "memory_assistant_cases"})),
+            (
+                "bash",
+                json!({"command": "c.callTool({name:'memory_assistant_cases'})"}),
+            ),
+            (
+                "bash",
+                json!({"command": "mcp-cli ai-memory/memory_assistant_cases"}),
+            ),
+            (
+                "bash",
+                json!({"command": "cat src/memory_assistant_cases.rs"}),
+            ),
+            (
+                "bash",
+                json!({"command": "ls docs/a/memory_assistant_cases"}),
+            ),
         ];
         let expected: Vec<Value> = calls
             .iter()
@@ -5500,7 +5516,7 @@ if (inheritOnly) {
         let withheld = expected.iter().filter(|call| call["withheld"] == true);
         assert_eq!(
             withheld.count(),
-            18,
+            20,
             "the table has both kinds: {expected:?}"
         );
         const HARNESS: &str = r#"import { closeSync, opendirSync, openSync, readFileSync as readMarkerText, readSync, readdirSync, statSync } from "node:fs";
@@ -5529,6 +5545,11 @@ for (const { tool, args, withheld } of __CALLS__ as any[]) {
 }
 const reader = capturePolicy({ tool: "process", args: {}, output: secret }, "/repo", "post-tool-use").payload as any;
 check(!JSON.stringify(reader).includes("CASEMARKER"), "the output of an earlier command");
+for (const unit of ["a", "a/", " a", "ai-memory/memory_assistant_"]) {
+  const started = Date.now();
+  captureReadsCase("bash", { command: `memory_assistant_cases ${unit.repeat(1000000 / unit.length)}` });
+  check(Date.now() - started < 5000, `shell ${unit} took ${Date.now() - started} ms`);
+}
 for (const unit of ["\n", "memory_assistant_cases_x ", "memory_assistant_"]) {
   const started = Date.now();
   const code = unit.repeat(1000000 / unit.length);

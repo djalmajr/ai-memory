@@ -657,7 +657,11 @@ mod tests {
     fn a_shell_command_that_calls_the_tool_keeps_no_output() {
         for (command, kept) in [
             ("ai-memory call memory_assistant_cases '{}'", false),
+            ("c.callTool({name: 'memory_assistant_cases'})", false),
+            ("mcp-cli ai-memory/memory_assistant_cases", false),
             ("rg memory_assistant_cases src", true),
+            ("cat src/memory_assistant_cases.rs", true),
+            ("ls docs/a/memory_assistant_cases", true),
         ] {
             let events = finished("Bash", &json!({"command": command}), &json!(SECRET), false);
             for (agent, sent) in events {

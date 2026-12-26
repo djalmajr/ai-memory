@@ -1750,8 +1750,8 @@ uses. What differs from the routes:
   error with `"code": "disabled"`. With the file `unavailable`, the error says so. The `core`
   tool profile and `serve --transport stdio` do not have it.
 
-Reading a case makes no page, observation or summary in the server, and no capture of the
-session keeps its text. The hooks, the workstream ledger of `ai-memory run` and `backfill`
+Reading a case makes no page, observation or summary in the server, and the captures of the
+session leave its text out, except in the places listed below. The hooks, the workstream ledger of `ai-memory run` and `backfill`
 record the call and how it ended, with `[assistant case withheld; N bytes]` in the place of
 what the tool returned, whatever name the agent gives the server.
 
@@ -1759,8 +1759,9 @@ The same holds for a program that calls the tool (Code Mode: `exec`, `execute`, 
 `execute_code`, `browser_exec`, `codemode` and `REPL`). Its whole output is withheld when the
 name is in its text as a whole word, so a program that only mentions it, such as a search for
 it in code, loses its output too. A shell command counts when it names the tool and has the
-word `call`, as in `ai-memory call memory_assistant_cases`; a search for the name in a shell
-stays. A result that `REPL` hands back later as a message names no
+word `call` or `callTool`, as in `ai-memory call memory_assistant_cases`, or when the name
+follows a server and one slash, as in `mcp-cli ai-memory/memory_assistant_cases`; a search for
+the name in a shell and the path of a file that has it stay. A result that `REPL` hands back later as a message names no
 program and is not stored, whatever it holds. A tool result without a call id is withheld
 only when it cannot be told apart from the case's.
 
@@ -1771,6 +1772,10 @@ The text can still be in:
   large result to, and what another tool prints when it reads that file;
 - what a later program prints from a value that an earlier one stored (`load('case')`), since
   that program does not name the tool, and a program that builds the name while it runs;
+- the workstream ledger of an Antigravity session under `ai-memory run`, when the agent called
+  the tool from a shell: its transcript has the output and not the command;
+- the output of a shell command that calls the tool through another program with none of the
+  signs above;
 - the provider of the agent's model;
 - the spool of the shell and PowerShell hook scripts, on the person's computer, while an
   event waits for the server. The native hook and the plugins write the marker there.
