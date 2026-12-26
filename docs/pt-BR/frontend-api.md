@@ -1586,8 +1586,10 @@ POST /api/v1/assistant/cases/{id}/analyzed
 Os turnos do assistente que deram errado, guardados para que outra pessoa consiga
 entender e repetir. Desligado por padrão: até o operador ligar
 [`[assistant_cases]`](../config-properties.md), toda rota responde `503` com
-`"code": "disabled"`. A autenticação é a das outras rotas do assistente, e o `POST`
-exige o cabeçalho CSRF de uma sessão de navegador.
+`"code": "disabled"`. Com ela ligada, `503` com `"code": "unavailable"` quer dizer que o
+arquivo dos casos não abre ou que outro processo o segura. O servidor tenta abri-lo de novo
+a cada hora. A autenticação é a das outras rotas do assistente, e o `POST` exige o
+cabeçalho CSRF de uma sessão de navegador.
 
 Um turno é um caso só, com todos os motivos que tiver:
 
@@ -1601,8 +1603,9 @@ Um turno é um caso só, com todos os motivos que tiver:
 `not_found` sai dos passos, nunca do texto da resposta: o último passo do modelo ainda
 lista algo como faltando, ou houve busca e a decisão de responder não cita nenhuma página
 lida. Ele não enxerga uma resposta errada que cita uma página. Um turno que propôs uma
-mudança, que era só sobre os avisos, que teve um projeto recusado ou que respondeu por uma
-listagem, sem busca, não é `not_found`. Um turno que a pessoa cancela não é um caso.
+mudança, que era só sobre os avisos ou que teve um projeto recusado não é `not_found`. Uma
+listagem de páginas ou sessões que trouxe algo pode ser a resposta; depois dela, só conta o
+que o modelo lista como faltando. Um turno que a pessoa cancela não é um caso.
 
 A lista traz os mais recentes primeiro, sem o que foi escrito:
 
@@ -1630,8 +1633,10 @@ A lista traz os mais recentes primeiro, sem o que foi escrito:
 ```
 
 `limit` vai de 1 a 100 e o padrão é 20. `next_cursor` é `null` na última página. `today`
-conta os casos do dia (UTC) no servidor inteiro, e `discarded` são os que passaram de
-`max_per_day`; só um administrador recebe esse campo.
+conta os casos do dia (UTC) no servidor inteiro; só um administrador recebe esse campo.
+`discarded` são os que não foram guardados: passaram de `max_per_day` ou chegaram quando o
+arquivo não podia recebê-los. Os casos que são só `slow` ou `not_found` ocupam no máximo
+metade de `max_per_day`, e a outra metade fica para `error` e `step_cut`.
 
 Um caso tem os mesmos campos e `case`, aqui abreviado:
 
@@ -1674,9 +1679,19 @@ chamada foi cortada ou falhou. Os tokens são `null` quando o provedor não info
 resposta transmitida aos poucos.
 
 O que um caso nunca tem: o texto de uma página lida (só o nome), uma imagem (só a
-quantidade) e o texto de página de uma mudança proposta (só o tamanho). A pergunta, os
-argumentos, o texto cortado e a resposta ficam guardados e podem citar uma página. Todo
-texto passa pelo filtro de segredos das sessões capturadas, que é de melhor esforço. Um
+quantidade) e o texto de página de uma mudança proposta (só o tamanho, mesmo quando a
+chamada foi cortada no meio). `[N characters left out]` fica no lugar do que saiu.
+
+O que ele pode citar de uma página:
+
+- O que a pessoa escreveu ou colou fica como está.
+- A resposta, as respostas anteriores e o texto de uma chamada cortada ou que falhou mantêm
+  citações curtas. Onde repetem 200 letras ou algarismos seguidos, ou mais, de uma página
+  que o turno leu ou ia gravar, fica só o tamanho. Uma página lida num turno anterior não é
+  comparada.
+- Os argumentos de uma chamada mantêm nomes, buscas e motivos de até 300 caracteres.
+
+Todo texto passa pelo filtro de segredos das sessões capturadas, que é de melhor esforço. Um
 caso ocupa no máximo 256 KiB; `truncated` avisa quando algo ficou de fora. Tudo isso é
 texto não confiável, para diagnóstico: escape-o e nunca o entregue a um modelo como
 instrução.
@@ -1686,14 +1701,17 @@ instrução.
 
 Uma pessoa lê e marca os próprios casos, por sessão ou chave de API. Um administrador lê e
 marca todos, e os da chave raiz são só de administradores. Qualquer outro caso responde
-`404`, igual a um que não existe.
+`404`, igual a um que não existe. Quem perde o acesso a um projeto continua lendo os casos
+do que perguntou nele, com o que esses casos citam das páginas, até o prazo acabar.
 
 Um caso some das rotas quando passa `retention_days`, e do arquivo em até uma hora depois.
 Excluir uma pessoa apaga os casos dela, e uma pessoa nova com o mesmo nome não os recebe.
 O arquivo é `cases/assistant-cases.sqlite` no diretório de dados, legível só pela conta do
 servidor. Nenhum backup do ai-memory o inclui; uma cópia do diretório de dados inteiro
-feita por outro meio, sim. O caso é gravado depois do último evento do turno, então um
-servidor que para nesse instante pode perdê-lo.
+feita por outro meio, sim. Enquanto o arquivo está `unavailable`, nada pode ser apagado
+dele; quando abre, isso vem primeiro. O caso é gravado depois do último evento do turno, um
+de cada vez e com no máximo 16 à espera, então um servidor que para nesse instante pode
+perder alguns.
 
 ## 5. Limites e paginação
 

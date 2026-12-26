@@ -21293,8 +21293,7 @@ mod tests {
     #[tokio::test]
     async fn delete_user_takes_their_assistant_cases() {
         use ai_memory_store::assistant_cases::{
-            AssistantCases, CaseAccess, CaseDraft, CaseMessage, CaseOutcome, CaseOwner, CaseReason,
-            CaseSettings,
+            AssistantCases, CaseAccess, CaseDraft, CaseMessage, CaseOwner, CaseReason, CaseSettings,
         };
         let (tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
         let (alice, _, _) =
@@ -21311,7 +21310,7 @@ mod tests {
         let router = router.layer(axum::Extension(Arc::clone(&cases)));
         let by_proxy = ai_memory_core::IdentityKey::User("alice".into());
         let by_proxy = CaseOwner::identity(&by_proxy);
-        let record = |owner: &CaseOwner| {
+        let record = async |owner: &CaseOwner| {
             let draft = CaseDraft {
                 owner: Some(owner.clone()),
                 asker: None,
@@ -21333,11 +21332,13 @@ mod tests {
                 steps: Vec::new(),
                 answer: None,
                 error: None,
+                page_texts: Vec::new(),
             };
-            cases.record(draft).unwrap()
+            cases.submit(draft);
+            cases.settle().await;
         };
         for owner in [CaseOwner::user(alice), by_proxy, CaseOwner::user(walt)] {
-            assert_eq!(record(&owner), CaseOutcome::Recorded);
+            record(&owner).await;
         }
         let left = async || {
             let page = cases.list(CaseAccess::All, None, 10).await.unwrap();
@@ -21359,7 +21360,7 @@ mod tests {
         let walts = CaseAccess::Own(CaseOwner::user(walt));
         let walts = cases.list(walts, None, 10).await.unwrap();
         assert_eq!(walts.cases.len(), 1);
-        assert_eq!(record(&CaseOwner::user(alice)), CaseOutcome::Refused);
+        record(&CaseOwner::user(alice)).await;
         assert_eq!(left().await, 1);
     }
 

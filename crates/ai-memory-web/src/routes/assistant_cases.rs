@@ -12,9 +12,10 @@ use std::time::{Duration, Instant};
 
 use ai_memory_core::{ActorContext, AuthLevel, Capability, UserId};
 use ai_memory_llm::{ChatMessage, LlmError, Role, Usage};
+use ai_memory_store::StoreError;
 use ai_memory_store::assistant_cases::{
-    AssistantCases, CaseAccess, CaseCursor, CaseDetail, CaseDraft, CaseMessage, CaseOutcome,
-    CaseOwner, CaseReason, CaseStep,
+    AssistantCases, CaseAccess, CaseCursor, CaseDetail, CaseDraft, CaseMessage, CaseOwner,
+    CaseReason, CaseStep,
 };
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
@@ -24,12 +25,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::assistant_operations::Permissions;
+use super::assistant_page_text as page_text;
 use crate::state::WebState;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
-/// A text of a proposal longer than this is taken for the text of a page.
-const PROPOSAL_TEXT_CHARS: usize = 300;
 
 // ---------------------------------------------------------------------------
 // Recording
@@ -86,6 +86,8 @@ struct Told {
     cut: bool,
     not_found: bool,
     answer: Option<String>,
+    /// See [`CaseDraft::page_texts`].
+    pages: Vec<String>,
 }
 
 /// Gathers one turn.
@@ -139,6 +141,7 @@ impl Recorder {
                 steps: Vec::new(),
                 answer: None,
                 error: None,
+                page_texts: Vec::new(),
             },
             told: Mutex::default(),
         })
@@ -198,6 +201,7 @@ impl Recorder {
                 steps: told.steps,
                 answer: told.answer,
                 error: error.map(str::to_owned),
+                page_texts: told.pages,
                 ..self.draft
             },
         })
@@ -214,17 +218,9 @@ pub(super) struct Case {
     draft: CaseDraft,
 }
 
-/// Write a case on a thread of its own. Nobody waits for it: a failure is a
-/// warning, which has nothing of what was said.
+/// Hand a case over to the thread that writes the file. It never waits.
 pub(super) fn save(case: Case) {
-    tokio::task::spawn_blocking(move || match case.store.record(case.draft) {
-        Ok(CaseOutcome::Recorded) => tracing::info!("assistant case recorded"),
-        Ok(CaseOutcome::Discarded) => {
-            tracing::info!("assistant case discarded: the day has reached its limit");
-        }
-        Ok(CaseOutcome::Refused) => {}
-        Err(error) => tracing::warn!(%error, "assistant case could not be recorded"),
-    });
+    case.store.submit(case.draft);
 }
 
 /// One step while it runs. Dropping it takes its time, also when the turn drops
@@ -241,18 +237,16 @@ impl<'a> StepLog<'a> {
     }
 
     pub(super) fn tool(recorder: Option<&'a Recorder>, name: &str, args: &Value) -> Self {
-        Self::start(recorder, || CaseStep {
+        let mut pages = Vec::new();
+        let log = Self::start(recorder, || CaseStep {
             kind: "tool",
-            name: name.to_owned(),
-            arguments: Some(if name.starts_with("propose_") {
-                let mut args = args.clone();
-                leave_out_page_text(&mut args);
-                args.to_string()
-            } else {
-                args.to_string()
-            }),
+            // The model may call one that does not exist.
+            name: page_text::tool_name(name),
+            arguments: Some(page_text::call(args, &mut pages)),
             ..CaseStep::default()
-        })
+        });
+        log.change(|told, _| told.pages.append(&mut pages));
+        log
     }
 
     fn start(recorder: Option<&'a Recorder>, step: impl FnOnce() -> CaseStep) -> Self {
@@ -283,13 +277,22 @@ impl<'a> StepLog<'a> {
         });
     }
 
-    /// The call to the model failed, or was cut at its token limit. `written` is
-    /// what the model had written by then.
+    /// The call for a step failed, or was cut at its token limit. `written` is
+    /// what the model had written by then, which may be the text of a page.
     pub(super) fn failed(&self, error: &LlmError, written: &str) {
+        self.change(|told, at| {
+            let written = page_text::cut_step(written, &mut told.pages);
+            let step = &mut told.steps[at];
+            step.written = (!written.is_empty()).then_some(written);
+        });
+        self.stream_failed(error);
+    }
+
+    /// The call for the answer failed. What was written until here stays.
+    pub(super) fn stream_failed(&self, error: &LlmError) {
         self.change(|told, at| {
             let step = &mut told.steps[at];
             step.error_class = Some(error.class());
-            step.written = (!written.is_empty()).then(|| written.to_owned());
             if let LlmError::TruncatedResponse {
                 completion_tokens, ..
             } = error
@@ -321,16 +324,14 @@ impl<'a> StepLog<'a> {
         });
     }
 
-    /// The page a tool read, by name: its text is never kept.
-    pub(super) fn read(&self, page: Option<&str>) {
-        self.change(|told, at| told.steps[at].page = page.map(str::to_owned));
-    }
-
-    /// What was written until here, for a stream that fails.
-    pub(super) fn stream_failed(&self, error: &LlmError) {
-        let mut written = String::new();
-        self.change(|told, at| written = told.steps[at].written.take().unwrap_or_default());
-        self.failed(error, &written);
+    /// The page a tool read, by name. Its text, as the model got it, only tells a
+    /// copy of it in what the model writes.
+    pub(super) fn read(&self, page: Option<&str>, text: &str) {
+        self.change(|told, at| {
+            told.steps[at].page = page.map(str::to_owned);
+            let text = text.replace("&lt;", "<").replace("&gt;", ">");
+            told.pages.push(text.replace("&amp;", "&"));
+        });
     }
 }
 
@@ -339,31 +340,6 @@ impl Drop for StepLog<'_> {
         if let Some((_, _, started)) = self.0 {
             self.change(|told, at| told.steps[at].duration_ms = millis(started.elapsed()));
         }
-    }
-}
-
-/// Put its size in the place of every long text of a proposal, and of every
-/// `content`: a change to a page is usually the whole page.
-fn leave_out_page_text(args: &mut Value) {
-    let left_out = |text: &str| json!(format!("[{} characters left out]", text.chars().count()));
-    match args {
-        Value::String(text) if text.chars().count() > PROPOSAL_TEXT_CHARS => {
-            *args = left_out(text);
-        }
-        Value::Array(items) => items.iter_mut().for_each(leave_out_page_text),
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                if name == "content" {
-                    *value = match value.as_str() {
-                        Some(text) => left_out(text),
-                        None => left_out(&value.to_string()),
-                    };
-                } else {
-                    leave_out_page_text(value);
-                }
-            }
-        }
-        _ => {}
     }
 }
 
@@ -387,8 +363,7 @@ async fn opened(
     actor: Option<Extension<ActorContext>>,
 ) -> Result<(Arc<AssistantCases>, CaseAccess), Response> {
     let Some(cases) = &state.assistant_cases else {
-        let body = json!({ "error": "assistant cases are turned off", "code": "disabled" });
-        return Err((StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response());
+        return Err(not_now("disabled", "assistant cases are turned off"));
     };
     let level = auth.map(|Extension(level)| level);
     let permissions = Permissions::of(state, level)
@@ -405,7 +380,16 @@ async fn opened(
     Ok((Arc::clone(cases), access))
 }
 
-fn internal_error(error: &ai_memory_store::StoreError) -> Response {
+/// The routes have nothing to answer from, with the code that says why.
+fn not_now(code: &str, message: &str) -> Response {
+    let body = json!({ "error": message, "code": code });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+fn store_error(error: &StoreError) -> Response {
+    if matches!(error, StoreError::AssistantCasesUnavailable) {
+        return not_now("unavailable", "the assistant cases file cannot be used now");
+    }
     tracing::error!(%error, "assistant cases could not be read or written");
     super::api::json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
 }
@@ -453,7 +437,7 @@ async fn list(
     let page = cases
         .list(access, cursor, limit)
         .await
-        .map_err(|error| internal_error(&error))?;
+        .map_err(|error| store_error(&error))?;
     let mut body = json!({ "cases": page.cases, "next_cursor": page.next_cursor });
     // How much everybody asked is not for everybody.
     if administrator {
@@ -464,11 +448,11 @@ async fn list(
 
 /// One answer for a case that does not exist, one that ended its period and one
 /// of somebody else.
-fn one_case(found: Result<Option<CaseDetail>, ai_memory_store::StoreError>) -> Response {
+fn one_case(found: Result<Option<CaseDetail>, StoreError>) -> Response {
     match found {
         Ok(Some(case)) => Json(case).into_response(),
         Ok(None) => super::api::json_error(StatusCode::NOT_FOUND, "case not found"),
-        Err(error) => internal_error(&error),
+        Err(error) => store_error(&error),
     }
 }
 

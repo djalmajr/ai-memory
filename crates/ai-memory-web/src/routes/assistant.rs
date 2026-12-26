@@ -2700,7 +2700,7 @@ impl Planning<'_> {
             .await;
             log.end(block_status(&block));
             if block_status(&block) == "ok" {
-                log.read(self.sources.last_read());
+                log.read(self.sources.last_read(), &block);
             }
             drop(log);
             if block_status(&block) != "ok" {
@@ -3124,9 +3124,11 @@ impl Planning<'_> {
     /// the steps say counts, never the text of the answer: the model still lacks
     /// something that no page of the turn is, or a search ran and the decision to
     /// answer cites no page that was read, which is how the prompt tells it to say
-    /// that the results have no answer. A turn that proposes, that is only about
-    /// the notices or that was refused a project is not one, and neither is one
-    /// where the question of which pages answer was left open.
+    /// that the results have no answer. A list of pages or sessions that had
+    /// something may be the answer, and no page is cited for it: then only what the
+    /// model lacks counts. A turn that proposes, that is only about the notices or
+    /// that was refused a project is not one, and neither is one where the question
+    /// of which pages answer was left open.
     fn found_nothing(&self, citations: &[String]) -> bool {
         if self.calls.is_empty()
             || self.proposing()
@@ -3142,7 +3144,9 @@ impl Planning<'_> {
         let cites_nothing = citations
             .iter()
             .all(|name| self.sources.read_as(name).is_empty());
-        lacks || cites_nothing && !self.sources.searches.is_empty() && !self.asks_for_sources
+        let searched = !self.sources.searches.is_empty();
+        let from_a_list = self.sources.listed_entries;
+        lacks || cites_nothing && searched && !from_a_list && !self.asks_for_sources
     }
 
     fn into_evidence(self, citations: Vec<String>, limited: bool) -> Evidence {
@@ -3528,7 +3532,7 @@ impl Planning<'_> {
         }
         log.end(block_status(&block));
         if tool == "read_page" && block_status(&block) == "ok" {
-            log.read(self.sources.last_read());
+            log.read(self.sources.last_read(), &block);
         }
         drop(log);
         // A disconnect stops the loop: no point spending model tokens
@@ -3809,6 +3813,8 @@ async fn stream_final_text(
     let mut guard = AnswerGuard::default();
     let mut text = String::new();
     let mut shown = false;
+    // Characters, for the case alone.
+    let mut received = 0;
     loop {
         // Watch the client channel WHILE waiting: an idle stream
         // (nothing in flight) must still be cancelled when the
@@ -3824,11 +3830,13 @@ async fn stream_final_text(
         };
         let (passed, last) = match item {
             Some(Ok(delta)) => {
-                // As it came: the guard may still hold the end of it.
-                log.wrote(&delta);
+                received += delta.chars().count();
                 (guard.push(&delta), false)
             }
             Some(Err(e)) => {
+                // The guard may still hold the end of it.
+                let held = std::mem::take(&mut guard).finish();
+                log.wrote(&held.unwrap_or_else(|fake| fake.before));
                 log.stream_failed(&e);
                 return FinalText::Ended(provider_failure(tx, &e, "final phase").await);
             }
@@ -3838,6 +3846,10 @@ async fn stream_final_text(
             Ok(piece) => piece,
             Err(FakeBlock { before, useful }) => {
                 text.push_str(&before);
+                // The protocol may be a proposal with a page in it.
+                log.wrote(&before);
+                let left = received.saturating_sub(text.chars().count());
+                log.wrote(&ai_memory_store::assistant_cases::left_out(left));
                 log.end("protocol");
                 let prose = useful.then(|| finished_prose(&text)).flatten();
                 return FinalText::Fake { shown, prose };
@@ -3845,6 +3857,7 @@ async fn stream_final_text(
         };
         if !piece.is_empty() {
             text.push_str(&piece);
+            log.wrote(&piece);
             if show {
                 shown = true;
                 if tx.send(TurnEvent::Delta { text: piece }).await.is_err() {

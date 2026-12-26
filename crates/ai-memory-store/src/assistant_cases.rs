@@ -9,29 +9,47 @@
 //!
 //! Every text goes through the [`Sanitizer`] and the size limit in
 //! [`CaseDraft::into_body`], the only way into the file. Erased text leaves the
-//! file too: `secure_delete` writes zeros over it, and the file has a rollback
-//! journal, deleted at every commit, instead of a write-ahead log that would
-//! keep a copy.
+//! file too: `secure_delete` writes zeros over it, `auto_vacuum` leaves no free
+//! page behind, and the file has a rollback journal, deleted at every commit,
+//! instead of a write-ahead log that would keep a copy. A free page is not in the
+//! journal: a server that fell between the write and the end of the journal would
+//! undo a case and leave its text there.
+//!
+//! One thread has the file open and does all the work on it, so that a file that
+//! somebody else holds makes nobody but that thread wait. The turns that wait for
+//! it are few and counted: see [`AssistantCases::submit`].
 
+mod page_text;
+
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ai_memory_core::{IdentityKey, Sanitizer, UserId};
 use jiff::Timestamp;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+use tokio::sync::oneshot;
 
+use self::page_text::Pages;
+pub use self::page_text::left_out;
 use crate::{ReaderPool, StoreError, StoreResult};
 
 /// The directory of the file, directly under the data directory. Backups leave
 /// it out and a reset wipes it.
 pub const CASES_DIR: &str = "cases";
 const CASES_FILE: &str = "assistant-cases.sqlite";
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Turns that wait for the file. The others are only counted.
+const WAITING_TURNS: usize = 16;
+/// Requests that wait for the file.
+const WAITING_REQUESTS: usize = 32;
+/// How long a request waits for its answer, and the file for whoever holds it.
+const PATIENCE: Duration = Duration::from_secs(5);
 const DAY_US: i64 = 24 * 60 * 60 * 1_000_000;
 
 /// The most bytes the text of one case takes, as the JSON that is stored.
@@ -65,10 +83,17 @@ CREATE INDEX cases_by_owner ON cases (owner);
 CREATE TABLE days (
     day TEXT PRIMARY KEY,
     recorded INTEGER NOT NULL DEFAULT 0,
+    minor INTEGER NOT NULL DEFAULT 0,
     discarded INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE removed_owners (owner TEXT PRIMARY KEY, at_us INTEGER NOT NULL);
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
+";
+
+/// What the first version lacked.
+const FROM_THE_FIRST: &str = "
+ALTER TABLE days ADD COLUMN minor INTEGER NOT NULL DEFAULT 0;
+PRAGMA user_version = 2;
 ";
 
 /// `[assistant_cases]`: whether the server keeps the turns of the web assistant
@@ -82,7 +107,9 @@ pub struct CaseSettings {
     pub enabled: bool,
     /// Days after which a case is deleted.
     pub retention_days: u32,
-    /// The most cases one day keeps, for the whole server.
+    /// The most cases one day keeps, for the whole server. Those that are only
+    /// slow or without what was asked take at most half, so that they do not
+    /// crowd out the errors.
     pub max_per_day: u32,
     /// A turn that takes longer than this is a case.
     pub slow_ms: u64,
@@ -143,6 +170,11 @@ impl CaseReason {
             Self::Slow => "slow",
             Self::NotFound => "not_found",
         }
+    }
+
+    /// Whether it leaves room for the others when the day has little.
+    const fn is_minor(self) -> bool {
+        matches!(self, Self::Slow | Self::NotFound)
     }
 }
 
@@ -261,11 +293,15 @@ pub struct CaseDraft {
     pub answer: Option<String>,
     /// The code of the error, when there was one.
     pub error: Option<String>,
+    /// The pages that the turn read or was about to write. Never kept: what the
+    /// model wrote is compared with them, and a copy is left out.
+    pub page_texts: Vec<String>,
 }
 
 /// Scrubs each text of a case and charges it to one limit.
 struct Filter<'a> {
     sanitizer: &'a Sanitizer,
+    pages: Pages,
     left: usize,
     cut: bool,
 }
@@ -274,7 +310,18 @@ impl Filter<'_> {
     /// `text` without secrets, within `max` bytes and what is left for the case.
     /// The scrub comes first: half a secret would match no pattern.
     fn text(&mut self, text: &str, max: usize) -> String {
-        let mut text = self.sanitizer.scrub(text);
+        let text = self.sanitizer.scrub(text);
+        self.within(text, max)
+    }
+
+    /// The same for a text of the model, which may repeat a page. The copy leaves
+    /// after the scrub too, or it could take half a secret with it.
+    fn of_the_model(&mut self, text: &str, max: usize) -> String {
+        let text = self.pages.left_out_of(self.sanitizer.scrub(text));
+        self.within(text, max)
+    }
+
+    fn within(&mut self, mut text: String, max: usize) -> String {
         let room = max.min(self.left);
         let (mut used, mut end) = (0, text.len());
         for (at, letter) in text.char_indices() {
@@ -299,6 +346,10 @@ impl Filter<'_> {
         text.map(|text| self.text(text, max))
     }
 
+    fn optional_of_the_model(&mut self, text: Option<&String>, max: usize) -> Option<String> {
+        text.map(|text| self.of_the_model(text, max))
+    }
+
     /// The first [`MAX_ENTRIES`] of a list.
     fn first<'l, T>(&mut self, list: &'l [T]) -> &'l [T] {
         self.cut |= list.len() > MAX_ENTRIES;
@@ -312,6 +363,7 @@ impl CaseDraft {
     fn into_body(self, sanitizer: &Sanitizer) -> Value {
         let mut filter = Filter {
             sanitizer,
+            pages: Pages::of(&self.page_texts),
             left: CASE_MAX_BYTES - STRUCTURE_BYTES,
             cut: false,
         };
@@ -320,9 +372,15 @@ impl CaseDraft {
         let workspace = filter.optional(workspace.as_ref(), NAME_BYTES);
         let project = filter.optional(project.as_ref(), NAME_BYTES);
         let message = |filter: &mut Filter<'_>, message: &CaseMessage| {
+            // What the person pasted is theirs; an earlier answer is the model's.
+            let text = if message.role == "user" {
+                filter.text(&message.text, LONG_TEXT_BYTES)
+            } else {
+                filter.of_the_model(&message.text, LONG_TEXT_BYTES)
+            };
             json!({
                 "role": message.role,
-                "text": filter.text(&message.text, LONG_TEXT_BYTES),
+                "text": text,
                 "images": message.images,
             })
         };
@@ -339,18 +397,18 @@ impl CaseDraft {
                 }
                 json!({
                     "kind": step.kind,
-                    "name": filter.text(&step.name, NAME_BYTES),
-                    "arguments": filter.optional(step.arguments.as_ref(), ARGUMENTS_BYTES),
+                    "name": filter.of_the_model(&step.name, NAME_BYTES),
+                    "arguments": filter.optional_of_the_model(step.arguments.as_ref(), ARGUMENTS_BYTES),
                     "duration_ms": step.duration_ms,
                     "end": filter.text(&step.end, NAME_BYTES),
                     "error_class": step.error_class,
                     "input_tokens": step.input_tokens,
                     "output_tokens": step.output_tokens,
-                    "written": filter.optional(step.written.as_ref(), WRITTEN_BYTES),
+                    "written": filter.optional_of_the_model(step.written.as_ref(), WRITTEN_BYTES),
                 })
             })
             .collect();
-        let answer = filter.optional(self.answer.as_ref(), LONG_TEXT_BYTES);
+        let answer = filter.optional_of_the_model(self.answer.as_ref(), LONG_TEXT_BYTES);
         let mentions: Vec<String> = filter
             .first(&self.mentions)
             .iter()
@@ -380,13 +438,12 @@ impl CaseDraft {
 }
 
 /// What became of a case that was handed over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaseOutcome {
+enum CaseOutcome {
     /// It is in the file.
     Recorded,
-    /// The day already has [`CaseSettings::max_per_day`]; it was only counted.
+    /// The day has no room for it; it was only counted.
     Discarded,
-    /// Its person was deleted meanwhile, or the server keeps no cases.
+    /// Its person was deleted meanwhile, or its period ended.
     Refused,
 }
 
@@ -434,7 +491,8 @@ pub struct CaseDetail {
 pub struct CaseDay {
     /// Cases that were kept.
     pub recorded: i64,
-    /// Cases over [`CaseSettings::max_per_day`], which were not.
+    /// Cases that were not: over [`CaseSettings::max_per_day`], or while the file
+    /// could not take them.
     pub discarded: i64,
 }
 
@@ -463,11 +521,11 @@ impl CaseCursor {
     }
 }
 
-/// The cases file, open.
+/// The cases of the server. The file belongs to a thread of its own, which ends
+/// when this is dropped, after the turns that were waiting.
 pub struct AssistantCases {
     settings: CaseSettings,
-    sanitizer: Sanitizer,
-    conn: Mutex<Connection>,
+    shared: Arc<Shared>,
 }
 
 impl std::fmt::Debug for AssistantCases {
@@ -478,6 +536,35 @@ impl std::fmt::Debug for AssistantCases {
     }
 }
 
+impl Drop for AssistantCases {
+    fn drop(&mut self) {
+        self.shared.waiting.lock().closed = true;
+        self.shared.wake.notify_one();
+    }
+}
+
+/// What waits for the thread.
+#[derive(Default)]
+struct Shared {
+    waiting: Mutex<Waiting>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Before the turns: somebody waits for each of them.
+    requests: VecDeque<Request>,
+    turns: VecDeque<CaseDraft>,
+    /// Turns that were left out and are in no day of the file yet.
+    discarded: i64,
+    /// Who waits for everything above to be done.
+    settled: Vec<oneshot::Sender<()>>,
+    closed: bool,
+}
+
+/// Work on the file, if it is open.
+type Request = Box<dyn FnOnce(&mut Keeper) + Send>;
+
 impl AssistantCases {
     /// Where the file is.
     #[must_use]
@@ -485,49 +572,37 @@ impl AssistantCases {
         data_dir.join(CASES_DIR).join(CASES_FILE)
     }
 
-    /// Open the file, creating it when the server keeps cases. When it does not,
-    /// a file left from when it did is still opened, so that its cases leave on
-    /// time and with their person; without one the answer is `None` and nothing
-    /// is created.
+    /// Start keeping cases. When the server does not, a file left from when it did
+    /// is still taken care of, so that its cases leave on time and with their
+    /// person; without one the answer is `None` and nothing is created.
+    ///
+    /// This does not wait for the file. One that does not open is tried again at
+    /// every [`Self::sweep`], and until then the cases are unavailable.
     ///
     /// # Errors
-    /// The file cannot be created or read, or a newer version wrote it.
+    /// The thread cannot be started.
     pub fn open(
         data_dir: &Path,
         settings: CaseSettings,
         sanitizer: Sanitizer,
     ) -> StoreResult<Option<Self>> {
         let path = Self::path(data_dir);
-        if settings.enabled {
-            crate::create_private_dir_all(&data_dir.join(CASES_DIR))?;
-            crate::create_private_file_if_missing(&path)?;
-        } else if !path.exists() {
+        if !settings.enabled && !path.exists() {
             return Ok(None);
         }
-        let mut conn = Connection::open(&path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.set_transaction_behavior(TransactionBehavior::Immediate);
-        // See the module: neither a log nor a temporary file keeps a copy.
-        conn.pragma_update(None, "journal_mode", "DELETE")?;
-        conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "secure_delete", "ON")?;
-        let tx = conn.transaction()?;
-        match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
-            0 => tx.execute_batch(SCHEMA)?,
-            SCHEMA_VERSION => {}
-            newer => {
-                return Err(StoreError::InvalidState(format!(
-                    "the assistant cases file has version {newer}, and this build reads \
-                     {SCHEMA_VERSION}"
-                )));
-            }
-        }
-        tx.commit()?;
-        Ok(Some(Self {
+        let shared = Arc::<Shared>::default();
+        let mut keeper = Keeper {
+            path,
             settings,
             sanitizer,
-            conn: Mutex::new(conn),
-        }))
+            conn: None,
+            owed: Vec::new(),
+            shared: Arc::clone(&shared),
+        };
+        std::thread::Builder::new()
+            .name("assistant-cases".to_owned())
+            .spawn(move || keeper.run())?;
+        Ok(Some(Self { settings, shared }))
     }
 
     /// What the operator set.
@@ -536,74 +611,30 @@ impl AssistantCases {
         self.settings
     }
 
-    /// The oldest start a case may have.
-    fn cutoff_us(&self) -> i64 {
-        Timestamp::now().as_microsecond() - i64::from(self.settings.retention_days) * DAY_US
+    /// Hand a case over. It never waits: a turn that finds too many others
+    /// waiting for the file is only counted.
+    pub fn submit(&self, draft: CaseDraft) {
+        if !self.settings.enabled {
+            return;
+        }
+        let mut waiting = self.shared.waiting.lock();
+        if waiting.turns.len() < WAITING_TURNS {
+            waiting.turns.push_back(draft);
+            drop(waiting);
+            self.shared.wake.notify_one();
+        } else {
+            waiting.discarded += 1;
+            drop(waiting);
+            tracing::warn!("assistant case discarded: too many wait for the file");
+        }
     }
 
-    /// Keep a case. Blocks: it filters the text and writes the file.
-    ///
-    /// # Errors
-    /// The file cannot be written.
-    pub fn record(&self, draft: CaseDraft) -> StoreResult<CaseOutcome> {
-        if !self.settings.enabled {
-            return Ok(CaseOutcome::Refused);
-        }
-        let owner = draft.owner.clone().map(|CaseOwner(owner)| owner);
-        let reasons: Vec<&str> = draft.reasons.iter().map(|reason| reason.as_str()).collect();
-        let (at_us, version) = (draft.at.as_microsecond(), draft.version);
-        let millis = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
-        let (duration, model_time, wait) = (
-            millis(draft.duration_ms),
-            millis(draft.model_ms),
-            millis(draft.admission_wait_ms),
-        );
-        let model = self.sanitizer.scrub(&draft.model);
-        let body = draft.into_body(&self.sanitizer).to_string();
-
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        let removed: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM removed_owners WHERE owner = ?1)",
-            params![owner],
-            |row| row.get(0),
-        )?;
-        if removed {
-            return Ok(CaseOutcome::Refused);
-        }
-        let today = today();
-        let kept = day_of(&tx, &today)?.recorded < i64::from(self.settings.max_per_day);
-        tx.execute(
-            "INSERT INTO days (day, recorded, discarded) VALUES (?1, ?2, ?3) \
-             ON CONFLICT (day) DO UPDATE SET recorded = recorded + ?2, \
-                 discarded = discarded + ?3",
-            params![today, i64::from(kept), i64::from(!kept)],
-        )?;
-        if kept {
-            tx.execute(
-                "INSERT INTO cases (id, at_us, owner, reasons, version, model, duration_ms, \
-                     model_ms, admission_wait_ms, body) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    uuid::Uuid::now_v7().to_string(),
-                    at_us,
-                    owner,
-                    reasons.join(","),
-                    version,
-                    model,
-                    duration,
-                    model_time,
-                    wait,
-                    body
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(if kept {
-            CaseOutcome::Recorded
-        } else {
-            CaseOutcome::Discarded
-        })
+    /// Wait until every case handed over so far is in the file or was left out.
+    pub async fn settle(&self) {
+        let (done, wait) = oneshot::channel();
+        self.shared.waiting.lock().settled.push(done);
+        self.shared.wake.notify_one();
+        let _ = wait.await;
     }
 
     /// The cases the caller may read, the newest first, without their text.
@@ -611,13 +642,12 @@ impl AssistantCases {
     /// # Errors
     /// The file cannot be read.
     pub async fn list(
-        self: &Arc<Self>,
+        &self,
         access: CaseAccess,
         after: Option<CaseCursor>,
         limit: usize,
     ) -> StoreResult<CasePage> {
-        self.blocking(move |cases| {
-            let conn = cases.conn.lock();
+        self.ask(move |conn, cutoff| {
             let (all, owner) = access.bound();
             let CaseCursor(at, id) = after.unwrap_or(CaseCursor(i64::MAX, String::new()));
             let mut found = conn
@@ -630,7 +660,7 @@ impl AssistantCases {
                     params![
                         all,
                         owner,
-                        cases.cutoff_us(),
+                        cutoff,
                         at,
                         id,
                         i64::try_from(limit + 1).unwrap_or(i64::MAX)
@@ -644,7 +674,7 @@ impl AssistantCases {
             Ok(CasePage {
                 next_cursor: last.map(|(case, at)| format!("{at}.{}", case.id)),
                 cases: found.into_iter().map(|(case, _)| case).collect(),
-                today: day_of(&conn, &today())?,
+                today: day_of(conn, &today())?.0,
             })
         })
         .await
@@ -654,41 +684,9 @@ impl AssistantCases {
     ///
     /// # Errors
     /// The file cannot be read.
-    pub async fn get(
-        self: &Arc<Self>,
-        access: CaseAccess,
-        id: String,
-    ) -> StoreResult<Option<CaseDetail>> {
-        self.blocking(move |cases| cases.find(&cases.conn.lock(), &access, &id))
+    pub async fn get(&self, access: CaseAccess, id: String) -> StoreResult<Option<CaseDetail>> {
+        self.ask(move |conn, cutoff| find(conn, cutoff, &access, &id))
             .await
-    }
-
-    fn find(
-        &self,
-        conn: &Connection,
-        access: &CaseAccess,
-        id: &str,
-    ) -> StoreResult<Option<CaseDetail>> {
-        let (all, owner) = access.bound();
-        let found = conn
-            .query_row(
-                &format!(
-                    "SELECT {SUMMARY}, body FROM cases \
-                     WHERE id = ?1 AND (?2 OR owner = ?3) AND at_us >= ?4"
-                ),
-                params![id, all, owner, self.cutoff_us()],
-                |row| {
-                    Ok((
-                        summary(row)?,
-                        row.get::<_, Option<String>>(SUMMARY_COLUMNS)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(found.map(|(summary, body)| CaseDetail {
-            summary,
-            case: body.and_then(|body| serde_json::from_str(&body).ok()),
-        }))
     }
 
     /// Mark a case as analyzed, which erases its text. Marking it again changes
@@ -697,26 +695,19 @@ impl AssistantCases {
     /// # Errors
     /// The file cannot be written.
     pub async fn mark_analyzed(
-        self: &Arc<Self>,
+        &self,
         access: CaseAccess,
         id: String,
     ) -> StoreResult<Option<CaseDetail>> {
-        self.blocking(move |cases| {
-            let mut conn = cases.conn.lock();
+        self.ask(move |conn, cutoff| {
             let tx = conn.transaction()?;
             let (all, owner) = access.bound();
             tx.execute(
                 "UPDATE cases SET body = NULL, analyzed_at_us = COALESCE(analyzed_at_us, ?5) \
                  WHERE id = ?1 AND (?2 OR owner = ?3) AND at_us >= ?4",
-                params![
-                    id,
-                    all,
-                    owner,
-                    cases.cutoff_us(),
-                    Timestamp::now().as_microsecond()
-                ],
+                params![id, all, owner, cutoff, Timestamp::now().as_microsecond()],
             )?;
-            let marked = cases.find(&tx, &access, &id)?;
+            let marked = find(&tx, cutoff, &access, &id)?;
             tx.commit()?;
             Ok(marked)
         })
@@ -724,66 +715,55 @@ impl AssistantCases {
     }
 
     /// Delete the cases of a person who was deleted, also those of a turn that is
-    /// still running. `username` covers what they asked through a proxy.
+    /// still running or waits for the file. `username` covers what they asked
+    /// through a proxy.
     ///
     /// # Errors
-    /// The file cannot be written.
-    pub async fn forget_user(self: &Arc<Self>, id: UserId, username: &str) -> StoreResult<()> {
-        let by_name = CaseOwner::identity(&IdentityKey::User(username.to_owned()));
-        self.blocking(move |cases| {
-            cases.forget(&CaseOwner::user(id))?;
-            // The name may be used again, so only the id stays refused.
-            let conn = cases.conn.lock();
-            conn.execute("DELETE FROM cases WHERE owner = ?1", params![by_name.0])?;
-            Ok(())
-        })
-        .await
+    /// The file cannot be written now. It is done before anything else once it can.
+    pub async fn forget_user(&self, id: UserId, username: &str) -> StoreResult<()> {
+        let id = CaseOwner::user(id);
+        let name = CaseOwner::identity(&IdentityKey::User(username.to_owned()));
+        // The name may be used again, so only the id stays refused.
+        self.forget(vec![(id, true), (name, false)]).await
     }
 
-    fn forget(&self, CaseOwner(owner): &CaseOwner) -> StoreResult<()> {
-        let mut conn = self.conn.lock();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM cases WHERE owner = ?1", params![owner])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO removed_owners (owner, at_us) VALUES (?1, ?2)",
-            params![owner, Timestamp::now().as_microsecond()],
-        )?;
-        tx.commit()?;
-        Ok(())
+    async fn forget(&self, owners: Vec<(CaseOwner, bool)>) -> StoreResult<()> {
+        let (reply, answer) = oneshot::channel();
+        {
+            let mut waiting = self.shared.waiting.lock();
+            waiting.turns.retain(|turn| {
+                let whose = turn.owner.as_ref();
+                !owners.iter().any(|(owner, _)| Some(owner) == whose)
+            });
+            // However many wait: a deletion is not one to leave out.
+            waiting.requests.push_back(Box::new(move |keeper| {
+                keeper.owed.extend(owners);
+                let _ = reply.send(keeper.pay().map_err(unavailable));
+            }));
+        }
+        self.shared.wake.notify_one();
+        answered(answer).await
     }
 
     /// Delete what is past its period, and the cases of people who are not in
-    /// `users` any more, whichever way they left.
+    /// `users` any more, whichever way they left. A file that did not open is
+    /// tried again first.
     ///
     /// # Errors
     /// The file cannot be written, or the main database cannot be read.
-    pub async fn sweep(self: &Arc<Self>, users: &ReaderPool) -> StoreResult<()> {
-        let owners = self
-            .blocking(|cases| {
-                let mut conn = cases.conn.lock();
-                let cutoff = cases.cutoff_us();
-                let tx = conn.transaction()?;
-                tx.execute("DELETE FROM cases WHERE at_us < ?1", params![cutoff])?;
-                tx.execute(
-                    "DELETE FROM removed_owners WHERE at_us < ?1",
-                    params![cutoff],
-                )?;
-                let oldest = Timestamp::from_microsecond(cutoff).map_or_else(|_| today(), day);
-                tx.execute("DELETE FROM days WHERE day < ?1", params![oldest])?;
-                tx.commit()?;
-                let owners = conn
-                    .prepare("SELECT DISTINCT owner FROM cases WHERE owner LIKE 'id:%'")?
-                    .query_map([], |row| row.get(0))?
-                    .collect::<Result<Vec<String>, _>>()?;
-                Ok(owners)
-            })
-            .await?;
-        for owner in owners {
+    pub async fn sweep(&self, users: &ReaderPool) -> StoreResult<()> {
+        let (reply, answer) = oneshot::channel();
+        self.request(Box::new(move |keeper: &mut Keeper| {
+            if keeper.conn.is_none() {
+                keeper.open();
+            }
+            let _ = reply.send(keeper.work(purge));
+        }))?;
+        for owner in answered(answer).await? {
             let id = owner.strip_prefix("id:").and_then(|id| id.parse().ok());
             let Some(id) = id else { continue };
             if users.find_user_by_id(id).await?.is_none() {
-                self.blocking(move |cases| cases.forget(&CaseOwner(owner)))
-                    .await?;
+                self.forget(vec![(CaseOwner(owner), true)]).await?;
             }
         }
         Ok(())
@@ -801,17 +781,347 @@ impl AssistantCases {
         }
     }
 
-    async fn blocking<T: Send + 'static>(
-        self: &Arc<Self>,
-        work: impl FnOnce(&Self) -> StoreResult<T> + Send + 'static,
+    /// Have the thread do `work`, with the oldest start a case may have.
+    async fn ask<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Connection, i64) -> StoreResult<T> + Send + 'static,
     ) -> StoreResult<T> {
-        let cases = Arc::clone(self);
-        tokio::task::spawn_blocking(move || work(&cases))
-            .await
-            .map_err(|_| {
-                StoreError::InvalidState("the assistant cases task did not finish".to_owned())
-            })?
+        let (reply, answer) = oneshot::channel();
+        self.request(Box::new(move |keeper: &mut Keeper| {
+            // Not when nobody waits for it any more.
+            if !reply.is_closed() {
+                let _ = reply.send(keeper.work(work));
+            }
+        }))?;
+        answered(answer).await
     }
+
+    fn request(&self, request: Request) -> StoreResult<()> {
+        let mut waiting = self.shared.waiting.lock();
+        if waiting.requests.len() >= WAITING_REQUESTS {
+            return Err(StoreError::AssistantCasesUnavailable);
+        }
+        waiting.requests.push_back(request);
+        drop(waiting);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+}
+
+/// The answer of the thread, for as long as [`PATIENCE`] lasts.
+async fn answered<T>(answer: oneshot::Receiver<StoreResult<T>>) -> StoreResult<T> {
+    match tokio::time::timeout(PATIENCE, answer).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) | Err(_) => Err(StoreError::AssistantCasesUnavailable),
+    }
+}
+
+/// Somebody else holding the file is no failure of it.
+fn unavailable(error: StoreError) -> StoreError {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    match &error {
+        StoreError::Sqlite(cause)
+            if matches!(
+                cause.sqlite_error_code(),
+                Some(DatabaseBusy | DatabaseLocked)
+            ) =>
+        {
+            StoreError::AssistantCasesUnavailable
+        }
+        _ => error,
+    }
+}
+
+/// The thread that has the file.
+struct Keeper {
+    path: PathBuf,
+    settings: CaseSettings,
+    sanitizer: Sanitizer,
+    /// `None` until the file opens.
+    conn: Option<Connection>,
+    /// People whose cases are still to be deleted, and whether they stay refused.
+    /// Nothing else is done to the file before that.
+    owed: Vec<(CaseOwner, bool)>,
+    shared: Arc<Shared>,
+}
+
+impl Keeper {
+    fn run(&mut self) {
+        self.open();
+        let shared = Arc::clone(&self.shared);
+        loop {
+            let mut waiting = shared.waiting.lock();
+            if let Some(request) = waiting.requests.pop_front() {
+                drop(waiting);
+                request(self);
+            } else if let Some(turn) = waiting.turns.pop_front() {
+                drop(waiting);
+                self.keep(turn);
+            } else {
+                for settled in waiting.settled.drain(..) {
+                    let _ = settled.send(());
+                }
+                if waiting.closed {
+                    return;
+                }
+                shared.wake.wait(&mut waiting);
+            }
+        }
+    }
+
+    /// Open the file, or say in the log why not.
+    fn open(&mut self) {
+        match open_file(&self.path, self.settings.enabled) {
+            Ok(conn) => self.conn = Some(conn),
+            Err(error) => tracing::error!(
+                %error,
+                path = %self.path.display(),
+                "the assistant cases file cannot be used; no case is kept until it can"
+            ),
+        }
+    }
+
+    /// The oldest start a case may have.
+    fn cutoff_us(&self) -> i64 {
+        Timestamp::now().as_microsecond() - i64::from(self.settings.retention_days) * DAY_US
+    }
+
+    /// Delete the cases of who is owed it.
+    fn pay(&mut self) -> StoreResult<()> {
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or(StoreError::AssistantCasesUnavailable)?;
+        if self.owed.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.transaction()?;
+        for (CaseOwner(owner), stays_refused) in &self.owed {
+            tx.execute("DELETE FROM cases WHERE owner = ?1", params![owner])?;
+            if *stays_refused {
+                tx.execute(
+                    "INSERT OR IGNORE INTO removed_owners (owner, at_us) VALUES (?1, ?2)",
+                    params![owner, Timestamp::now().as_microsecond()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        self.owed.clear();
+        Ok(())
+    }
+
+    /// Do `work` on the file once nothing is owed and the turns left out are in
+    /// their day.
+    fn work<T>(
+        &mut self,
+        work: impl FnOnce(&mut Connection, i64) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        self.pay().map_err(unavailable)?;
+        let cutoff = self.cutoff_us();
+        let conn = self
+            .conn
+            .as_mut()
+            .ok_or(StoreError::AssistantCasesUnavailable)?;
+        let discarded = std::mem::take(&mut self.shared.waiting.lock().discarded);
+        if discarded > 0
+            && let Err(error) = count(conn, &today(), 0, 0, discarded)
+        {
+            self.shared.waiting.lock().discarded += discarded;
+            return Err(unavailable(error));
+        }
+        work(conn, cutoff).map_err(unavailable)
+    }
+
+    /// Filter a turn and write it. Nobody waits for it: a failure is a warning,
+    /// which has nothing of what was said, and one more in the count.
+    fn keep(&mut self, draft: CaseDraft) {
+        let (settings, sanitizer) = (self.settings, self.sanitizer.clone());
+        let kept = self.work(move |conn, cutoff| record(conn, cutoff, settings, &sanitizer, draft));
+        match kept {
+            Ok(CaseOutcome::Recorded) => tracing::info!("assistant case recorded"),
+            Ok(CaseOutcome::Discarded) => {
+                tracing::info!("assistant case discarded: the day has no room for it");
+            }
+            Ok(CaseOutcome::Refused) => {}
+            Err(error) => {
+                self.shared.waiting.lock().discarded += 1;
+                tracing::warn!(%error, "assistant case could not be recorded");
+            }
+        }
+    }
+}
+
+fn open_file(path: &Path, create: bool) -> StoreResult<Connection> {
+    if create {
+        if let Some(folder) = path.parent() {
+            crate::create_private_dir_all(folder)?;
+        }
+        crate::create_private_file_if_missing(path)?;
+    }
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(PATIENCE)?;
+    conn.set_transaction_behavior(TransactionBehavior::Immediate);
+    // See the module: no free page, log or temporary file keeps a copy. The first
+    // one only holds for a file without tables, or from its next VACUUM on.
+    conn.pragma_update(None, "auto_vacuum", "FULL")?;
+    conn.pragma_update(None, "journal_mode", "DELETE")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.pragma_update(None, "secure_delete", "ON")?;
+    let tx = conn.transaction()?;
+    match tx.query_row("PRAGMA user_version", [], |row| row.get(0))? {
+        0 => tx.execute_batch(SCHEMA)?,
+        1 => tx.execute_batch(FROM_THE_FIRST)?,
+        SCHEMA_VERSION => {}
+        newer => {
+            return Err(StoreError::InvalidState(format!(
+                "the assistant cases file has version {newer}, and this build reads \
+                 {SCHEMA_VERSION}"
+            )));
+        }
+    }
+    tx.commit()?;
+    // Asked of the file and not of its version: a server that stopped right here
+    // before finishes it now.
+    let full: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if full != 1 {
+        conn.execute_batch("VACUUM")?;
+    }
+    Ok(conn)
+}
+
+fn record(
+    conn: &mut Connection,
+    cutoff: i64,
+    settings: CaseSettings,
+    sanitizer: &Sanitizer,
+    draft: CaseDraft,
+) -> StoreResult<CaseOutcome> {
+    let at_us = draft.at.as_microsecond();
+    if at_us < cutoff {
+        return Ok(CaseOutcome::Refused);
+    }
+    let owner = draft.owner.clone().map(|CaseOwner(owner)| owner);
+    let minor = draft.reasons.iter().all(|reason| reason.is_minor());
+    let reasons: Vec<&str> = draft.reasons.iter().map(|reason| reason.as_str()).collect();
+    let version = draft.version;
+    let millis = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+    let (duration, model_time, wait) = (
+        millis(draft.duration_ms),
+        millis(draft.model_ms),
+        millis(draft.admission_wait_ms),
+    );
+    let model = sanitizer.scrub(&draft.model);
+    let body = draft.into_body(sanitizer).to_string();
+
+    let tx = conn.transaction()?;
+    let removed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM removed_owners WHERE owner = ?1)",
+        params![owner],
+        |row| row.get(0),
+    )?;
+    if removed {
+        return Ok(CaseOutcome::Refused);
+    }
+    let today = today();
+    let (day, minors) = day_of(&tx, &today)?;
+    let most = i64::from(settings.max_per_day);
+    let kept = day.recorded < most && (!minor || minors < most / 2);
+    count(
+        &tx,
+        &today,
+        i64::from(kept),
+        i64::from(kept && minor),
+        i64::from(!kept),
+    )?;
+    if kept {
+        tx.execute(
+            "INSERT INTO cases (id, at_us, owner, reasons, version, model, duration_ms, \
+                 model_ms, admission_wait_ms, body) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                uuid::Uuid::now_v7().to_string(),
+                at_us,
+                owner,
+                reasons.join(","),
+                version,
+                model,
+                duration,
+                model_time,
+                wait,
+                body
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(if kept {
+        CaseOutcome::Recorded
+    } else {
+        CaseOutcome::Discarded
+    })
+}
+
+/// Delete what is past its period. The people of the database who still have a
+/// case.
+fn purge(conn: &mut Connection, cutoff: i64) -> StoreResult<Vec<String>> {
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM cases WHERE at_us < ?1", params![cutoff])?;
+    tx.execute(
+        "DELETE FROM removed_owners WHERE at_us < ?1",
+        params![cutoff],
+    )?;
+    let oldest = Timestamp::from_microsecond(cutoff).map_or_else(|_| today(), day);
+    tx.execute("DELETE FROM days WHERE day < ?1", params![oldest])?;
+    tx.commit()?;
+    let owners = conn
+        .prepare("SELECT DISTINCT owner FROM cases WHERE owner LIKE 'id:%'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    Ok(owners)
+}
+
+fn find(
+    conn: &Connection,
+    cutoff: i64,
+    access: &CaseAccess,
+    id: &str,
+) -> StoreResult<Option<CaseDetail>> {
+    let (all, owner) = access.bound();
+    let found = conn
+        .query_row(
+            &format!(
+                "SELECT {SUMMARY}, body FROM cases \
+                 WHERE id = ?1 AND (?2 OR owner = ?3) AND at_us >= ?4"
+            ),
+            params![id, all, owner, cutoff],
+            |row| {
+                Ok((
+                    summary(row)?,
+                    row.get::<_, Option<String>>(SUMMARY_COLUMNS)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(found.map(|(summary, body)| CaseDetail {
+        summary,
+        case: body.and_then(|body| serde_json::from_str(&body).ok()),
+    }))
+}
+
+/// Add to the counts of a day.
+fn count(
+    conn: &Connection,
+    day: &str,
+    recorded: i64,
+    minor: i64,
+    discarded: i64,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT INTO days (day, recorded, minor, discarded) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT (day) DO UPDATE SET recorded = recorded + ?2, minor = minor + ?3, \
+             discarded = discarded + ?4",
+        params![day, recorded, minor, discarded],
+    )?;
+    Ok(())
 }
 
 /// The columns of a [`CaseSummary`], in the order [`summary`] reads them.
@@ -850,16 +1160,18 @@ fn today() -> String {
     day(Timestamp::now())
 }
 
-fn day_of(conn: &Connection, day: &str) -> StoreResult<CaseDay> {
+/// The counts of a day, and how many of those kept were only minor.
+fn day_of(conn: &Connection, day: &str) -> StoreResult<(CaseDay, i64)> {
     let found = conn
         .query_row(
-            "SELECT recorded, discarded FROM days WHERE day = ?1",
+            "SELECT recorded, discarded, minor FROM days WHERE day = ?1",
             params![day],
             |row| {
-                Ok(CaseDay {
+                let counts = CaseDay {
                     recorded: row.get(0)?,
                     discarded: row.get(1)?,
-                })
+                };
+                Ok((counts, row.get(2)?))
             },
         )
         .optional()?;

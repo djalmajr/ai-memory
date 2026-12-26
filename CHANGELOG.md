@@ -19,10 +19,12 @@ version in [`docs/changelog/`](docs/changelog/):
   longer than `slow_ms`, or answers without having found what was asked. A case has
   the question, the conversation, the steps, the names of the pages read and the
   answer, after the filter of secrets, and neither images nor the text of the pages
-  read. `GET /api/v1/assistant/cases` lists them, `GET
+  read or proposed, of which the answer may keep a short quote. Cases that are only
+  slow or without what was asked take at most half of `max_per_day`. `GET /api/v1/assistant/cases` lists them, `GET
   /api/v1/assistant/cases/{id}` reads one and `POST
   /api/v1/assistant/cases/{id}/analyzed` erases its text. A person has their own
-  cases and an administrator all. They are in a file of their own,
+  cases and an administrator all. The routes answer `503` with `disabled` when it is
+  off and `unavailable` when the file cannot be used. They are in a file of their own,
   `cases/assistant-cases.sqlite`, which backups leave out, `reset` wipes and
   `retention_days` and the deletion of the person empty.
 - Added `GET /api/v1/assistant/notices`: what the server measured that the caller

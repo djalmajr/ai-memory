@@ -76,11 +76,16 @@ mod slow {
         assert!(!folder.exists());
 
         let log = root.join("on.log");
-        let (_server, base) = start_serve_logging(&client, &log, "ai_memory_web=trace", |port| {
-            let mut cmd = serve(root, port, &upstream);
-            cmd.env("AI_MEMORY_ASSISTANT_CASES__ENABLED", "true");
-            cmd
-        })
+        let (server, base) = start_serve_logging(
+            &client,
+            &log,
+            "ai_memory_web=trace,ai_memory_store=trace",
+            |port| {
+                let mut cmd = serve(root, port, &upstream);
+                cmd.env("AI_MEMORY_ASSISTANT_CASES__ENABLED", "true");
+                cmd
+            },
+        )
         .await;
         ask(&client, &base).await;
         let route = format!("{base}/api/v1/assistant/cases");
@@ -134,6 +139,20 @@ mod slow {
             !names.iter().any(|name| name.contains("cases")),
             "{names:?}"
         );
+
+        // A file that is no database stops neither the server nor says "disabled".
+        drop(server);
+        std::fs::write(folder.join("assistant-cases.sqlite"), [b'x'; 4096]).unwrap();
+        let log = root.join("broken.log");
+        let (_server, base) = start_serve(&client, &log, |port| {
+            let mut cmd = serve(root, port, &upstream);
+            cmd.env("AI_MEMORY_ASSISTANT_CASES__ENABLED", "true");
+            cmd
+        })
+        .await;
+        ask(&client, &base).await;
+        let (status, body) = get(&client, &format!("{base}/api/v1/assistant/cases")).await;
+        assert_eq!((status, &body["code"]), (503, &json!("unavailable")));
         provider.abort();
     }
 }

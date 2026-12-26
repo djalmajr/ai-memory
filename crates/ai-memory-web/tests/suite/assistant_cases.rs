@@ -4,6 +4,7 @@
 //! Every turn goes through the router of production, behind the real sign-in,
 //! with a scripted model. Time is moved by changing the file under the server.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use tower::ServiceExt;
 
 use super::assistant::{
     FakeLlm, Harness, PROXY_BEARER, ROOT_BEARER, Session, TOPIC, answer, call, harness, parse_sse,
-    tool,
+    seed_page, tool,
 };
 use crate::{AssistantInputs, Recall, WebMountSpec, split_web_routers_with_assistant};
 
@@ -267,7 +268,6 @@ fn age(s: &Server, days: i64) {
 fn not_found_script() -> Vec<Value> {
     vec![
         tool("search", json!({"query": "zzyzx"})),
-        tool("recent", json!({})),
         answer("", vec![]),
     ]
 }
@@ -444,6 +444,55 @@ async fn an_answer_without_what_was_asked_is_a_case() {
     assert!(search["arguments"].as_str().unwrap().contains("zzyzx"));
 }
 
+/// A list has no page to cite, and may be the answer. What the model says that it
+/// lacks counts all the same.
+#[tokio::test]
+async fn an_answer_from_a_list_is_a_case_only_when_something_is_missing() {
+    let search = || tool("search", json!({"query": "zzyzx"}));
+    let s = server(Vec::new(), kept()).await;
+    let session = ai_memory_core::NewSession {
+        occurred_at: None,
+        id: ai_memory_core::SessionId::new(),
+        workspace_id: s.h.ws,
+        project_id: s.h.scratch,
+        agent_kind: ai_memory_core::AgentKind::OpenCode,
+        cwd: None,
+        actor_user: None,
+        origin: None,
+        lineage: None,
+    };
+    let id = session.id;
+    s.h.store.writer.begin_session(session).await.unwrap();
+    s.h.store.writer.end_session(id, None).await.unwrap();
+    for list in ["recent", "sessions", "briefing"] {
+        s.llm
+            .script(vec![search(), tool(list, json!({})), answer("", vec![])]);
+        ask(&s, As::Person(&s.h.root), asked()).await;
+        s.cases.settle().await;
+        let (_, body) = get(&s.router, ROUTE, As::Person(&s.h.root)).await;
+        assert_eq!(body["cases"], json!([]), "{list}");
+    }
+    let lacking = json!({"missing": ["the date of the change"], "citations": []});
+    s.llm
+        .script(vec![search(), tool("recent", json!({})), lacking]);
+    ask(&s, As::Person(&s.h.root), asked()).await;
+    assert_eq!(the_case(&s).await["reasons"], json!(["not_found"]));
+
+    // A list that had nothing, or that was refused, answers nothing.
+    let empty = json!({"folder": "nowhere"});
+    let hidden = json!({"workspace": "default", "project": "nothing-here"});
+    for (list, args) in [("recent", empty), ("sessions", hidden)] {
+        let script = vec![search(), tool(list, args), answer("", vec![])];
+        let s = server(script, kept()).await;
+        ask(&s, As::Person(&s.h.alice), asked()).await;
+        assert_eq!(
+            the_case(&s).await["reasons"],
+            json!(["not_found"]),
+            "{list}"
+        );
+    }
+}
+
 /// The model read a page and still says what it lacks.
 #[tokio::test]
 async fn an_answer_that_still_lacks_something_is_a_case() {
@@ -560,6 +609,160 @@ async fn no_secret_page_text_or_image_reaches_the_file() {
     assert!(on_disk(&s, "QUESTIONMARKER"));
 }
 
+/// A page whose every piece is found nowhere else.
+fn long_page(lines: usize) -> String {
+    (0..lines)
+        .map(|line| format!("- Item {line} \"q{line}\" of the page, kept in shelf {line}.\n"))
+        .collect()
+}
+
+/// The first piece of the page over 20 characters that some file has, as it is or
+/// as JSON writes it, up to three times over.
+fn page_on_disk(s: &Server, page: &str) -> Option<String> {
+    let folder = std::fs::read_dir(file(s).parent().unwrap()).unwrap();
+    let mut kept = String::new();
+    for entry in folder {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap_or_default();
+        kept.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    let mut pieces = HashSet::new();
+    let mut shape = page.to_owned();
+    for _ in 0..4 {
+        let letters: Vec<char> = shape.chars().collect();
+        pieces.extend(letters.windows(21).map(<[char]>::to_vec));
+        shape = serde_json::to_string(&shape).unwrap();
+    }
+    let kept: Vec<char> = kept.chars().collect();
+    let mut kept = kept.windows(21);
+    let found = kept.find(|piece| pieces.contains(*piece))?;
+    Some(found.iter().collect())
+}
+
+/// Both proposals, cut after each of their characters, each cut in a turn of its
+/// own: the file has no piece of the page.
+#[tokio::test]
+async fn a_proposal_cut_anywhere_leaves_no_page_text_in_the_file() {
+    let page = long_page(3);
+    let edits = json!([{"op": "append", "target": "end_of_page", "content": page}]);
+    let write = json!({"path": TOPIC, "content": page, "summary": "BECAUSE"});
+    let patch = json!({"path": TOPIC, "edits": edits, "summary": "BECAUSE"});
+    let settings = CaseSettings {
+        max_per_day: 10_000,
+        ..kept()
+    };
+    let s = server(Vec::new(), settings).await;
+    let mut cuts = 0;
+    for (name, args) in [("propose_write_page", write), ("propose_patch_page", patch)] {
+        let step = json!({"missing": [], "tool": name, "args": args}).to_string();
+        for (at, _) in step.char_indices().skip(1) {
+            s.llm
+                .script(vec![json!({"cut": &step[..at]}), json!("down")]);
+            ask(&s, As::Person(&s.h.alice), asked()).await;
+            s.cases.settle().await;
+            cuts += 1;
+        }
+    }
+    let day = get(&s.router, ROUTE, As::Person(&s.h.root)).await.1["today"].clone();
+    assert_eq!(day, json!({"recorded": cuts, "discarded": 0}));
+    assert_eq!(page_on_disk(&s, &page), None);
+    // The rest of the case is there, and the same search finds what is.
+    assert!(on_disk(&s, "characters left out]"));
+    assert!(page_on_disk(&s, ASKED).is_some());
+}
+
+/// The other places where the model may repeat a page: an answer that breaks off,
+/// one that is whole, one that turns into a call, an earlier answer, and the name
+/// or the arguments of a call.
+#[tokio::test]
+async fn a_page_the_model_repeats_is_left_out_wherever_it_is() {
+    const LONG: &str = "notes/long.md";
+    let page = long_page(15);
+    let read = || tool("read_page", json!({"path": LONG}));
+    let ready = || answer("", vec![&format!("default/scratch/{LONG}")]);
+    let copy = format!("BEFORE\n\n{page}\nAFTER");
+    let call = json!({"tool": "propose_write_page", "args": {"path": LONG, "content": page}});
+    let call = format!("BEFORE\n\n{call}");
+    let conversation = json!([
+        {"role": "user", "text": "show it"},
+        {"role": "assistant", "text": copy},
+        {"role": "user", "text": ASKED},
+    ]);
+    let one = || json!([{"role": "user", "text": ASKED}]);
+    let cases = [
+        (
+            "breaks off",
+            vec![read(), ready()],
+            vec![Ok(copy.clone()), Err(())],
+            one(),
+        ),
+        (
+            "whole",
+            cut_then(vec![read(), ready()]),
+            vec![Ok(copy.clone())],
+            one(),
+        ),
+        (
+            "a call",
+            cut_then(vec![read(), ready()]),
+            vec![Ok(call)],
+            one(),
+        ),
+        (
+            "earlier",
+            cut_then(vec![read(), ready()]),
+            vec![Ok("done".to_owned())],
+            conversation,
+        ),
+        (
+            "a name",
+            vec![read(), tool(&page, json!({"path": LONG})), json!("down")],
+            vec![],
+            one(),
+        ),
+        (
+            "a name that is no page yet",
+            vec![tool(&page, json!({"path": LONG})), json!("down")],
+            vec![],
+            one(),
+        ),
+        (
+            "arguments",
+            vec![
+                read(),
+                tool("search", json!({"query": page})),
+                json!("down"),
+            ],
+            vec![],
+            one(),
+        ),
+        (
+            "an operation",
+            vec![
+                read(),
+                tool(
+                    "propose_operation",
+                    json!({"operation": "reorg", "params": {"text": page}}),
+                ),
+                json!("down"),
+            ],
+            vec![],
+            one(),
+        ),
+    ];
+    for (name, script, deltas, messages) in cases {
+        let s = server(script, kept()).await;
+        seed_page(&s.h.wiki, s.h.ws, s.h.scratch, LONG, &page).await;
+        if !deltas.is_empty() {
+            s.llm.set_delta_stream(deltas);
+        }
+        ask(&s, As::Person(&s.h.alice), asking(messages)).await;
+        let case = the_case(&s).await["case"].to_string();
+        assert!(case.contains(LONG), "{name}: {case}");
+        assert!(case.contains("characters left out]"), "{name}: {case}");
+        assert_eq!(page_on_disk(&s, &page), None, "{name}: {case}");
+    }
+}
+
 /// Nothing of a case is in the main database, so nothing of it reaches search, a
 /// summary, the profile or another turn.
 #[tokio::test]
@@ -584,13 +787,9 @@ async fn the_main_database_and_later_turns_never_have_it() {
 #[tokio::test]
 async fn a_case_has_a_limit_and_says_when_it_was_cut() {
     // Quotes and line ends take twice their size in the file.
-    let huge = "\"\n".repeat(300_000);
-    let script = vec![
-        json!({ "cut": huge.clone() }),
-        tool("search", json!({ "query": huge })),
-        json!("down"),
-    ];
-    let s = server(script, kept()).await;
+    let huge = "\"\n".repeat(30_000);
+    let s = server(good_script(), kept()).await;
+    s.llm.set_delta_stream(vec![Ok(huge), Err(())]);
     let long = "\"".repeat(7_000);
     let mut messages: Vec<Value> = (0..4)
         .map(|_| json!({"role": "user", "text": long}))
@@ -940,6 +1139,71 @@ async fn a_file_that_cannot_be_written_costs_the_person_nothing() {
     .await;
     assert_eq!(failed.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(!failed.text.contains("cases"), "{}", failed.text);
+}
+
+/// A file that does not open is not the same as cases turned off, and is tried
+/// again at each sweep.
+#[tokio::test]
+async fn a_file_that_does_not_open_is_unavailable_until_it_does() {
+    let h = harness(Vec::new(), false).await;
+    let path = AssistantCases::path(h.data_dir());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "no database at all. ".repeat(100)).unwrap();
+    let opened = AssistantCases::open(h.data_dir(), kept(), Sanitizer::builtin());
+    let cases = Arc::new(opened.unwrap().unwrap());
+    let llm = FakeLlm::new(vec![json!("down")]);
+    let router = mount(&h, &llm, Some(Arc::clone(&cases)));
+    let s = Server {
+        h,
+        llm,
+        cases,
+        router,
+    };
+    ask(&s, As::Person(&s.h.alice), asked()).await;
+    for who in [As::Person(&s.h.root), As::Person(&s.h.alice)] {
+        for (method, uri) in [
+            ("GET", ROUTE.to_owned()),
+            ("GET", format!("{ROUTE}/any")),
+            ("POST", format!("{ROUTE}/any/analyzed")),
+        ] {
+            let (status, text) = send(&s.router, method, &uri, who, Body::empty()).await;
+            assert_eq!(status, 503, "{method} {uri}: {text}");
+            assert!(text.contains("\"code\":\"unavailable\""), "{text}");
+        }
+    }
+    assert!(s.cases.sweep(&s.h.store.reader).await.is_err());
+    std::fs::remove_file(&path).unwrap();
+    s.cases.sweep(&s.h.store.reader).await.unwrap();
+    ask(&s, As::Person(&s.h.alice), asked()).await;
+    listed(&s, 1).await;
+    // The turn that the file could not take is in the count.
+    let day = &get(&s.router, ROUTE, As::Person(&s.h.root)).await.1["today"];
+    assert_eq!(day, &json!({"recorded": 1, "discarded": 1}));
+}
+
+/// The main database is read on the same few threads of the runtime. No case waits
+/// on one of them for its file.
+#[test]
+fn a_held_file_does_not_slow_the_turns_that_follow() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(4)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let s = server(vec![json!("down")], kept()).await;
+        s.cases.settle().await;
+        let holder = Connection::open(file(&s)).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let started = Instant::now();
+        for _ in 0..8 {
+            ask(&s, As::Person(&s.h.alice), asked()).await;
+        }
+        assert!(started.elapsed() < Duration::from_secs(4));
+        holder.execute_batch("ROLLBACK").unwrap();
+        listed(&s, 8).await;
+    });
 }
 
 /// The server stops right after the turn: the case is whole or is not there.

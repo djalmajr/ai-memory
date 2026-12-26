@@ -55,6 +55,7 @@ mod assistant_cases;
 mod assistant_images;
 pub(crate) mod assistant_notices;
 pub(crate) mod assistant_operations;
+mod assistant_page_text;
 mod documentation;
 mod graph;
 mod health;

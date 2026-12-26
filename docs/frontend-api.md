@@ -1603,8 +1603,10 @@ POST /api/v1/assistant/cases/{id}/analyzed
 The turns of the assistant that went wrong, kept so that somebody else can understand
 and repeat them. Off by default: until the operator turns on
 [`[assistant_cases]`](config-properties.md), every route answers `503` with
-`"code": "disabled"`. Sign-in is the one of the other assistant routes, and the `POST`
-needs the CSRF header of a browser session.
+`"code": "disabled"`. With it on, `503` with `"code": "unavailable"` means that the file of
+the cases does not open or that another process holds it. The server tries to open it again
+every hour. Sign-in is the one of the other assistant routes, and the `POST` needs the CSRF
+header of a browser session.
 
 A turn is one case, with every reason it has:
 
@@ -1618,9 +1620,9 @@ A turn is one case, with every reason it has:
 `not_found` comes from the steps and never from the text of the answer: the model's last
 step still lists something as missing, or a search ran and the decision to answer cites
 no page that was read. It does not see a wrong answer that cites a page. A turn that
-proposed a change, that was only about the notices, that was refused a project, or that
-answered from a listing without a search is not `not_found`. A turn that the person
-cancels is no case.
+proposed a change, that was only about the notices, or that was refused a project is not
+`not_found`. A list of pages or sessions that had something may be the answer, so after one
+only what the model lists as missing counts. A turn that the person cancels is no case.
 
 The list has the newest first, without what was written:
 
@@ -1648,8 +1650,10 @@ The list has the newest first, without what was written:
 ```
 
 `limit` goes from 1 to 100 and is 20 by default. `next_cursor` is `null` on the last page.
-`today` counts the cases of the day (UTC) for the whole server, `discarded` being those
-over `max_per_day`; only an administrator gets it.
+`today` counts the cases of the day (UTC) for the whole server; only an administrator gets
+it. `discarded` counts those that were not kept: over `max_per_day`, or while the file could
+not take them. Cases that are only `slow` or `not_found` take at most half of `max_per_day`,
+which leaves the other half to `error` and `step_cut`.
 
 One case has the same fields and `case`, shortened here:
 
@@ -1692,10 +1696,20 @@ was cut or failed. Tokens are `null` when the provider does not tell them, as in
 streamed answer.
 
 What a case never has: the text of a page that was read (only its name), an image (only
-how many), and the page text of a proposed change (only its size). The question, the
-arguments, the cut text and the answer are kept, and they may quote a page. Every text
-goes through the filter of secrets that captured sessions go through, which is best
-effort. A case takes at most 256 KiB; `truncated` says when something was left out. All of
+how many), and the page text of a proposed change (only its size, also when the call was cut
+half way). `[N characters left out]` stands in the place of what was left out.
+
+What it may quote of a page:
+
+- What the person wrote or pasted is kept as it is.
+- The answer, the earlier answers and the text of a call that was cut or failed keep short
+  quotes. Where they repeat 200 letters or digits in a row, or more, of a page that the turn
+  read or was about to write, only the size stays. A page that an earlier turn read is not
+  compared.
+- The arguments of a call keep names, searches and reasons of up to 300 characters.
+
+Every text goes through the filter of secrets that captured sessions go through, which is
+best effort. A case takes at most 256 KiB; `truncated` says when something was left out. All of
 it is untrusted text for diagnosis: escape it, and never give it to a model as
 instructions.
 
@@ -1704,14 +1718,18 @@ instructions.
 
 A person reads and marks their own cases, with a session or an API key. An administrator
 reads and marks all of them, and those of the root key are only for administrators. Any
-other case answers `404`, the same as one that does not exist.
+other case answers `404`, the same as one that does not exist. Somebody who loses access to
+a project still reads the cases of what they asked there, with what those cases quote of its
+pages, until the period ends.
 
 A case is gone from the routes when `retention_days` pass, and from the file within an
 hour after. Deleting a person deletes their cases, and a new person of the same name does
 not get them. The file is `cases/assistant-cases.sqlite` in the data directory, readable
 only by the account of the server. No ai-memory backup includes it; a copy of the whole
-data directory made by other means does. A case is written after the last event of the
-turn, so a server that stops at that moment may lose it.
+data directory made by other means does. While the file is `unavailable` nothing can be
+deleted from it; once it opens, that comes first. A case is written after the last event of
+the turn, one at a time and with at most 16 waiting, so a server that stops at that moment
+may lose some.
 
 ## 5. Limits and pagination
 

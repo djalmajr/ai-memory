@@ -2481,7 +2481,9 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     transcription: transcription_service(config)?,
                     images: config.assistant_images,
                     notices: config.notices,
-                    cases: assistant_cases.filter(|cases| cases.settings().enabled),
+                    cases: assistant_cases
+                        .clone()
+                        .filter(|cases| cases.settings().enabled),
                 },
                 WebMountSpec {
                     enable_api: args.enable_api,
@@ -2713,6 +2715,13 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     }
                 }
             };
+            if let Some(cases) = &assistant_cases
+                && tokio::time::timeout(CASES_STOP_GRACE, cases.settle())
+                    .await
+                    .is_err()
+            {
+                tracing::warn!("assistant cases still waited for their file at the stop");
+            }
             let watcher = watcher_cell.lock().await.take();
             stop_background_tasks_and_close_store(
                 &cancel,
@@ -2862,9 +2871,12 @@ async fn close_store_within(store: &Store, grace: Duration) -> bool {
 /// routes stop showing them on time by themselves.
 const CASE_SWEEP_PERIOD: Duration = Duration::from_secs(60 * 60);
 
-/// Open the file of the assistant's cases. It is only for diagnosis, so a file
-/// that cannot be used leaves the server without cases and not the person
-/// without the server.
+/// How long a stop waits for the cases of the turns that just ended.
+const CASES_STOP_GRACE: Duration = Duration::from_secs(1);
+
+/// Start keeping the assistant's cases, without waiting for their file. It is only
+/// for diagnosis, so what goes wrong leaves the server without cases and not the
+/// person without the server.
 fn open_assistant_cases(
     data_dir: &Path,
     settings: CaseSettings,
@@ -2876,7 +2888,7 @@ fn open_assistant_cases(
             tracing::error!(
                 %error,
                 path = %AssistantCases::path(data_dir).display(),
-                "the assistant cases file cannot be used; no case is kept until it can"
+                "assistant cases cannot be kept until the server starts again"
             );
             None
         }

@@ -1067,7 +1067,8 @@ brief_on_project_change = false
 # `cases/assistant-cases.sqlite`, which backups leave out. Off by default: with
 # `enabled = false` nothing is kept and no file is created. A case is deleted
 # after retention_days (1 to 3650), or with the person who asked. max_per_day (1
-# to 10000) is for the whole server; the cases over it are only counted.
+# to 10000) is for the whole server; the cases over it are only counted, and those
+# that are only slow or without what was asked take at most half of it.
 # Env equivalents: `AI_MEMORY_ASSISTANT_CASES__<KEY>`.
 # [assistant_cases]
 # enabled = false

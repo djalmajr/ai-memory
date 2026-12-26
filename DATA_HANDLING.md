@@ -47,9 +47,9 @@ permissions (owner-only directories/files on Unix, ACLs on Windows;
 `[assistant_cases]`, off by default, keeps on the server's own disk the turns
 of the web assistant that went wrong: the question, the conversation, the steps
 and the answer, after the sanitizer, without images and without the text of the
-pages. It sends nothing. A case is deleted after `retention_days` (30), when its
-person is deleted, and its text as soon as it is marked as analyzed. The person
-and the administrators can read it, no ai-memory backup includes it, and nothing
+pages, of which the answer may keep a short quote. It sends nothing. A case is deleted after `retention_days` (30), when its
+person is deleted, and its text as soon as it is marked as analyzed. The person,
+also after losing access to the project, and the administrators can read it, no ai-memory backup includes it, and nothing
 of it reaches search or a model
 ([`docs/frontend-api.md`](docs/frontend-api.md#423-assistant-cases)).
 
