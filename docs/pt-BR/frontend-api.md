@@ -1575,6 +1575,126 @@ recebe os avisos de projetos e nenhum do servidor.
 Os limites ficam em [`[notices]`](../config-properties.md). Com `enabled = false` a resposta
 é `{ "notices": [], "more": 0 }`.
 
+### 4.23 Casos do assistente
+
+```
+GET /api/v1/assistant/cases?cursor=&limit=
+GET /api/v1/assistant/cases/{id}
+POST /api/v1/assistant/cases/{id}/analyzed
+```
+
+Os turnos do assistente que deram errado, guardados para que outra pessoa consiga
+entender e repetir. Desligado por padrão: até o operador ligar
+[`[assistant_cases]`](../config-properties.md), toda rota responde `503` com
+`"code": "disabled"`. A autenticação é a das outras rotas do assistente, e o `POST`
+exige o cabeçalho CSRF de uma sessão de navegador.
+
+Um turno é um caso só, com todos os motivos que tiver:
+
+| `reasons` | Quando |
+|---|---|
+| `error` | o turno terminou em erro, incluído o limite de tempo |
+| `step_cut` | uma chamada ao modelo foi cortada no limite de tokens |
+| `slow` | o turno passou de `slow_ms` |
+| `not_found` | o turno respondeu sem ter achado o que foi pedido |
+
+`not_found` sai dos passos, nunca do texto da resposta: o último passo do modelo ainda
+lista algo como faltando, ou houve busca e a decisão de responder não cita nenhuma página
+lida. Ele não enxerga uma resposta errada que cita uma página. Um turno que propôs uma
+mudança, que era só sobre os avisos, que teve um projeto recusado ou que respondeu por uma
+listagem, sem busca, não é `not_found`. Um turno que a pessoa cancela não é um caso.
+
+A lista traz os mais recentes primeiro, sem o que foi escrito:
+
+```json
+{
+  "cases": [
+    {
+      "id": "019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
+      "at": "2026-12-23T03:12:44.120551Z",
+      "reasons": ["step_cut", "not_found"],
+      "version": "3.9.0",
+      "model": "a-model",
+      "duration_ms": 14210,
+      "model_ms": 13650,
+      "admission_wait_ms": 12,
+      "analyzed_at": null,
+      "asker": "alice",
+      "workspace": "default",
+      "project": "scratch"
+    }
+  ],
+  "next_cursor": "1798081964120551.019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
+  "today": { "recorded": 3, "discarded": 0 }
+}
+```
+
+`limit` vai de 1 a 100 e o padrão é 20. `next_cursor` é `null` na última página. `today`
+conta os casos do dia (UTC) no servidor inteiro, e `discarded` são os que passaram de
+`max_per_day`; só um administrador recebe esse campo.
+
+Um caso tem os mesmos campos e `case`, aqui abreviado:
+
+```json
+{
+  "id": "019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
+  "reasons": ["step_cut", "not_found"],
+  "case": {
+    "asker": "alice",
+    "workspace": "default",
+    "project": "scratch",
+    "question": { "role": "user", "text": "when did it change?", "images": 0 },
+    "conversation": [],
+    "mentions": [],
+    "steps": [
+      {
+        "kind": "model", "name": "step", "arguments": null, "duration_ms": 9120,
+        "end": "cut", "error_class": "truncated-response",
+        "input_tokens": null, "output_tokens": 2000, "written": "{\"missing\": [\"the date"
+      },
+      {
+        "kind": "tool", "name": "read_page", "arguments": "{\"path\":\"notes/topic.md\"}",
+        "duration_ms": 4, "end": "ok", "error_class": null,
+        "input_tokens": null, "output_tokens": null, "written": null
+      }
+    ],
+    "pages_read": ["default/scratch/notes/topic.md"],
+    "answer": "I did not find the date.",
+    "error": null,
+    "truncated": false
+  }
+}
+```
+
+`steps` traz as chamadas ao modelo (`step`, `direction`, `answer`) e as ferramentas, na
+ordem em que começaram. `end` é `complete`, `cut`, `failed`, `timeout`, `interrupted` ou
+`protocol` numa chamada ao modelo, e o status do resultado numa ferramenta. `arguments` é
+JSON em texto, que pode vir cortado. `written` é o que o modelo tinha escrito quando a
+chamada foi cortada ou falhou. Os tokens são `null` quando o provedor não informa, como na
+resposta transmitida aos poucos.
+
+O que um caso nunca tem: o texto de uma página lida (só o nome), uma imagem (só a
+quantidade) e o texto de página de uma mudança proposta (só o tamanho). A pergunta, os
+argumentos, o texto cortado e a resposta ficam guardados e podem citar uma página. Todo
+texto passa pelo filtro de segredos das sessões capturadas, que é de melhor esforço. Um
+caso ocupa no máximo 256 KiB; `truncated` avisa quando algo ficou de fora. Tudo isso é
+texto não confiável, para diagnóstico: escape-o e nunca o entregue a um modelo como
+instrução.
+
+`POST …/analyzed` apaga o texto e responde com o que sobrou, com `case`, `asker`,
+`workspace` e `project` em `null`. Repetir não muda nada.
+
+Uma pessoa lê e marca os próprios casos, por sessão ou chave de API. Um administrador lê e
+marca todos, e os da chave raiz são só de administradores. Qualquer outro caso responde
+`404`, igual a um que não existe.
+
+Um caso some das rotas quando passa `retention_days`, e do arquivo em até uma hora depois.
+Excluir uma pessoa apaga os casos dela, e uma pessoa nova com o mesmo nome não os recebe.
+O arquivo é `cases/assistant-cases.sqlite` no diretório de dados, legível só pela conta do
+servidor. Nenhum backup do ai-memory o inclui; uma cópia do diretório de dados inteiro
+feita por outro meio, sim. O caso é gravado depois do último evento do turno, então um
+servidor que para nesse instante pode perdê-lo.
+
 ## 5. Limites e paginação
 
 - A maioria dos parâmetros de query `limit` é limitada a `1..=100`; histórico de handoffs,

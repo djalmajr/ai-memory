@@ -747,6 +747,9 @@ prunable rather than only after it ages in place.
 * `<data_dir>/raw/`: immutable sanitized managed-workstream JSONL segments.
   Legacy raw fallback recall searches the durable `observations` table via
   FTS5; lifecycle HookEnvelope JSON is not a complete transcript archive.
+* `<data_dir>/cases/assistant-cases.sqlite`: the turns of the web assistant that
+  went wrong, with a schema of its own. Only on a server that turned
+  `[assistant_cases]` on; backups leave it out and `reset` wipes it.
 * `<data_dir>/logs/`: rolling daily `tracing` output.
 * `<data_dir>/models/`: cached local embedding models (`all-MiniLM-L6-v2`
   default, `intfloat/multilingual-e5-small`, `BAAI/bge-small-en-v1.5`) and the

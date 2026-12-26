@@ -12,6 +12,19 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- The server can keep the turns of the web assistant that go wrong, so that
+  somebody else can understand and repeat them. Off by default; the new
+  `[assistant_cases]` section (`AI_MEMORY_ASSISTANT_CASES__<KEY>`) turns it on. A
+  turn is kept when it ends in an error, has a step cut at its token limit, takes
+  longer than `slow_ms`, or answers without having found what was asked. A case has
+  the question, the conversation, the steps, the names of the pages read and the
+  answer, after the filter of secrets, and neither images nor the text of the pages
+  read. `GET /api/v1/assistant/cases` lists them, `GET
+  /api/v1/assistant/cases/{id}` reads one and `POST
+  /api/v1/assistant/cases/{id}/analyzed` erases its text. A person has their own
+  cases and an administrator all. They are in a file of their own,
+  `cases/assistant-cases.sqlite`, which backups leave out, `reset` wipes and
+  `retention_days` and the deletion of the person empty.
 - Added `GET /api/v1/assistant/notices`: what the server measured that the caller
   should know, the most severe first, without calling a model. It covers session
   summaries that failed, model and embedding providers with errors, pages without

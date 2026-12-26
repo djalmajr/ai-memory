@@ -1059,6 +1059,22 @@ brief_on_project_change = false
 # warn_free_disk_bytes = 21474836480
 # min_free_disk_bytes = 2147483648
 
+# The turns of the web assistant that go wrong, kept so that somebody else can
+# understand and repeat them: those that end in an error, have a step cut at its
+# token limit, take longer than slow_ms, or answer without having found what was
+# asked. A case has the question, the conversation, the steps and the answer,
+# without secrets and without the text of the pages. It is in a file of its own,
+# `cases/assistant-cases.sqlite`, which backups leave out. Off by default: with
+# `enabled = false` nothing is kept and no file is created. A case is deleted
+# after retention_days (1 to 3650), or with the person who asked. max_per_day (1
+# to 10000) is for the whole server; the cases over it are only counted.
+# Env equivalents: `AI_MEMORY_ASSISTANT_CASES__<KEY>`.
+# [assistant_cases]
+# enabled = false
+# retention_days = 30
+# max_per_day = 50
+# slow_ms = 20000
+
 # Session-start unfinished-session recovery. deliver_on_session_start true
 # (the default) renders the bounded recovery snapshot and its backfill marker.
 # False skips only that snapshot; the source session stays open and the brief,

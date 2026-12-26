@@ -1503,7 +1503,7 @@ runs and older images still enforce the host file check).
 
 This tarball is an online **data snapshot**, not a complete host image. It
 intentionally excludes `auth-tokens/`, the hook-side `auth-token` and
-`auth-header` files, `raw/`, logs, models, and a config passed from outside the
+`auth-header` files, `raw/`, `cases/`, logs, models, and a config passed from outside the
 data dir with `--config`. The included `<data_dir>/config.toml` is archived
 verbatim and may itself contain inline root/proxy/recovery credentials, the
 API-key pepper, or sensitive LLM headers. Always protect the snapshot as a
@@ -1670,7 +1670,7 @@ ai-memory reset --confirm
 ```
 
 Direct-disk operation. Refuses if any sibling `ai-memory` process is
-alive. Removes the contents of `wiki/`, `db/`, and `raw/` under the
+alive. Removes the contents of `wiki/`, `db/`, `raw/`, and `cases/` under the
 configured data dir. `config.toml` is preserved.
 
 Identical sysinfo guard to `restore`. The use case is "wipe and start

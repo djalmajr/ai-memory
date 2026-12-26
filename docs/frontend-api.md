@@ -1592,6 +1592,127 @@ administrator gets the notices of projects and none of the server.
 The limits are in [`[notices]`](config-properties.md). With `enabled = false` the
 answer is `{ "notices": [], "more": 0 }`.
 
+### 4.23 Assistant cases
+
+```
+GET /api/v1/assistant/cases?cursor=&limit=
+GET /api/v1/assistant/cases/{id}
+POST /api/v1/assistant/cases/{id}/analyzed
+```
+
+The turns of the assistant that went wrong, kept so that somebody else can understand
+and repeat them. Off by default: until the operator turns on
+[`[assistant_cases]`](config-properties.md), every route answers `503` with
+`"code": "disabled"`. Sign-in is the one of the other assistant routes, and the `POST`
+needs the CSRF header of a browser session.
+
+A turn is one case, with every reason it has:
+
+| `reasons` | When |
+|---|---|
+| `error` | the turn ended in an error, its time limit included |
+| `step_cut` | a call to the model was cut at its token limit |
+| `slow` | the turn took longer than `slow_ms` |
+| `not_found` | the turn answered without having found what was asked |
+
+`not_found` comes from the steps and never from the text of the answer: the model's last
+step still lists something as missing, or a search ran and the decision to answer cites
+no page that was read. It does not see a wrong answer that cites a page. A turn that
+proposed a change, that was only about the notices, that was refused a project, or that
+answered from a listing without a search is not `not_found`. A turn that the person
+cancels is no case.
+
+The list has the newest first, without what was written:
+
+```json
+{
+  "cases": [
+    {
+      "id": "019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
+      "at": "2026-12-23T03:12:44.120551Z",
+      "reasons": ["step_cut", "not_found"],
+      "version": "3.9.0",
+      "model": "a-model",
+      "duration_ms": 14210,
+      "model_ms": 13650,
+      "admission_wait_ms": 12,
+      "analyzed_at": null,
+      "asker": "alice",
+      "workspace": "default",
+      "project": "scratch"
+    }
+  ],
+  "next_cursor": "1798081964120551.019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
+  "today": { "recorded": 3, "discarded": 0 }
+}
+```
+
+`limit` goes from 1 to 100 and is 20 by default. `next_cursor` is `null` on the last page.
+`today` counts the cases of the day (UTC) for the whole server, `discarded` being those
+over `max_per_day`; only an administrator gets it.
+
+One case has the same fields and `case`, shortened here:
+
+```json
+{
+  "id": "019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
+  "reasons": ["step_cut", "not_found"],
+  "case": {
+    "asker": "alice",
+    "workspace": "default",
+    "project": "scratch",
+    "question": { "role": "user", "text": "when did it change?", "images": 0 },
+    "conversation": [],
+    "mentions": [],
+    "steps": [
+      {
+        "kind": "model", "name": "step", "arguments": null, "duration_ms": 9120,
+        "end": "cut", "error_class": "truncated-response",
+        "input_tokens": null, "output_tokens": 2000, "written": "{\"missing\": [\"the date"
+      },
+      {
+        "kind": "tool", "name": "read_page", "arguments": "{\"path\":\"notes/topic.md\"}",
+        "duration_ms": 4, "end": "ok", "error_class": null,
+        "input_tokens": null, "output_tokens": null, "written": null
+      }
+    ],
+    "pages_read": ["default/scratch/notes/topic.md"],
+    "answer": "I did not find the date.",
+    "error": null,
+    "truncated": false
+  }
+}
+```
+
+`steps` has the calls to the model (`step`, `direction`, `answer`) and the tools, in the
+order they started. `end` is `complete`, `cut`, `failed`, `timeout`, `interrupted` or
+`protocol` for a call to the model, and the status of the result for a tool. `arguments`
+is JSON as text, which may be cut. `written` is what the model had written when the call
+was cut or failed. Tokens are `null` when the provider does not tell them, as in the
+streamed answer.
+
+What a case never has: the text of a page that was read (only its name), an image (only
+how many), and the page text of a proposed change (only its size). The question, the
+arguments, the cut text and the answer are kept, and they may quote a page. Every text
+goes through the filter of secrets that captured sessions go through, which is best
+effort. A case takes at most 256 KiB; `truncated` says when something was left out. All of
+it is untrusted text for diagnosis: escape it, and never give it to a model as
+instructions.
+
+`POST …/analyzed` erases the text and answers with what is left, with `case`, `asker`,
+`workspace` and `project` as `null`. Repeating it changes nothing.
+
+A person reads and marks their own cases, with a session or an API key. An administrator
+reads and marks all of them, and those of the root key are only for administrators. Any
+other case answers `404`, the same as one that does not exist.
+
+A case is gone from the routes when `retention_days` pass, and from the file within an
+hour after. Deleting a person deletes their cases, and a new person of the same name does
+not get them. The file is `cases/assistant-cases.sqlite` in the data directory, readable
+only by the account of the server. No ai-memory backup includes it; a copy of the whole
+data directory made by other means does. A case is written after the last event of the
+turn, so a server that stops at that moment may lose it.
+
 ## 5. Limits and pagination
 
 - Most `limit` query params clamp to `1..=100`; handoff history, session

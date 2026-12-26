@@ -1636,7 +1636,7 @@ ai-memory reset --confirm
 ```
 
 Operação direta em disco. Recusa se qualquer processo irmão `ai-memory` estiver
-ativo. Remove o conteúdo de `wiki/`, `db/` e `raw/` sob o
+ativo. Remove o conteúdo de `wiki/`, `db/`, `raw/` e `cases/` sob o
 diretório de dados configurado. `config.toml` é preservado.
 
 Proteção de sysinfo idêntica à de `restore`. O caso de uso é "apagar e começar

@@ -20,6 +20,7 @@ mod workstreams;
 mod management;
 
 mod assistant;
+mod assistant_cases;
 mod assistant_images;
 mod assistant_notices;
 mod assistant_operations;

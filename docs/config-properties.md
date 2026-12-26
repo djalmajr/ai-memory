@@ -374,6 +374,17 @@ What `GET /api/v1/assistant/notices` and the web assistant tell a person that th
 | `warn_free_disk_bytes` | `21474836480` (20 GiB) | `AI_MEMORY_NOTICES__WARN_FREE_DISK_BYTES` | Free bytes below which `min_free_disk_percent` is a warning. A small share of a large disk still has room. Not less than `min_free_disk_bytes`, and up to 1125899906842624 (1 PiB). |
 | `min_free_disk_bytes` | `2147483648` (2 GiB) | `AI_MEMORY_NOTICES__MIN_FREE_DISK_BYTES` | Free bytes of the database's filesystem below which there is an error, up to 1125899906842624 (1 PiB). 0 turns the error off. |
 
+## `[assistant_cases]`
+
+The turns of the web assistant that go wrong, kept for diagnosis in `cases/assistant-cases.sqlite` under the data directory ([what a case has and who reads it](frontend-api.md#423-assistant-cases)). A value outside its range stops the start with the name of the key.
+
+| Key | Default | Env equivalent | Purpose |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `AI_MEMORY_ASSISTANT_CASES__ENABLED` | Keep the turns that end in an error, have a step cut at its token limit, take longer than `slow_ms`, or answer without having found what was asked. While it is `false` nothing is kept and no file is created. Turned off later, the server still deletes on time the cases it has. |
+| `retention_days` | `30` | `AI_MEMORY_ASSISTANT_CASES__RETENTION_DAYS` | Days after which a case is deleted. 1 to 3650. |
+| `max_per_day` | `50` | `AI_MEMORY_ASSISTANT_CASES__MAX_PER_DAY` | The most cases one day (UTC) keeps, for the whole server. The others are only counted. 1 to 10000. |
+| `slow_ms` | `20000` | `AI_MEMORY_ASSISTANT_CASES__SLOW_MS` | Milliseconds a turn may take before it is a case. 1 to 3600000. |
+
 ## `[recovery]`
 
 | Key | Default | Env equivalent | Purpose |

@@ -51,6 +51,7 @@ mod answer_guard;
 pub(crate) mod api;
 mod api_dashboard;
 mod assistant;
+mod assistant_cases;
 mod assistant_images;
 pub(crate) mod assistant_notices;
 pub(crate) mod assistant_operations;

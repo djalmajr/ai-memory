@@ -176,6 +176,25 @@ where
     serde_json::from_value::<T>(value).map_err(crate::LlmError::from)
 }
 
+/// [`complete_structured`] with the tokens of the call, when the provider tells.
+///
+/// # Errors
+/// Propagates any HTTP, schema, or deserialisation error.
+pub async fn complete_structured_counted<T>(
+    provider: &(dyn LlmProvider + 'static),
+    request: ChatRequest,
+) -> LlmResult<(T, Option<crate::Usage>)>
+where
+    T: DeserializeOwned + JsonSchema + Send + 'static,
+{
+    let schema = serde_json::to_value(schemars::schema_for!(T))?;
+    let response = provider
+        .complete_structured_with_usage(request, schema, None)
+        .await?;
+    let value = serde_json::from_value::<T>(response.value)?;
+    Ok((value, response.usage))
+}
+
 /// The provider an interactive request must call: its interactive lane, or
 /// the provider itself when the server has a single lane.
 #[must_use]

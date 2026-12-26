@@ -973,6 +973,9 @@ pub struct Config {
     /// `[notices]` — when a measured problem is told to a person, in
     /// `GET /api/v1/assistant/notices` and by the web assistant.
     pub notices: ai_memory_web::NoticeSettings,
+    /// `[assistant_cases]` — whether the turns of the web assistant that go
+    /// wrong are kept for diagnosis, and for how long. Off by default.
+    pub assistant_cases: ai_memory_store::assistant_cases::CaseSettings,
     /// `[profile]` — the cross-project profile: how this user usually works,
     /// delivered to every project as defaults below the repository's rules
     /// file (`docs/design-cross-project-profile.md`,
@@ -2038,6 +2041,7 @@ impl Default for Config {
             messaging: MessagingSettings::default(),
             recovery: RecoverySettings::default(),
             notices: ai_memory_web::NoticeSettings::default(),
+            assistant_cases: ai_memory_store::assistant_cases::CaseSettings::default(),
             profile: ai_memory_core::profile::ProfileSettings::default(),
             sanitize: ai_memory_core::SanitizeConfig::default(),
             auth: AuthSettings::default(),
@@ -3728,6 +3732,10 @@ impl Config {
         }
 
         config.notices.validate().map_err(anyhow::Error::msg)?;
+        config
+            .assistant_cases
+            .validate()
+            .map_err(anyhow::Error::msg)?;
 
         if !config.decay.breadth_weight.is_finite() || config.decay.breadth_weight < 0.0 {
             anyhow::bail!(
@@ -13330,4 +13338,41 @@ fn llm_test_base_url_resolves_per_provider_like_serve_does() {
             .as_deref(),
         Some("http://localhost:11434")
     );
+}
+
+// --- `[assistant_cases]` ---------------------------------------------
+
+/// Off until somebody turns it on, with the limits the documentation gives, and
+/// a refusal that names the key.
+#[test]
+fn assistant_cases_are_off_by_default_and_refuse_a_value_out_of_range() {
+    let load = |text: &str| {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        Config::load(Some(&path), Some(tmp.path().to_path_buf()))
+    };
+    let cases = load("").unwrap().assistant_cases;
+    assert!(!cases.enabled);
+    assert_eq!(cases.retention_days, 30);
+    assert_eq!(cases.max_per_day, 50);
+    assert_eq!(cases.slow_ms, 20_000);
+
+    let changed = load("[assistant_cases]\nenabled = true\nretention_days = 7\n").unwrap();
+    assert!(changed.assistant_cases.enabled);
+    assert_eq!(changed.assistant_cases.retention_days, 7);
+    assert_eq!(changed.assistant_cases.max_per_day, 50);
+
+    for (key, value) in [
+        ("retention_days", 0),
+        ("retention_days", 3_651),
+        ("max_per_day", 0),
+        ("max_per_day", 10_001),
+        ("slow_ms", 0),
+        ("slow_ms", 3_600_001),
+    ] {
+        let error = load(&format!("[assistant_cases]\n{key} = {value}\n")).unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains(&format!("assistant_cases.{key}")), "{error}");
+    }
 }

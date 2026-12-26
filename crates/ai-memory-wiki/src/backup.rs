@@ -181,6 +181,11 @@ fn create_pre_migration_backup_inner(
                     if path == dest_dir {
                         continue;
                     }
+                    // What people asked the assistant has a period, which an
+                    // archive would outlast. No migration touches that file.
+                    if rel == Path::new(ai_memory_store::assistant_cases::CASES_DIR) {
+                        continue;
+                    }
                     stack.push(path);
                 } else if metadata.is_file() {
                     let file_name = path.file_name().and_then(|n| n.to_str());
@@ -395,6 +400,29 @@ mod tests {
         assert!(receipt.archive_present());
         let loaded = BackupReceipt::load(data.path()).unwrap();
         assert_eq!(loaded.archive_path, receipt.archive_path);
+    }
+
+    /// The assistant's cases stay out, a wiki folder of that name does not, and
+    /// the count that is verified agrees.
+    #[test]
+    fn a_backup_leaves_the_assistant_cases_out() {
+        let data = data_dir_with_content();
+        std::fs::create_dir_all(data.path().join("cases")).unwrap();
+        std::fs::write(data.path().join("cases/assistant-cases.sqlite"), b"asked").unwrap();
+        std::fs::create_dir_all(data.path().join("wiki/ws/proj/cases")).unwrap();
+        std::fs::write(data.path().join("wiki/ws/proj/cases/b.md"), "page").unwrap();
+        let dest = TempDir::new().unwrap();
+        let receipt = create_pre_migration_backup(data.path(), "test", Some(dest.path())).unwrap();
+        assert_eq!(receipt.entries, 3);
+        let file = File::open(&receipt.archive_path).unwrap();
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let names: Vec<String> = archive
+            .entries()
+            .unwrap()
+            .map(|entry| entry.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert!(names.iter().any(|name| name.ends_with("cases/b.md")));
+        assert!(!names.iter().any(|name| name.contains("assistant-cases")));
     }
 
     #[test]

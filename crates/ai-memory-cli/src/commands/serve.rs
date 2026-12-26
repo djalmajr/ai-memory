@@ -25,6 +25,7 @@ use ai_memory_mcp::{
     AdminState, AiMemoryServer, ScopeInvalidation, expire_legacy_cookie_mw, internal_auth_router,
     public_auth_router, require_dual_auth, session_auth_router,
 };
+use ai_memory_store::assistant_cases::{AssistantCases, CaseSettings};
 use ai_memory_store::{
     ReaderPool, Store, TokenPepper, WriterHandle, hash_session_secret, hash_token,
 };
@@ -2254,6 +2255,15 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 // here so the hooks crate keeps making no environment reads.
                 skip_wiki_checkpoints: benchmark_skip_wiki_checkpoints(),
             });
+            let assistant_cases =
+                open_assistant_cases(&config.data_dir, config.assistant_cases, &sanitizer);
+            if let Some(cases) = &assistant_cases {
+                maintenance_tasks.push(spawn_case_sweep(
+                    Arc::clone(cases),
+                    store.reader.clone(),
+                    cancel.clone(),
+                ));
+            }
             let workstreams = workstream_router(WorkstreamState {
                 writer: store.writer.clone(),
                 reader: store.reader.clone(),
@@ -2458,6 +2468,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                 );
             }
             let base_href = web_base_href(configured_base_path, &args.web_slug);
+            let admin = match &assistant_cases {
+                Some(cases) => admin.layer(axum::Extension(Arc::clone(cases))),
+                None => admin,
+            };
             let web = split_web_routers_with_assistant(
                 args.enable_web,
                 store.reader.clone(),
@@ -2467,6 +2481,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     transcription: transcription_service(config)?,
                     images: config.assistant_images,
                     notices: config.notices,
+                    cases: assistant_cases.filter(|cases| cases.settings().enabled),
                 },
                 WebMountSpec {
                     enable_api: args.enable_api,
@@ -2841,6 +2856,44 @@ async fn close_store_within(store: &Store, grace: Duration) -> bool {
         return false;
     }
     true
+}
+
+/// How often the assistant's cases that are past their period are deleted. The
+/// routes stop showing them on time by themselves.
+const CASE_SWEEP_PERIOD: Duration = Duration::from_secs(60 * 60);
+
+/// Open the file of the assistant's cases. It is only for diagnosis, so a file
+/// that cannot be used leaves the server without cases and not the person
+/// without the server.
+fn open_assistant_cases(
+    data_dir: &Path,
+    settings: CaseSettings,
+    sanitizer: &Sanitizer,
+) -> Option<Arc<AssistantCases>> {
+    match AssistantCases::open(data_dir, settings, sanitizer.clone()) {
+        Ok(cases) => cases.map(Arc::new),
+        Err(error) => {
+            tracing::error!(
+                %error,
+                path = %AssistantCases::path(data_dir).display(),
+                "the assistant cases file cannot be used; no case is kept until it can"
+            );
+            None
+        }
+    }
+}
+
+fn spawn_case_sweep(
+    cases: Arc<AssistantCases>,
+    users: ai_memory_store::ReaderPool,
+    cancel: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            () = cancel.cancelled() => {}
+            () = cases.keep_swept(users, CASE_SWEEP_PERIOD) => {}
+        }
+    })
 }
 
 /// Run [`Wiki::repair_link_index`] once in the background and log what it

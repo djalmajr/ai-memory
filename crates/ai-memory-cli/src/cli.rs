@@ -234,7 +234,7 @@ pub enum Command {
     DeletePage(DeletePageArgs),
     /// Run the MCP server (with watcher) over stdio or HTTP.
     Serve(ServeArgs),
-    /// Wipe the data directory's wiki/, db/, raw/ contents.
+    /// Wipe the data directory's wiki/, db/, raw/, cases/ contents.
     Reset(ResetArgs),
     /// Reclaim free database pages. Deletes nothing.
     ///
@@ -1614,7 +1614,7 @@ pub struct UninstallArgs {
     /// exits (dry-run), mirroring `reset` without `--confirm`.
     #[arg(long)]
     pub apply: bool,
-    /// After removing the wiring, wipe wiki/, db/, raw/ via the reset
+    /// After removing the wiring, wipe wiki/, db/, raw/, cases/ via the reset
     /// path (refuses if another ai-memory process is alive). Only
     /// meaningful with `--apply`.
     #[arg(long)]

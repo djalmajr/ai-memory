@@ -1,4 +1,4 @@
-//! `ai-memory reset --confirm` — wipe wiki/, db/, raw/ contents.
+//! `ai-memory reset --confirm` — wipe wiki/, db/, raw/, cases/ contents.
 //!
 //! Refuses to run while another `ai-memory` process is alive (lesson from
 //! basic-memory #765, where a zombie process holding the old SQLite

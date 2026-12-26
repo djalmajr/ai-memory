@@ -10506,6 +10506,7 @@ async fn handle_delete_user(
     State(state): State<Arc<AdminState>>,
     axum::Extension(level): axum::Extension<ai_memory_core::AuthLevel>,
     operator: Option<axum::Extension<ai_memory_core::UserId>>,
+    cases: Option<axum::Extension<Arc<ai_memory_store::assistant_cases::AssistantCases>>>,
     axum::extract::Path(username): axum::extract::Path<String>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
@@ -10522,6 +10523,13 @@ async fn handle_delete_user(
             Json(serde_json::json!({ "error": format!("no such user: {username}") })),
         ));
     };
+    // The person is gone from the database, so a failure here is no failure of the
+    // request: the periodic sweep deletes the cases of whoever is not there.
+    if let Some(axum::Extension(cases)) = cases
+        && let Err(error) = cases.forget_user(user.id, &outcome.username).await
+    {
+        tracing::warn!(%error, "assistant cases of a deleted user are left for the next sweep");
+    }
     Ok((
         StatusCode::OK,
         Json(serde_json::json!({
@@ -21278,6 +21286,81 @@ mod tests {
         let (status, _) =
             admin_call(&router, "GET", "/admin/users", control_token.as_str(), None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The cases of a deleted person go with them, also what they asked through a
+    /// proxy and what a turn still running would add; those of others stay.
+    #[tokio::test]
+    async fn delete_user_takes_their_assistant_cases() {
+        use ai_memory_store::assistant_cases::{
+            AssistantCases, CaseAccess, CaseDraft, CaseMessage, CaseOutcome, CaseOwner, CaseReason,
+            CaseSettings,
+        };
+        let (tmp, store, router) = user_admin_dual_auth_router_with_store("root-token");
+        let (alice, _, _) =
+            create_user_with_session(&store, "alice", ai_memory_core::UserRole::User, false).await;
+        let (walt, _, _) =
+            create_user_with_session(&store, "walt", ai_memory_core::UserRole::User, false).await;
+        let settings = CaseSettings {
+            enabled: true,
+            ..CaseSettings::default()
+        };
+        let cases =
+            AssistantCases::open(tmp.path(), settings, ai_memory_core::Sanitizer::builtin());
+        let cases = Arc::new(cases.unwrap().unwrap());
+        let router = router.layer(axum::Extension(Arc::clone(&cases)));
+        let by_proxy = ai_memory_core::IdentityKey::User("alice".into());
+        let by_proxy = CaseOwner::identity(&by_proxy);
+        let record = |owner: &CaseOwner| {
+            let draft = CaseDraft {
+                owner: Some(owner.clone()),
+                asker: None,
+                scope: None,
+                at: jiff::Timestamp::now(),
+                reasons: vec![CaseReason::Error],
+                version: "test",
+                model: "fake".into(),
+                duration_ms: 1,
+                model_ms: 1,
+                admission_wait_ms: 0,
+                question: CaseMessage {
+                    role: "user",
+                    text: "asked".into(),
+                    images: 0,
+                },
+                conversation: Vec::new(),
+                mentions: Vec::new(),
+                steps: Vec::new(),
+                answer: None,
+                error: None,
+            };
+            cases.record(draft).unwrap()
+        };
+        for owner in [CaseOwner::user(alice), by_proxy, CaseOwner::user(walt)] {
+            assert_eq!(record(&owner), CaseOutcome::Recorded);
+        }
+        let left = async || {
+            let page = cases.list(CaseAccess::All, None, 10).await.unwrap();
+            page.cases.len()
+        };
+
+        // A refused deletion deletes nothing.
+        let (status, _) =
+            admin_call(&router, "DELETE", "/admin/users/alice", "root-token", None).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(left().await, 3);
+
+        let writer = &store.writer;
+        writer.set_user_disabled(alice, true).await.unwrap();
+        let (status, _) =
+            admin_call(&router, "DELETE", "/admin/users/alice", "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(left().await, 1);
+        let walts = CaseAccess::Own(CaseOwner::user(walt));
+        let walts = cases.list(walts, None, 10).await.unwrap();
+        assert_eq!(walts.cases.len(), 1);
+        assert_eq!(record(&CaseOwner::user(alice)), CaseOutcome::Refused);
+        assert_eq!(left().await, 1);
     }
 
     #[tokio::test]
