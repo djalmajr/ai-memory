@@ -37,6 +37,20 @@ version in [`docs/changelog/`](docs/changelog/):
   it is off and `unavailable` when the file cannot be used. They are in a file
   of their own, `cases/assistant-cases.sqlite`, which backups leave out, `reset`
   wipes and `retention_days` and the deletion of the person empty. (#89)
+- The person who asked can say that an answer of the web assistant was good or bad,
+  so that a wrong answer that looks right is kept too. With `[assistant_cases]` on,
+  the `done` event of a turn that was answered has a `turn_id`, and `POST
+  /api/v1/assistant/turns/{turn_id}/feedback` takes `rating` (`good` or `bad`) and an
+  optional `comment` of up to 1,000 characters. A bad answer becomes a case with the
+  new reason `bad_answer`, the steps of the turn and the comment, or adds both to the
+  case the turn already is; a good one only counts. Only who asked may rate, not even
+  an administrator for them, and the rating can be changed: from bad to good its text
+  is erased. Until then the turn stays in memory alone, for the new `feedback_minutes`
+  (60; 0 turns the rating off), at most 20 for each person and 16 MiB for the server. A
+  bad answer counts in `max_per_day`, and the person is told when the day is full. An
+  administrator sees how many were good and bad, today and in the last 30 days, in the
+  list of the routes and of `memory_assistant_cases`. The file of the cases is brought
+  up to date when it opens, with the cases it has. (#91)
 - An agent can read those cases over MCP and look for the cause without asking the
   person for the question again. `memory_assistant_cases` lists them (`limit`,
   `cursor`) or reads one (`id`), with the fields of the routes and by the same rule: a

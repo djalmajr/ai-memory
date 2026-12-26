@@ -958,7 +958,7 @@ entrada de longa duração ali é o comportamento esperado da política, não um
 
 Um servidor com `[assistant_cases]` ligado tem mais uma, fora da contagem e do perfil
 `core`: `memory_assistant_cases` (somente leitura) lista os turnos do assistente web que
-deram errado e foram guardados, ou lê um por `id`, para a pessoa da chave usada
+deram errado, ou cuja resposta foi chamada de ruim, e foram guardados, ou lê um por `id`, para a pessoa da chave usada
 ([detalhes](frontend-api.md#423-casos-do-assistente)). O roteador dela só então se junta ao
 do servidor, assim como a linha dela no handshake; o snippet e as skills instaladas não a citam.
 

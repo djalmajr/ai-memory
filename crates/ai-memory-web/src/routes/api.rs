@@ -142,6 +142,10 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::post(super::assistant_cases::analyzed_handler),
         )
         .route(
+            "/assistant/turns/{turn_id}/feedback",
+            axum::routing::post(super::assistant_cases::feedback_handler),
+        )
+        .route(
             "/assistant/turn",
             axum::routing::post(super::assistant::turn_handler),
         )

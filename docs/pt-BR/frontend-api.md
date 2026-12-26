@@ -11,7 +11,7 @@
 
 | | O que você pode fazer | O que você não pode fazer |
 |---|---|---|
-| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` **nunca grava uma página da wiki, por construção**: o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Duas rotas gravam outra coisa: `POST /api/v1/assistant/cases/{id}/analyzed` apaga o texto de um caso (4.23), e `POST` e `DELETE /api/v1/assistant/notices/distinct-projects` guardam a decisão de um administrador (4.22). As outras gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
+| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` **nunca grava uma página da wiki, por construção**: o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Três rotas gravam outra coisa: `POST /api/v1/assistant/cases/{id}/analyzed` apaga o texto de um caso (4.23), `POST /api/v1/assistant/turns/{turn_id}/feedback` avalia uma resposta (4.23), e `POST` e `DELETE /api/v1/assistant/notices/distinct-projects` guardam a decisão de um administrador (4.22). As outras gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
 | `--web-ui-dir` | Hospedar qualquer SPA em `/web` (ou `--web-slug`), com a mesma origem da API, sob a mesma autenticação. O navegador `/web` embutido padrão continua como fallback quando a flag estiver ausente. | Hospedar a SPA em uma origem *diferente* sem um proxy reverso. Use hospedagem na mesma origem ou configure CORS deliberadamente (consulte §9). |
 
 ## 2. Modelo de autenticação
@@ -1656,6 +1656,7 @@ avisos de volta. `ai-memory backup` o deixa de fora, e `reset` o apaga.
 GET /api/v1/assistant/cases?cursor=&limit=
 GET /api/v1/assistant/cases/{id}
 POST /api/v1/assistant/cases/{id}/analyzed
+POST /api/v1/assistant/turns/{turn_id}/feedback
 ```
 
 Os turnos do assistente que deram errado, guardados para que outra pessoa consiga
@@ -1674,6 +1675,7 @@ Um turno é um caso só, com todos os motivos que tiver:
 | `step_cut` | uma chamada ao modelo foi cortada no limite de tokens |
 | `slow` | o turno passou de `slow_ms` |
 | `not_found` | o turno respondeu sem ter achado o que foi pedido |
+| `bad_answer` | quem perguntou disse que a resposta foi ruim ([abaixo](#respostas-boas-e-ruins)) |
 
 `not_found` sai dos passos, nunca do texto da resposta: o último passo do modelo ainda
 lista algo como faltando, ou houve busca e a decisão de responder não cita nenhuma página
@@ -1704,7 +1706,11 @@ A lista traz os mais recentes primeiro, sem o que foi escrito:
     }
   ],
   "next_cursor": "1798081964120551.019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
-  "today": { "recorded": 3, "discarded": 0 }
+  "today": { "recorded": 3, "discarded": 0 },
+  "feedback": {
+    "today": { "good": 4, "bad": 1 },
+    "last_30_days": { "good": 61, "bad": 9 }
+  }
 }
 ```
 
@@ -1712,7 +1718,10 @@ A lista traz os mais recentes primeiro, sem o que foi escrito:
 conta os casos do dia (UTC) no servidor inteiro; só um administrador recebe esse campo.
 `discarded` são os que não foram guardados: passaram de `max_per_day` ou chegaram quando o
 arquivo não podia recebê-los. Os casos que são só `slow` ou `not_found` ocupam no máximo
-metade de `max_per_day`, e a outra metade fica para `error` e `step_cut`.
+metade de `max_per_day`, e a outra metade fica para `error`, `step_cut` e `bad_answer`.
+`feedback` conta as respostas que as pessoas chamaram de boas e de ruins, no servidor
+inteiro e também só para um administrador: hoje (UTC), e os últimos 30 dias com hoje, seja
+qual for o `retention_days`.
 
 Um caso tem os mesmos campos e `case`, aqui abreviado:
 
@@ -1774,6 +1783,9 @@ caso ocupa no máximo 256 KiB; `truncated` avisa quando algo ficou de fora. Tudo
 texto não confiável, para diagnóstico: escape-o e nunca o entregue a um modelo como
 instrução.
 
+Um caso com `bad_answer` tem também `case.comment`: o que a pessoa disse da resposta, ou
+`null`.
+
 `POST …/analyzed` apaga o texto e responde com o que sobrou, com `case`, `asker`,
 `workspace` e `project` em `null`. Repetir não muda nada.
 
@@ -1790,6 +1802,69 @@ feita por outro meio, sim. Enquanto o arquivo está `unavailable`, nada pode ser
 dele; quando abre, isso vem primeiro. O caso é gravado depois do último evento do turno, um
 de cada vez e com no máximo 16 à espera, então um servidor que para nesse instante pode
 perder alguns.
+
+#### Respostas boas e ruins
+
+O servidor enxerga um turno que falha, não uma resposta errada que parece certa. Quem
+perguntou pode dizer isso. Com `[assistant_cases]` ligado e `feedback_minutes` diferente de
+0, o último evento de um turno que foi respondido traz um id:
+
+```
+event: done
+data: {"turn_id":"6f1c0a52-3b0e-4c57-9a57-0d8e6a6f2b11"}
+```
+
+Com um dos dois desligado, `done` não tem dados, como sempre. Também não tem num turno que
+terminou em erro, nem para quem o servidor não consegue distinguir dos outros (um proxy que
+não diz o nome da pessoa). O id é aleatório e não serve para mais ninguém.
+
+```
+POST /api/v1/assistant/turns/{turn_id}/feedback
+{ "rating": "bad", "comment": "Mudou em março." }
+```
+
+`rating` é `good` ou `bad`. `comment` é opcional, de até 1.000 caracteres, e passa pelo
+filtro de segredos. O de uma avaliação `good` não é guardado. A resposta:
+
+```json
+{ "rating": "bad", "case_id": "019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11", "comment_kept": true }
+```
+
+`bad` faz do turno um caso com o motivo `bad_answer`, ou acrescenta o motivo ao caso que o
+turno já é. `good` soma um na contagem do dia e não guarda texto. `case_id` é o caso do
+turno depois da avaliação, e `null` quando não há nenhum.
+
+| Status | `code` | Quando |
+|---|---|---|
+| `400` | | `turn_id`, `rating` ou `comment` é inválido; `error` diz o nome do campo |
+| `404` | `turn_gone` | não dá mais para avaliar esta resposta: o turno saiu da memória, nunca existiu ou é de outra pessoa, tudo com a mesma resposta |
+| `429` | `day_full` | `max_per_day` acabou, e a avaliação ruim não foi guardada; o turno conta uma vez em `discarded` |
+| `503` | `disabled` | os casos ou a avaliação estão desligados |
+| `503` | `unavailable` | o arquivo não pode ser usado agora, ou demorou demais: a avaliação pode ter sido gravada mesmo assim, e repetir a mesma requisição é seguro |
+
+- Só quem perguntou avalia, com qualquer credencial sua. Um administrador não avalia por
+  ela. A chave raiz é uma pessoa só aqui, assim como um servidor sem autenticação. Quem
+  perdeu o acesso ao projeto ainda pode avaliar o que perguntou nele.
+- Cada requisição substitui a anterior, com o comentário: sem `comment`, não fica nenhum.
+  Requisições ao mesmo tempo terminam num caso só.
+- De `bad` para `good`, um caso que era só `bad_answer` é excluído e devolve o lugar no dia.
+  Um que o servidor já tinha guardado por outro motivo volta a ser o que era antes da
+  avaliação, sem o comentário. Um que já foi analisado continua na lista, com `bad_answer`
+  e sem texto, enquanto a avaliação conta como boa.
+- Um caso marcado como analisado nunca mais tem texto. Um `bad` posterior ainda conta e
+  acrescenta o motivo, com `"comment_kept": false`.
+- Quando uma avaliação é recusada com `400`, `404` ou `429`, a anterior continua valendo.
+  Depois de um `503` `unavailable`, só repetindo a requisição se sabe qual das duas vale.
+
+Até ser avaliado, o turno está só na memória do servidor, já como o texto de um caso, sem
+segredos e sem o texto das páginas. Ele fica `feedback_minutes` (60), com no máximo os
+últimos 20 turnos de cada pessoa e 16 MiB no servidor inteiro; o mais antigo sai primeiro.
+Avaliar não o faz ficar mais tempo. Sair da conta não o tira da memória, e quem entrar
+depois naquele navegador não consegue avaliá-lo. Excluir a pessoa tira, e reiniciar o
+servidor também. Uma avaliação não muda nenhuma resposta futura: nada a leva de volta a um
+turno.
+
+#### Ler os casos pelo MCP
 
 Um agente lê os mesmos casos pelo MCP com `memory_assistant_cases`: a lista sem `id`
 (`limit`, `cursor`), um caso com ele. Os campos são os de cima, depois de um

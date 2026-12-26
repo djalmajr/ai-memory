@@ -384,6 +384,7 @@ The turns of the web assistant that go wrong, kept for diagnosis in `cases/assis
 | `retention_days` | `30` | `AI_MEMORY_ASSISTANT_CASES__RETENTION_DAYS` | Days after which a case is deleted. 1 to 3650. |
 | `max_per_day` | `50` | `AI_MEMORY_ASSISTANT_CASES__MAX_PER_DAY` | The most cases one day (UTC) keeps, for the whole server. Those that are only slow or without what was asked take at most half of it. The others are only counted. 1 to 10000. |
 | `slow_ms` | `20000` | `AI_MEMORY_ASSISTANT_CASES__SLOW_MS` | Milliseconds a turn may take before it is a case. 1 to 3600000. |
+| `feedback_minutes` | `60` | `AI_MEMORY_ASSISTANT_CASES__FEEDBACK_MINUTES` | Minutes a person has to say that an answer was good or bad ([how](frontend-api.md#good-and-bad-answers)). Until then the turn stays in the memory of the server, at most 20 for each person and 16 MiB for all; a bad one becomes a case. 0 to 1440; 0 turns the rating off. |
 
 ## `[recovery]`
 
