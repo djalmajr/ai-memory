@@ -256,7 +256,7 @@ pub(crate) const DOCUMENTS: &[Document] = &[
     document!(
         "frontend-api",
         "HTTP API & agent-readable docs",
-        "Read-only JSON endpoints, documentation access, custom frontends, and URL prefixes.",
+        "JSON endpoints, documentation access, custom frontends, and URL prefixes.",
         "Access & integration",
         "docs/frontend-api.md",
         pt "docs/pt-BR/frontend-api.md"

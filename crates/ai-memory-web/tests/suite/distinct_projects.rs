@@ -429,23 +429,81 @@ async fn the_assistant_knows_nothing_of_a_notice_decided_on() {
     assert!(told.next().is_some(), "the tool answered");
 }
 
-/// A screen of another origin that the operator allows may undo.
+/// The operator lets `ALLOWED` read the API. Deciding is an admin write, and
+/// `/admin` takes none from another origin.
 #[tokio::test]
-async fn an_allowed_origin_may_send_the_delete() {
+async fn a_page_of_another_origin_decides_nothing_even_signed_in() {
+    const ALLOWED: &str = "https://app.example.com";
+    const OWN: &str = "http://127.0.0.1:49374";
     let h = harness(vec![], false).await;
-    let origins = ["https://app.example.com".to_owned()];
-    let split = split(&h.store, &h.wiki, h.data_dir(), None, &origins);
-    let cors = split.api_cors.unwrap();
-    let layer = axum::middleware::from_fn_with_state(cors, api_cors_mw);
-    let router = split.protected.layer(layer);
+    let pair: [ProjectId; 2] = namesakes(&h).await;
+    let body = about(&h, &pair);
+    let split = split(&h.store, &h.wiki, h.data_dir(), None, &[ALLOWED.to_owned()]);
+    let auth = axum::middleware::from_fn_with_state(auth_of(&h), require_dual_auth);
+    let cors = axum::middleware::from_fn_with_state(split.api_cors.unwrap(), api_cors_mw);
+    let router = split.protected.layer(auth).layer(cors);
+    let from = async |method: &str, who: As<'_>, headers: &[(&'static str, &str)]| {
+        let mut sent = request(method, ROUTE, who, Body::from(body.to_string()));
+        sent.headers_mut()
+            .insert("host", "127.0.0.1:49374".parse().unwrap());
+        for (name, value) in headers {
+            sent.headers_mut().insert(*name, value.parse().unwrap());
+        }
+        answered(&router, sent).await
+    };
+    let refused = (403, json!("browser request refused\n"));
+    for who in [As::Person(&h.root), As::Key(ROOT_BEARER)] {
+        for foreign in [
+            &[("origin", ALLOWED), ("sec-fetch-site", "cross-site")][..],
+            &[
+                ("origin", "https://other.example"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+            &[
+                ("origin", "http://127.0.0.1:5000"),
+                ("sec-fetch-site", "same-site"),
+            ],
+            // A browser too old to say more.
+            &[("origin", ALLOWED)],
+            &[("origin", "null")],
+            // A form of the server's own page.
+            &[
+                ("sec-fetch-site", "same-origin"),
+                ("sec-fetch-dest", "document"),
+            ],
+        ] {
+            assert_eq!(from("POST", who, foreign).await, refused, "{foreign:?}");
+            // Reading is as on the routes beside it.
+            assert_eq!(from("GET", who, foreign).await.0, 200, "{foreign:?}");
+        }
+        assert!(!h.data_dir().join("decisions").exists());
+        let own = [
+            ("origin", OWN),
+            ("sec-fetch-site", "same-origin"),
+            ("sec-fetch-dest", "empty"),
+        ];
+        let changed = (200, json!({"changed": 1}));
+        assert_eq!(from("POST", who, &own).await, changed);
+        let foreign = [("origin", ALLOWED), ("sec-fetch-site", "cross-site")];
+        assert_eq!(from("DELETE", who, &foreign).await, refused);
+        assert_eq!(from("DELETE", who, &[("origin", ALLOWED)]).await, refused);
+        let kept = from("GET", who, &own).await.1;
+        assert_eq!(kept["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(from("DELETE", who, &[("origin", OWN)]).await, changed);
+        std::fs::remove_dir_all(h.data_dir().join("decisions")).unwrap();
+    }
+    // Without a right to be there, the sign-in still answers first.
+    let foreign = [("origin", ALLOWED), ("sec-fetch-site", "cross-site")];
+    assert_eq!(from("POST", As::Nobody, &foreign).await.0, 401);
+
     let preflight = Request::builder()
         .method("OPTIONS")
         .uri(ROUTE)
-        .header("origin", &origins[0])
+        .header("origin", ALLOWED)
         .header("access-control-request-method", "DELETE")
         .body(Body::empty())
         .unwrap();
-    let response = router.oneshot(preflight).await.unwrap();
-    let allowed = &response.headers()["access-control-allow-methods"];
-    assert!(allowed.to_str().unwrap().contains("DELETE"), "{allowed:?}");
+    let response = router.clone().oneshot(preflight).await.unwrap();
+    let methods = &response.headers()["access-control-allow-methods"];
+    assert_eq!(methods, "GET,POST,OPTIONS");
 }

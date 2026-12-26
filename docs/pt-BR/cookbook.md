@@ -279,7 +279,7 @@ das páginas importadas.
 Para manter a memória compartilhada de uma equipe revisável junto ao código que ela documenta, use
 o companion [`ai-memory-wikisync`](../../companions/ai-memory-wikisync)
 (limite em [`companion-crates.md`](companion-crates.md)). Ele exporta
-famílias de páginas explicitamente permitidas da interface `/api/v1` somente leitura do servidor
+famílias de páginas explicitamente permitidas da interface `/api/v1` do servidor
 para um diretório no seu repositório. Ele opera em dry-run por padrão:
 
 ```bash

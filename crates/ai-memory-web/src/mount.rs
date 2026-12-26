@@ -578,7 +578,7 @@ fn api_cors_policy(cors_origins: &[String]) -> Option<ApiCors> {
         .collect();
     let cors = CorsLayer::new()
         .allow_origin(parsed)
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,

@@ -1,6 +1,6 @@
 # Integração de frontend: `/api/v1`
 
-> API JSON somente leitura e modelo de hospedagem de interface customizada para construir frontends
+> API JSON e modelo de hospedagem de interface customizada para construir frontends
 > de terceiros contra um servidor `ai-memory`. Adicionado na **v0.6.0** (PR #7).
 > Tudo abaixo tem como origem os manipuladores de rotas reais em
 > `crates/ai-memory-web/src/routes/api.rs` e as estruturas de resposta em
@@ -11,7 +11,7 @@
 
 | | O que você pode fazer | O que você não pode fazer |
 |---|---|---|
-| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` é **somente leitura por construção**: os manipuladores contêm zero chamadas ao gravador, e o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
+| `/api/v1/*` | Navegar por espaços de trabalho, projetos, páginas; ler o markdown completo da página + frontmatter + links inversos (backlinks); listar as versões armazenadas de uma página e comparar duas delas; buscar (FTS5 global, ou com escopo através do classificador híbrido de `memory_query` com filtros pré-ranking, em um ou vários projetos); ler os grafos de links interprojetos e intraprojeto; listar páginas que declaram vínculos de arquivos em `source_files`; snapshots de "visão geral" agregados; analisar detalhadamente páginas obsoletas / duplicadas / órfãs; listar as sessões de um projeto e ler as observações brutas de uma sessão. | Escrever, excluir, renomear, verificar com lint, consolidar, executar varreduras, gerenciar handoffs. A superfície `/api/v1` **nunca grava uma página da wiki, por construção**: o `crates/ai-memory-web/clippy.toml` proíbe métodos de escrita e destrutivos de `Wiki` em qualquer lugar da crate; assim, adicionar um método desses falha com `cargo clippy -D warnings`. Duas rotas gravam outra coisa: `POST /api/v1/assistant/cases/{id}/analyzed` apaga o texto de um caso (4.23), e `POST` e `DELETE /api/v1/assistant/notices/distinct-projects` guardam a decisão de um administrador (4.22). As outras gravações continuam passando por `/admin/*` (usado pela CLI) ou ferramentas MCP. |
 | `--web-ui-dir` | Hospedar qualquer SPA em `/web` (ou `--web-slug`), com a mesma origem da API, sob a mesma autenticação. O navegador `/web` embutido padrão continua como fallback quando a flag estiver ausente. | Hospedar a SPA em uma origem *diferente* sem um proxy reverso. Use hospedagem na mesma origem ou configure CORS deliberadamente (consulte §9). |
 
 ## 2. Modelo de autenticação
@@ -1631,7 +1631,10 @@ As três rotas são de quem pode executar `/admin/merge-project`, e recusam os o
 jeito: um administrador com sessão no navegador ou o token raiz, e nunca a chave de API de
 uma pessoa. `POST` e `DELETE` exigem o cabeçalho de CSRF numa sessão do navegador e, quando mudam
 alguma coisa, entram no registro de auditoria como `mark_distinct_projects` e
-`unmark_distinct_projects`.
+`unmark_distinct_projects`. Os dois também são recusados a uma página de outra origem, com o
+`403` em texto simples que `/admin` dá num servidor sem autenticação: aqui ele vem com ou sem
+autenticação, e também para uma origem da lista do CORS. `GET` segue as regras das outras
+leituras.
 
 | Status | Quando |
 |---|---|
@@ -1641,7 +1644,8 @@ alguma coisa, entram no registro de auditoria como `mark_distinct_projects` e
 | `503`, com `"code": "unavailable"` | o arquivo não pode ser lido ou gravado |
 
 As decisões ficam em `decisions/distinct-projects.json` no diretório de dados, legível só
-pela conta do servidor. Um arquivo danificado, grande demais, que é um link ou que veio de
+pela conta do servidor. Um arquivo cujas permissões alguém abriu à mão continua valendo, e a
+próxima mudança o devolve a `0600`. Um arquivo danificado, grande demais, que é um link ou que veio de
 uma versão mais nova vale como nenhuma decisão: os avisos voltam, o log diz o motivo uma vez,
 e nenhum pedido grava por cima dele. Conserte ou remova o arquivo à mão. Perdê-lo só traz os
 avisos de volta. `ai-memory backup` o deixa de fora, e `reset` o apaga.
@@ -2054,10 +2058,13 @@ curinga silenciosamente. A camada permite `GET / POST / OPTIONS`,
 cabeçalhos `Authorization` + `Content-Type`, e credenciais, com um
 cache de preflight de 10 minutos.
 
+Uma origem liberada não alcança as decisões de administrador de 4.22: o `POST` e o
+`DELETE` são recusados a qualquer página de outra origem.
+
 ## 10. Lacunas conhecidas e não-objetivos deliberados
 
-- **Sem superfície de gravação, por design.** Esta não é uma iteração pendente: navegadores
-  não podem mutar e não vão. A wiki é um registro do que um projeto
+- **Sem como gravar na wiki, por design.** Esta não é uma iteração pendente: navegadores
+  não podem mudar uma página, e não vão. A wiki é um registro do que um projeto
   produziu, de autoria de sumarização automatizada sobre observações
   capturadas; recuperação, proveniência e a trilha de auditoria repousam sobre
   ninguém ter voltado e ajustado o conteúdo. Editar uma página manualmente impede que ela
@@ -2081,7 +2088,8 @@ verdade.
 
 ### Exceção da caixa de entrada do navegador
 
-A superfície `/api/v1` e a edição da wiki permanecem somente leitura. A interface web integrada adiciona
+A superfície `/api/v1` não edita a wiki, nem a interface web integrada (as duas gravações
+de `/api/v1` estão no §1). A interface web integrada adiciona
 `/web/inbox` e `POST /web/messages` (sob o caminho base e web
 slug configurados). O POST enfileira uma mensagem higienizada e admitida para um projeto e
 harness existentes. Requer acesso de gravação à origem e ao destino, um corpo JSON,

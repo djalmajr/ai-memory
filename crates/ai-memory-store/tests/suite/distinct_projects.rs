@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use ai_memory_core::{NewUser, ProjectId, UserRole, WorkspaceId};
+use ai_memory_core::{NewUser, ProjectId, UserId, UserRole, WorkspaceId};
 use ai_memory_store::distinct_projects::{
     Decider, DistinctAction, DistinctChange, DistinctOutcome, DistinctProjects,
 };
@@ -42,6 +42,18 @@ impl Kit {
         let writer = &self.store.writer;
         let made = writer.get_or_create_project(self.ws, name, None).await;
         made.unwrap()
+    }
+
+    /// Someone who reads what is open to everybody and nothing else.
+    async fn person(&self) -> UserId {
+        let person = NewUser {
+            username: "alice".into(),
+            name: None,
+            email: None,
+        };
+        let writer = &self.store.writer;
+        let made = writer.create_human_user(person, UserRole::User, None, false);
+        made.await.unwrap()
     }
 
     async fn projects<const N: usize>(&self) -> [ProjectId; N] {
@@ -395,14 +407,8 @@ async fn reserved_scopes_and_private_profiles_are_like_no_project() {
 async fn a_project_the_caller_may_not_read_is_like_no_project() {
     let kit = Kit::new().await;
     let [a, b, hidden] = kit.projects().await;
-    let person = NewUser {
-        username: "alice".into(),
-        name: None,
-        email: None,
-    };
+    let alice = kit.person().await;
     let writer = &kit.store.writer;
-    let made = writer.create_human_user(person, UserRole::User, None, false);
-    let alice = made.await.unwrap();
     let restricted = AccessMode::Restricted;
     writer.set_access_mode(hidden, restricted).await.unwrap();
     kit.done(Mark, &[a, b, hidden]).await;
@@ -431,6 +437,79 @@ async fn a_project_the_caller_may_not_read_is_like_no_project() {
     assert_eq!(author.as_deref(), Some("alice"));
 }
 
+/// Told that the other project is elsewhere, the person would learn that the
+/// hidden one exists.
+#[tokio::test]
+async fn a_hidden_project_beside_one_of_another_workspace_is_not_found() {
+    let kit = Kit::new().await;
+    let [hidden] = kit.projects().await;
+    let alice = kit.person().await;
+    let writer = &kit.store.writer;
+    let other = writer.get_or_create_workspace("other").await.unwrap();
+    let elsewhere = writer.get_or_create_project(other, "e", None).await;
+    let elsewhere = elsewhere.unwrap();
+    let restricted = AccessMode::Restricted;
+    writer.set_access_mode(hidden, restricted).await.unwrap();
+    let ask = |projects: [ProjectId; 2]| {
+        kit.distinct.change(DistinctChange {
+            action: Mark,
+            workspace_id: kit.ws,
+            projects: projects.to_vec(),
+            caller: ScopeCaller::User(alice),
+            by: Decider::default(),
+        })
+    };
+    for pair in [[elsewhere, hidden], [hidden, elsewhere]] {
+        assert_eq!(ask(pair).await.unwrap(), ProjectNotFound);
+    }
+    // The control: the same two places, with nothing hidden.
+    let open = kit.project("open").await;
+    assert_eq!(ask([elsewhere, open]).await.unwrap(), OtherWorkspace);
+}
+
+#[tokio::test]
+async fn the_newest_decision_is_listed_first() {
+    let kit = Kit::new().await;
+    let [a, b, c, d] = kit.projects().await;
+    let pair = |other: ProjectId, day: u8| {
+        json!({
+            "workspace_id": kit.ws, "project_ids": [a, other],
+            "decided_at": format!("2026-01-0{day}T00:00:00Z"),
+        })
+    };
+    // Neither the order of the file nor the one of the ids.
+    let pairs = [pair(b, 2), pair(c, 3), pair(d, 1)];
+    kit.plant(json!({"version": 1, "pairs": pairs}).to_string());
+    let caller = ScopeCaller::Unrestricted;
+    let listed = kit.distinct.list(&kit.store.reader, caller).await.unwrap();
+    let days: Vec<&str> = listed.iter().map(|one| &one.decided_at[..10]).collect();
+    assert_eq!(days, ["2026-01-03", "2026-01-02", "2026-01-01"]);
+}
+
+#[tokio::test]
+async fn a_name_without_a_user_id_is_cut_at_a_hundred_characters() {
+    let kit = Kit::new().await;
+    let [a, b, c] = kit.projects().await;
+    for (other, length, kept) in [(b, 100, 100), (c, 101, 100)] {
+        let change = DistinctChange {
+            action: Mark,
+            workspace_id: kit.ws,
+            projects: vec![a, other],
+            caller: ScopeCaller::Unrestricted,
+            by: Decider {
+                user: None,
+                name: Some("é".repeat(length)),
+            },
+        };
+        kit.distinct.change(change).await.unwrap();
+        let caller = ScopeCaller::Unrestricted;
+        let listed = kit.distinct.list(&kit.store.reader, caller).await.unwrap();
+        let one = listed.iter().find(|one| one.project_ids.contains(&other));
+        let name = one.unwrap().decided_by.clone();
+        assert_eq!(name, Some("é".repeat(kept)), "{length}");
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -450,6 +529,19 @@ mod unix {
         std::fs::set_permissions(kit.folder(), std::fs::Permissions::from_mode(0o755)).unwrap();
         kit.done(Mark, &[a, b]).await;
         assert_eq!((mode(&kit.folder()), mode(&kit.file())), (0o700, 0o600));
+    }
+
+    #[tokio::test]
+    async fn a_file_opened_to_everybody_counts_and_is_closed_by_the_next_write() {
+        let kit = Kit::new().await;
+        let [a, b, c] = kit.projects().await;
+        kit.done(Mark, &[a, b]).await;
+        std::fs::set_permissions(kit.file(), std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(kit.all_distinct(&[a, b]).await);
+        assert_eq!(mode(&kit.file()), 0o666, "reading changes nothing");
+        kit.done(Mark, &[a, c]).await;
+        assert_eq!(mode(&kit.file()), 0o600);
+        assert!(kit.all_distinct(&[a, b]).await);
     }
 
     #[tokio::test]

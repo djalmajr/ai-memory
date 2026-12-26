@@ -281,7 +281,7 @@ the imported pages.
 To keep a team's shared memory reviewable next to the code it documents, use
 the [`ai-memory-wikisync`](../companions/ai-memory-wikisync) companion
 (boundary in [`companion-crates.md`](companion-crates.md)). It exports
-explicitly allowlisted page families from the server's read-only `/api/v1`
+explicitly allowlisted page families from the server's `/api/v1`
 surface into a directory in your repo. It is dry-run by default:
 
 ```bash

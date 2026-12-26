@@ -1025,7 +1025,7 @@ diag-web-authentication-authorization-sanitization-and-deployment-security-guida
 diag-web-sso-enterprise-identity = SSO e identidad empresarial
 diag-web-oidc-device-login-identity-provider-configuration-and = Inicio de sesión con dispositivo OIDC, configuración del proveedor de identidad y flujos empresariales admitidos.
 diag-web-http-api-agent-readable-docs = API HTTP y documentación para agentes
-diag-web-read-only-json-endpoints-documentation-access-custom = Endpoints JSON de solo lectura, acceso a la documentación, frontends personalizados y prefijos de URL.
+diag-web-read-only-json-endpoints-documentation-access-custom = Endpoints JSON, acceso a la documentación, frontends personalizados y prefijos de URL.
 diag-web-changelog = Registro de cambios
 diag-web-unreleased-changes-and-the-current-major-release = Cambios sin publicar e historial de la versión mayor actual, incluidos en esta compilación.
 diag-web-release-history = Historial de versiones

@@ -1,4 +1,4 @@
-//! JSON routes for third-party read-only frontends.
+//! JSON routes for third-party frontends. None writes a wiki page.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -121,9 +121,13 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
         )
         .route(
             "/assistant/notices/distinct-projects",
-            axum::routing::get(super::distinct_projects::list_handler)
-                .post(super::distinct_projects::mark_handler)
-                .delete(super::distinct_projects::unmark_handler),
+            axum::routing::post(super::distinct_projects::mark_handler)
+                .delete(super::distinct_projects::unmark_handler)
+                // Only of the two above: the list is a read like the others.
+                .route_layer(axum::middleware::from_fn(
+                    crate::browser_origin::same_origin_only,
+                ))
+                .get(super::distinct_projects::list_handler),
         )
         .route(
             "/assistant/cases",

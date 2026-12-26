@@ -72,7 +72,6 @@ mod tests {
         assert!(tmp.path().join("logs/app.log").exists());
     }
 
-    /// What people asked goes with the memory it was asked of.
     #[test]
     fn purge_data_dirs_wipes_the_decisions_about_projects() {
         let tmp = tempfile::tempdir().unwrap();
@@ -86,6 +85,7 @@ mod tests {
         assert!(tmp.path().join("logs/app.log").exists());
     }
 
+    /// What people asked goes with the memory it was asked of.
     #[test]
     fn purge_data_dirs_wipes_the_assistant_cases() {
         let tmp = tempfile::tempdir().unwrap();

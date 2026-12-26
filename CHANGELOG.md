@@ -19,8 +19,8 @@ version in [`docs/changelog/`](docs/changelog/):
   `GET` lists the decisions. Another project with the same name brings the notice back,
   and a rename does not. The name stays ambiguous and the projects can still be merged.
   The decisions are in `decisions/distinct-projects.json` in the data directory, which
-  backups leave out and `reset` wipes. A cross-origin UI that the operator allows may now
-  send `DELETE` to `/api/v1`. (#92)
+  backups leave out and `reset` wipes. A page of another
+  origin cannot decide, also one in `cors_allow_origins`. (#92)
 - The server can keep the turns of the web assistant that go wrong, so that
   somebody else can understand and repeat them. Off by default; the new
   `[assistant_cases]` section (`AI_MEMORY_ASSISTANT_CASES__<KEY>`) turns it on.

@@ -1,6 +1,6 @@
 # Frontend integration: `/api/v1`
 
-> Read-only JSON API and custom-UI hosting model for building third-party
+> JSON API and custom-UI hosting model for building third-party
 > frontends against an `ai-memory` server. Added in **v0.6.0** (PR #7).
 > Everything below is sourced from the actual route handlers in
 > `crates/ai-memory-web/src/routes/api.rs` and the response structs in
@@ -11,7 +11,7 @@
 
 | | What you can do | What you can't do |
 |---|---|---|
-| `/api/v1/*` | Browse workspaces, projects, pages; read full page markdown + frontmatter + back-links; list a page's stored versions and diff two of them; search (global FTS5, or scoped through `memory_query`'s hybrid ranker with pre-rank filters, single or multi-project); read the cross-project and in-project link graphs; list pages declaring `source_files` repository links; aggregate "overview" snapshots; drill into stale / duplicate / orphan pages; list a project's sessions and read one session's raw observations. | Write, delete, rename, lint, consolidate, run sweeps, manage handoffs. The `/api/v1` surface is **read-only by construction**: the handlers contain zero writer calls, and `crates/ai-memory-web/clippy.toml` forbids the `Wiki` write and destructive methods anywhere in the crate, so adding one fails `cargo clippy -D warnings`. Writes still go through `/admin/*` (used by the CLI) or MCP tools. |
+| `/api/v1/*` | Browse workspaces, projects, pages; read full page markdown + frontmatter + back-links; list a page's stored versions and diff two of them; search (global FTS5, or scoped through `memory_query`'s hybrid ranker with pre-rank filters, single or multi-project); read the cross-project and in-project link graphs; list pages declaring `source_files` repository links; aggregate "overview" snapshots; drill into stale / duplicate / orphan pages; list a project's sessions and read one session's raw observations. | Write, delete, rename, lint, consolidate, run sweeps, manage handoffs. The `/api/v1` surface **never writes a wiki page, by construction**: `crates/ai-memory-web/clippy.toml` forbids the `Wiki` write and destructive methods anywhere in the crate, so adding one fails `cargo clippy -D warnings`. Two routes write something else: `POST /api/v1/assistant/cases/{id}/analyzed` erases the text of a case (4.23), and `POST` and `DELETE /api/v1/assistant/notices/distinct-projects` keep an administrator's decision (4.22). The other writes still go through `/admin/*` (used by the CLI) or MCP tools. |
 | `--web-ui-dir` | Host any SPA at `/web` (or `--web-slug`), same-origin with the API, behind the same auth. The default built-in `/web` browser stays the fallback when the flag is absent. | Host the SPA on a *different* origin without a reverse proxy. Use same-origin hosting or configure CORS deliberately (see §9). |
 
 ## 2. Auth model
@@ -1650,6 +1650,9 @@ All three routes are for whoever may run `/admin/merge-project`, and refuse the 
 does: an administrator signed in to the browser or the root bearer, and never the API key of
 a person. `POST` and `DELETE` need the CSRF header of a browser session, and go to the audit log
 as `mark_distinct_projects` and `unmark_distinct_projects` when they change something.
+They are also refused to a page of another origin, with the `403` in plain text that
+`/admin` gives on a server without auth: here it comes with or without auth, and also to an
+origin in the CORS allow-list. `GET` follows the rules of the other reads.
 
 | Status | When |
 |---|---|
@@ -1659,7 +1662,8 @@ as `mark_distinct_projects` and `unmark_distinct_projects` when they change some
 | `503`, with `"code": "unavailable"` | the file cannot be read or written |
 
 The decisions are in `decisions/distinct-projects.json` in the data directory, readable
-only by the account of the server. A file that is damaged, too large, a link, or from a
+only by the account of the server. A file whose permissions were opened by hand is still
+used, and the next change makes it `0600` again. A file that is damaged, too large, a link, or from a
 newer version counts as no decision: the notices come back, the log says why once, and no
 request writes over it. Repair or remove it by hand. Losing it only brings the notices
 back. `ai-memory backup` leaves it out and `reset` wipes it.
@@ -2080,10 +2084,13 @@ preflight is answered by the allow-list alone. Every real request still needs a
 bearer or session, and its `401`/`403` carries the CORS headers so the calling
 page can read the refusal.
 
+An allowed origin does not reach the administrator's decisions of 4.22: their `POST` and
+`DELETE` are refused to any page of another origin.
+
 ## 10. Known gaps and deliberate non-goals
 
-- **No write surface, by design.** This is not a pending iteration: browsers
-  can't mutate, and won't. The wiki is a record of what a project
+- **No way to write the wiki, by design.** This is not a pending iteration: browsers
+  can't change a page, and won't. The wiki is a record of what a project
   produced, authored by automated summarisation over captured
   observations; retrieval, provenance and the audit trail all rest on
   nobody having gone back and adjusted it. Hand-editing a page stops it
@@ -2107,7 +2114,8 @@ truth.
 
 ### Browser inbox exception
 
-The `/api/v1` surface and wiki editing stay read-only. The built-in web UI adds
+The `/api/v1` surface does not edit the wiki, nor does the built-in web UI (the two
+`/api/v1` writes are in §1). The built-in web UI adds
 `/web/inbox` and `POST /web/messages` (under the configured base path and web
 slug). The POST queues a sanitized, admitted message for an existing project and
 harness. It requires write access to the source and destination, a JSON body,

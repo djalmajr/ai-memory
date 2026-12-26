@@ -52,6 +52,7 @@ use ai_memory_store::ReaderPool;
 use ai_memory_wiki::Wiki;
 use axum::Router;
 
+pub mod browser_origin;
 mod diff;
 mod documentation;
 pub mod features;
@@ -92,7 +93,7 @@ pub fn router(reader: ReaderPool, wiki: Wiki) -> Router {
     routes::build(state)
 }
 
-/// Build the read-only JSON API router for third-party web UIs.
+/// Build the JSON API router for third-party web UIs. It never writes a wiki page.
 ///
 /// The host should `nest("/api/v1", api_router(...))` behind its normal auth
 /// boundary, with or without `/web`, so external clients can browse memory

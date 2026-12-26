@@ -1482,7 +1482,7 @@ anteriores continuam aplicando a verificação do arquivo no host).
 
 Este tarball é um **snapshot de dados** online, não uma imagem completa do host. Ele
 intencionalmente exclui `auth-tokens/`, os arquivos `auth-token` e `auth-header`
-do lado dos hooks, `raw/`, logs, modelos e uma configuração passada de fora do diretório de dados
+do lado dos hooks, `raw/`, `cases/`, `decisions/`, logs, modelos e uma configuração passada de fora do diretório de dados
 com `--config`. O `<data_dir>/config.toml` incluído é arquivado
 literalmente e pode ele próprio conter credenciais em linha de root/proxy/recuperação, o
 pepper de chave de API ou cabeçalhos confidenciais de LLM. Sempre proteja o snapshot como um

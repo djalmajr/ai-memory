@@ -58,27 +58,32 @@ mod slow {
         names.cloned().collect()
     }
 
+    /// Two projects that answer to the name `api`. The workspace and their ids.
+    async fn two_repositories(data: &Path) -> Value {
+        let store = Store::open(data).unwrap();
+        let writer = &store.writer;
+        let ws = writer.get_or_create_workspace("default").await.unwrap();
+        let mut ids = Vec::new();
+        for owner in ["acme", "beta"] {
+            let identity = RepositoryIdentity {
+                identity: format!("github.com/{owner}/api"),
+                source: IdentitySource::GitRemote,
+            };
+            let style = IdentityStyle::Path;
+            let made = writer
+                .resolve_project_by_identity(ws, identity, style, "api", None, None, None)
+                .await;
+            ids.push(made.unwrap().0);
+        }
+        json!({"workspace_id": ws, "project_ids": ids})
+    }
+
     #[tokio::test]
     async fn the_decision_outlives_the_server_and_can_be_taken_back() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let data = root.join("data");
-        {
-            let store = Store::open(&data).unwrap();
-            let writer = &store.writer;
-            let ws = writer.get_or_create_workspace("default").await.unwrap();
-            for owner in ["acme", "beta"] {
-                let identity = RepositoryIdentity {
-                    identity: format!("github.com/{owner}/api"),
-                    source: IdentitySource::GitRemote,
-                };
-                let style = IdentityStyle::Path;
-                writer
-                    .resolve_project_by_identity(ws, identity, style, "api", None, None, None)
-                    .await
-                    .unwrap();
-            }
-        }
+        two_repositories(&data).await;
         let client = reqwest::Client::new();
         let start = async |name: &str| {
             let log = root.join(name);
@@ -146,5 +151,99 @@ mod slow {
         assert_eq!(undone, (200, json!({"changed": 1})));
         assert_eq!(shared_names(&client, &base).await.len(), 1);
         drop(server);
+    }
+
+    const ALLOWED: &str = "https://app.example.com";
+
+    /// The status and the text of an answer to a page of `origin`.
+    async fn from_page(
+        request: reqwest::RequestBuilder,
+        origin: &str,
+        site: Option<&str>,
+    ) -> (u16, String) {
+        let mut request = request.header("origin", origin);
+        if let Some(site) = site {
+            request = request
+                .header("sec-fetch-site", site)
+                .header("sec-fetch-dest", "empty");
+        }
+        let answer = request.send().await.unwrap();
+        (answer.status().as_u16(), answer.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_page_of_another_origin_is_refused_as_it_is_on_admin() {
+        const TOKEN: &str = "cross-origin-root-token";
+        for token in [None, Some(TOKEN)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let body = two_repositories(&root.join("data")).await;
+            let client = reqwest::Client::new();
+            let log = root.join("serve.log");
+            let (_server, base) =
+                start_serve_logging(&client, &log, "ai_memory_web=info", |port| {
+                    let mut cmd = serve(root, port);
+                    cmd.args(["--cors-allow-origin", ALLOWED]);
+                    if let Some(token) = token {
+                        cmd.env("AI_MEMORY_AUTH_TOKEN", token);
+                    }
+                    cmd
+                })
+                .await;
+            let ask = |method: &str, path: &str, body: &Value| {
+                let method: reqwest::Method = method.parse().unwrap();
+                let request = client.request(method, format!("{base}{path}")).json(body);
+                match token {
+                    Some(token) => request.bearer_auth(token),
+                    None => request,
+                }
+            };
+            let refused = (403, "browser request refused\n".to_owned());
+            let changed = (200, r#"{"changed":1}"#.to_owned());
+            let own = (base.as_str(), Some("same-origin"));
+            let foreign = [
+                (ALLOWED, Some("cross-site")),
+                (ALLOWED, None),
+                ("https://other.example", Some("cross-site")),
+                ("https://other.example", None),
+            ];
+            // What `/admin/merge-project` itself answers where it has this guard.
+            if token.is_none() {
+                let ids = body["project_ids"].as_array().unwrap();
+                let merge = json!({
+                    "workspace": "default", "from_project_id": ids[0], "into_project_id": ids[1],
+                });
+                for (origin, site) in foreign {
+                    let request = ask("POST", "/admin/merge-project", &merge);
+                    assert_eq!(from_page(request, origin, site).await, refused);
+                }
+            }
+            for (origin, site) in foreign {
+                let decide = from_page(ask("POST", ROUTE, &body), origin, site).await;
+                assert_eq!(decide, refused, "{origin} {site:?} {token:?}");
+                let (status, _) = from_page(ask("GET", ROUTE, &body), origin, site).await;
+                let (beside, _) = from_page(ask("GET", NOTICES, &body), origin, site).await;
+                assert_eq!((status, beside), (200, 200), "{origin} {site:?}");
+            }
+            let mark = from_page(ask("POST", ROUTE, &body), own.0, own.1).await;
+            assert_eq!(mark, changed);
+            for (origin, site) in foreign {
+                let undo = from_page(ask("DELETE", ROUTE, &body), origin, site).await;
+                assert_eq!(undo, refused, "{origin} {site:?} {token:?}");
+            }
+            let undo = from_page(ask("DELETE", ROUTE, &body), own.0, own.1).await;
+            assert_eq!(undo, changed);
+            // What is not a browser says nothing of an origin.
+            let answer = ask("POST", ROUTE, &body).send().await.unwrap();
+            assert_eq!(answer.status().as_u16(), 200);
+
+            let preflight = client
+                .request(reqwest::Method::OPTIONS, format!("{base}{ROUTE}"))
+                .header("origin", ALLOWED)
+                .header("access-control-request-method", "DELETE");
+            let preflight = preflight.send().await.unwrap();
+            let methods = &preflight.headers()["access-control-allow-methods"];
+            assert!(!methods.to_str().unwrap().contains("DELETE"), "{methods:?}");
+        }
     }
 }
