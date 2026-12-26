@@ -1235,7 +1235,7 @@ fn merge_api() -> Value {
 
 /// The decision to answer, as the real model gives it.
 fn stops(asks_for_change: Option<bool>) -> Value {
-    let mut stops = json!({"kind": "answer"});
+    let mut stops = json!({"kind": "answer", "citations": []});
     if let Some(asks) = asks_for_change {
         stops["asks_for_change"] = json!(asks);
     }

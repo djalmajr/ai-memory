@@ -144,10 +144,11 @@ async fn tolerant_truncated_response_is_terminal_truncated_response() {
         .await;
 
     let provider = tolerant_provider(server.uri()).with_disable_thinking(true);
-    let err = provider
-        .complete_structured_raw(tiny_request(), tiny_schema())
-        .await
-        .expect_err("a length stop must not parse");
+    let call = provider.complete_structured_raw(tiny_request(), tiny_schema());
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+    let err = result.expect_err("a length stop must not parse");
+    assert_eq!(written.unwrap().as_str(), TRUNCATED_JSON);
+    assert!(!format!("{err:?}").contains("kept the"));
 
     match &err {
         LlmError::TruncatedResponse {
@@ -223,10 +224,11 @@ async fn strict_truncated_response_is_terminal_without_fallback() {
         .await;
 
     let provider = tolerant_provider(server.uri()).with_strict(true);
-    let err = provider
-        .complete_structured_raw(tiny_request(), tiny_schema())
-        .await
-        .expect_err("a length stop must not fall back to the tolerant parser");
+    let call = provider.complete_structured_raw(tiny_request(), tiny_schema());
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+    let err = result.expect_err("a length stop must not fall back to the tolerant parser");
+    assert_eq!(written.unwrap().as_str(), TRUNCATED_JSON);
+    assert!(!format!("{err:?}").contains("kept the"));
 
     assert_eq!(err.class(), "truncated-response");
     assert!(!err.is_transient());

@@ -159,12 +159,20 @@ impl FakeLlm {
 
     /// `response` as a provider gives it.
     fn given(response: Value) -> LlmResult<Value> {
+        // The same, with what the model had written by then.
+        let (response, written) = match response["cut"].as_str() {
+            Some(written) => (json!("cut"), written.to_owned()),
+            None => (response, String::new()),
+        };
         match response {
             // What a provider reports when a step reaches its token budget.
-            cut if cut == json!("cut") => Err(ai_memory_llm::LlmError::TruncatedResponse {
-                model: "fake-1".into(),
-                completion_tokens: None,
-            }),
+            cut if cut == json!("cut") => {
+                ai_memory_llm::keep_cut_text(&written);
+                Err(ai_memory_llm::LlmError::TruncatedResponse {
+                    model: "fake-1".into(),
+                    completion_tokens: None,
+                })
+            }
             down if down == json!("down") => Err(ai_memory_llm::LlmError::Provider {
                 status: 503,
                 body: "upstream".into(),
@@ -2567,7 +2575,7 @@ async fn a_repeated_operation_proposal_is_one_card() {
 
 /// The model may ask for a whole workspace and get one project: the final phase
 /// is told where the operation really applies, or the text promises more than the
-/// card does. The text outlives the card's state, so it may not describe it.
+/// card does. It speaks of what running it will do, never as done.
 #[tokio::test]
 async fn the_final_phase_knows_where_a_proposed_operation_applies() {
     let h = harness(vec![], true).await;
@@ -2588,7 +2596,7 @@ async fn the_final_phase_knows_where_a_proposed_operation_applies() {
     assert!(line.contains("scratch"), "{line}");
     let system = fake.stream_recorded_requests()[0].system.clone().unwrap();
     assert!(
-        system.contains("or that it is still to be confirmed"),
+        system.contains("never in the past, as if it were done"),
         "{system}"
     );
 }
@@ -3365,9 +3373,9 @@ async fn an_unreadable_target_answers_like_read_page_whatever_the_path() {
 
 #[tokio::test]
 async fn a_step_asks_2000_tokens_and_the_final_phase_8000() {
-    // F6: the budgets are part of the contract — a step is cut early (its
-    // second try has room for a proposed page body, see
-    // `a_step_that_never_ends_is_cut_and_asked_once_more`), and the final
+    // F6: the budgets are part of the contract — a step is cut early (the
+    // second try of a change has room for a proposed page body, see
+    // `a_cut_step_of_a_change_is_asked_once_more_with_room_for_a_page`), and the final
     // phase needs room for a reasoning model to think before the prose.
     // Asserted on the ChatRequest the fake received.
     let h = harness(vec![answer("hi", vec![])], true).await;
@@ -3380,6 +3388,10 @@ async fn a_step_asks_2000_tokens_and_the_final_phase_8000() {
         structured.iter().all(|request| request.max_tokens == 2000),
         "structured steps ask 2000 tokens first"
     );
+    // Word for word: the real model stops asking for tools on this one.
+    let system = structured[0].system.as_ref().unwrap();
+    let told = "When you have enough to answer, reply with kind \"answer\" and in `citations` the full name, `workspace/project/path`, of every page";
+    assert!(system.contains(told), "{system}");
     let stream = h.llm.as_ref().unwrap().stream_recorded_requests();
     assert_eq!(stream.len(), 1);
     assert_eq!(
@@ -7702,14 +7714,29 @@ async fn two_repeats_in_a_row_end_the_planning() {
     assert_eq!(fake.call_count(), 5);
 }
 
-/// A step cut at its token budget is asked for once more, with room for a
-/// proposed page; a second cut ends the turn.
+/// A step cut at its token budget, with what the model had written.
+fn cut(written: &str) -> Value {
+    json!({"cut": written})
+}
+
+/// A list that never ends, as the real model writes it.
+const INVENTING: &str = "{\"missing\": [\"tokens per second\", \"tokens per second of a\",";
+/// A step cut in a change.
+const CHANGING: &str = "{\"missing\": [], \"asks_for_change\": true, \"tool\": \"propose_";
+
+fn budgets(fake: &FakeLlm) -> Vec<u32> {
+    let requests = fake.recorded_requests();
+    requests.iter().map(|request| request.max_tokens).collect()
+}
+
+/// A step of a change cut at its token budget is asked for once more, with room
+/// for a proposed page; a second cut ends the turn.
 #[tokio::test]
-async fn a_step_that_never_ends_is_cut_and_asked_once_more() {
+async fn a_cut_step_of_a_change_is_asked_once_more_with_room_for_a_page() {
     let h = harness(vec![], true).await;
     let body = "Uma seção longa do guia.\n".repeat(1_500);
     let fake = FakeLlm::new(vec![
-        json!("cut"),
+        cut(CHANGING),
         tool(
             "propose_write_page",
             json!({"path": "notes/guide.md", "content": body, "summary": "guide",
@@ -7724,12 +7751,7 @@ async fn a_step_that_never_ends_is_cut_and_asked_once_more() {
     );
     let proposal = events[1].1.as_ref().unwrap();
     assert_eq!(proposal["body"]["content"], body.as_str());
-    let budgets: Vec<u32> = fake
-        .recorded_requests()
-        .iter()
-        .map(|request| request.max_tokens)
-        .collect();
-    assert_eq!(budgets, [2000, 8000, 2000], "only the retry is wide");
+    assert_eq!(budgets(&fake), [2000, 8000, 2000], "only the retry is wide");
     // The final phase describes the page from the same content, up to the
     // ceiling every tool result has.
     assert!(
@@ -7739,11 +7761,224 @@ async fn a_step_that_never_ends_is_cut_and_asked_once_more() {
             > 700
     );
 
-    let fake = FakeLlm::new(vec![json!("cut")]);
-    let events = scripted_turn(&h, &h.walt, None, &fake).await;
+    // What the turn already knows counts as much as the cut text, and so does a
+    // change that only the second cut shows.
+    let known = |mut step: Value| {
+        step["asks_for_change"] = json!(true);
+        step
+    };
+    let listed = known(tool("recent", json!({})));
+    let answers = known(answer("", vec![]));
+    for (script, asked) in [
+        (vec![cut(CHANGING)], vec![2000, 8000]),
+        (vec![cut(INVENTING), cut(CHANGING)], vec![2000, 2000, 8000]),
+        (vec![listed, json!("cut")], vec![2000, 2000, 8000]),
+        // It called for a proposal, refused, and never said that one was asked for.
+        (
+            vec![add_line(DRAFTS_PAGE, None), json!("cut")],
+            vec![2000, 2000, 8000],
+        ),
+        // Asked for the proposal it owes.
+        (vec![answers, json!("cut")], vec![2000, 2000, 8000]),
+    ] {
+        let fake = FakeLlm::new(script.clone());
+        let events = scripted_turn(&h, &h.walt, None, &fake).await;
+        assert_eq!(budgets(&fake), asked, "{script:?}");
+        let owed = script[0]["kind"] == "answer";
+        let last = if owed { "answer" } else { "error" };
+        assert!(names(&events).contains(&last), "{script:?}: {events:?}");
+        assert!(!names(&events).contains(&"proposal"));
+    }
+}
+
+/// A cut that shows nothing of the step may be a change: a model that thinks for
+/// long is cut before it writes. It gets the wide budget too.
+#[tokio::test]
+async fn a_step_cut_before_it_begins_is_asked_once_more_with_room_for_a_page() {
+    let h = harness(vec![], true).await;
+    let page = || {
+        tool(
+            "propose_write_page",
+            json!({"path": "notes/guide.md", "content": "Guia.", "summary": "guide",
+                   "workspace": "default", "project": DRAFTS}),
+        )
+    };
+    let question = "Crie a página notes/guide.md com o guia";
+    for (cuts, asked) in [
+        (vec![json!("cut")], vec![2000, 8000, 2000]),
+        (
+            vec![cut("<think>They want a page with")],
+            vec![2000, 8000, 2000],
+        ),
+        (vec![cut(" \n")], vec![2000, 8000, 2000]),
+        // The arguments of a call that never began, as some providers give them.
+        (vec![cut("{}")], vec![2000, 8000, 2000]),
+        (
+            vec![cut(INVENTING), json!("cut")],
+            vec![2000, 2000, 8000, 2000],
+        ),
+    ] {
+        let mut script = cuts.clone();
+        script.extend([page(), answer("", vec![])]);
+        let (cards, fake) = change_turn(&h, &h.walt, question, script).await;
+        assert_eq!(budgets(&fake), asked, "{cuts:?}");
+        assert_eq!(cards.len(), 1, "{cuts:?}");
+    }
+}
+
+/// When the planning ends on cuts and nobody knows whether a change was asked
+/// for, the answer is told to look for one in the question and to say that it
+/// was not prepared.
+#[tokio::test]
+async fn an_answer_after_cuts_says_that_a_change_was_not_prepared() {
+    let h = harness(vec![], true).await;
+    let said_no = || cut("{\"missing\": [], \"asks_for_change\": false,   ");
+    let denied = |mut step: Value| {
+        step["asks_for_change"] = json!(false);
+        step
+    };
+    let list = || tool("recent", json!({}));
+    let hi = || answer("", vec![]);
+    // The script, the budgets of its cut steps, and whether the answer is told.
+    for (script, asked, told) in [
+        (vec![json!("cut")], vec![2000, 8000], true),
+        (vec![cut(INVENTING)], vec![2000, 2000], true),
+        (vec![json!("cut"), cut(INVENTING)], vec![2000, 8000], true),
+        (vec![list(), cut(INVENTING)], vec![2000, 2000], true),
+        // It had chosen to answer without a search.
+        (vec![hi(), cut(INVENTING)], vec![2000, 2000], true),
+        // It was asked which of the pages the engine read answer.
+        (
+            vec![
+                tool("search", json!({"query": "widget"})),
+                hi(),
+                cut(INVENTING),
+            ],
+            vec![2000, 2000],
+            true,
+        ),
+        // Said before the cut, by a cut text or by a whole step.
+        (vec![said_no()], vec![2000, 2000], false),
+        (vec![cut(INVENTING), said_no()], vec![2000, 2000], false),
+        (vec![said_no(), cut(INVENTING)], vec![2000, 2000], false),
+        (
+            vec![denied(list()), cut(INVENTING)],
+            vec![2000, 2000],
+            false,
+        ),
+        // The step after a decision to answer failed: that ends the planning too.
+        (vec![hi(), json!("down")], vec![2000], true),
+        (vec![denied(hi()), json!("down")], vec![2000], false),
+        // No cut at all.
+        (vec![hi()], vec![2000], false),
+    ] {
+        let fake = FakeLlm::new(script.clone());
+        let events = scripted_turn(&h, &h.walt, None, &fake).await;
+        let kinds = names(&events);
+        assert!(!kinds.contains(&"error"), "{script:?}: {events:?}");
+        let spent = budgets(&fake);
+        assert_eq!(spent[spent.len() - asked.len()..], asked, "{script:?}");
+        let sent = final_requests(&fake).remove(0);
+        let says = sent.contains("say first that it was not prepared");
+        assert_eq!(says, told, "{script:?}: {sent}");
+    }
+}
+
+/// A provider that ignores the schema may leave `citations` out of a greeting.
+#[tokio::test]
+async fn an_answer_without_its_citations_is_an_answer() {
+    let h = harness(vec![], true).await;
+    let fake = FakeLlm::new(vec![json!({"kind": "answer", "missing": []})]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(names(&events), ["delta", "answer", "done"]);
+    // Control: nothing says what this one is.
+    let fake = FakeLlm::new(vec![json!({"missing": []})]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
     assert_eq!(names(&events), ["error", "done"]);
-    assert_eq!(events[0].1.as_ref().unwrap()["code"], "provider_error");
-    assert_eq!(fake.call_count(), 2);
+}
+
+/// Any other step gets the short budget again: nothing in it is that long.
+#[tokio::test]
+async fn a_step_that_never_ends_is_asked_once_more_and_no_longer() {
+    let h = harness(vec![], true).await;
+    for written in [
+        cut(INVENTING),
+        cut("{\"missing\": [], \"asks_for_change\": false,   "),
+    ] {
+        let search = tool("search", json!({"query": "needle"}));
+        let script = vec![written.clone(), search, answer("", vec![TOPIC])];
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        assert_eq!(budgets(&fake), [2000, 2000, 2000], "{written}");
+        assert_eq!(cited_paths(&events), [TOPIC], "{written}");
+        // The first retry says why; the step after it has nothing of it.
+        let retry = "Your last step was cut";
+        let requests = fake.recorded_requests();
+        let told: Vec<bool> = requests
+            .iter()
+            .map(|request| request.messages.last().unwrap().content.contains(retry))
+            .collect();
+        assert_eq!(told, [false, true, false], "{written}");
+        assert!(!fake.everything_sent().contains("tokens per second"));
+    }
+}
+
+/// Two cuts in a row are no error for the person: the engine searches with their
+/// question when nobody searched, and the answer is written from what was read.
+#[tokio::test]
+async fn a_step_cut_twice_ends_in_an_answer_from_what_the_engine_finds() {
+    let h = harness(vec![], true).await;
+    let read = || tool("read_page", json!({"path": TOPIC, "project": "scratch"}));
+    let search = || tool("search", json!({"query": "widget"}));
+    let list = || tool("recent", json!({}));
+    let hi = || answer("", vec![]);
+    // The steps before the cuts, and how many searches ran in the whole turn.
+    for before in [
+        vec![],
+        vec![list()],
+        vec![read()],
+        vec![search()],
+        vec![hi()],
+    ] {
+        let case = format!("{before:?}");
+        let calls = before.len() + 2;
+        let mut script = before.clone();
+        script.extend([cut(INVENTING), cut(INVENTING)]);
+        // Never asked for.
+        script.push(tool("search", json!({"query": "late"})));
+        let fake = FakeLlm::new(script);
+        let events = scripted_turn(&h, &h.alice, None, &fake).await;
+        let kinds = names(&events);
+        assert!(!kinds.contains(&"error"), "{case}: {events:?}");
+        assert_eq!(kinds[kinds.len() - 3..], ["delta", "answer", "done"]);
+        assert_eq!(fake.call_count(), calls, "{case}");
+        assert_eq!(budgets(&fake), vec![2000; calls], "{case}");
+        let sent = final_requests(&fake);
+        assert_eq!(sent.len(), 1, "{case}");
+        let searches = sent[0]
+            .matches("<dados tool=\"search\" status=\"ok\"")
+            .count();
+        assert_eq!(searches, 1, "{case}: {}", sent[0]);
+        assert!(sent[0].contains("widget subsystem"), "{case}");
+        let shown = events.iter().map(|(_, data)| format!("{data:?}"));
+        assert!(!shown.collect::<String>().contains("tokens per second"));
+    }
+}
+
+/// The search of the engine is under the grant of the turn, like any other.
+#[tokio::test]
+async fn the_search_after_two_cuts_shows_only_what_the_person_may_read() {
+    let h = harness(vec![], true).await;
+    for (session, sees_it) in [(&h.alice, false), (&h.root, true)] {
+        let fake = FakeLlm::new(vec![cut(INVENTING)]);
+        let events = scripted_turn(&h, session, None, &fake).await;
+        let sent = final_requests(&fake).remove(0);
+        assert!(sent.contains(TOPIC), "{sent}");
+        assert_eq!(sent.contains("notes/secret.md"), sees_it, "{sent}");
+        assert_eq!(sent.contains(SECRET_MARKER), sees_it, "{sent}");
+        let shown = format!("{events:?}");
+        assert!(sees_it || !shown.contains("secret"), "{shown}");
+    }
 }
 
 /// An answer that found nothing goes back once, until the turn has both
@@ -8457,7 +8692,9 @@ async fn the_engine_reads_at_most_five_pages_before_the_answer() {
     }
     let fake = FakeLlm::new(vec![
         tool("recent", json!({"folder": "decisions"})),
-        json!({"missing": paths, "kind": "answer", "citations": []}),
+        // Two in each of the four entries that a step may list.
+        json!({"missing": paths.chunks(2).map(|two| two.join(" ")).collect::<Vec<_>>(),
+               "kind": "answer", "citations": []}),
         // Asked which of the five answer, it names no other page.
         answer("", vec![]),
     ]);
@@ -9108,7 +9345,8 @@ async fn a_failed_step_after_the_reads_still_answers() {
 async fn a_failed_step_before_the_reads_ends_the_turn() {
     let h = needle_harness().await;
     let lacking = json!({"missing": ["the price"], "kind": "answer", "citations": []});
-    for failure in failures() {
+    let [shapeless, cut_twice, down] = failures();
+    for failure in [shapeless, down] {
         for before in [vec![list_found()], vec![list_found(), lacking.clone()]] {
             let mut script = before;
             script.extend(failure.clone());
@@ -9121,6 +9359,10 @@ async fn a_failed_step_before_the_reads_ends_the_turn() {
             assert!(final_requests(&fake).is_empty());
         }
     }
+    // Control: one that only never ends does not.
+    let fake = FakeLlm::new([vec![list_found()], cut_twice].concat());
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert!(!names(&events).contains(&"error"), "{events:?}");
 }
 
 /// Six pages the engine picks by their title, one more than it may read, and
@@ -11461,6 +11703,7 @@ fn assert_told_of_no_card(fake: &FakeLlm, change_asked: bool) {
     assert_eq!(ask.contains("it was not prepared"), change_asked, "{ask}");
     assert!(system.contains("This turn has no card"), "{system}");
     assert!(!system.contains("the card of the change"), "{system}");
+    assert!(!system.contains("Nothing was changed yet"), "{system}");
 }
 
 #[tokio::test]
@@ -11489,7 +11732,9 @@ async fn a_change_answered_without_a_proposal_is_asked_for_once_and_then_propose
         system.contains("on the screen: never say where"),
         "{system}"
     );
-    assert!(system.contains("at most two short sentences"), "{system}");
+    // Word for word as measured: the real model told the change as done otherwise.
+    let told = "never say where. Nothing was changed yet, and only the person can run it. In at most two short sentences, say what running it will do and, if something you read matters for the decision, what it is. Put it in the future, as what happens when they run it (\"Ao executar, a página passa a…\", \"When you run it, the page will…\"), never in the past, as if it were done. Do not say that you propose it or prepared it, and do not repeat the whole card. Never give its id.";
+    assert!(system.contains(told), "{system}");
     for text in [&system, &ask] {
         assert_no_place_for_the_card(text);
         assert!(!text.contains("say what you propose"), "{text}");
@@ -11939,7 +12184,13 @@ async fn asked_for_the_sixth(then: Vec<Value>) -> (Vec<String>, Arc<FakeLlm>) {
         seed_page(&h.wiki, h.ws, h.drafts, &page(name), name).await;
     }
     let mut first = decided_from(false, &["found/six.md"]);
-    first["missing"] = json!(["one", "two", "three", "four", "five"].map(page));
+    // A step lists four at most, and one entry may name two pages.
+    first["missing"] = json!([
+        format!("{} and {}", page("one"), page("two")),
+        page("three"),
+        page("four"),
+        page("five"),
+    ]);
     // It says nothing of a change: a "no" taken back after reading would be put
     // down to the pages, and the model would not be asked for a proposal.
     first.as_object_mut().unwrap().remove("asks_for_change");

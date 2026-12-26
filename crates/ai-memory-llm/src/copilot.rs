@@ -501,6 +501,9 @@ impl LlmProvider for CopilotProvider {
                         .first()
                         .and_then(|choice| choice.finish_reason.as_deref()),
                 ) {
+                    let choice = response.choices.first();
+                    let text = choice.and_then(|choice| choice.message.content.as_deref());
+                    crate::keep_cut_text(text.unwrap_or_default());
                     return Err(LlmError::TruncatedResponse {
                         model: self.model.clone(),
                         completion_tokens: response
@@ -973,6 +976,10 @@ fn response_text(response: &CopilotResponsesResponse, model: &str) -> LlmResult<
             .and_then(|details| details.reason.as_deref())
             == Some("max_output_tokens")
         {
+            let written = response.output.iter().flat_map(|output| &output.content);
+            let written = written.filter_map(|content| content.text.as_deref());
+            let text = response.output_text.as_deref().into_iter().chain(written);
+            crate::keep_cut_text(text.last().unwrap_or_default());
             return Err(LlmError::TruncatedResponse {
                 model: model.to_owned(),
                 completion_tokens: response
