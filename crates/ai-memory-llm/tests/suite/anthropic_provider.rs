@@ -139,6 +139,39 @@ async fn a_reply_without_a_tool_call_or_json_is_still_an_error() {
     );
 }
 
+/// A model that is not forced to call the tool may be cut while it writes the
+/// JSON as text: the caller that asks for the text still gets it.
+#[tokio::test]
+async fn a_structured_answer_cut_as_text_keeps_the_text() {
+    let written_by_then = r#"{"answer": "par"#;
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "claude-opus-5",
+            "stop_reason": "max_tokens",
+            "content": [{"type": "text", "text": written_by_then}],
+            "usage": {"input_tokens": 7, "output_tokens": 3}
+        })))
+        .mount(&server)
+        .await;
+    let provider = AnthropicProvider::new(SecretString::from("sk-ant-test"), "claude-opus-5")
+        .unwrap()
+        .with_base_url(server.uri());
+
+    let schema = json!({"type": "object", "properties": {"answer": {"type": "string"}}});
+    let call = provider.complete_structured_raw(ChatRequest::user_prompt("2+2?"), schema);
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+
+    let error = result.expect_err("truncated");
+    assert!(
+        matches!(error, LlmError::TruncatedResponse { .. }),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("par"), "{error}");
+    assert_eq!(written.expect("the text").as_str(), written_by_then);
+}
+
 /// A structured answer the model stopped at `max_tokens` is terminal: the
 /// `tool_use` block's `input` carries only the JSON produced before the budget
 /// ran out, and the batch types it feeds default every field but `updates`, so
@@ -172,10 +205,11 @@ async fn a_structured_answer_stopped_at_max_tokens_is_terminal_truncated() {
         .with_base_url(server.uri());
 
     let schema = json!({"type": "object", "properties": {"updates": {"type": "array"}}});
-    let err = provider
-        .complete_structured_raw(ChatRequest::user_prompt("consolidate"), schema)
-        .await
-        .expect_err("a budget stop must not return a partial structured result");
+    let call = provider.complete_structured_raw(ChatRequest::user_prompt("consolidate"), schema);
+    let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+    let written = written.unwrap();
+    assert!(written.as_str().contains(r#""path":"notes/a.md""#));
+    let err = result.expect_err("a budget stop must not return a partial structured result");
     match &err {
         LlmError::TruncatedResponse {
             model,

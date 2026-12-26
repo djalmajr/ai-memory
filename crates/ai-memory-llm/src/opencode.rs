@@ -434,6 +434,7 @@ impl OpenCodeResponsesProvider {
                 .and_then(|details| details.reason.as_deref())
                 == Some("max_output_tokens")
         {
+            crate::keep_cut_text(&extract_output_text(&response).unwrap_or_default());
             return Err(LlmError::TruncatedResponse {
                 model: self.model.clone(),
                 completion_tokens: response

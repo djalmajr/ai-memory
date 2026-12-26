@@ -441,6 +441,7 @@ impl OpenAiCompatProvider {
         // would just re-truncate and double the token spend, and the old
         // `unexpected-shape` / `serde` classes pointed at the wrong cause.
         if is_length_truncated(finish_reason.as_deref()) {
+            crate::keep_cut_text(&res.text);
             return Err(LlmError::TruncatedResponse {
                 model: res.model,
                 completion_tokens: res.usage.as_ref().map(|u| u.output_tokens),

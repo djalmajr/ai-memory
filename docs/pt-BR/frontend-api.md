@@ -1351,9 +1351,10 @@ todas:
 `summary` é uma frase com o motivo e pode vir vazio: a chave está sempre lá, então
 esconda a linha quando ela for vazia.
 
-O texto de um turno com cartão é curto: o que foi encontrado e por que a mudança é a
-certa. Ele não repete o cartão, não o anuncia nem diz onde ele está, e por isso o cliente
-pode pôr o cartão em qualquer lugar.
+O texto de um turno com cartão é curto: o que a mudança vai fazer ao ser executada e, se
+pesar na decisão, o que foi lido. Ele fala da mudança no futuro, nunca como feita, e
+continua igual depois que a pessoa confirma. Não repete o cartão inteiro nem diz onde ele
+está, e por isso o cliente pode pôr o cartão em qualquer lugar.
 
 Use o método e o caminho desta rota, nunca do evento. Envie cada campo de `body`
 para onde `request` diz: `approve_pending` e `reject_pending` recebem o workspace e

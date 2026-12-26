@@ -336,6 +336,7 @@ impl LlmProvider for GeminiProvider {
             .and_then(|candidate| candidate.finish_reason.as_deref())
             == Some("MAX_TOKENS")
         {
+            crate::keep_cut_text(&first_text(&response).unwrap_or_default());
             return Err(LlmError::TruncatedResponse {
                 model: self.model.clone(),
                 completion_tokens: response

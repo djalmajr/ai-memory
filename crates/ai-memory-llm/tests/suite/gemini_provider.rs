@@ -133,7 +133,13 @@ async fn gemini_structured_max_tokens_is_truncated_before_parsing(#[case] text: 
                     .complete_structured_raw_with_operation_id(request, schema(), operation_id)
                     .await
             }
-            None => provider.complete_structured_raw(request, schema()).await,
+            None => {
+                let call = provider.complete_structured_raw(request, schema());
+                let (result, written) = ai_memory_llm::keeping_cut_text(call).await;
+                let written = written.as_ref().map(|written| written.as_str());
+                assert_eq!(written, text.filter(|text| !text.is_empty()));
+                result
+            }
         };
         let error = result.expect_err("a budget stop must not become a structured result");
         match &error {

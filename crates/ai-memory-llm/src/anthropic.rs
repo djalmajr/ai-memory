@@ -396,6 +396,15 @@ impl LlmProvider for AnthropicProvider {
         // retry re-truncates at the same budget. `complete` is deliberately
         // left alone — prose cut at the budget is a usable answer there.
         if response.stop_reason.as_deref() == Some("max_tokens") {
+            for block in &response.content {
+                match block {
+                    AnthropicContent::ToolUse { input } => {
+                        crate::keep_cut_text(&input.to_string());
+                    }
+                    AnthropicContent::Text { text } => crate::keep_cut_text(text),
+                    AnthropicContent::Other => {}
+                }
+            }
             return Err(LlmError::TruncatedResponse {
                 model: self.model.clone(),
                 completion_tokens: response.usage.as_ref().map(|usage| usage.output_tokens),
