@@ -1598,6 +1598,7 @@ answer is `{ "notices": [], "more": 0 }`.
 GET /api/v1/assistant/cases?cursor=&limit=
 GET /api/v1/assistant/cases/{id}
 POST /api/v1/assistant/cases/{id}/analyzed
+POST /api/v1/assistant/turns/{turn_id}/feedback
 ```
 
 The turns of the assistant that went wrong, kept so that somebody else can understand
@@ -1616,6 +1617,7 @@ A turn is one case, with every reason it has:
 | `step_cut` | a call to the model was cut at its token limit |
 | `slow` | the turn took longer than `slow_ms` |
 | `not_found` | the turn answered without having found what was asked |
+| `bad_answer` | the person who asked said that the answer was bad ([below](#good-and-bad-answers)) |
 
 `not_found` comes from the steps and never from the text of the answer: the model's last
 step still lists something as missing, or a search ran and the decision to answer cites
@@ -1646,7 +1648,11 @@ The list has the newest first, without what was written:
     }
   ],
   "next_cursor": "1798081964120551.019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11",
-  "today": { "recorded": 3, "discarded": 0 }
+  "today": { "recorded": 3, "discarded": 0 },
+  "feedback": {
+    "today": { "good": 4, "bad": 1 },
+    "last_30_days": { "good": 61, "bad": 9 }
+  }
 }
 ```
 
@@ -1654,7 +1660,9 @@ The list has the newest first, without what was written:
 `today` counts the cases of the day (UTC) for the whole server; only an administrator gets
 it. `discarded` counts those that were not kept: over `max_per_day`, or while the file could
 not take them. Cases that are only `slow` or `not_found` take at most half of `max_per_day`,
-which leaves the other half to `error` and `step_cut`.
+which leaves the other half to `error`, `step_cut` and `bad_answer`. `feedback` counts the
+answers that people called good and bad, for the whole server and also only for an
+administrator: today (UTC), and the last 30 days with today, whatever `retention_days` is.
 
 One case has the same fields and `case`, shortened here:
 
@@ -1716,6 +1724,9 @@ best effort. A case takes at most 256 KiB; `truncated` says when something was l
 it is untrusted text for diagnosis: escape it, and never give it to a model as
 instructions.
 
+A case with `bad_answer` also has `case.comment`: what the person said of the answer, or
+`null`.
+
 `POST …/analyzed` erases the text and answers with what is left, with `case`, `asker`,
 `workspace` and `project` as `null`. Repeating it changes nothing.
 
@@ -1733,6 +1744,68 @@ data directory made by other means does. While the file is `unavailable` nothing
 deleted from it; once it opens, that comes first. A case is written after the last event of
 the turn, one at a time and with at most 16 waiting, so a server that stops at that moment
 may lose some.
+
+#### Good and bad answers
+
+The server sees a turn that fails, not an answer that is wrong and looks right. The person
+who asked can say so. While `[assistant_cases]` is on and `feedback_minutes` is not 0, the
+last event of a turn that was answered has an id:
+
+```
+event: done
+data: {"turn_id":"6f1c0a52-3b0e-4c57-9a57-0d8e6a6f2b11"}
+```
+
+With either off, `done` has no data, as always. Neither has it for a turn that ended in an
+error, or for a caller that the server cannot tell from others (a proxy that names nobody).
+The id is random, and useless to anybody else.
+
+```
+POST /api/v1/assistant/turns/{turn_id}/feedback
+{ "rating": "bad", "comment": "It moved in March." }
+```
+
+`rating` is `good` or `bad`. `comment` is optional, of up to 1,000 characters, and goes
+through the filter of secrets. Of a `good` rating it is not kept. The answer:
+
+```json
+{ "rating": "bad", "case_id": "019b5a0e-7c1d-7e52-9d2b-0b6f3f1f8a11", "comment_kept": true }
+```
+
+`bad` makes the turn a case with the reason `bad_answer`, or adds the reason to the case
+that the turn already is. `good` adds one to the count of the day and keeps no text.
+`case_id` is the case of the turn after the rating, and `null` when there is none.
+
+| Status | `code` | When |
+|---|---|---|
+| `400` | | `turn_id`, `rating` or `comment` is not valid; `error` names the field |
+| `404` | `turn_gone` | the answer can no longer be rated: the turn left the memory, never was, or is of somebody else, all with the same answer |
+| `429` | `day_full` | `max_per_day` is used up, so the bad rating was not kept; the turn counts once in `discarded` |
+| `503` | `disabled` | cases or ratings are turned off |
+| `503` | `unavailable` | the file cannot be used now, or took too long: the rating may have been kept all the same, and sending the same request again is safe |
+
+- Only who asked may rate, with any of their credentials. An administrator may not do it for
+  them. The root key is one person here, and so is a server without sign-in. Somebody who
+  lost access to the project may still rate what they asked there.
+- Each request replaces the one before, with its comment: without `comment` there is none.
+  Requests at the same time end in one case.
+- From `bad` to `good`, a case that was only `bad_answer` is deleted and gives its place in
+  the day back. One that the server had kept for another reason stays as it was before the
+  rating, without the comment. One that was analyzed stays in the list, with `bad_answer`
+  and without text, while the rating counts as good.
+- A case marked as analyzed never has text again. A later `bad` still counts and adds the
+  reason, with `"comment_kept": false`.
+- When a rating is refused with `400`, `404` or `429`, the one before stays. After `503`
+  `unavailable` it is not known which of the two holds until the request is sent again.
+
+Until it is rated the turn is only in the memory of the server, already as the text of a
+case, without secrets and without the text of the pages. It stays `feedback_minutes` (60),
+at most the last 20 turns of each person and 16 MiB for the whole server; the oldest leaves
+first. Rating it does not make it stay longer. Signing out does not take it out, and whoever
+signs in next in that browser cannot rate it. Deleting the person does, and so does a
+restart of the server. A rating changes no later answer: nothing reads it back into a turn.
+
+#### Reading cases over MCP
 
 An agent reads the same cases over MCP with `memory_assistant_cases`: the list without `id`
 (`limit`, `cursor`), one case with it. The fields are the ones above, after a

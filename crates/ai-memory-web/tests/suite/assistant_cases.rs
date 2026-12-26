@@ -29,14 +29,14 @@ use super::assistant::{
 };
 use crate::{AssistantInputs, Recall, WebMountSpec, split_web_routers_with_assistant};
 
-const ROUTE: &str = "/api/v1/assistant/cases";
-const ASKED: &str = "wherever is the QUESTIONMARKER kept";
+pub(super) const ROUTE: &str = "/api/v1/assistant/cases";
+pub(super) const ASKED: &str = "wherever is the QUESTIONMARKER kept";
 /// Not a real key: it only has the shape of one.
-const PLANTED: &str = "sk-PLANTEDPERSONSECRET0123456789";
-const PAGE_TEXT: &str = "stores its needle in";
+pub(super) const PLANTED: &str = "sk-PLANTEDPERSONSECRET0123456789";
+pub(super) const PAGE_TEXT: &str = "stores its needle in";
 const DAY_US: i64 = 24 * 60 * 60 * 1_000_000;
 
-fn kept() -> CaseSettings {
+pub(super) fn kept() -> CaseSettings {
     CaseSettings {
         enabled: true,
         // No test is slow unless it means to be.
@@ -45,16 +45,16 @@ fn kept() -> CaseSettings {
     }
 }
 
-struct Server {
-    h: Harness,
-    llm: Arc<FakeLlm>,
-    cases: Arc<AssistantCases>,
-    router: Router,
+pub(super) struct Server {
+    pub(super) h: Harness,
+    pub(super) llm: Arc<FakeLlm>,
+    pub(super) cases: Arc<AssistantCases>,
+    pub(super) router: Router,
 }
 
 /// A server that keeps cases, over the people and pages of the assistant's
 /// harness. People can also sign in with an API key.
-async fn server(script: Vec<Value>, settings: CaseSettings) -> Server {
+pub(super) async fn server(script: Vec<Value>, settings: CaseSettings) -> Server {
     let h = harness(Vec::new(), false).await;
     let llm = FakeLlm::new(script);
     let cases = AssistantCases::open(h.data_dir(), settings, Sanitizer::builtin());
@@ -68,7 +68,7 @@ async fn server(script: Vec<Value>, settings: CaseSettings) -> Server {
     }
 }
 
-fn mount(h: &Harness, llm: &Arc<FakeLlm>, cases: Option<Arc<AssistantCases>>) -> Router {
+pub(super) fn mount(h: &Harness, llm: &Arc<FakeLlm>, cases: Option<Arc<AssistantCases>>) -> Router {
     let spec = WebMountSpec {
         enable_api: true,
         web_ui_dir: None,
@@ -118,7 +118,7 @@ fn pepper() -> TokenPepper {
     TokenPepper::new("test-pepper-cases")
 }
 
-async fn api_key(h: &Harness, user: UserId) -> String {
+pub(super) async fn api_key(h: &Harness, user: UserId) -> String {
     let key = ai_memory_store::generate_api_key().unwrap();
     let hash = ai_memory_store::hash_token(&key, &pepper());
     let id = ApiCredentialId::new();
@@ -132,7 +132,7 @@ async fn api_key(h: &Harness, user: UserId) -> String {
 
 /// How a request signs in.
 #[derive(Clone, Copy)]
-enum As<'a> {
+pub(super) enum As<'a> {
     Person(&'a Session),
     /// A session without its CSRF header.
     Forged(&'a Session),
@@ -141,7 +141,7 @@ enum As<'a> {
     Proxy(&'a str),
 }
 
-fn request(method: &str, uri: &str, who: As<'_>, body: Body) -> Request<Body> {
+pub(super) fn request(method: &str, uri: &str, who: As<'_>, body: Body) -> Request<Body> {
     use ai_memory_mcp::human_auth::{CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
     let mut builder = Request::builder()
         .method(method)
@@ -168,7 +168,13 @@ fn request(method: &str, uri: &str, who: As<'_>, body: Body) -> Request<Body> {
     builder.body(body).unwrap()
 }
 
-async fn send(router: &Router, method: &str, uri: &str, who: As<'_>, body: Body) -> (u16, String) {
+pub(super) async fn send(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    who: As<'_>,
+    body: Body,
+) -> (u16, String) {
     let request = request(method, uri, who, body);
     let response = router.clone().oneshot(request).await.unwrap();
     let status = response.status().as_u16();
@@ -179,22 +185,22 @@ async fn send(router: &Router, method: &str, uri: &str, who: As<'_>, body: Body)
     )
 }
 
-async fn get(router: &Router, uri: &str, who: As<'_>) -> (u16, Value) {
+pub(super) async fn get(router: &Router, uri: &str, who: As<'_>) -> (u16, Value) {
     let (status, text) = send(router, "GET", uri, who, Body::empty()).await;
     (status, serde_json::from_str(&text).unwrap())
 }
 
-fn asking(messages: Value) -> Body {
+pub(super) fn asking(messages: Value) -> Body {
     let scope = json!({"workspace": "default", "project": "scratch"});
     Body::from(json!({"messages": messages, "scope": scope}).to_string())
 }
 
-fn asked() -> Body {
+pub(super) fn asked() -> Body {
     asking(json!([{"role": "user", "text": ASKED}]))
 }
 
 /// One turn, whole. Its events.
-async fn ask(s: &Server, who: As<'_>, body: Body) -> Vec<(String, Option<Value>)> {
+pub(super) async fn ask(s: &Server, who: As<'_>, body: Body) -> Vec<(String, Option<Value>)> {
     let (status, text) = send(&s.router, "POST", "/api/v1/assistant/turn", who, body).await;
     assert_eq!(status, 200, "{text}");
     let events = parse_sse(&text);
@@ -204,7 +210,7 @@ async fn ask(s: &Server, who: As<'_>, body: Body) -> Vec<(String, Option<Value>)
 
 /// The list as an administrator has it, once it has `count` cases: they are
 /// written after the turn.
-async fn listed(s: &Server, count: usize) -> Vec<Value> {
+pub(super) async fn listed(s: &Server, count: usize) -> Vec<Value> {
     for _ in 0..250 {
         let (status, body) = get(&s.router, ROUTE, As::Person(&s.h.root)).await;
         assert_eq!(status, 200, "{body}");
@@ -219,7 +225,7 @@ async fn listed(s: &Server, count: usize) -> Vec<Value> {
 }
 
 /// The only case there is, whole.
-async fn the_case(s: &Server) -> Value {
+pub(super) async fn the_case(s: &Server) -> Value {
     let id = id_of(&listed(s, 1).await[0]);
     let (status, body) = get(&s.router, &format!("{ROUTE}/{id}"), As::Person(&s.h.root)).await;
     assert_eq!(status, 200, "{body}");
@@ -239,16 +245,16 @@ async fn nothing_kept(s: &Server) {
     assert_eq!(the_case(s).await["case"]["question"]["text"], "last");
 }
 
-fn id_of(case: &Value) -> String {
+pub(super) fn id_of(case: &Value) -> String {
     case["id"].as_str().unwrap().to_owned()
 }
 
-fn file(s: &Server) -> PathBuf {
+pub(super) fn file(s: &Server) -> PathBuf {
     AssistantCases::path(s.h.data_dir())
 }
 
 /// Whether some file beside the cases, the cases included, has the text.
-fn on_disk(s: &Server, text: &str) -> bool {
+pub(super) fn on_disk(s: &Server, text: &str) -> bool {
     let has = |path: &Path| {
         let bytes = std::fs::read(path).unwrap_or_default();
         let mut windows = bytes.windows(text.len());
@@ -259,20 +265,20 @@ fn on_disk(s: &Server, text: &str) -> bool {
 }
 
 /// Make every case `days` older.
-fn age(s: &Server, days: i64) {
+pub(super) fn age(s: &Server, days: i64) {
     let db = Connection::open(file(s)).unwrap();
     db.execute("UPDATE cases SET at_us = at_us - ?1", [days * DAY_US])
         .unwrap();
 }
 
-fn not_found_script() -> Vec<Value> {
+pub(super) fn not_found_script() -> Vec<Value> {
     vec![
         tool("search", json!({"query": "zzyzx"})),
         answer("", vec![]),
     ]
 }
 
-fn good_script() -> Vec<Value> {
+pub(super) fn good_script() -> Vec<Value> {
     vec![
         tool("read_page", json!({"path": TOPIC})),
         answer("", vec![&format!("default/scratch/{TOPIC}")]),
@@ -661,7 +667,7 @@ async fn no_secret_page_text_or_image_reaches_the_file() {
 }
 
 /// A page whose every piece is found nowhere else.
-fn long_page(lines: usize) -> String {
+pub(super) fn long_page(lines: usize) -> String {
     (0..lines)
         .map(|line| format!("- Item {line} \"q{line}\" of the page, kept in shelf {line}.\n"))
         .collect()
@@ -669,7 +675,7 @@ fn long_page(lines: usize) -> String {
 
 /// The first piece of the page over 20 characters that some file has, as it is or
 /// as JSON writes it, up to three times over.
-fn page_on_disk(s: &Server, page: &str) -> Option<String> {
+pub(super) fn page_on_disk(s: &Server, page: &str) -> Option<String> {
     let folder = std::fs::read_dir(file(s).parent().unwrap()).unwrap();
     let mut kept = String::new();
     for entry in folder {

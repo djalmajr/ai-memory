@@ -9,14 +9,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ai_memory_core::{
-    ActorContext, ApiCredentialId, IdentityKey, NewUser, Sanitizer, UNTRUSTED_MEMORY_NOTICE,
-    UserId, UserRole,
+    ActorContext, ApiCredentialId, AuthLevel, IdentityKey, NewUser, Sanitizer,
+    UNTRUSTED_MEMORY_NOTICE, UserId, UserRole,
 };
 use ai_memory_mcp::auth::{AuthState, require_bearer};
 use ai_memory_mcp::{AiMemoryServer, McpToolProfile};
 use ai_memory_store::assistant_cases::{
     AssistantCases, CASE_MAX_BYTES, CaseDraft, CaseMessage, CaseOwner, CaseReason, CaseSettings,
-    CaseStep,
+    CaseStep, CaseVoter, Rating,
 };
 use ai_memory_store::{Store, TokenPepper};
 use ai_memory_web::{AssistantInputs, Recall, WebMountSpec, split_web_routers_with_assistant};
@@ -330,6 +330,7 @@ async fn the_tool_answers_each_person_what_the_routes_answer_them() {
         assert_eq!(ids, sees, "{name}");
         // The count of the whole server is for who administers it.
         assert_eq!(list.get("today").is_some(), sees.len() == 3, "{name}");
+        assert_eq!(list.get("feedback").is_some(), sees.len() == 3, "{name}");
         assert!(!list.to_string().contains("QUESTIONMARKER"), "{name}");
         list.as_object_mut().unwrap().remove("security_notice");
         assert_eq!((200, list), route(&s, who, "").await, "{name}");
@@ -700,4 +701,48 @@ async fn a_wrong_argument_is_refused_by_its_name() {
     // The same UUID in capitals is the same case.
     let case = read(&s, who, json!({"id": id.to_uppercase()})).await;
     assert_eq!(case["id"], json!(id));
+}
+
+// ---------------------------------------------------------------------------
+// What a person said of the answer
+// ---------------------------------------------------------------------------
+
+/// The tool has the case of a bad answer with its comment, behind the notice, and only
+/// an administrator has the counts.
+#[tokio::test]
+async fn a_bad_answer_comes_with_what_the_person_said() {
+    let s = serving().await;
+    let cases = s.cases.as_ref().unwrap();
+    let asked = CaseDraft {
+        reasons: Vec::new(),
+        ..draft(Some(CaseOwner::user(s.alice)), "asked")
+    };
+    let voter = CaseVoter::of_caller(Some(AuthLevel::User), Some(s.alice), None).unwrap();
+    let mut turns = Vec::new();
+    for _ in 0..2 {
+        turns.push(
+            cases
+                .remember(asked.clone(), voter.clone())
+                .unwrap()
+                .turn_id,
+        );
+    }
+    let good = cases.rate(voter.clone(), turns.remove(0), Rating::Good, None);
+    good.await.unwrap();
+    let bad = cases.rate(voter, turns.remove(0), Rating::Bad, Some(HOSTILE.into()));
+    bad.await.unwrap();
+
+    let list = read(&s, As::Key(&s.alice_key), json!({})).await;
+    assert_eq!(list["cases"].as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list["cases"][0]["reasons"], json!(["bad_answer"]));
+    assert!(list.get("feedback").is_none(), "{list}");
+    assert!(!list.to_string().contains(HOSTILE), "{list}");
+    let one = json!({"id": list["cases"][0]["id"]});
+    let case = read(&s, As::Key(&s.alice_key), one).await;
+    assert_eq!(case["case"]["comment"], HOSTILE);
+    assert_eq!(case["security_notice"], UNTRUSTED_MEMORY_NOTICE);
+    let all = read(&s, As::Key(ROOT_KEY), json!({})).await;
+    let one_of_each = json!({"good": 1, "bad": 1});
+    let feedback = json!({"today": one_of_each, "last_30_days": one_of_each});
+    assert_eq!(all["feedback"], feedback);
 }

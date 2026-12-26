@@ -54,6 +54,17 @@ project, and the administrators can read it, no ai-memory backup includes it,
 and the server puts nothing of it in search or in a prompt of its own
 ([`docs/frontend-api.md`](docs/frontend-api.md#423-assistant-cases)).
 
+With it on, a turn that was answered also stays in the memory of the server for
+`feedback_minutes` (60), so that the person who asked can say whether the answer was
+good. It went through the same filter, it is on no disk, and at most 20 turns of
+each person and 16 MiB in all are there. A bad rating writes the turn as a case, with
+the comment of the person, which follows every rule above; a good one adds one to a
+count and keeps no text. Changing it to good deletes the comment, and the case when
+it had no other reason. The memory loses the turn when the time ends, when its
+person is deleted, when its case is marked as analyzed (the text) and when the
+server stops, but not when the person signs out. `feedback_minutes = 0` turns this
+off.
+
 With it on, an agent reads the same cases, with the key of a person and as far
 as that person may, through the MCP tool `memory_assistant_cases`. From there the
 text of the case goes to the provider of that agent's model and stays in the
