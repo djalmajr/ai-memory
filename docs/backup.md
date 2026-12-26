@@ -192,7 +192,8 @@ cadence):
    $TARBALL_DIR/ai-memory-$(date +%F).tar.gz` so SQLite is copied through its
    online backup API rather than racing the live WAL. Models are not included;
    redownload them after recovery. Neither are the assistant's cases (`cases/`),
-   which must not outlast their period.
+   which must not outlast their period, nor the decisions that projects of one name
+   are different (`decisions/`): without them the notice about the name comes back.
 6. Rotate old tarballs and old script logs on a retention window (30 days by
    default).
 

@@ -750,6 +750,10 @@ prunable rather than only after it ages in place.
 * `<data_dir>/cases/assistant-cases.sqlite`: the turns of the web assistant that
   went wrong, with a schema of its own. Only on a server that turned
   `[assistant_cases]` on; backups leave it out and `reset` wipes it.
+* `<data_dir>/decisions/distinct-projects.json`: the projects of one name that an
+  administrator said are different, as pairs of ids
+  ([details](frontend-api.md#projects-that-are-different)). The writer actor makes
+  every change to it. Backups leave it out and `reset` wipes it.
 * `<data_dir>/logs/`: rolling daily `tracing` output.
 * `<data_dir>/models/`: cached local embedding models (`all-MiniLM-L6-v2`
   default, `intfloat/multilingual-e5-small`, `BAAI/bge-small-en-v1.5`) and the

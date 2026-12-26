@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use ai_memory_core::{ActorContext, AuthLevel, AuthorizedViewer, OwnerFilter, ProjectId};
 use ai_memory_llm::{ProviderHealthSnapshot, ProviderHealthStatus};
+use ai_memory_store::distinct_projects::DistinctPairs;
 use ai_memory_store::{
     AccessQuestion, DerivedIndexStatus, FailedSummaries, MISSING_EMBEDDINGS_COUNTED,
     MissingEmbeddings, NoticeProject, Overdue, ProjectAccess, ProjectBacklog, ProjectLint,
@@ -381,6 +382,13 @@ async fn shown_to(
         .reader
         .projects_admitting(reader.caller, questions)
         .await?;
+    // Read on every answer and never kept with what was measured, so a decision
+    // counts from the next one on.
+    let shares_a_name = found.iter().any(|one| matches!(one, Found::SharedName(_)));
+    let distinct = match &state.distinct_projects {
+        Some(distinct) if shares_a_name => distinct.pairs().await,
+        _ => DistinctPairs::default(),
+    };
     let mut shown = Vec::new();
     let mut named = HashSet::new();
     for one in found {
@@ -414,6 +422,9 @@ async fn shown_to(
                 // that this person may not read.
                 let same: Vec<ProjectId> =
                     visible.iter().map(|one| one.project.project_id).collect();
+                if distinct.all_distinct(visible[0].project.workspace_id, &same) {
+                    continue;
+                }
                 if !named.insert(same) {
                     continue;
                 }
@@ -497,13 +508,14 @@ fn shared_name_notice(name: &str, namesakes: &[&SharedNameProject]) -> Notice {
         .iter()
         .map(|one| one.project.project.as_str())
         .collect();
+    let ids: Vec<ProjectId> = namesakes.iter().map(|one| one.project.project_id).collect();
     let mut notice = Notice::new(
         NoticeKind::SharedProjectName,
         Severity::Warning,
         namesakes.len() as u64,
         &problem,
     )
-    .with(json!({ "name": name, "projects": names }));
+    .with(json!({ "name": name, "projects": names, "project_ids": ids }));
     let workspace = &namesakes[0].project.workspace;
     notice.workspace = Some(workspace.clone());
     match merge_of(namesakes) {

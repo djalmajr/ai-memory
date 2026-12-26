@@ -1511,7 +1511,11 @@ configured. Sign-in is the one of the other assistant routes. The assistant answ
         "id": "merge_project",
         "arguments": { "workspace": "default", "from": "<project id>", "into": "<project id>" }
       },
-      "params": { "name": "api", "projects": ["api-old", "acme-api"] }
+      "params": {
+        "name": "api",
+        "projects": ["api-old", "acme-api"],
+        "project_ids": ["<project id>", "<project id>"]
+      }
     }
   ],
   "more": 0
@@ -1536,7 +1540,7 @@ names in `params`, `workspace` and `project` come from people: escape them.
 | `failed_summaries` | `warning` | sessions | `days`, `last_failed_at` | administrator |
 | `missing_embeddings` | `warning` | pages, counted up to 1000 for each project | `projects`: how many projects it counts, `failed`, `at_least`: whether a count stopped at 1000 | administrator |
 | `reclaimable_space` | `suggestion` | 1 | `reclaimable_bytes`, `database_bytes` | administrator |
-| `shared_project_name` | `warning` | projects | `name`, `projects` | who may read two or more of them, and only with those |
+| `shared_project_name` | `warning` | projects | `name`, `projects`, and `project_ids` in the same order | who may read two or more of them, and only with those |
 | `waiting_messages` | `warning` | messages | `days` | who may read the project |
 | `waiting_handoffs` | `suggestion` | handoffs | `days` | who may read the project, and only their own and shared ones |
 | `waiting_proposals` | `suggestion` | proposals | `days` | who may write the project |
@@ -1591,6 +1595,74 @@ administrator gets the notices of projects and none of the server.
 
 The limits are in [`[notices]`](config-properties.md). With `enabled = false` the
 answer is `{ "notices": [], "more": 0 }`.
+
+#### Projects that are different
+
+```
+GET /api/v1/assistant/notices/distinct-projects
+POST /api/v1/assistant/notices/distinct-projects
+DELETE /api/v1/assistant/notices/distinct-projects
+```
+
+When the projects of a `shared_project_name` really are different, an administrator
+says so once with `POST`, and nobody gets the notice again. `DELETE` with the same body
+takes it back.
+
+```json
+{ "workspace_id": "<workspace id>", "project_ids": ["<project id>", "<project id>"] }
+```
+
+`project_ids` has from 2 to 10 ids, such as the ones in the `params` of the notice, and
+the decision is about every pair among them. The answer is `{ "changed": 1 }`: how many
+pairs were not like that before. Repeating a request is safe: it changes nothing and
+keeps who decided first, and when.
+
+`GET` lists the decisions, one for each pair, the newest first:
+
+```json
+{
+  "decisions": [
+    {
+      "workspace_id": "<workspace id>",
+      "workspace": "default",
+      "project_ids": ["<project id>", "<project id>"],
+      "projects": ["acme-api", "beta-api"],
+      "decided_by": "root",
+      "decided_at": "2026-12-26T15:04:05.120551Z"
+    }
+  ]
+}
+```
+
+The names are the current ones. `decided_by` is `null` when the server does not know who
+it was, or when that user was deleted.
+
+The notice stops for a person when every pair among the projects they may read under that
+name was decided on. A new project with the same name brings it back, with all of them.
+A decision counts from the next answer on, also for the assistant's `notices` tool, and
+does not wait for the 30 seconds above. It is about the ids, so a rename keeps it. It only
+quiets the notice: the name stays ambiguous for whoever uses it alone, and the projects can
+still be merged. A pair stops counting when one of its projects is merged into another,
+deleted, or moved to another workspace; it is no longer listed, and it leaves the file at
+the next change.
+
+All three routes are for whoever may run `/admin/merge-project`, and refuse the others as it
+does: an administrator signed in to the browser or the root bearer, and never the API key of
+a person. `POST` and `DELETE` need the CSRF header of a browser session, and go to the audit log
+as `mark_distinct_projects` and `unmark_distinct_projects` when they change something.
+
+| Status | When |
+|---|---|
+| `400` | fewer than 2 ids or more than 10, a repeated or invalid id, or projects outside `workspace_id` |
+| `404` | a project that does not exist or that the caller may not see, with one answer for both; a reserved scope and a private profile get it too |
+| `409` | the file would have more than 1,000 pairs |
+| `503`, with `"code": "unavailable"` | the file cannot be read or written |
+
+The decisions are in `decisions/distinct-projects.json` in the data directory, readable
+only by the account of the server. A file that is damaged, too large, a link, or from a
+newer version counts as no decision: the notices come back, the log says why once, and no
+request writes over it. Repair or remove it by hand. Losing it only brings the notices
+back. `ai-memory backup` leaves it out and `reset` wipes it.
 
 ### 4.23 Assistant cases
 

@@ -59,6 +59,9 @@ pub struct WebState {
     /// Where the turns of the assistant that go wrong are kept. `None` (the
     /// default) keeps none.
     pub assistant_cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
+    /// Which projects of one name an administrator said are different. `None`
+    /// when the host did not wire it: its routes then answer `503`.
+    pub distinct_projects: Option<ai_memory_store::distinct_projects::DistinctProjects>,
     /// Process-side sources for the root-only health page. `None` when the
     /// host did not wire them (the page then says so).
     pub health: Option<Arc<HealthSources>>,
@@ -85,6 +88,7 @@ impl WebState {
             image_uploads: Slots::new(IMAGE_UPLOADS),
             image_upload_limit: IMAGE_UPLOAD_LIMIT,
             assistant_cases: None,
+            distinct_projects: None,
             health: None,
             notice_settings: NoticeSettings::default(),
             notices: NoticeCache::default(),
@@ -146,6 +150,16 @@ impl WebState {
         cases: Option<Arc<ai_memory_store::assistant_cases::AssistantCases>>,
     ) -> Self {
         self.assistant_cases = cases;
+        self
+    }
+
+    /// Use the decisions about projects that share a name.
+    #[must_use]
+    pub fn with_distinct_projects(
+        mut self,
+        distinct: Option<ai_memory_store::distinct_projects::DistinctProjects>,
+    ) -> Self {
+        self.distinct_projects = distinct;
         self
     }
 

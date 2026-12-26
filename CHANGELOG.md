@@ -12,6 +12,15 @@ version in [`docs/changelog/`](docs/changelog/):
 ## [Unreleased]
 
 ### Added
+- An administrator can say once that projects of one name are different, and the
+  `shared_project_name` notice stops for everybody: `POST
+  /api/v1/assistant/notices/distinct-projects` with the `workspace_id` and from 2 to 10
+  `project_ids`, which the notice now has in its `params`. `DELETE` takes it back and
+  `GET` lists the decisions. Another project with the same name brings the notice back,
+  and a rename does not. The name stays ambiguous and the projects can still be merged.
+  The decisions are in `decisions/distinct-projects.json` in the data directory, which
+  backups leave out and `reset` wipes. A cross-origin UI that the operator allows may now
+  send `DELETE` to `/api/v1`. (#92)
 - The server can keep the turns of the web assistant that go wrong, so that
   somebody else can understand and repeat them. Off by default; the new
   `[assistant_cases]` section (`AI_MEMORY_ASSISTANT_CASES__<KEY>`) turns it on.

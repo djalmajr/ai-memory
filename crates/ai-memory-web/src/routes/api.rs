@@ -120,6 +120,12 @@ pub(crate) fn build(state: Arc<WebState>) -> Router {
             axum::routing::get(super::assistant_notices::notices_handler),
         )
         .route(
+            "/assistant/notices/distinct-projects",
+            axum::routing::get(super::distinct_projects::list_handler)
+                .post(super::distinct_projects::mark_handler)
+                .delete(super::distinct_projects::unmark_handler),
+        )
+        .route(
             "/assistant/cases",
             axum::routing::get(super::assistant_cases::list_handler),
         )

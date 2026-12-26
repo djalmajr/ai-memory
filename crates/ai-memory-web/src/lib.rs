@@ -35,10 +35,12 @@
 //! `GET /api/v1/assistant/status` (whether the `QueryAnswer` LLM is wired),
 //! `GET /api/v1/assistant/operations` (the operations the caller may confirm),
 //! `GET /api/v1/assistant/notices` (the problems the server measured that the
-//! caller may see) and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
+//! caller may see), `GET`, `POST` and `DELETE
+//! /api/v1/assistant/notices/distinct-projects` (which projects of one name an
+//! administrator said are different) and `POST /api/v1/assistant/turn` (a grant-scoped read-only tool loop
 //! answered as SSE), plus `POST /api/v1/assistant/transcribe` (a recording
-//! turned into text by the operator's speech service). It intentionally does
-//! not expose write/admin operations. `clippy.toml` in this crate forbids the
+//! turned into text by the operator's speech service). Those decisions are the
+//! only admin write here; the others are on `/admin`. `clippy.toml` in this crate forbids the
 //! `Wiki` write and destructive methods, keeping wiki mutations outside this
 //! surface.
 //!

@@ -26,6 +26,7 @@ use ai_memory_mcp::{
     public_auth_router, require_dual_auth, session_auth_router,
 };
 use ai_memory_store::assistant_cases::{AssistantCases, CaseSettings};
+use ai_memory_store::distinct_projects::DistinctProjects;
 use ai_memory_store::{
     ReaderPool, Store, TokenPepper, WriterHandle, hash_session_secret, hash_token,
 };
@@ -2485,6 +2486,10 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     cases: assistant_cases
                         .clone()
                         .filter(|cases| cases.settings().enabled),
+                    distinct_projects: Some(DistinctProjects::new(
+                        &config.data_dir,
+                        store.writer.clone(),
+                    )),
                 },
                 WebMountSpec {
                     enable_api: args.enable_api,

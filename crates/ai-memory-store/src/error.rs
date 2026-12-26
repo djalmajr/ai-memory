@@ -194,6 +194,11 @@ pub enum StoreError {
     #[error("the assistant cases file is unavailable")]
     AssistantCasesUnavailable,
 
+    /// The file of the projects said to be different cannot be read or written.
+    /// It was left as it is.
+    #[error("the file of the projects said to be different cannot be used: {0}")]
+    DistinctProjectsUnavailable(String),
+
     /// A `spawn_blocking` task panicked or was cancelled.
     #[error("reader pool task did not complete: {0}")]
     PoolPanic(String),

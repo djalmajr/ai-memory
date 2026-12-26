@@ -373,7 +373,7 @@ async fn opened(
 }
 
 /// The routes have nothing to answer from, with the code that says why.
-fn not_now(code: &str, message: &str) -> Response {
+pub(super) fn not_now(code: &str, message: &str) -> Response {
     let body = json!({ "error": message, "code": code });
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }

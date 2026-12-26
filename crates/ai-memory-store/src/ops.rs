@@ -8734,7 +8734,7 @@ fn audit(
 /// destructive batch can record what it did (e.g. the observation prune's
 /// deleted-row count) instead of leaving a gap only inferable from timestamps.
 #[allow(clippy::too_many_arguments)]
-fn audit_with_detail(
+pub(crate) fn audit_with_detail(
     tx: &rusqlite::Transaction<'_>,
     op: &str,
     workspace_id: Option<&[u8; 16]>,

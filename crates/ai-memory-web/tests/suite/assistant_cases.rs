@@ -87,6 +87,17 @@ fn mount(h: &Harness, llm: &Arc<FakeLlm>, cases: Option<Arc<AssistantCases>>) ->
         cases,
         ..AssistantInputs::default()
     };
+    let reader = h.store.reader.clone();
+    let split =
+        split_web_routers_with_assistant(true, reader, h.wiki.clone(), None, inputs, spec).unwrap();
+    split.protected.layer(axum::middleware::from_fn_with_state(
+        auth_of(h),
+        require_dual_auth,
+    ))
+}
+
+/// The sign-in of a server with people, keys and an identity proxy.
+pub(super) fn auth_of(h: &Harness) -> Arc<AuthState> {
     let (reader, writer) = (h.store.reader.clone(), h.store.writer.clone());
     let auth = AuthState::new(Some(ROOT_BEARER.into()))
         .with_root_actor(ActorContext {
@@ -106,19 +117,14 @@ fn mount(h: &Harness, llm: &Arc<FakeLlm>, cases: Option<Arc<AssistantCases>>) ->
             trusted_proxy_cidrs: Vec::new(),
             limiter: Arc::new(LoginLimiter::default()),
         });
-    let split =
-        split_web_routers_with_assistant(true, reader, h.wiki.clone(), None, inputs, spec).unwrap();
-    split.protected.layer(axum::middleware::from_fn_with_state(
-        Arc::new(auth),
-        require_dual_auth,
-    ))
+    Arc::new(auth)
 }
 
 fn pepper() -> TokenPepper {
     TokenPepper::new("test-pepper-cases")
 }
 
-async fn api_key(h: &Harness, user: UserId) -> String {
+pub(super) async fn api_key(h: &Harness, user: UserId) -> String {
     let key = ai_memory_store::generate_api_key().unwrap();
     let hash = ai_memory_store::hash_token(&key, &pepper());
     let id = ApiCredentialId::new();
@@ -132,16 +138,17 @@ async fn api_key(h: &Harness, user: UserId) -> String {
 
 /// How a request signs in.
 #[derive(Clone, Copy)]
-enum As<'a> {
+pub(super) enum As<'a> {
     Person(&'a Session),
     /// A session without its CSRF header.
     Forged(&'a Session),
     Key(&'a str),
     /// A person the identity proxy names.
     Proxy(&'a str),
+    Nobody,
 }
 
-fn request(method: &str, uri: &str, who: As<'_>, body: Body) -> Request<Body> {
+pub(super) fn request(method: &str, uri: &str, who: As<'_>, body: Body) -> Request<Body> {
     use ai_memory_mcp::human_auth::{CSRF_COOKIE, CSRF_HEADER, SESSION_COOKIE};
     let mut builder = Request::builder()
         .method(method)
@@ -164,6 +171,7 @@ fn request(method: &str, uri: &str, who: As<'_>, body: Body) -> Request<Body> {
                 .header(header::AUTHORIZATION, format!("Bearer {PROXY_BEARER}"))
                 .header("x-memory-actor-user", name);
         }
+        As::Nobody => {}
     }
     builder.body(body).unwrap()
 }
