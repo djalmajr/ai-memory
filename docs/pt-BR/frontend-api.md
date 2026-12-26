@@ -1765,7 +1765,7 @@ turno depois da avaliação, e `null` quando não há nenhum.
 | `404` | `turn_gone` | não dá mais para avaliar esta resposta: o turno saiu da memória, nunca existiu ou é de outra pessoa, tudo com a mesma resposta |
 | `429` | `day_full` | `max_per_day` acabou, e a avaliação ruim não foi guardada; o turno conta uma vez em `discarded` |
 | `503` | `disabled` | os casos ou a avaliação estão desligados |
-| `503` | `unavailable` | o arquivo não pode ser usado agora; a mesma requisição pode ser enviada de novo |
+| `503` | `unavailable` | o arquivo não pode ser usado agora, ou demorou demais: a avaliação pode ter sido gravada mesmo assim, e repetir a mesma requisição é seguro |
 
 - Só quem perguntou avalia, com qualquer credencial sua. Um administrador não avalia por
   ela. A chave raiz é uma pessoa só aqui, assim como um servidor sem autenticação. Quem
@@ -1774,10 +1774,12 @@ turno depois da avaliação, e `null` quando não há nenhum.
   Requisições ao mesmo tempo terminam num caso só.
 - De `bad` para `good`, um caso que era só `bad_answer` é excluído e devolve o lugar no dia.
   Um que o servidor já tinha guardado por outro motivo volta a ser o que era antes da
-  avaliação, sem o comentário.
+  avaliação, sem o comentário. Um que já foi analisado continua na lista, com `bad_answer`
+  e sem texto, enquanto a avaliação conta como boa.
 - Um caso marcado como analisado nunca mais tem texto. Um `bad` posterior ainda conta e
   acrescenta o motivo, com `"comment_kept": false`.
-- Quando uma avaliação é recusada, a anterior continua valendo.
+- Quando uma avaliação é recusada com `400`, `404` ou `429`, a anterior continua valendo.
+  Depois de um `503` `unavailable`, só repetindo a requisição se sabe qual das duas vale.
 
 Até ser avaliado, o turno está só na memória do servidor, já como o texto de um caso, sem
 segredos e sem o texto das páginas. Ele fica `feedback_minutes` (60), com no máximo os

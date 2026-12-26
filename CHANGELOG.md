@@ -41,7 +41,7 @@ version in [`docs/changelog/`](docs/changelog/):
   bad answer counts in `max_per_day`, and the person is told when the day is full. An
   administrator sees how many were good and bad, today and in the last 30 days, in the
   list of the routes and of `memory_assistant_cases`. The file of the cases is brought
-  up to date when it opens, with the cases it has. (#NNN)
+  up to date when it opens, with the cases it has. (#91)
 - An agent can read those cases over MCP and look for the cause without asking the
   person for the question again. `memory_assistant_cases` lists them (`limit`,
   `cursor`) or reads one (`id`), with the fields of the routes and by the same rule: a

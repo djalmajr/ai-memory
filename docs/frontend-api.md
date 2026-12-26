@@ -1782,7 +1782,7 @@ that the turn already is. `good` adds one to the count of the day and keeps no t
 | `404` | `turn_gone` | the answer can no longer be rated: the turn left the memory, never was, or is of somebody else, all with the same answer |
 | `429` | `day_full` | `max_per_day` is used up, so the bad rating was not kept; the turn counts once in `discarded` |
 | `503` | `disabled` | cases or ratings are turned off |
-| `503` | `unavailable` | the file cannot be used now; the same request may be sent again |
+| `503` | `unavailable` | the file cannot be used now, or took too long: the rating may have been kept all the same, and sending the same request again is safe |
 
 - Only who asked may rate, with any of their credentials. An administrator may not do it for
   them. The root key is one person here, and so is a server without sign-in. Somebody who
@@ -1791,10 +1791,12 @@ that the turn already is. `good` adds one to the count of the day and keeps no t
   Requests at the same time end in one case.
 - From `bad` to `good`, a case that was only `bad_answer` is deleted and gives its place in
   the day back. One that the server had kept for another reason stays as it was before the
-  rating, without the comment.
+  rating, without the comment. One that was analyzed stays in the list, with `bad_answer`
+  and without text, while the rating counts as good.
 - A case marked as analyzed never has text again. A later `bad` still counts and adds the
   reason, with `"comment_kept": false`.
-- When a rating is refused, the one before stays.
+- When a rating is refused with `400`, `404` or `429`, the one before stays. After `503`
+  `unavailable` it is not known which of the two holds until the request is sent again.
 
 Until it is rated the turn is only in the memory of the server, already as the text of a
 case, without secrets and without the text of the pages. It stays `feedback_minutes` (60),

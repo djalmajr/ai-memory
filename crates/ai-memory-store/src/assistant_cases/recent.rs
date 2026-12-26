@@ -137,13 +137,51 @@ impl Recent {
         }
     }
 
-    /// What a vote did, if the turn is still here.
-    pub(super) fn voted(&mut self, id: &str, votes: Votes) {
-        self.change(|entry| entry.id == id, |recent| recent.votes = votes);
+    /// What a vote did, if the turn is still here. `before` is the mark of being left
+    /// out that the vote started from. The day in which the turn was counted as left
+    /// out meanwhile, when the vote gave it another place.
+    pub(super) fn voted(
+        &mut self,
+        id: &str,
+        before: Option<String>,
+        mut votes: Votes,
+    ) -> Option<String> {
+        let mut twice = None;
+        self.change(
+            |entry| entry.id == id,
+            |recent| {
+                let now = recent.votes.discarded_on.take();
+                if now != before {
+                    if votes.recorded_on.is_some() || votes.discarded_on.is_some() {
+                        twice = now;
+                    } else {
+                        votes.discarded_on = now;
+                    }
+                }
+                recent.votes = votes;
+            },
+        );
+        twice
     }
 
-    /// The case has no place in the day. Whether the turn was already counted as
-    /// left out, by a vote.
+    /// Mark a turn that found no way into the file. Whether it is to be counted: a
+    /// vote may have made its case, or counted it as left out.
+    pub(super) fn leave_out(&mut self, case: &str, day: &str) -> bool {
+        let mut counts = true;
+        self.change(
+            |entry| entry.recent.turn.case_id == case,
+            |recent| {
+                let votes = &mut recent.votes;
+                counts = votes.recorded_on.is_none() && votes.discarded_on.is_none();
+                if counts {
+                    votes.discarded_on = Some(day.to_owned());
+                }
+            },
+        );
+        counts
+    }
+
+    /// The case has no place in the day.
     pub(super) fn discarded(&mut self, case: &str, day: &str) {
         self.change(
             |entry| entry.recent.turn.case_id == case,
@@ -315,6 +353,37 @@ mod tests {
         assert!(!keep(&mut recent, "late", "id:1", 10, now));
         // The name may be of somebody new.
         assert!(keep(&mut recent, "late", "actor:1", 10, now));
+    }
+
+    /// A turn is left out while a vote on it is being written. Whichever place the
+    /// vote gave it, it is counted once.
+    #[test]
+    fn a_turn_left_out_during_a_vote_has_one_place() {
+        let day = |name: &str| Some(name.to_owned());
+        for (recorded_on, discarded_on, twice, mark) in [
+            (day("vote"), None, day("queue"), None),
+            (None, day("vote"), day("queue"), day("vote")),
+            // A good one gives no place, so the mark stays for the next.
+            (None, None, None, day("queue")),
+        ] {
+            let (mut recent, now) = (Recent::new(HOUR), Timestamp::now());
+            keep(&mut recent, "one", "alice", 10, now);
+            let before = recent.of("one", &voter("alice"), now).unwrap().votes;
+            assert!(recent.leave_out("case-one", "queue"));
+            assert!(!recent.leave_out("case-one", "queue"), "only once");
+            let votes = Votes {
+                counted: None,
+                recorded_on: recorded_on.clone(),
+                discarded_on,
+            };
+            assert_eq!(recent.voted("one", before.discarded_on, votes), twice);
+            let after = recent.of("one", &voter("alice"), now).unwrap().votes;
+            assert_eq!((after.recorded_on, after.discarded_on), (recorded_on, mark));
+            assert!(!recent.leave_out("case-one", "later"), "it has its place");
+        }
+        // One that nobody may rate any more is counted, and nothing is marked.
+        let mut recent = Recent::new(HOUR);
+        assert!(recent.leave_out("case-gone", "queue"));
     }
 
     #[test]

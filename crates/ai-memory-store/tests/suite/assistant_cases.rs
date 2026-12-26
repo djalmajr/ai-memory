@@ -656,3 +656,397 @@ async fn the_sweep_takes_the_turns_in_memory_of_who_is_gone() {
     }
     assert_eq!(all(&cases).await.cases.len(), 1);
 }
+
+/// The place of a turn in the counts of the day, `(recorded, discarded)`.
+async fn places(cases: &AssistantCases) -> (i64, i64) {
+    cases.settle().await;
+    let today = all(cases).await.today;
+    (today.recorded, today.discarded)
+}
+
+/// A turn that the server kept and that its person may rate.
+fn kept_turn(cases: &AssistantCases) -> (CaseDraft, Rateable) {
+    let turn = draft(Timestamp::now());
+    let rateable = cases.remember(turn.clone(), voter("alice")).unwrap();
+    (turn, rateable)
+}
+
+/// A full day leaves a turn out once, whether the vote or the server comes first.
+#[tokio::test]
+async fn a_turn_that_a_full_day_leaves_out_is_counted_once() {
+    for vote_first in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = CaseSettings {
+            max_per_day: 1,
+            ..KEPT
+        };
+        let cases = open(tmp.path(), settings);
+        cases.submit(draft(Timestamp::now()));
+        assert_eq!(places(&cases).await, (1, 0));
+        let (turn, rateable) = kept_turn(&cases);
+        if vote_first {
+            let rated = rate(&cases, "alice", &rateable, Rating::Bad).await;
+            assert_eq!(rated, Rated::DayFull);
+        }
+        cases.submit_rateable(turn, &rateable);
+        assert_eq!(places(&cases).await, (1, 1));
+        let rated = rate(&cases, "alice", &rateable, Rating::Bad).await;
+        assert_eq!(rated, Rated::DayFull);
+        assert_eq!(places(&cases).await, (1, 1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A server that falls
+// ---------------------------------------------------------------------------
+
+/// Every file beside the cases, the cases included, as text.
+fn folder_text(folder: &Path) -> String {
+    let cases = AssistantCases::path(folder);
+    let entries = std::fs::read_dir(cases.parent().unwrap()).unwrap();
+    let mut text = String::new();
+    for entry in entries {
+        let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+        text.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    text
+}
+
+/// The file has the size its database says, and nothing is beside it.
+fn exact(folder: &Path) -> bool {
+    let path = AssistantCases::path(folder);
+    let files = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+    let db = Connection::open(&path).unwrap();
+    let size = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
+    let size: u64 = db.query_row(size, [], |row| row.get(0)).unwrap();
+    files == 1 && std::fs::metadata(path).unwrap().len() == size
+}
+
+const ERASED: &str = "ERASEDTEXT ";
+
+/// The four ways a text leaves the file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    GoodVote,
+    Analyzed,
+    Period,
+    Person,
+}
+
+/// A file as a server leaves it that falls right after the commit that erased a case:
+/// the database is without it, and the pages it gave back are still past its end. The
+/// case of somebody else stays.
+async fn fallen(folder: &Path, way: Way) {
+    let store = Store::open(folder).unwrap();
+    let cases = open(folder, KEPT);
+    let id = UserId::new();
+    let person = CaseOwner::user(id);
+    let mut stays = draft(Timestamp::now());
+    stays.question.text = "STAYS".into();
+    cases.submit(stays);
+    cases.settle().await;
+    let mut erased = draft(Timestamp::now());
+    erased.owner = (way == Way::Person).then_some(person);
+    erased.question.text = ERASED.repeat(4_000);
+    erased.reasons = Vec::new();
+    let turn = cases.remember(erased, voter("alice")).unwrap();
+    let rated = cases.rate(voter("alice"), turn.turn_id.clone(), Rating::Bad, None);
+    let Rated::Kept { case_id, .. } = rated.await.unwrap() else {
+        panic!("not kept");
+    };
+    let case_id = case_id.unwrap();
+    let path = AssistantCases::path(folder);
+    if way == Way::Period {
+        let long_ago = Timestamp::now() - SignedDuration::from_hours(24 * 31);
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE cases SET at_us = ?1 WHERE id = ?2",
+            (long_ago.as_microsecond(), &case_id),
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    match way {
+        Way::GoodVote => {
+            rate(&cases, "alice", &turn, Rating::Good).await;
+        }
+        Way::Analyzed => {
+            let marked = cases.mark_analyzed(CaseAccess::All, case_id).await;
+            assert!(marked.unwrap().is_some());
+        }
+        Way::Period => cases.sweep(&store.reader).await.unwrap(),
+        Way::Person => cases.forget_user(id, "alice").await.unwrap(),
+    }
+    drop(cases);
+    let mut after = std::fs::read(&path).unwrap();
+    assert!(!folder_text(folder).contains(ERASED), "{way:?}");
+    let end = after.len();
+    after.extend(&before[end..]);
+    std::fs::write(&path, after).unwrap();
+    assert!(folder_text(folder).contains(ERASED), "{way:?}");
+}
+
+/// What is left of the case that nobody erased.
+async fn stays(cases: &AssistantCases) -> bool {
+    let page = all(cases).await;
+    let mut found = 0;
+    for case in page.cases {
+        let case = cases.get(CaseAccess::All, case.id).await.unwrap().unwrap();
+        let text = case.case.map(|case| case["question"]["text"].clone());
+        found += usize::from(text.is_some_and(|text| text == "STAYS"));
+    }
+    found == 1
+}
+
+/// Whichever way a text was erased, the next start takes what the fall left of it.
+#[tokio::test]
+async fn pages_past_the_end_leave_at_the_next_start() {
+    for way in [Way::GoodVote, Way::Analyzed, Way::Period, Way::Person] {
+        let tmp = tempfile::tempdir().unwrap();
+        fallen(tmp.path(), way).await;
+        let cases = open(tmp.path(), KEPT);
+        assert!(stays(&cases).await, "{way:?}");
+        assert!(!folder_text(tmp.path()).contains(ERASED), "{way:?}");
+        assert!(exact(tmp.path()), "{way:?}");
+        // And the file is as good as any.
+        cases.submit(draft(Timestamp::now()));
+        cases.settle().await;
+        assert!(stays(&cases).await, "{way:?}");
+    }
+}
+
+/// A server that keeps cases no more still takes what a fall left.
+#[tokio::test]
+async fn pages_past_the_end_leave_also_when_cases_are_turned_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    fallen(tmp.path(), Way::GoodVote).await;
+    let off = CaseSettings {
+        enabled: false,
+        ..KEPT
+    };
+    let cases = open(tmp.path(), off);
+    assert!(stays(&cases).await);
+    assert!(!folder_text(tmp.path()).contains(ERASED));
+}
+
+/// A journal whose first bytes never reached the disk undoes nothing, and SQLite
+/// leaves it where it is until something is written. The start does not.
+#[tokio::test]
+async fn a_journal_that_undoes_nothing_leaves_at_the_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = AssistantCases::path(tmp.path());
+    let cases = open(tmp.path(), KEPT);
+    let mut first = draft(Timestamp::now());
+    first.question.text = "STAYS".into();
+    cases.submit(first);
+    cases.settle().await;
+    drop(cases);
+    let journal = format!("{}-journal", path.display());
+    let mut left = vec![0; 512];
+    left.extend(ERASED.repeat(1_000).bytes());
+    std::fs::write(&journal, left).unwrap();
+    // As it is for SQLite alone.
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE; SELECT COUNT(*) FROM cases; COMMIT")
+        .unwrap();
+    drop(db);
+    assert!(folder_text(tmp.path()).contains(ERASED));
+
+    let cases = open(tmp.path(), KEPT);
+    assert!(stays(&cases).await);
+    assert!(!folder_text(tmp.path()).contains(ERASED));
+    assert!(exact(tmp.path()));
+}
+
+/// Says to the process a test starts where to work. That process is this same test.
+const CHILD: &str = "AI_MEMORY_TEST_CASES_CHILD";
+
+/// This test again, in a process of its own that works on `folder`. Its temporary
+/// files, if it makes any, are in `folder/tmp`.
+fn child(folder: &Path, shell: Option<&str>) -> std::process::Command {
+    let test = std::thread::current().name().unwrap().to_owned();
+    let exe = std::env::current_exe().unwrap();
+    let mut command = match shell {
+        Some(first) => {
+            let mut sh = std::process::Command::new("sh");
+            sh.arg("-c")
+                .arg(format!("{first}; exec \"$0\" \"$@\""))
+                .arg(exe);
+            sh
+        }
+        None => std::process::Command::new(exe),
+    };
+    let temporary = folder.join("tmp");
+    std::fs::create_dir_all(&temporary).unwrap();
+    command
+        .args([test.as_str(), "--exact", "--nocapture"])
+        .env(CHILD, folder)
+        .env("TMPDIR", &temporary)
+        .env("SQLITE_TMPDIR", &temporary)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
+/// The number of the case that nobody erases.
+const STAYS: usize = 999_999;
+
+/// The text of turn `at`, long enough for pages of its own.
+fn numbered(at: usize) -> String {
+    format!("ROUND{at:06}X ").repeat(1_500)
+}
+
+/// A server that is killed at any moment while people change their minds, cases are
+/// analyzed and people are deleted. After the next start no text is there but that of
+/// the cases it lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_killed_at_any_moment_leaves_no_erased_text() {
+    if let Some(folder) = std::env::var_os(CHILD) {
+        let cases = open(Path::new(&folder), KEPT);
+        let mut stays = draft(Timestamp::now());
+        stays.question.text = numbered(STAYS);
+        cases.submit(stays);
+        cases.settle().await;
+        for at in 0..STAYS {
+            let id = UserId::new();
+            let mut turn = of(&CaseOwner::user(id));
+            turn.question.text = numbered(at);
+            let turn = cases.remember(turn, voter("alice")).unwrap();
+            let rated = rate(&cases, "alice", &turn, Rating::Bad).await;
+            let Rated::Kept { case_id, .. } = rated else {
+                panic!("not kept");
+            };
+            std::fs::write(Path::new(&folder).join("started"), "").unwrap();
+            if at % 2 == 0 {
+                let marked = cases.mark_analyzed(CaseAccess::All, case_id.unwrap());
+                marked.await.unwrap();
+            }
+            cases.forget_user(id, "nobody").await.unwrap();
+        }
+        return;
+    }
+    for round in 0..40_u64 {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = child(tmp.path(), None).spawn().unwrap();
+        let started = Instant::now();
+        while !tmp.path().join("started").exists() {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Another moment each time, also within one write.
+        std::thread::sleep(Duration::from_micros(round * 685));
+        server.kill().unwrap();
+        server.wait().unwrap();
+
+        let cases = open(tmp.path(), KEPT);
+        let mut listed = Vec::new();
+        for case in all(&cases).await.cases {
+            let case = cases.get(CaseAccess::All, case.id).await.unwrap().unwrap();
+            if let Some(text) = case.case {
+                let text = text["question"]["text"].as_str().unwrap().to_owned();
+                listed.push(text[..12].to_owned());
+            }
+        }
+        // The search sees what is there, or it would prove nothing.
+        let stays = numbered(STAYS)[..12].to_owned();
+        assert!(listed.contains(&stays), "round {round}");
+        let left = folder_text(tmp.path());
+        assert!(left.contains(&stays), "round {round}");
+        for (at, _) in left.match_indices("ROUND") {
+            let whose: String = left[at..].chars().take(12).collect();
+            // One that goes on in another page is not whole; its page has others.
+            if whose.ends_with('X') {
+                assert!(listed.contains(&whose), "round {round}: {whose} was erased");
+            }
+        }
+        assert!(exact(tmp.path()), "round {round}");
+        let temporary = std::fs::read_dir(tmp.path().join("tmp")).unwrap();
+        assert_eq!(temporary.count(), 0, "round {round}");
+    }
+}
+
+/// The disk has no room for the journal of the new file. The cases are unavailable,
+/// nothing is lost, and the next start does it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_disk_at_the_start_loses_no_case() {
+    if let Some(folder) = std::env::var_os(CHILD) {
+        let cases = open(Path::new(&folder), KEPT);
+        let refused = cases.list(CaseAccess::All, None, 1).await;
+        assert!(matches!(
+            refused,
+            Err(StoreError::AssistantCasesUnavailable)
+        ));
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    fallen(tmp.path(), Way::GoodVote).await;
+    let before = std::fs::read(AssistantCases::path(tmp.path())).unwrap();
+    // No file of that process may pass 4 KiB, so a write past it fails.
+    let full = child(tmp.path(), Some("trap '' XFSZ; ulimit -f 8")).status();
+    assert!(full.unwrap().success());
+    let path = AssistantCases::path(tmp.path());
+    assert_eq!(std::fs::read(&path).unwrap().len(), before.len());
+    assert!(has(&path, "STAYS"));
+
+    let cases = open(tmp.path(), KEPT);
+    assert!(stays(&cases).await);
+    assert!(!folder_text(tmp.path()).contains(ERASED));
+}
+
+/// These wait as long as the thread does for a file that is held.
+mod slow {
+    use super::*;
+
+    /// Somebody reads the file while the server starts, so that nothing can be written
+    /// to it. It is unavailable until a later sweep, which writes it again, and no case
+    /// is lost.
+    #[tokio::test]
+    async fn a_start_that_cannot_write_the_file_again_tries_later() {
+        let tmp = tempfile::tempdir().unwrap();
+        fallen(tmp.path(), Way::Analyzed).await;
+        let store = Store::open(tmp.path()).unwrap();
+        let reader = Connection::open(AssistantCases::path(tmp.path())).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let count: i64 = reader
+            .query_row("SELECT COUNT(*) FROM cases", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let cases = open(tmp.path(), KEPT);
+        cases.settle().await;
+        let refused = cases.list(CaseAccess::All, None, 1).await;
+        assert!(matches!(
+            refused,
+            Err(StoreError::AssistantCasesUnavailable)
+        ));
+        reader.execute_batch("COMMIT").unwrap();
+        cases.sweep(&store.reader).await.unwrap();
+        assert_eq!(all(&cases).await.cases.len(), 2);
+        assert!(stays(&cases).await);
+        assert!(!folder_text(tmp.path()).contains(ERASED));
+    }
+
+    /// The file is held for longer than the thread waits, so the server leaves the
+    /// turn out. A bad vote after it makes the case, and one before it made it.
+    #[tokio::test]
+    async fn a_turn_that_could_not_be_written_has_one_place() {
+        for vote_first in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cases = open(tmp.path(), KEPT);
+            let (turn, rateable) = kept_turn(&cases);
+            if vote_first {
+                rate(&cases, "alice", &rateable, Rating::Bad).await;
+            }
+            cases.settle().await;
+            let holder = hold(tmp.path());
+            cases.submit_rateable(turn, &rateable);
+            cases.settle().await;
+            drop(holder);
+            let left_out = if vote_first { (1, 0) } else { (0, 1) };
+            assert_eq!(places(&cases).await, left_out);
+            rate(&cases, "alice", &rateable, Rating::Bad).await;
+            assert_eq!(places(&cases).await, (1, 0));
+            assert_eq!(all(&cases).await.cases.len(), 1);
+        }
+    }
+}

@@ -13,7 +13,9 @@
 //! page behind, and the file has a rollback journal, deleted at every commit,
 //! instead of a write-ahead log that would keep a copy. A free page is not in the
 //! journal: a server that fell between the write and the end of the journal would
-//! undo a case and leave its text there.
+//! undo a case and leave its text there. SQLite makes the file shorter only after the
+//! commit, so a server that fell right there leaves old pages past the end of the
+//! database, where nothing looks for them: [`open_file`] writes such a file again.
 //!
 //! One thread has the file open and does all the work on it, so that a file that
 //! somebody else holds makes nobody but that thread wait. The turns that wait for
@@ -27,7 +29,7 @@
 mod page_text;
 mod recent;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -795,8 +797,8 @@ impl Drop for AssistantCases {
     }
 }
 
-/// What the thread shares with who asks it for something. Only the thread takes both
-/// locks, `waiting` first.
+/// What the thread shares with who asks it for something. Whoever takes both locks
+/// takes `waiting` first.
 struct Shared {
     waiting: Mutex<Waiting>,
     recent: Mutex<Recent>,
@@ -809,11 +811,22 @@ struct Waiting {
     requests: VecDeque<Request>,
     /// Each with the id its case is to have.
     turns: VecDeque<(CaseDraft, String)>,
-    /// Turns that were left out and are in no day of the file yet.
-    discarded: i64,
+    /// Turns that were left out and are not in the file yet, by day.
+    discarded: BTreeMap<String, i64>,
     /// Who waits for everything above to be done.
     settled: Vec<oneshot::Sender<()>>,
     closed: bool,
+}
+
+impl Waiting {
+    /// Count a turn that found no way into the file, unless a vote on it was counted
+    /// already. A later vote finds the mark and takes the count back.
+    fn leave_out(&mut self, recent: &Mutex<Recent>, case_id: &str) {
+        let today = today();
+        if recent.lock().leave_out(case_id, &today) {
+            *self.discarded.entry(today).or_default() += 1;
+        }
+    }
 }
 
 /// Work on the file, if it is open.
@@ -919,7 +932,8 @@ impl AssistantCases {
     /// to the case it already is; a good one takes both back.
     ///
     /// # Errors
-    /// The file cannot be written; the vote before stays.
+    /// The file cannot be written now. The vote may still be written later, when the
+    /// thread had already started on it; the same one again changes nothing.
     pub async fn rate(
         &self,
         voter: CaseVoter,
@@ -937,10 +951,14 @@ impl AssistantCases {
             let Some(recent) = recent else {
                 return Ok(Rated::Gone);
             };
-            let settings = keeper.settings;
+            let (settings, before) = (keeper.settings, recent.votes.discarded_on.clone());
             let (rated, votes) = keeper
                 .work(move |conn, cutoff| vote(conn, cutoff, settings, recent, rating, comment))?;
-            keeper.shared.recent.lock().voted(&turn_id, votes);
+            let twice = keeper.shared.recent.lock().voted(&turn_id, before, votes);
+            if let Some(day) = twice {
+                let mut waiting = keeper.shared.waiting.lock();
+                *waiting.discarded.entry(day).or_default() -= 1;
+            }
             Ok(rated)
         })
         .await
@@ -963,7 +981,7 @@ impl AssistantCases {
             drop(waiting);
             self.shared.wake.notify_one();
         } else {
-            waiting.discarded += 1;
+            waiting.leave_out(&self.shared.recent, &case_id);
             drop(waiting);
             tracing::warn!("assistant case discarded: too many wait for the file");
         }
@@ -1307,10 +1325,13 @@ impl Keeper {
             .as_mut()
             .ok_or(StoreError::AssistantCasesUnavailable)?;
         let discarded = std::mem::take(&mut self.shared.waiting.lock().discarded);
-        if discarded > 0
-            && let Err(error) = count(conn, &today(), 0, 0, discarded)
+        if !discarded.is_empty()
+            && let Err(error) = count_discarded(conn, &discarded)
         {
-            self.shared.waiting.lock().discarded += discarded;
+            let mut waiting = self.shared.waiting.lock();
+            for (day, turns) in discarded {
+                *waiting.discarded.entry(day).or_default() += turns;
+            }
             return Err(unavailable(error));
         }
         work(conn, cutoff).map_err(unavailable)
@@ -1336,7 +1357,9 @@ impl Keeper {
             }
             Ok(CaseOutcome::Refused) => {}
             Err(error) => {
-                self.shared.waiting.lock().discarded += 1;
+                let mut waiting = self.shared.waiting.lock();
+                waiting.leave_out(&self.shared.recent, &case_id);
+                drop(waiting);
                 tracing::warn!(%error, "assistant case could not be recorded");
             }
         }
@@ -1354,7 +1377,8 @@ fn open_file(path: &Path, create: bool) -> StoreResult<Connection> {
     conn.busy_timeout(PATIENCE)?;
     conn.set_transaction_behavior(TransactionBehavior::Immediate);
     // See the module: no free page, log or temporary file keeps a copy. The first
-    // one only holds for a file without tables, or from its next VACUUM on.
+    // one only holds for a file without tables, or from its next VACUUM on; in any
+    // other it is a write, which takes away a journal that a fall left of no use.
     conn.pragma_update(None, "auto_vacuum", "FULL")?;
     conn.pragma_update(None, "journal_mode", "DELETE")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -1379,10 +1403,27 @@ fn open_file(path: &Path, create: bool) -> StoreResult<Connection> {
     // Asked of the file and not of its version: a server that stopped right here
     // before finishes it now.
     let full: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-    if full != 1 {
+    if full != 1 || has_leftovers(&mut conn, path)? {
+        // Its copy is in memory, and a server that falls meanwhile starts it again.
         conn.execute_batch("VACUUM")?;
+        if has_leftovers(&mut conn, path)? {
+            return Err(StoreError::InvalidState(
+                "the assistant cases file still has pages past its end".to_owned(),
+            ));
+        }
     }
     Ok(conn)
+}
+
+/// Whether the file goes on past the end of its database, as a server leaves it that
+/// fell right after the commit of a deletion.
+fn has_leftovers(conn: &mut Connection, path: &Path) -> StoreResult<bool> {
+    // Nobody else writes meanwhile.
+    let tx = conn.transaction()?;
+    let size = "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size";
+    let size: i64 = tx.query_row(size, [], |row| row.get(0))?;
+    let file = std::fs::metadata(path)?.len();
+    Ok(file > u64::try_from(size).unwrap_or(0))
 }
 
 /// Write a case that the server found. `discarded` when a vote on the turn already
@@ -1670,6 +1711,16 @@ fn count(
     Ok(())
 }
 
+/// Add the turns that were left out to their days, all or none.
+fn count_discarded(conn: &mut Connection, discarded: &BTreeMap<String, i64>) -> StoreResult<()> {
+    let tx = conn.transaction()?;
+    for (day, turns) in discarded {
+        count(&tx, day, 0, 0, *turns)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// The columns of a [`CaseSummary`], in the order [`summary`] reads them.
 const SUMMARY: &str = "id, at_us, reasons, version, model, duration_ms, model_ms, \
      admission_wait_ms, analyzed_at_us, json_extract(body, '$.asker'), \
@@ -1794,6 +1845,128 @@ mod tests {
             turn.unwrap().body.is_some()
         });
         assert_eq!(held, [false, true]);
+    }
+
+    /// What a vote did on one day is taken back from that day when the person changes
+    /// their mind on the next: the vote, the place of the case, and having been left
+    /// out.
+    #[tokio::test]
+    async fn a_vote_changed_the_next_day_is_counted_on_the_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = CaseSettings {
+            enabled: true,
+            max_per_day: 1,
+            ..CaseSettings::default()
+        };
+        let cases = AssistantCases::open(tmp.path(), settings, Sanitizer::builtin());
+        let cases = cases.unwrap().unwrap();
+        let voter = CaseVoter("alice".to_owned());
+        let turn = || {
+            let draft = CaseDraft {
+                reasons: Vec::new(),
+                ..asked("fake".to_owned())
+            };
+            cases.remember(draft, voter.clone()).unwrap().turn_id
+        };
+        let rate = async |turn: &str, rating| {
+            let rated = cases.rate(voter.clone(), turn.to_owned(), rating, None);
+            rated.await.unwrap()
+        };
+        let (called_good, called_bad, left_out) = (turn(), turn(), turn());
+        rate(&called_good, Rating::Good).await;
+        rate(&called_bad, Rating::Bad).await;
+        assert_eq!(rate(&left_out, Rating::Bad).await, Rated::DayFull);
+
+        // The day passes, for the file and for what the memory has of it.
+        let yesterday = day(Timestamp::now() - jiff::SignedDuration::from_hours(24));
+        let db = Connection::open(AssistantCases::path(tmp.path())).unwrap();
+        db.execute("UPDATE days SET day = ?1", params![yesterday])
+            .unwrap();
+        for turn in [&called_good, &called_bad, &left_out] {
+            let mut recent = cases.shared.recent.lock();
+            let mut votes = recent.of(turn, &voter, Timestamp::now()).unwrap().votes;
+            let before = votes.discarded_on.clone();
+            if let Some(counted) = &mut votes.counted {
+                counted.day.clone_from(&yesterday);
+            }
+            let days = [&mut votes.recorded_on, &mut votes.discarded_on];
+            for day in days.into_iter().flatten() {
+                day.clone_from(&yesterday);
+            }
+            recent.voted(turn, before, votes);
+        }
+        let counts = || -> Vec<(String, [i64; 4])> {
+            let days = "SELECT day, recorded, discarded, good, bad FROM days ORDER BY day";
+            let mut days = db.prepare(days).unwrap();
+            let read = |row: &rusqlite::Row<'_>| {
+                let counts = [row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?];
+                Ok((row.get(0)?, counts))
+            };
+            let days = days.query_map([], read).unwrap();
+            days.collect::<Result<_, _>>().unwrap()
+        };
+        assert_eq!(counts(), [(yesterday.clone(), [1, 1, 1, 1])]);
+
+        // Its place goes back to the day it came from.
+        rate(&called_bad, Rating::Good).await;
+        assert_eq!(counts(), [(yesterday.clone(), [0, 1, 2, 0])]);
+        // Today has room for the one that was left out, which had no vote until now.
+        assert!(matches!(
+            rate(&left_out, Rating::Bad).await,
+            Rated::Kept { .. }
+        ));
+        let now = today();
+        assert_eq!(
+            counts(),
+            [
+                (yesterday.clone(), [0, 0, 2, 0]),
+                (now.clone(), [1, 0, 0, 1])
+            ]
+        );
+        rate(&left_out, Rating::Good).await;
+        rate(&called_good, Rating::Bad).await;
+        assert_eq!(counts(), [(yesterday, [0, 0, 1, 1]), (now, [1, 0, 1, 0])]);
+    }
+
+    /// A turn that found the queue full becomes a case when its person calls it bad,
+    /// and is then no longer one of those left out.
+    #[tokio::test]
+    async fn a_turn_that_found_the_queue_full_has_one_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let settings = CaseSettings {
+            enabled: true,
+            ..CaseSettings::default()
+        };
+        let cases = AssistantCases::open(tmp.path(), settings, Sanitizer::builtin());
+        let cases = cases.unwrap().unwrap();
+        cases.settle().await;
+        let holder = Connection::open(AssistantCases::path(tmp.path())).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // The thread is stuck with one, and the queue has no place left.
+        cases.submit(asked("fake".to_owned()));
+        while !cases.shared.waiting.lock().turns.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        for _ in 0..WAITING_TURNS {
+            cases.submit(asked("fake".to_owned()));
+        }
+        let voter = CaseVoter("alice".to_owned());
+        let turn = asked("fake".to_owned());
+        let rateable = cases.remember(turn.clone(), voter.clone()).unwrap();
+        cases.submit_rateable(turn, &rateable);
+        drop(holder);
+        let places = async || {
+            cases.settle().await;
+            let today = cases.list(CaseAccess::All, None, 1).await.unwrap().today;
+            (today.recorded, today.discarded)
+        };
+        assert_eq!(places().await, (17, 1));
+        for _ in 0..2 {
+            let id = rateable.turn_id.clone();
+            let rated = cases.rate(voter.clone(), id, Rating::Bad, None).await;
+            assert!(matches!(rated, Ok(Rated::Kept { .. })));
+            assert_eq!(places().await, (18, 0));
+        }
     }
 
     fn asked(model: String) -> CaseDraft {
