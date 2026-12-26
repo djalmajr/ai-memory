@@ -2163,8 +2163,8 @@ verdade.
 
 ### Exceção da caixa de entrada do navegador
 
-A superfície `/api/v1` não edita a wiki, nem a interface web integrada (as duas gravações
-de `/api/v1` estão no §1). A interface web integrada adiciona
+A superfície `/api/v1` não edita a wiki, nem a interface web integrada (o que
+`/api/v1` grava está no §1). A interface web integrada adiciona
 `/web/inbox` e `POST /web/messages` (sob o caminho base e web
 slug configurados). O POST enfileira uma mensagem higienizada e admitida para um projeto e
 harness existentes. Requer acesso de gravação à origem e ao destino, um corpo JSON,

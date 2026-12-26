@@ -2187,8 +2187,8 @@ truth.
 
 ### Browser inbox exception
 
-The `/api/v1` surface does not edit the wiki, nor does the built-in web UI (the two
-`/api/v1` writes are in §1). The built-in web UI adds
+The `/api/v1` surface does not edit the wiki, nor does the built-in web UI (what
+`/api/v1` writes is in §1). The built-in web UI adds
 `/web/inbox` and `POST /web/messages` (under the configured base path and web
 slug). The POST queues a sanitized, admitted message for an existing project and
 harness. It requires write access to the source and destination, a JSON body,
