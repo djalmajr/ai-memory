@@ -7282,7 +7282,7 @@ async fn handle_merge_project(
     let actor = actor_ext
         .map(|axum::Extension(actor)| actor)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
-    let author_id = author_ext.map(|axum::Extension(author_id)| author_id);
+    let operator = author_ext.map(|axum::Extension(operator)| operator);
     let result: Result<MergeProjectReport, MoveErr> = async {
         let reserved_scope_err = |label: &str, name: &str| -> MoveErr {
             (
@@ -7361,7 +7361,7 @@ async fn handle_merge_project(
             };
             state
                 .wiki
-                .merge_project(source_ws, source, target, pages, author_id, Some(admission))
+                .merge_project(source_ws, source, target, pages, operator, Some(admission))
                 .await
                 .map_err(|error| match error {
                     WikiError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound => (
@@ -7609,7 +7609,7 @@ async fn true_move_project(
     src_proj: ProjectId,
     pre_checkpoint: Option<String>,
     actor: ai_memory_core::ActorContext,
-    author_id: Option<ai_memory_core::UserId>,
+    operator: Option<ai_memory_core::UserId>,
 ) -> Result<MoveProjectReport, MoveErr> {
     // Ensure the destination workspace ROW exists (FK target for the
     // re-stamp) without creating a new project — the existing project_id is
@@ -7662,7 +7662,7 @@ async fn true_move_project(
     // writes/reindexes are blocked by the same process-local gate.
     let summary = match state
         .wiki
-        .move_project_workspace(src_proj, src_ws, dst_ws, author_id, Some(move_ctx))
+        .move_project_workspace(src_proj, src_ws, dst_ws, operator, Some(move_ctx))
         .await
     {
         Ok(s) => s,
@@ -7893,8 +7893,8 @@ async fn handle_move_project(
     let actor = actor_ext
         .map(|axum::Extension(a)| a)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
-    let author_id = author_ext.map(|axum::Extension(author_id)| author_id);
-    match move_project_core(&state, &req, actor, author_id).await {
+    let operator = author_ext.map(|axum::Extension(operator)| operator);
+    match move_project_core(&state, &req, actor, operator).await {
         Ok(report) => (
             StatusCode::OK,
             Json(serde_json::to_value(&report).unwrap_or_else(|_| serde_json::json!({}))),
@@ -7926,7 +7926,7 @@ async fn move_project_core(
     state: &Arc<AdminState>,
     req: &MoveProjectRequest,
     actor: ai_memory_core::ActorContext,
-    author_id: Option<ai_memory_core::UserId>,
+    operator: Option<ai_memory_core::UserId>,
 ) -> Result<MoveProjectReport, MoveErr> {
     // Destructive: it purges the source after copying. Require confirm.
     if !req.confirm {
@@ -8040,7 +8040,7 @@ async fn move_project_core(
             src_proj,
             pre_checkpoint,
             actor,
-            author_id,
+            operator,
         )
         .await;
     }
@@ -8095,7 +8095,7 @@ async fn move_project_core(
         dst_proj,
         pre_checkpoint,
         actor,
-        author_id,
+        operator,
         warning.clone(),
     )
     .await
@@ -9116,7 +9116,7 @@ async fn copy_purge_merge(
     dst_proj: ProjectId,
     pre_checkpoint: Option<String>,
     actor: ai_memory_core::ActorContext,
-    author_id: Option<ai_memory_core::UserId>,
+    operator: Option<ai_memory_core::UserId>,
     manifest_warning: Option<ai_memory_core::repository_identity::ManifestWarning>,
 ) -> Result<MoveProjectReport, MoveErr> {
     // Enumerate the source's latest pages (authoritative on is_latest).
@@ -9281,37 +9281,42 @@ async fn copy_purge_merge(
         };
         used_dest_paths.insert(dest_path.as_str().to_string());
         let new_page_id = match copy_wiki
-            .write_page(WritePageRequest {
-                workspace_id: dst_ws,
-                project_id: dst_proj,
-                path: dest_path.clone(),
-                frontmatter: md.frontmatter,
-                body: md.body,
-                tier: p.tier,
-                pinned: p.pinned,
-                // Preserve the stored title verbatim (PageSummary.title is
-                // the DB-derived title), rather than re-deriving it.
-                title: Some(p.title.clone()),
-                // Skip the named contributors enrich webhook on move copies:
-                // the frontmatter (including the contributors list) is copied
-                // verbatim, so re-enriching each copy adds nothing but blocking
-                // per-page latency to a bulk move. write_page still resolves
-                // the destination NAMES and runs the other hooks (git-mirror),
-                // so the copy lands under the destination path.
-                admission_ctx: Some(AdmissionContext {
-                    skip_webhooks: vec![CONTRIBUTORS_WEBHOOK_NAME.to_string()],
-                    ..AdmissionContext::default()
-                }),
-                author_id,
-                actor: actor.clone(),
-                evidence: Vec::new(),
-                trust_class: state
-                    .reader
-                    .page_trust_class_by_path(src_ws, src_proj, &p.path_str)
-                    .await
-                    .ok()
-                    .flatten(),
-            })
+            .write_page_as_operator(
+                WritePageRequest {
+                    workspace_id: dst_ws,
+                    project_id: dst_proj,
+                    path: dest_path.clone(),
+                    frontmatter: md.frontmatter,
+                    body: md.body,
+                    tier: p.tier,
+                    pinned: p.pinned,
+                    // Preserve the stored title verbatim (PageSummary.title is
+                    // the DB-derived title), rather than re-deriving it.
+                    title: Some(p.title.clone()),
+                    // Skip the named contributors enrich webhook on move copies:
+                    // the frontmatter (including the contributors list) is copied
+                    // verbatim, so re-enriching each copy adds nothing but blocking
+                    // per-page latency to a bulk move. write_page still resolves
+                    // the destination NAMES and runs the other hooks (git-mirror),
+                    // so the copy lands under the destination path.
+                    admission_ctx: Some(AdmissionContext {
+                        skip_webhooks: vec![CONTRIBUTORS_WEBHOOK_NAME.to_string()],
+                        ..AdmissionContext::default()
+                    }),
+                    // Who wrote the page, not who moves it; the copy has never
+                    // carried it over.
+                    author_id: None,
+                    actor: actor.clone(),
+                    evidence: Vec::new(),
+                    trust_class: state
+                        .reader
+                        .page_trust_class_by_path(src_ws, src_proj, &p.path_str)
+                        .await
+                        .ok()
+                        .flatten(),
+                },
+                operator,
+            )
             .await
         {
             Ok(pid) => pid,
@@ -9406,7 +9411,7 @@ async fn copy_purge_merge(
     // the caller asked to be cheap.
     let summary = match state
         .writer
-        .purge_moved_project((src_ws, src_proj), (dst_ws, dst_proj), &label, author_id)
+        .purge_moved_project((src_ws, src_proj), (dst_ws, dst_proj), &label, operator)
         .await
     {
         Ok(s) => s,
@@ -9622,7 +9627,7 @@ async fn handle_merge_workspace(
     let actor = actor_ext
         .map(|axum::Extension(a)| a)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
-    let author_id = author_ext.map(|axum::Extension(author_id)| author_id);
+    let operator = author_ext.map(|axum::Extension(operator)| operator);
 
     let mut merged: Vec<MoveProjectReport> = Vec::with_capacity(projects.len());
     for p in &projects {
@@ -9639,7 +9644,7 @@ async fn handle_merge_workspace(
             // same-named project is merged rather than refused (#1713).
             allow_lossy_merge: true,
         };
-        match move_project_core(&state, &move_req, actor.clone(), author_id).await {
+        match move_project_core(&state, &move_req, actor.clone(), operator).await {
             Ok(report) => merged.push(report),
             Err((status, body)) => {
                 let reason = body
@@ -20553,6 +20558,201 @@ mod tests {
             .collect()
     }
 
+    /// Who `pages.author_id` says wrote the latest version of a page.
+    async fn page_author(
+        store: &Store,
+        workspace: &str,
+        project: &str,
+        path: &str,
+    ) -> Option<String> {
+        let project = lookup_existing_scope(&store.reader, workspace, project)
+            .await
+            .unwrap()
+            .as_tuple()
+            .1;
+        rusqlite::Connection::open(store.db_path())
+            .unwrap()
+            .query_row(
+                "SELECT u.username FROM pages p LEFT JOIN users u ON u.id = p.author_id \
+                 WHERE p.project_id = ?1 AND p.path = ?2 AND p.is_latest = 1",
+                rusqlite::params![project.as_bytes(), path],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    /// Bob wrote a rule and Alice joins or moves the projects that hold it. The
+    /// audit log names Alice; the page does not, so the rule stays out of her
+    /// private profile and does not count as a second person's in a team's.
+    /// Once she writes it herself, both profiles take it.
+    #[tokio::test]
+    async fn joining_or_moving_projects_does_not_put_their_rules_in_your_profile() {
+        use ai_memory_consolidate::profile::{ProfilePassConfig, run_profile_pass};
+        use ai_memory_core::profile::{ProfileEnabled, ProfileSettings, ProfileShare};
+        const RULE: &str = "Always use yarn berry in every project.";
+        for (uri, share) in [
+            ("/admin/merge-project", ProfileShare::User),
+            ("/admin/merge-project", ProfileShare::Workspace),
+            ("/admin/move-project", ProfileShare::User),
+            ("/admin/move-project", ProfileShare::Workspace),
+            ("/admin/merge-workspace", ProfileShare::User),
+            ("/admin/merge-workspace", ProfileShare::Workspace),
+        ] {
+            let case = format!("{uri} {share:?}");
+            let (tmp, store, router) = user_admin_human_router_with_store("root-token");
+            let (alice, session, csrf) =
+                create_user_with_session(&store, "alice", ai_memory_core::UserRole::Root, false)
+                    .await;
+            let (bob, _, _) =
+                create_user_with_session(&store, "bob", ai_memory_core::UserRole::User, false)
+                    .await;
+            let wiki = Wiki::new(tmp.path(), store.writer.clone())
+                .unwrap()
+                .with_store_reader(store.reader.clone());
+            // Private profiles live in `default`; without it nobody has one.
+            store
+                .writer
+                .get_or_create_workspace("default")
+                .await
+                .unwrap();
+            let write = async |workspace: &str, project: &str, path: &str, body: String, who| {
+                let ws = store
+                    .writer
+                    .get_or_create_workspace(workspace)
+                    .await
+                    .unwrap();
+                let project = store
+                    .writer
+                    .get_or_create_project(ws, project, None)
+                    .await
+                    .unwrap();
+                let (author, user): (ai_memory_core::UserId, &str) = who;
+                wiki.write_page(WritePageRequest {
+                    workspace_id: ws,
+                    project_id: project,
+                    path: PagePath::new(path).unwrap(),
+                    frontmatter: serde_json::json!({}),
+                    body,
+                    tier: Tier::Semantic,
+                    pinned: false,
+                    title: None,
+                    admission_ctx: None,
+                    author_id: Some(author),
+                    actor: ActorContext {
+                        user: Some(user.into()),
+                        ..ActorContext::default()
+                    },
+                    evidence: Vec::new(),
+                    trust_class: None,
+                })
+                .await
+                .unwrap();
+            };
+            let config = ProfilePassConfig {
+                settings: ProfileSettings {
+                    enabled: ProfileEnabled::On,
+                    share,
+                    min_projects: 1,
+                    min_sessions: 1,
+                    llm: false,
+                    ..ProfileSettings::default()
+                },
+                distinguishes_operators: true,
+            };
+            let harvest = async || {
+                run_profile_pass(&store.reader, &store.writer, &wiki, None, &config)
+                    .await
+                    .unwrap();
+            };
+            // Entries of the team's profile, or of one person's.
+            let entries = |person: ai_memory_core::UserId| -> i64 {
+                let profile = if matches!(share, ProfileShare::Workspace) {
+                    "_profile".to_string()
+                } else {
+                    format!("_profile.{}", person.0.as_simple())
+                };
+                rusqlite::Connection::open(store.db_path())
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*) FROM pages g JOIN projects p ON p.id = g.project_id \
+                         WHERE p.name = ?1 AND g.is_latest = 1 AND g.path GLOB 'profile/*' \
+                           AND g.body LIKE '%yarn berry%'",
+                        [profile],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
+
+            let merge = uri == "/admin/merge-project";
+            let (to, kept) = if merge {
+                ("one", "kept")
+            } else {
+                ("two", "old")
+            };
+            write("one", "old", "_rules/pm.md", RULE.into(), (bob, "bob")).await;
+            // The rule is in the destination too, on a page the operation does not
+            // touch: a rewritten copy under another name would be a second person.
+            write(to, kept, "_rules/there.md", RULE.into(), (bob, "bob")).await;
+            if merge {
+                write(to, kept, "_rules/pm.md", format!("{RULE}\n"), (bob, "bob")).await;
+            }
+            // A merge is only at risk for a rule no pass has read yet: one already
+            // read keeps the contributor it was read with.
+            if !merge {
+                harvest().await;
+                let bobs = i64::from(matches!(share, ProfileShare::User));
+                assert_eq!(entries(bob), bobs, "{case}: Bob's own rule, before");
+            }
+
+            let (status, json) = admin_post_as(
+                &router,
+                &session_headers(&session, &csrf),
+                uri,
+                serde_json::json!({
+                    "workspace": "one", "from": if merge { "old" } else { "one" },
+                    "into": "kept", "to": "two",
+                    "from_workspace": "one", "project": "old", "to_workspace": "two",
+                    "confirm": true, "force": true, "allow_lossy_merge": true,
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{case}: {json}");
+            let op = if merge {
+                "merge_project"
+            } else {
+                "move_project"
+            };
+            assert_eq!(
+                audit_rows(&router, op).await[0].0.as_deref(),
+                Some("alice"),
+                "{case}"
+            );
+            assert_eq!(
+                page_author(&store, to, kept, "_rules/pm.md").await,
+                None,
+                "{case}: the new version has no author, as before"
+            );
+            if merge {
+                let (ws, project) = lookup_existing_scope(&store.reader, to, kept)
+                    .await
+                    .unwrap()
+                    .as_tuple();
+                let path = PagePath::new("_rules/pm.md").unwrap();
+                let file = wiki.read_page(ws, project, &path).unwrap();
+                assert_eq!(
+                    file.frontmatter["last_modified_by"]["username"], "bob",
+                    "{case}: the file keeps the header it had"
+                );
+            }
+            harvest().await;
+            assert_eq!(entries(alice), 0, "{case}: Alice wrote nothing");
+
+            write(to, "hers", "_rules/pm.md", RULE.into(), (alice, "alice")).await;
+            harvest().await;
+            assert_eq!(entries(alice), 1, "{case}: now she did");
+        }
+    }
+
     /// Moving a project onto a same-named one copies its pages and purges it.
     /// Every row of that says who did it: the signed-in user, nobody for the
     /// root key, and never someone the request body names.
@@ -20624,6 +20824,11 @@ mod tests {
                 })
                 .expect("the copied page has a row");
             assert_eq!(copied.0, author, "{uri}");
+            assert_eq!(
+                page_author(&store, &to, "app", "notes/moved.md").await,
+                None,
+                "{uri}: moving a page does not make its author"
+            );
         }
     }
 
@@ -20682,6 +20887,8 @@ mod tests {
             )
             .await
             .unwrap();
+        let (bob, _, _) =
+            create_user_with_session(&store, "bob", ai_memory_core::UserRole::User, false).await;
         let proxy = vec![
             ("authorization", "Bearer proxy-token".to_string()),
             (
@@ -20706,6 +20913,15 @@ mod tests {
             for project in ["old", "kept", "app"] {
                 write_fixture_page(&router, &ws, project, "notes/a.md").await;
             }
+            rusqlite::Connection::open(store.db_path())
+                .unwrap()
+                .execute(
+                    "UPDATE pages SET author_id = ?1 WHERE author_id IS NULL AND path = 'notes/a.md' \
+                     AND project_id IN (SELECT p.id FROM projects p \
+                       JOIN workspaces w ON w.id = p.workspace_id WHERE w.name = ?2)",
+                    rusqlite::params![bob.as_bytes(), ws],
+                )
+                .unwrap();
             let old = lookup_existing_scope(&store.reader, &ws, "old")
                 .await
                 .unwrap()
@@ -20757,6 +20973,14 @@ mod tests {
                 audit_rows(&router, "supersede_page").await[0].0,
                 author,
                 "the combined page"
+            );
+            assert_eq!(page_author(&store, &ws, "kept", "notes/a.md").await, None);
+            assert_eq!(
+                page_author(&store, &elsewhere, "app", "notes/a.md")
+                    .await
+                    .as_deref(),
+                Some("bob"),
+                "a page that only changes workspace keeps its author"
             );
             assert_eq!(moves[0].0, author);
             assert_eq!(moves[0].1.as_ref(), Some(&elsewhere));

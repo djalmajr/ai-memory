@@ -588,8 +588,10 @@ A confirmed merge writes one `merge_project` row to the audit log
 (`GET /admin/audit-log`), filed under the target. Its author is the signed-in
 user, and its `detail` keeps the `source_project` name and `source_project_id`,
 which no longer exist anywhere else. The rows of the pages it combined carry the
-same author. With the root key, or on a server without users, the author is
-empty. A dry run writes nothing.
+same author. The author is empty with the root key, for someone who comes in
+through the trusted proxy, and on a server without users. The pages themselves do
+not gain that person as their author: a combined version has none. A dry run
+writes nothing.
 
 After `--confirm` the command also updates this client's own records, as
 `repair-split` does: the checkout link filed under the source's name moves to
@@ -677,9 +679,10 @@ It is filed under the destination, its author is the signed-in user, and its
 `detail` keeps `source_project`, `source_project_id`, the name and id of both
 workspaces (`from_workspace`, `from_workspace_id`, `to_workspace`,
 `to_workspace_id`) and `moved_via`. A copy-purge also puts that author on the
-rows of the copied pages and on the source's `purge_project` row. With the root
-key, or on a server without users, the author is empty. `merge-workspace`
-records each project it moves the same way.
+rows of the copied pages and on the source's `purge_project` row, but not on the
+copies themselves, which have no author. The rows' author is empty with the root
+key, for someone who comes in through the trusted proxy, and on a server without
+users. `merge-workspace` records each project it moves the same way.
 
 The destination decides which of two strategies runs, reported as
 `moved_via` in the response:

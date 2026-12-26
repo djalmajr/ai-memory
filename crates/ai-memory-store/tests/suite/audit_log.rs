@@ -222,6 +222,19 @@ async fn list_audit_events_resolves_names_pages_and_clamps_limit() {
     assert!(clamped_high.len() <= 200);
 }
 
+/// Who `pages.author_id` says wrote the latest version at `path`.
+fn page_author(store: &Store, project: ProjectId, path: &str) -> Option<String> {
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .query_row(
+            "SELECT u.username FROM pages p LEFT JOIN users u ON u.id = p.author_id \
+             WHERE p.project_id = ?1 AND p.path = ?2 AND p.is_latest = 1",
+            rusqlite::params![project.as_bytes(), path],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 async fn create_user(store: &Store, username: &str) -> UserId {
     store
         .writer
@@ -271,7 +284,7 @@ fn detail(event: &AuditEvent) -> serde_json::Value {
 }
 
 /// Two projects with a page at the same path, and the plan that combines them.
-/// The combined page claims `planned_author`, which the merge must not believe.
+/// The plan says `planned_author` wrote the combined page.
 async fn colliding_projects(
     store: &Store,
     planned_author: Option<UserId>,
@@ -322,8 +335,8 @@ async fn a_merge_records_who_did_it_and_the_project_that_is_gone() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
     let alice = create_user(&store, "alice").await;
-    let mallory = create_user(&store, "mallory").await;
-    let (ws, source, target, plan) = colliding_projects(&store, Some(mallory)).await;
+    let bob = create_user(&store, "bob").await;
+    let (ws, source, target, plan) = colliding_projects(&store, Some(bob)).await;
 
     store
         .writer
@@ -358,7 +371,12 @@ async fn a_merge_records_who_did_it_and_the_project_that_is_gone() {
     assert_eq!(
         combined[0].author_username.as_deref(),
         Some("alice"),
-        "the caller wins over the author the page plan claims"
+        "the row says who merged, not who wrote"
+    );
+    assert_eq!(
+        page_author(&store, target, "notes/a.md").as_deref(),
+        Some("bob"),
+        "merging a page does not make its author"
     );
 }
 
@@ -366,8 +384,8 @@ async fn a_merge_records_who_did_it_and_the_project_that_is_gone() {
 async fn a_merge_without_a_user_records_no_author() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path()).unwrap();
-    let mallory = create_user(&store, "mallory").await;
-    let (ws, source, target, plan) = colliding_projects(&store, Some(mallory)).await;
+    let bob = create_user(&store, "bob").await;
+    let (ws, source, target, plan) = colliding_projects(&store, Some(bob)).await;
 
     store
         .writer
@@ -380,6 +398,10 @@ async fn a_merge_without_a_user_records_no_author() {
         assert_eq!(rows.len(), 1, "{op}");
         assert_eq!(rows[0].author_username, None, "{op}");
     }
+    assert_eq!(
+        page_author(&store, target, "notes/a.md").as_deref(),
+        Some("bob")
+    );
     assert_eq!(
         detail(&events(&store, "merge_project").await[0])["source_project"],
         "old-name"
@@ -400,7 +422,8 @@ async fn a_move_records_who_did_it_and_both_workspaces() {
     );
     let app = project(&store, from, "app").await;
     let twin = project(&store, twin_ws, "app").await;
-    seed_page(&store, from, app, "notes/a.md", "a", None).await;
+    let bob = create_user(&store, "bob").await;
+    seed_page(&store, from, app, "notes/a.md", "a", Some(bob)).await;
 
     let moved = store
         .writer
@@ -419,6 +442,10 @@ async fn a_move_records_who_did_it_and_both_workspaces() {
 
     let rows = events(&store, "move_project").await;
     assert_eq!(rows.len(), 1, "a refused move records nothing");
+    assert_eq!(
+        page_author(&store, app, "notes/a.md").as_deref(),
+        Some("bob")
+    );
     assert_eq!(rows[0].author_username.as_deref(), Some("alice"));
     assert_eq!(rows[0].workspace.as_deref(), Some("to"));
     assert_eq!(rows[0].project.as_deref(), Some("app"));
@@ -511,6 +538,8 @@ async fn a_move_without_a_user_records_no_author() {
         workspace(&store, "to").await,
     );
     let app = project(&store, from, "app").await;
+    let bob = create_user(&store, "bob").await;
+    seed_page(&store, from, app, "notes/a.md", "a", Some(bob)).await;
     store
         .writer
         .move_project_workspace(app, from, to)
@@ -519,4 +548,59 @@ async fn a_move_without_a_user_records_no_author() {
     let rows = events(&store, "move_project").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].author_username, None);
+    assert_eq!(
+        page_author(&store, app, "notes/a.md").as_deref(),
+        Some("bob")
+    );
+}
+
+/// Writing a page for an operation keeps the two people apart on a new page and
+/// on a new version, whether or not the operator is a registered user.
+#[tokio::test]
+async fn an_operator_is_on_the_row_and_never_on_the_page() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path()).unwrap();
+    let alice = create_user(&store, "alice").await;
+    let bob = create_user(&store, "bob").await;
+    let ws = workspace(&store, "default").await;
+    let app = project(&store, ws, "app").await;
+    for (body, author, operator, op) in [
+        ("one", None, Some(alice), "create_page"),
+        ("two", Some(bob), Some(alice), "supersede_page"),
+        ("three", Some(bob), None, "supersede_page"),
+    ] {
+        store
+            .writer
+            .upsert_page_as_operator(
+                NewPage {
+                    workspace_id: ws,
+                    project_id: app,
+                    path: PagePath::new("notes/a.md").unwrap(),
+                    title: "a".into(),
+                    body: body.into(),
+                    tier: Tier::Semantic,
+                    frontmatter_json: serde_json::json!({}),
+                    pinned: false,
+                    links: Vec::new(),
+                    author_id: author,
+                    expires_at: None,
+                    entities: Vec::new(),
+                    evidence: Vec::new(),
+                    trust_class: None,
+                },
+                operator,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            events(&store, op).await[0].author_username.as_deref(),
+            operator.map(|_| "alice"),
+            "{body}"
+        );
+        assert_eq!(
+            page_author(&store, app, "notes/a.md").as_deref(),
+            author.map(|_| "bob"),
+            "{body}"
+        );
+    }
 }

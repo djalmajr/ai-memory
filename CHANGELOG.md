@@ -503,8 +503,8 @@ version in [`docs/changelog/`](docs/changelog/):
   signed-in user, and its `detail` keeps the name of the removed project beside its id.
   A move now writes a `move_project` row of its own, with the project and both
   workspaces by name and id; when it copies the pages and purges the source, those
-  rows carry the author too. With the root key the author stays empty. Rows already
-  written are not changed. (#NNN)
+  rows carry the author too. With the root key, or for someone who comes in through
+  the trusted proxy, the author stays empty. Rows already written are not changed. (#NNN)
 
 ### Security
 - Added a sanitizer rule for ai-memory's own `aim_`, `amk_` and `ams_` keys

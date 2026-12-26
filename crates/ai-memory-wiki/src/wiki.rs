@@ -999,7 +999,7 @@ impl Wiki {
         project_id: ProjectId,
         from_workspace: WorkspaceId,
         to_workspace: WorkspaceId,
-        author_id: Option<UserId>,
+        operator: Option<UserId>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<MoveSummary> {
         self.inspect_project_tree(from_workspace, project_id)?;
@@ -1043,7 +1043,7 @@ impl Wiki {
 
         match self
             .writer
-            .move_project_workspace_attributed(project_id, from_workspace, to_workspace, author_id)
+            .move_project_workspace_attributed(project_id, from_workspace, to_workspace, operator)
             .await
         {
             Ok(summary) => {
@@ -1079,7 +1079,7 @@ impl Wiki {
         source_project: ProjectId,
         target_project: ProjectId,
         pages: Vec<MergeProjectFile>,
-        author_id: Option<UserId>,
+        operator: Option<UserId>,
         admission_ctx: Option<AdmissionContext>,
     ) -> WikiResult<ai_memory_store::MergeProjectSummary> {
         // A source row at the manifest path (written before #2882) would be
@@ -1181,7 +1181,7 @@ impl Wiki {
                     source_project,
                     target_project,
                     pages.iter().map(|page| page.store.clone()).collect(),
-                    author_id,
+                    operator,
                     true,
                 )
                 .await
@@ -4525,7 +4525,30 @@ impl Wiki {
         cap_to_prior_lineage: bool,
     ) -> WikiResult<PageId> {
         match self
-            .write_page_inner(req, None, None, authority, cap_to_prior_lineage)
+            .write_page_inner(req, None, None, authority, cap_to_prior_lineage, None)
+            .await?
+        {
+            ConditionalWrite::Written(id) => Ok(id),
+            ConditionalWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
+                "an unconditional page write reported a precondition mismatch",
+            )),
+        }
+    }
+
+    /// [`Self::write_page`] for an operation that rewrites a page its caller
+    /// did not write, such as the copy of a project move. `req.author_id`
+    /// stays who wrote the text; `operator` (`None` for a caller that is not a
+    /// registered user) goes only on the `audit_log` row.
+    ///
+    /// # Errors
+    /// As [`Self::write_page`].
+    pub async fn write_page_as_operator(
+        &self,
+        req: WritePageRequest,
+        operator: Option<UserId>,
+    ) -> WikiResult<PageId> {
+        match self
+            .write_page_inner(req, None, None, None, false, Some(Operator(operator)))
             .await?
         {
             ConditionalWrite::Written(id) => Ok(id),
@@ -4567,7 +4590,7 @@ impl Wiki {
         precondition: PagePrecondition,
         authority: WriteAuthority,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None, authority, false)
+        self.write_page_inner(req, Some(precondition), None, authority, false, None)
             .await
     }
 
@@ -4596,7 +4619,7 @@ impl Wiki {
         precondition: PagePrecondition,
         authority: WriteAuthority,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None, authority, true)
+        self.write_page_inner(req, Some(precondition), None, authority, true, None)
             .await
     }
 
@@ -4618,7 +4641,7 @@ impl Wiki {
         // waits for this task, and cancellation never starts further pages.
         let wiki = self.clone();
         tokio::spawn(async move {
-            wiki.write_page_inner(req, Some(precondition), Some(candidate), None, false)
+            wiki.write_page_inner(req, Some(precondition), Some(candidate), None, false, None)
                 .await
         })
         .await
@@ -4632,6 +4655,7 @@ impl Wiki {
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
         authority: WriteAuthority,
         cap_to_prior_lineage: bool,
+        operator: Option<Operator>,
     ) -> WikiResult<ConditionalWrite> {
         self.confined_page_path(
             req.workspace_id,
@@ -4808,31 +4832,42 @@ impl Wiki {
                 evidence,
                 trust_class,
             };
-            let written = match (backfill, precondition, cap_to_prior_lineage) {
-                (Some(candidate), _, _) => {
-                    self.writer
-                        .backfill_session_summary(candidate, Some(page))
-                        .await
-                }
-                (None, None, true) => self
-                    .writer
-                    .upsert_page_non_escalating_with_authority(page, authority)
+            let written = if let Some(Operator(operator)) = operator {
+                self.writer
+                    .upsert_page_as_operator(page, operator)
                     .await
-                    .map(ConditionalUpsert::Upserted),
-                (None, None, false) => self
-                    .writer
-                    .upsert_page_with_authority(page, authority)
-                    .await
-                    .map(ConditionalUpsert::Upserted),
-                (None, Some(precondition), true) => {
-                    self.writer
-                        .upsert_page_if_non_escalating_with_authority(page, precondition, authority)
+                    .map(ConditionalUpsert::Upserted)
+            } else {
+                match (backfill, precondition, cap_to_prior_lineage) {
+                    (Some(candidate), _, _) => {
+                        self.writer
+                            .backfill_session_summary(candidate, Some(page))
+                            .await
+                    }
+                    (None, None, true) => self
+                        .writer
+                        .upsert_page_non_escalating_with_authority(page, authority)
                         .await
-                }
-                (None, Some(precondition), false) => {
-                    self.writer
-                        .upsert_page_if_with_authority(page, precondition, authority)
+                        .map(ConditionalUpsert::Upserted),
+                    (None, None, false) => self
+                        .writer
+                        .upsert_page_with_authority(page, authority)
                         .await
+                        .map(ConditionalUpsert::Upserted),
+                    (None, Some(precondition), true) => {
+                        self.writer
+                            .upsert_page_if_non_escalating_with_authority(
+                                page,
+                                precondition,
+                                authority,
+                            )
+                            .await
+                    }
+                    (None, Some(precondition), false) => {
+                        self.writer
+                            .upsert_page_if_with_authority(page, precondition, authority)
+                            .await
+                    }
                 }
             };
             match written {
@@ -5100,6 +5135,10 @@ pub struct WritePageRequest {
     /// [`ai_memory_core::NewPage::trust_class`] (#2164).
     pub trust_class: Option<ai_memory_core::TrustClass>,
 }
+
+/// Who ran an operation that rewrites pages someone else wrote; `None` inside
+/// when that caller is not a registered user.
+struct Operator(Option<UserId>);
 
 fn ai_memory_wiki_error(msg: &str) -> crate::WikiError {
     crate::WikiError::Io(std::io::Error::other(msg.to_string()))
