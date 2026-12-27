@@ -1240,7 +1240,8 @@ project of the call.
 A search of one project that finds from one to four pages also gives the model up to ten
 titles of other pages there, without their text. When the searches of a turn have
 shown no page, the server searches once more with the words of the person: those that
-matter, the question as it was written, and those of the question before. That search is
+matter, all those of the question without its punctuation, and those of the question
+before. None of them is taken for search syntax. That search is
 a `step` event and takes none of the model's steps. The server searches on its own at most once in a turn.
 
 Before the answer the server may read up to three pages that the search showed with

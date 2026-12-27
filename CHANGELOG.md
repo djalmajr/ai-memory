@@ -353,8 +353,8 @@ version in [`docs/changelog/`](docs/changelog/):
   giving only a part of it. A turn that has nothing yet now begins with a tool
   call, so the model no longer says that it is going to search and ends without
   searching. When the server searches on its behalf it uses the words of the
-  person, those of the question before included, and never a path the model made
-  up. With a project open, a question that names another one searches it too, also
+  person, those of the question before included, as plain words and not as search
+  syntax, and never a path the model made up. With a project open, a question that names another one searches it too, also
   when the name has a typo or lacks an accent and when several projects have that name, and pages that have few of the
   words that matter in the question no longer hide the other projects. An answer found in
   another project says which one. Up to three pages that the search showed with

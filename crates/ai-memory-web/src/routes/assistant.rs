@@ -4671,8 +4671,14 @@ fn content_words(text: &str) -> Vec<String> {
     words
 }
 
-/// What the engine searches for `question`: its words that matter, and then the
-/// question as it was written, so that no word is lost. A long one takes several
+/// Whether the search takes `word` for an operator and not for a word.
+fn is_operator(word: &str) -> bool {
+    matches!(word, "AND" | "OR" | "NOT" | "NEAR")
+}
+
+/// What the engine searches for `question`: its words that matter, and then all
+/// of them, so that none is lost. Nobody wrote it as a search, so nothing in it
+/// is syntax: neither the punctuation nor a word that is also an operator. A long one takes several
 /// texts, and past [`SEARCH_QUERIES`] it is the middle that is left out: the
 /// start and the end say what is asked. A question may only be understood with
 /// the one before it, so the last text has the words of both, half of the room
@@ -4690,7 +4696,11 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
             if taken > 0 {
                 text.push(' ');
             }
-            text.push_str(&cut_chars(word, room));
+            if is_operator(word) {
+                text.push_str(&word.to_lowercase());
+            } else {
+                text.push_str(&cut_chars(word, room));
+            }
             taken += 1;
         }
         (text, taken)
@@ -4712,7 +4722,10 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     if texts.len() > room {
         texts.drain(1..=texts.len() - room);
     }
-    texts.push(question.chars().take(SEARCH_WORDING_CHARS).collect());
+    texts.push(match surface_words(question).as_slice() {
+        [] => cut_chars(question, SEARCH_WORDING_CHARS),
+        words => fitting(words, SEARCH_WORDING_CHARS).0,
+    });
     if !before.is_empty() {
         let half = SEARCH_WORDING_CHARS / 2;
         let (before, _) = fitting(&before, half - 1);
@@ -4725,8 +4738,7 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
 /// `wording` without its common words, unless it has no other or uses the
 /// operators of the search. Every other word stays as written.
 fn without_common_words(wording: &str) -> String {
-    let operator = |word: &str| matches!(word, "AND" | "OR" | "NOT" | "NEAR");
-    if wording.contains(['"', '(', '*', ':']) || wording.split_whitespace().any(operator) {
+    if wording.contains(['"', '(', '*', ':']) || wording.split_whitespace().any(is_operator) {
         return wording.to_owned();
     }
     let mixed = wording.chars().any(char::is_lowercase);
@@ -9669,28 +9681,35 @@ mod tests {
         }
     }
 
-    /// The question is always searched as it was written, and the one before it
-    /// is never searched instead.
+    /// The question is always searched with all of its words, none of them as
+    /// syntax, and the one before it is never searched instead.
     #[test]
     fn the_engine_always_searches_the_question_itself() {
         let before = "Qual o prazo do contrato?";
         for (question, before, texts) in [
-            (
-                "E o CI?",
-                before,
-                vec!["CI", "E o CI?", "prazo contrato CI"],
-            ),
-            ("E por quê?", before, vec!["E por quê?", "prazo contrato"]),
+            ("E o CI?", before, vec!["CI", "E o CI", "prazo contrato CI"]),
+            ("E por quê?", before, vec!["E por quê", "prazo contrato"]),
             (
                 "E o prazo?",
                 before,
-                vec!["prazo", "E o prazo?", "contrato prazo"],
+                vec!["prazo", "E o prazo", "contrato prazo"],
             ),
             (
                 "What happened in May?",
                 "",
-                vec!["happened", "What happened in May?"],
+                vec!["happened", "What happened in May"],
             ),
+            (
+                "title:forno* (NOT \"Sobre\") OR NEAR?",
+                "O AND da \"Quem somos\"?",
+                vec![
+                    "title forno not or near",
+                    "title forno not Sobre or near",
+                    "and somos title forno not or near",
+                ],
+            ),
+            // Without a word there is nothing else to search.
+            ("?!", "", vec!["?!"]),
         ] {
             assert_eq!(engine_wordings(question, before), texts);
         }

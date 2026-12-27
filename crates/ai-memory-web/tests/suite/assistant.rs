@@ -7547,7 +7547,7 @@ async fn an_answer_that_never_looked_is_searched_by_the_engine() {
         let fake = FakeLlm::new(vec![lacking.clone(), second, answer("", vec![TOPIC])]);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
         let steps = summaries(&events);
-        let searched = "results for \"needle\", \"where is the needle?\"";
+        let searched = "results for \"needle\", \"where is the needle\"";
         assert!(steps[0].ends_with(searched), "{steps:?}");
         assert!(steps[1].starts_with("read notes/topic.md"), "{steps:?}");
         assert_eq!(steps.len(), 2, "{steps:?}");
@@ -9689,7 +9689,7 @@ async fn a_page_in_other_words_is_found_across_every_project() {
     let steps = summaries(&events);
     // The words of the person alone: two wordings, each embedded once, and none
     // for the search without the common words.
-    let searched = "results for \"multimídia\", \"o que temos de multimídia?\"";
+    let searched = "results for \"multimídia\", \"o que temos de multimídia\"";
     assert!(steps[0].ends_with(searched), "{steps:?}");
     assert_eq!(embedder.queries.load(Ordering::SeqCst), 2);
     assert!(fake.sent_tool_blocks()[0].contains(MEDIA));
@@ -12495,8 +12495,8 @@ async fn a_greeting_is_answered_by_a_call_and_searches_nothing() {
     assert!(system.contains("- answer {citations?}"), "{system}");
 }
 
-/// The engine searches with the words of the person that matter, with the question
-/// as it was written, and with the words of the one before when there is one. What the model calls missing, a
+/// The engine searches with the words of the person that matter, with all the
+/// words of the question, and with the words of the one before when there is one. What the model calls missing, a
 /// made-up path or a note to itself, is never searched.
 #[tokio::test]
 async fn the_engine_searches_the_words_of_the_person_and_not_of_the_model() {
@@ -12516,16 +12516,16 @@ async fn the_engine_searches_the_words_of_the_person_and_not_of_the_model() {
     for (messages, searched) in [
         (
             vec![next.clone()],
-            "results for \"prazo\", \"E o outro prazo, qual é?\"",
+            "results for \"prazo\", \"E o outro prazo qual é\"",
         ),
         (
             vec![first, said, next],
-            "results for \"prazo\", \"E o outro prazo, qual é?\", \"guarda quagga prazo\"",
+            "results for \"prazo\", \"E o outro prazo qual é\", \"guarda quagga prazo\"",
         ),
         // Nothing but common words: they are all there is.
         (
             vec![asked("E o que é?", vec![])],
-            "results for \"E o que é?\"",
+            "results for \"E o que é\"",
         ),
     ] {
         let alice = Asker::Session(&h.alice);
@@ -13046,6 +13046,91 @@ async fn a_month_beside_another_page_is_found() {
     }
 }
 
+/// A title in quotes, or beside a word that is also an operator, is found when
+/// it is the engine that searches: what a person writes is not search syntax.
+#[tokio::test]
+async fn a_quoted_title_of_common_words_is_found_by_the_engine() {
+    let about = ("notes/sobre.md", "# Sobre\n\nSomos uma cooperativa.");
+    let how = ("notes/como.md", "# Como fazer\n\nLave, seque e guarde.");
+    let who = ("notes/quem.md", "# Quem somos\n\nUma cooperativa.");
+    let new_oven = ("notes/forno.md", "# Forno novo\n\nAssa melhor.");
+    let oven = ("notes/oven.md", "May: the oven broke twice.");
+    for (question, (path, body)) in [
+        ("O que diz a página \"Sobre\"?", about),
+        ("O que diz a página “Sobre”?", about),
+        ("O que diz a página 'Sobre'?", about),
+        ("O que diz a página Sobre?", about),
+        ("O que diz a página (Sobre)?", about),
+        ("O que tem em \"Como fazer\"?", how),
+        ("Resuma a nota \"Quem somos\"", who),
+        ("Resuma a nota \"Forno novo\"", new_oven),
+        ("What happened in \"May\"?", oven),
+        ("What happened (in May)?", oven),
+        ("What happened in May NOT June?", oven),
+        ("What AND who was in May?", oven),
+    ] {
+        let h = harness(vec![], true).await;
+        seed_page(&h.wiki, h.ws, h.scratch, path, body).await;
+        for other in [false, true] {
+            if other {
+                let text = "A página da nota de estoque.";
+                seed_page(&h.wiki, h.ws, h.scratch, "notes/outra.md", text).await;
+            }
+            for scope in [None, Some("scratch")] {
+                let in_vain = vec![
+                    tool("search", json!({"query": "xilofone"})),
+                    answer("", vec![]),
+                    answer("", vec!["none.md"]),
+                ];
+                for script in [never_searches(), in_vain] {
+                    let messages = vec![asked(question, vec![])];
+                    let alice = Asker::Session(&h.alice);
+                    let (events, fake) = question_turn(&h, alice, scope, messages, script).await;
+                    let told = final_requests(&fake).join("\n").contains(path);
+                    assert!(
+                        told,
+                        "{question} {scope:?} {other}: {:?}",
+                        summaries(&events)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// When only the search without the common words fails, the results of the
+/// wording as written stay, in their order, and the result says that there may
+/// be more. The store ignores "IT" beside other words, so only the second search
+/// reaches the page of it, and that page can no longer be read from the index.
+#[tokio::test]
+async fn a_failed_search_without_common_words_keeps_the_first_results() {
+    let h = harness(vec![], true).await;
+    for n in 0..4 {
+        let body = format!("Quem cuida da casa. {}", "Linha solta. ".repeat(n));
+        let path = format!("notes/casa-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, &body).await;
+    }
+    let room = "IT owns this room.";
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/sala.md", room).await;
+    let search = async || {
+        let args = json!({"query": "quem da IT"});
+        one_call(&h, &h.alice, None, "search", args).await.0
+    };
+    let block = search().await;
+    let mut shown = shown_pages(&block);
+    assert_eq!(shown.len(), 5, "{block}");
+    assert!(!block.contains("only the best matches"), "{block}");
+    // The control: both searches answered, and the second added its page.
+    assert_eq!(shown.pop().unwrap(), "default/scratch | notes/sala.md");
+
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    let broken = "UPDATE pages SET path = '../sala.md' WHERE path = 'notes/sala.md'";
+    assert_eq!(conn.execute(broken, []).unwrap(), 1);
+    let block = search().await;
+    assert_eq!(shown_pages(&block), shown, "{block}");
+    assert!(block.contains("only the best matches"), "{block}");
+}
+
 /// A capital does not make a common word one that matters: no page is read for
 /// it, and the one with the answer is found.
 #[tokio::test]
@@ -13161,7 +13246,7 @@ async fn a_search_in_vain_is_tried_with_the_words_of_the_person() {
         (summaries(&events), fake)
     };
     let (steps, fake) = turn("O que o Raul prefere?").await;
-    let searched = "1 results for \"Raul prefere\", \"O que o Raul prefere?\"";
+    let searched = "1 results for \"Raul prefere\", \"O que o Raul prefere\"";
     assert_eq!(steps[1], searched, "{steps:?}");
     assert!(result_of_call(&fake, 0).contains("notes/raul.md"));
     assert!(final_requests(&fake)[0].contains("bilhete na porta"));
@@ -13261,8 +13346,8 @@ async fn a_short_question_is_not_lost_behind_the_one_before() {
     let contract = "O prazo do contrato termina em maio.";
     seed_page(&h.wiki, h.ws, h.scratch, "notes/entrega.md", contract).await;
     for (question, searched) in [
-        ("E o CI?", "\"CI\", \"E o CI?\", \"prazo contrato CI\""),
-        ("E por quê?", "\"E por quê?\", \"prazo contrato\""),
+        ("E o CI?", "\"CI\", \"E o CI\", \"prazo contrato CI\""),
+        ("E por quê?", "\"E por quê\", \"prazo contrato\""),
     ] {
         let messages = vec![
             asked("Qual o prazo do contrato?", vec![]),

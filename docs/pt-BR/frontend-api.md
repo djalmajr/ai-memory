@@ -1224,7 +1224,8 @@ chamada.
 A busca em um só projeto que acha de uma a quatro páginas também dá ao modelo até dez
 títulos de outras páginas dele, sem o texto. Quando as buscas de um turno não mostraram
 nenhuma página, o servidor busca mais uma vez com as palavras da pessoa: as que
-importam, a pergunta como foi escrita e as da pergunta anterior. Essa busca é um evento
+importam, todas as da pergunta, sem a pontuação, e as da pergunta anterior. Nenhuma delas
+vale como sintaxe de busca. Essa busca é um evento
 `step` e não gasta passo do modelo. O servidor busca por conta própria no máximo uma vez por turno.
 
 Antes da resposta, o servidor pode ler até três páginas que a busca mostrou com
