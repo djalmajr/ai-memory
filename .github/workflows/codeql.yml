@@ -11,12 +11,15 @@ name: CodeQL
 # cancelled. Set the repository variable CODEQL_SWIFT_PATHS_ONLY to `true` to
 # analyze Swift only in the pull requests that change the macOS companion. The
 # pushes to main and the weekly run always analyze it, and so does the
-# `full-ci` label. Without the variable every pull request does.
+# `full-ci` label. Without the variable every pull request does. A pull request
+# analyzed without Swift leaves GitHub's own `CodeQL` check neutral, because main
+# has a Swift analysis to compare with and the pull request has none.
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "23 4 * * 1"
   workflow_dispatch:
@@ -37,10 +40,12 @@ jobs:
       pull-requests: read
     outputs:
       # Swift is left out only when the filter answered that nothing of it
-      # changed: a filter that failed has no answer, and Swift runs.
+      # changed: a filter that failed has no answer, and Swift runs. It also runs
+      # when the pull request has more files than the API lists (3000).
       skip: >-
         ${{ github.event_name == 'pull_request' &&
         steps.filter.outputs.swift == 'false' &&
+        github.event.pull_request.changed_files < 3000 &&
         !contains(github.event.pull_request.labels.*.name, 'full-ci') &&
         '[{"language":"swift"}]' || '[]' }}
     steps:
@@ -56,6 +61,8 @@ jobs:
   analyze:
     name: analyze (${{ matrix.language }})
     needs: changes
+    # Without the answer of `changes` every language is analyzed.
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -65,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         language: [actions, javascript-typescript, python, rust, swift]
-        exclude: ${{ fromJSON(needs.changes.outputs.skip) }}
+        exclude: ${{ fromJSON(needs.changes.outputs.skip || '[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

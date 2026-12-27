@@ -456,7 +456,8 @@ covers the same tests, slower, no tiers.
   `python3 -I -m unittest discover -s .github/codeql`. With the repository
   variable `CODEQL_SWIFT_PATHS_ONLY` set to `true`, a pull request analyzes
   Swift only when it changes `companions/ai-memory-macos/` or has the `full-ci`
-  label; without it, every pull request does.
+  label; without it, every pull request does. GitHub's own `CodeQL` check stays
+  neutral in a pull request analyzed without Swift.
 - **Windows runs in its own workflow** (`.github/workflows/windows.yml`):
   nightly, on dispatch, and automatically on any PR touching the
   platform-sensitive paths in its `changes` filter (the wiki, store and
