@@ -1156,6 +1156,8 @@ struct TurnContext {
     named_before: Vec<(String, String)>,
     /// On any turn, those that some question of the conversation names.
     named_in_any_question: Vec<(String, String)>,
+    /// All the questions of the person, as they wrote them.
+    questions: String,
     /// The words that say what the last question is about, folded.
     question_words: Vec<String>,
     /// The question before the last one, as the person wrote it.
@@ -1306,6 +1308,9 @@ struct SourceRegistry {
     searches: Vec<String>,
     /// The projects a search of the turn looked in by themselves.
     searched: HashSet<ProjectId>,
+    /// The last search was of a guess of the model, see [`is_a_guess`]: the same
+    /// call has more to give, since it is then of that project alone.
+    guessed: bool,
     /// A listing ran, whatever it returned.
     listed: bool,
     /// A listing had at least one entry.
@@ -1988,6 +1993,7 @@ pub(super) async fn turn_handler(
         named_elsewhere,
         named_before,
         named_in_any_question,
+        questions: [question.as_str(), &previous_question, &earlier_questions].join("\n"),
         question_words: folded_words(&content_words(&question).join(" ")),
         previous_question,
         mentions: Mentions::default(),
@@ -3740,7 +3746,12 @@ impl Planning<'_> {
             self.why_not_proposed.clear();
         }
         self.not_permitted |= block_status(&block) == "not_permitted";
-        self.calls.push(call);
+        let guessed = std::mem::take(&mut self.sources.guessed);
+        self.calls.push(if guessed {
+            ("search in part".to_owned(), call.1)
+        } else {
+            call
+        });
         // The same change proposed twice is one card, not two: the
         // repeat goes back to the model and leaves the ceiling alone.
         if let Some(effect) = proposal.as_ref().map(Proposal::effect) {
@@ -4597,7 +4608,8 @@ struct Written<'a> {
     path: bool,
     /// The two sides of its one "/", which may be a workspace and its project.
     placed: Option<(&'a str, &'a str)>,
-    /// The path of a URL when it has two parts, as that of a repository.
+    /// The path of a URL when it has two parts, as that of a repository, without
+    /// a ".git" at its end nor what follows a "?" or a "#".
     repository: Option<&'a str>,
 }
 
@@ -4605,9 +4617,13 @@ struct Written<'a> {
 fn written_pieces(text: &str) -> impl Iterator<Item = Written<'_>> {
     let slash = ['/', '\\'];
     text.split_whitespace()
-        // A comma may be a part of a path.
-        .flat_map(move |chunk| {
-            let whole = chunk.contains(slash);
+        // The text of a link stands apart from its address: "[name](https://…)" or
+        // "<https://…|name>".
+        .flat_map(|chunk| chunk.split("]("))
+        .flat_map(|chunk| chunk.split('|'))
+        // A comma may be a part of a URL.
+        .flat_map(|chunk| {
+            let whole = chunk.contains("://");
             chunk.split(move |letter: char| !whole && matches!(letter, ',' | ';'))
         })
         .map(move |piece| {
@@ -4647,8 +4663,11 @@ fn written_pieces(text: &str) -> impl Iterator<Item = Written<'_>> {
                     .split_once('/')
                     .filter(|(_, name)| !url && !path && !name.contains(slash)),
                 repository: text
-                    .split_once('/')
-                    .map(|(_, path)| path)
+                    .split(['?', '#'])
+                    .next()
+                    .and_then(|address| address.split_once('/'))
+                    .map(|(_, path)| path.trim_end_matches('/'))
+                    .map(|path| path.strip_suffix(".git").unwrap_or(path))
                     .filter(|path| url && path.split('/').count() == 2),
             }
         })
@@ -5085,6 +5104,35 @@ impl<'a> ProjectNames<'a> {
             folded_words(project) == words
                 && workspace.is_none_or(|given| folded_words(given) == folded_words(place))
         })
+    }
+
+    /// Whether `text` has the name of a known project inside an address, a path, a
+    /// file name or an e-mail, and nowhere else. An everyday word is a name here
+    /// too: it was said, whatever it meant.
+    fn only_in_addresses(&self, text: &str) -> bool {
+        let words = name_words(text, self);
+        let mut inside = false;
+        for start in 0..words.len() {
+            let place = words[start].workspace.as_ref();
+            let mut written = String::new();
+            for end in start..words.len() {
+                written.push_str(&words[end].folded);
+                if written.chars().count() > self.longest {
+                    break;
+                }
+                for at in self.written.get(&written).into_iter().flatten() {
+                    let workspace = folded_words(&self.known[*at].project.0).concat();
+                    let counts = words[start].starts
+                        && words[end].ends
+                        && place.is_none_or(|place| *place == workspace);
+                    if counts || !words[start..=end].iter().all(|word| word.address) {
+                        return false;
+                    }
+                    inside = true;
+                }
+            }
+        }
+        inside
     }
 
     /// The projects `text` names, in the order it names them, whatever the case,
@@ -7987,11 +8035,12 @@ fn quoted_new(name: &str) -> String {
     format!("\"{name}\"")
 }
 
-/// Whether the project a search names was a guess of the model: it is not the open
-/// one, no question of the person names or mentions it, and no result of the turn
-/// showed a page or a session of it. The answer may then be in any other. One
-/// `given` by its id is no guess, since only a result tells an id. A caller with no
-/// viewer never looks across projects.
+/// Whether the project a search names was a guess of the model: the questions have
+/// its name inside an address, a path, a file name or an e-mail, and nowhere else.
+/// The answer may then be in any other. It is no guess when it is the open project,
+/// one that the person mentioned or that a result of the turn showed, one the turn
+/// already searched, or one `given` by its id, which only a result tells. A caller
+/// with no viewer never looks across projects.
 async fn is_a_guess(
     state: &WebState,
     ctx: &TurnContext,
@@ -8000,16 +8049,26 @@ async fn is_a_guess(
     sources: &SourceRegistry,
 ) -> bool {
     let open = ctx.scope.as_ref().map(|scope| scope.project_id);
-    if ctx.caller == ScopeCaller::ProxyUser || open == Some(ids.1) {
+    let given = given.trim();
+    if ctx.caller == ScopeCaller::ProxyUser
+        || open == Some(ids.1)
+        || sources.searched.contains(&ids.1)
+        || given.parse::<ProjectId>().is_ok()
+    {
         return false;
     }
-    if given.trim().parse::<ProjectId>().is_ok() {
-        return false;
-    }
-    // By its own name: the call may have used a former one.
     let Ok(Some(found)) = readable_by_id(state, ctx, None, ids.1).await else {
         return false;
     };
+    // The name of the call, which may be a former one, without its workspace.
+    let name = given
+        .strip_prefix(found.workspace.as_str())
+        .and_then(|name| name.strip_prefix('/'))
+        .unwrap_or(given);
+    let known = [(found.workspace.clone(), name.to_owned())];
+    if !ProjectNames::new(&known).only_in_addresses(&ctx.questions) {
+        return false;
+    }
     let told = ctx
         .named_in_any_question
         .iter()
@@ -8055,6 +8114,7 @@ async fn tool_search(
         }
         _ => false,
     };
+    sources.guessed = guessed;
     let alone = given.is_some() && !guessed;
     let asked = Asked {
         wordings: &wordings,
@@ -8148,7 +8208,15 @@ async fn tool_search(
     }
     let (own, own_text) = match project {
         None => (0, "no such project".to_owned()),
-        Some(ids) => project_part(state, ctx, ids, (&own, own_found), own_note, sources).await,
+        Some(ids) => {
+            let part = (own.as_slice(), own_found);
+            let (lines, mut text) = project_part(state, ctx, ids, part, own_note, sources).await;
+            // Without a note its pages answer, as in a search of it alone.
+            if own_note.is_none() && (1..FEW_RESULTS).contains(&lines) {
+                text.push_str(&other_titles(state, ctx, ids, &own, sources).await);
+            }
+            (lines, text)
+        }
     };
     let Some(found) = found else {
         return (
@@ -8586,8 +8654,8 @@ struct Asked<'a> {
     /// The call named the project to search. It keeps every result it has: that
     /// is how the model sees what another search had no room for.
     alone: bool,
-    /// The call named a project that only the model thought of, see
-    /// [`is_a_guess`]: the other projects are searched too.
+    /// The project of the call is a guess, see [`is_a_guess`]: the others are
+    /// searched too.
     guessed: bool,
 }
 
@@ -10112,6 +10180,20 @@ mod tests {
                 "",
             ),
             ("https://site.dev/note/books ssh://site.dev/acme", ""),
+            ("https://site.dev/acme/api.git", "acme-api"),
+            ("https://site.dev/acme/api/#readme", "acme-api"),
+            ("https://site.dev/acme/api?tab=a/b#c", "acme-api"),
+            (
+                "https://site.dev/acme/api.github https://site.dev?x=acme/acme/api",
+                "",
+            ),
+            // The text of a link is no address.
+            ("[caderno](https://site.dev/x)", "caderno"),
+            ("[isto](https://site.dev/caderno)", ""),
+            ("<https://site.dev/x|caderno>", "caderno"),
+            // Full names without a space between them.
+            ("default/caderno,outro/agenda", "caderno agenda"),
+            ("src/caderno,src/agenda.rs", ""),
             // A possessive, also after a quote.
             ("lumiar.dev's", "lumiar.dev"),
             ("`lumiar.dev`'s", "lumiar.dev"),
@@ -10133,6 +10215,38 @@ mod tests {
         let known = known.map(|(workspace, name)| (workspace.to_owned(), name.to_owned()));
         let found = ProjectNames::new(&known).named_in("default/agenda");
         assert_eq!(found, known[..1]);
+    }
+
+    /// A name is only in addresses when nothing else in the text has it, be it an
+    /// everyday word or a word of a sentence.
+    #[test]
+    fn a_name_is_only_in_addresses_or_was_said() {
+        for (name, text, only) in [
+            ("caderno", "em caderno.lumiar.dev?", true),
+            (
+                "caderno",
+                "https://site.dev/caderno/x plantao@caderno.dev",
+                true,
+            ),
+            ("caderno", "src/caderno.rs e caderno/", true),
+            ("Caderno Azul", "em caderno-azul.dev", true),
+            ("web", "https://site.dev/web", true),
+            ("caderno", "caderno.lumiar.dev, do caderno", false),
+            ("caderno", "default/caderno e caderno.lumiar.dev", false),
+            ("caderno", "[caderno](https://caderno.dev)", false),
+            ("web", "no web, em web.site.dev", false),
+            ("lumiar.dev", "https://lumiar.dev", false),
+            // Not there at all.
+            ("caderno", "E o que falta?", false),
+            ("caderno-azul", "o caderno, em caderno.lumiar.dev", false),
+            ("cade", "caderno.lumiar.dev", false),
+            // A part of it is outside.
+            ("meu-caderno", "o meu caderno.lumiar.dev", false),
+        ] {
+            let known = [("default".to_owned(), name.to_owned())];
+            let found = ProjectNames::new(&known).only_in_addresses(text);
+            assert_eq!(found, only, "{name}: {text}");
+        }
     }
 
     /// The comparison that skips most names finds the same as one that skips
@@ -10400,6 +10514,7 @@ mod tests {
             named_elsewhere: Vec::new(),
             named_before: Vec::new(),
             named_in_any_question: Vec::new(),
+            questions: String::new(),
             question_words: Vec::new(),
             previous_question: String::new(),
             mentions: Mentions::default(),

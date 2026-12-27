@@ -1200,32 +1200,32 @@ parte o que acha fora dele:
   Maiúsculas, acentos e pequenos erros de digitação no nome não importam, e o nome
   exato pode ter qualquer número de palavras. Um nome que é uma só palavra corrente,
   como `web` ou `notes`, só conta quando está escrito como nome: entre aspas, depois de
-  "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Um nome que é
-  só um pedaço de um endereço, caminho, nome de arquivo ou e-mail não conta, com erro de
-  digitação ou sem: `notebook.example.dev` não nomeia `notebook` nem `example.dev`, e
-  `https://example.dev` e `default/notebook` nomeiam seus projetos. Dois nomes com uma
-  só `/` entre eles, como `notebook/garden`, contam quando os dois são projetos, e uma URL
-  cujo caminho tem exatamente dois trechos nomeia o projeto daquele repositório:
-  `https://example.com/acme/api` nomeia `acme-api`. Todo projeto
-  legível com esse nome é buscado, até quatro no total, e o resultado diz quais ficaram
-  de fora. O projeto aberto fica com pelo menos cinco dos dez resultados, e os da última
-  pergunta dividem o resto; o que um lado não usa vai para o outro. Um projeto que só a
-  pergunta anterior nomeia fica com o que sobrar. A busca que passa `project` dá os dez
-  resultados a esse projeto, inclusive ao aberto, salvo se só o modelo pensou nele, como
-  se explica abaixo. Os projetos nomeados e ainda não
-  buscados no turno vêm então à parte, com até três resultados a mais no total. Quando o
-  resultado deixa de fora páginas que achou em um projeto, ele diz qual chamada as mostra.
+  "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Um pedaço de
+  endereço, caminho, nome de arquivo ou e-mail não é nome: `notebook.example.dev` não
+  nomeia `notebook` nem `example.dev`. Estes nomeiam seus projetos:
+  `https://example.dev`, `default/notebook`, `notebook/garden` quando os dois são
+  projetos, e a URL de um repositório, como `https://example.com/acme/api` para
+  `acme-api`, também com `.git`, `#…` ou `?…` no fim. Todo projeto legível com esse nome
+  é buscado, até quatro no total, e o resultado diz quais ficaram de fora. O projeto
+  aberto fica com pelo menos cinco dos dez resultados, e os da última pergunta dividem o
+  resto; o que um lado não usa vai para o outro. Um projeto que só a pergunta anterior
+  nomeia fica com o que sobrar. A busca que passa `project` dá os dez resultados a esse
+  projeto, inclusive ao aberto, salvo no caso descrito abaixo. Os projetos nomeados e
+  ainda não buscados no turno vêm então à parte, com até três resultados a mais no
+  total. Quando o resultado deixa de fora páginas que achou em um projeto, ele diz qual
+  chamada as mostra.
 - Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
   em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
   buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando
   ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem.
 
-A busca também pode passar, em `project`, um projeto em que só o modelo pensou: não é o
-aberto, nenhuma pergunta da conversa o nomeia ou menciona, e nenhum resultado do turno
-mostrou uma página ou sessão dele. O que vem pelo id foi dito por um resultado. Os outros projetos que a pessoa pode ler também são buscados,
-com `scope` ou sem. O projeto passado fica com pelo menos cinco dos dez resultados, o que
-um lado não usa vai para o outro, e o resultado diz o que cobriu. O turno cuja última
-pergunta menciona um projeto continua como as menções dizem.
+O modelo pode tirar o nome de um projeto de dentro de um endereço. Quando a busca passa
+um projeto cujo nome só aparece nas perguntas dentro de um endereço, caminho, nome de
+arquivo ou e-mail, os outros projetos que a pessoa pode ler também são buscados. O
+projeto passado fica com pelo menos cinco dos dez resultados, e o que um lado não usa
+vai para o outro. A mesma chamada repetida cobre só aquele projeto, com os dez. O
+projeto é buscado sozinho desde o início quando é o aberto, quando a pessoa o mencionou,
+quando um resultado do turno o mostrou ou quando a chamada traz o id dele.
 
 A busca em todos os projetos procura cada texto como foi escrito, e esses resultados
 vêm primeiro. Quando um texto tem palavras comuns, como "como" ou "que", o servidor
