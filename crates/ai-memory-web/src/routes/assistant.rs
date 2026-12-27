@@ -1925,13 +1925,25 @@ pub(super) async fn turn_handler(
                 Vec::new(),
             )
         } else {
-            let words = project_words(&conversation);
+            let (words, placed) = project_words(&conversation);
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
             let mut exact = if words.is_empty() {
                 Vec::new()
             } else {
                 list_projects(&words, PROJECTS_LISTED).await.names
             };
+            if !placed.is_empty() {
+                let names: Vec<&str> = placed.iter().map(|(_, name)| name.as_str()).collect();
+                let mut found = list_projects(&names, PROJECTS_LISTED).await.names;
+                found.retain(|(workspace, project)| {
+                    !exact.contains(&(workspace.clone(), project.clone()))
+                        && placed.iter().any(|(place, name)| {
+                            folded_words(place) == folded_words(workspace)
+                                && folded_words(name) == folded_words(project)
+                        })
+                });
+                exact.extend(found);
+            }
             let readable = list_projects(&[], PROJECTS_COMPARED).await;
             let known: Vec<(String, String)> = exact
                 .iter()
@@ -4562,28 +4574,97 @@ fn projects_block(projects: &ReadableProjects, named: &[(String, String)]) -> St
     )
 }
 
+/// A piece of a text, without the punctuation around it, as a project's name is
+/// looked for in it.
+struct Written<'a> {
+    text: &'a str,
+    /// The person wrote it as a name: in quotes or after an "@".
+    marked: bool,
+    /// An address, a path, a file or an e-mail: what is inside it is no name, only
+    /// all of it may be.
+    address: bool,
+    /// It can only be a path: "./notes", "notes/".
+    path: bool,
+    /// The two sides of its one "/", which may be a workspace and its project.
+    placed: Option<(&'a str, &'a str)>,
+}
+
+/// The pieces of `text`, in order.
+fn written_pieces(text: &str) -> impl Iterator<Item = Written<'_>> {
+    let slash = ['/', '\\'];
+    text.split_whitespace()
+        // A comma may be a part of a path.
+        .flat_map(move |chunk| {
+            let whole = chunk.contains(slash);
+            chunk.split(move |letter: char| !whole && matches!(letter, ',' | ';'))
+        })
+        .map(move |piece| {
+            let marked = piece.starts_with(['`', '"', '\'', '@', '\u{201C}', '\u{2018}', '\u{AB}']);
+            let (url, rest) = match piece.split_once("://") {
+                Some((_, rest)) => (true, rest),
+                None => (false, piece),
+            };
+            let around =
+                |letter: char, kept: &[char]| !letter.is_alphanumeric() && !kept.contains(&letter);
+            let mut text = rest
+                .trim_start_matches(|letter| around(letter, &['.', '~', '/', '\\']))
+                .trim_end_matches(|letter| around(letter, &slash));
+            if url {
+                text = text.trim_end_matches('/');
+            }
+            let path = text.starts_with(slash)
+                || text.starts_with("~/")
+                || text.starts_with('.') && !text.starts_with("...")
+                || text.ends_with(slash);
+            let port = |(_, after): (&str, &str)| after.starts_with(|one: char| one.is_numeric());
+            Written {
+                text,
+                marked,
+                address: url
+                    || text.contains(['.', '/', '\\', '@'])
+                    || text.split_once(':').is_some_and(port),
+                path,
+                placed: text
+                    .split_once('/')
+                    .filter(|(_, name)| !url && !path && !name.contains(slash)),
+            }
+        })
+}
+
 /// The words of the person's latest messages that could be a project's name:
-/// each one whole, and its parts when it has any.
-fn project_words(conversation: &[ChatMessage]) -> Vec<String> {
+/// each one whole, and its parts when it has any and is no address or path. Then
+/// those written after what may be their workspace, with it.
+fn project_words(conversation: &[ChatMessage]) -> (Vec<String>, Vec<(String, String)>) {
     let mut words: Vec<String> = Vec::new();
+    let mut placed: Vec<(String, String)> = Vec::new();
     let messages = conversation
         .iter()
         .rev()
         .filter(|message| message.role == Role::User)
         .take(PROJECT_WORD_MESSAGES);
-    for text in messages.flat_map(|message| message.content.split_whitespace()) {
-        let whole = text.trim_matches(|letter: char| !letter.is_alphanumeric());
-        let parts = whole.split(|letter: char| !letter.is_alphanumeric());
+    for piece in messages.flat_map(|message| written_pieces(&message.content)) {
+        if piece.path {
+            continue;
+        }
+        let whole = piece
+            .text
+            .trim_matches(|letter: char| !letter.is_alphanumeric());
+        let parts = whole
+            .split(|letter: char| !letter.is_alphanumeric())
+            .filter(|_| !piece.address);
         for word in std::iter::once(whole).chain(parts) {
-            if words.len() == PROJECT_WORDS {
-                return words;
+            if words.len() + placed.len() >= PROJECT_WORDS {
+                return (words, placed);
             }
             if word.chars().count() > 1 && !words.iter().any(|known| known == word) {
                 words.push(word.to_owned());
             }
         }
+        if let Some((workspace, name)) = piece.placed {
+            placed.push((workspace.to_owned(), name.to_owned()));
+        }
     }
-    words
+    (words, placed)
 }
 
 /// Words that say nothing of what a question is about, folded, in the languages
@@ -4624,13 +4705,40 @@ fn listed(list: &str, word: &str) -> bool {
 
 /// The words of `text` as written, without punctuation.
 fn surface_words(text: &str) -> Vec<String> {
+    words_with(text, &[])
+}
+
+/// The words of `text` as written, without punctuation but for the `signs` that
+/// stand inside a word.
+fn words_with(text: &str, signs: &[char]) -> Vec<String> {
     // A letter may carry its accent apart from it.
-    let joins =
-        |letter: char| letter.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&letter);
+    let joins = |letter: char| {
+        letter.is_alphanumeric()
+            || ('\u{300}'..='\u{36f}').contains(&letter)
+            || signs.contains(&letter)
+    };
     text.split(|letter: char| !joins(letter))
+        .map(|word| word.trim_matches(signs))
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// All the words of `question`, with a name such as "my-app" or an address whole,
+/// so that the page that has it comes before those with a part of it. The parts
+/// that are not among the `known` ones, which another text has, follow it.
+fn whole_words(question: &str, known: &HashSet<String>) -> Vec<String> {
+    let mut words = Vec::new();
+    for word in words_with(question, &['-', '_', '.', '/', '@']) {
+        let mut parts = surface_words(&word);
+        if parts.len() < 2 {
+            parts.clear();
+        }
+        parts.retain(|part| !known.contains(&folded_words(part).concat()));
+        words.push(word);
+        words.append(&mut parts);
+    }
+    words
 }
 
 /// Whether `word` has letters and all of them are capitals.
@@ -4678,11 +4786,11 @@ fn is_operator(word: &str) -> bool {
 
 /// What the engine searches for `question`: its words that matter, and then all
 /// of them, so that none is lost. Nobody wrote it as a search, so nothing in it
-/// is syntax: neither the punctuation nor a word that is also an operator. A long one takes several
-/// texts, and past [`SEARCH_QUERIES`] it is the middle that is left out: the
-/// start and the end say what is asked. A question may only be understood with
-/// the one before it, so the last text has the words of both, half of the room
-/// for each.
+/// is syntax: neither the punctuation nor a word that is also an operator. A sign
+/// inside a word stays, see [`whole_words`]. A long one takes several texts, and
+/// past [`SEARCH_QUERIES`] it is the middle that is left out: the start and the end
+/// say what is asked. A question may only be understood with the one before it, so
+/// the last text has the words of both, half of the room for each.
 fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     // As many words as fit in `room` characters, and how many they are.
     let fitting = |words: &[String], room: usize| -> (String, usize) {
@@ -4722,7 +4830,7 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     if texts.len() > room {
         texts.drain(1..=texts.len() - room);
     }
-    texts.push(match surface_words(question).as_slice() {
+    texts.push(match whole_words(question, &known).as_slice() {
         [] => cut_chars(question, SEARCH_WORDING_CHARS),
         words => fitting(words, SEARCH_WORDING_CHARS).0,
     });
@@ -4839,23 +4947,36 @@ struct NameWord {
     folded: String,
     /// Nothing but a separator stands between it and the next word: "my-app".
     joined: bool,
-    /// The person wrote it as a name: in quotes, after an "@" or beside the word
-    /// "project".
+    /// The person wrote it as a name: in quotes, after an "@", after its workspace
+    /// or beside the word "project".
     as_a_name: bool,
+    /// It is a part of an address or a path, where no typo is guessed.
+    address: bool,
+    /// A name may start at it, and end at it. Not inside an address.
+    starts: bool,
+    ends: bool,
+    /// What stands before it, when a name that starts here has to be of that
+    /// workspace.
+    workspace: Option<String>,
 }
 
 /// The words of `text`, in order.
 fn name_words(text: &str) -> Vec<NameWord> {
     let mut words: Vec<NameWord> = Vec::new();
-    for chunk in text.split_whitespace() {
-        let marked = chunk.starts_with(['`', '"', '\'', '@', '\u{201C}', '\u{2018}', '\u{AB}']);
-        let folded = folded_words(chunk);
+    for piece in written_pieces(text) {
+        let folded = folded_words(piece.text);
         let count = folded.len();
+        let place = piece.placed.map(|(workspace, _)| folded_words(workspace));
         for (at, folded) in folded.into_iter().enumerate() {
+            let workspace = place.as_ref().filter(|place| place.len() == at);
             words.push(NameWord {
                 folded,
                 joined: at + 1 < count,
-                as_a_name: marked || at > 0 && chunk.contains('/'),
+                as_a_name: piece.marked || workspace.is_some(),
+                address: piece.address,
+                starts: !piece.path && (!piece.address || at == 0 || workspace.is_some()),
+                ends: !piece.path && (!piece.address || at + 1 == count),
+                workspace: workspace.map(|place| place.concat()),
             });
         }
     }
@@ -4925,8 +5046,8 @@ impl<'a> ProjectNames<'a> {
 
     /// The projects `text` names, in the order it names them, whatever the case,
     /// the accents and what joins the words of the name. The longest name wins
-    /// over the names inside it. What is no name is taken for the nearest one a
-    /// typo or two away.
+    /// over the names inside it. A piece of an address, a path or an e-mail is no
+    /// name. What else is no name is taken for the nearest one a typo or two away.
     fn named_in(&self, text: &str) -> Vec<(String, String)> {
         let words = name_words(text);
         let mut taken = vec![false; words.len()];
@@ -4950,7 +5071,8 @@ impl<'a> ProjectNames<'a> {
         taken: &mut [bool],
     ) -> Vec<(usize, &'a (String, String))> {
         let mut found: Vec<(usize, usize, &'a (String, String))> = Vec::new();
-        for start in 0..words.len() {
+        for start in (0..words.len()).filter(|start| words[*start].starts) {
+            let place = words[start].workspace.as_ref();
             let mut written = String::new();
             let mut letters = 0;
             for end in start..words.len() {
@@ -4959,11 +5081,18 @@ impl<'a> ProjectNames<'a> {
                 if letters > self.longest {
                     break;
                 }
+                if !words[end].ends {
+                    continue;
+                }
                 let window = &words[start..=end];
                 let joined = window[..end - start].iter().all(|word| word.joined);
                 let edges = [&words[start], &words[end]];
                 for at in self.written.get(&written).into_iter().flatten() {
                     let known = &self.known[*at];
+                    if place.is_some_and(|place| *place != folded_words(&known.project.0).concat())
+                    {
+                        continue;
+                    }
                     let is_named = if start == end {
                         words[start].as_a_name || !is_everyday(&written)
                     } else {
@@ -5006,7 +5135,8 @@ impl<'a> ProjectNames<'a> {
                 let edges = [&words[start], &words[end]];
                 let common = edges.iter().any(|word| listed(COMMON_WORDS, &word.folded));
                 let everyday = start == end && is_everyday(&words[start].folded);
-                if taken[start..=end].contains(&true) || everyday || common && !joined {
+                let address = window.iter().any(|word| word.address);
+                if taken[start..=end].contains(&true) || address || everyday || common && !joined {
                     continue;
                 }
                 let written: Vec<char> =
@@ -9708,6 +9838,23 @@ mod tests {
                     "and somos title forno not or near",
                 ],
             ),
+            // A name or an address stays whole, and none of its parts is lost.
+            (
+                "O my-app, o user_id e o caderno.lumiar.dev?",
+                "",
+                vec![
+                    "app user id caderno lumiar dev",
+                    "O my-app my o user_id e o caderno.lumiar.dev",
+                ],
+            ),
+            (
+                "-forno- a@b.dev/x: _NOT_ OR/AND title:pão.",
+                "",
+                vec![
+                    "forno dev not or and title pão",
+                    "forno a@b.dev/x a b x not OR/AND title pão",
+                ],
+            ),
             // Without a word there is nothing else to search.
             ("?!", "", vec!["?!"]),
         ] {
@@ -9786,7 +9933,7 @@ mod tests {
             "notes",
             "o-e-a",
         ];
-        let known = known.map(|name| ("w".to_owned(), name.to_owned()));
+        let known = known.map(|name| ("default".to_owned(), name.to_owned()));
         let names = ProjectNames::new(&known);
         for (text, named) in [
             ("o elevador do my-app aguenta?", vec!["my-app"]),
@@ -9809,6 +9956,55 @@ mod tests {
             let found = names.named_in(text);
             let found: Vec<&str> = found.iter().map(|(_, name)| name.as_str()).collect();
             assert_eq!(found, named, "{text}");
+        }
+    }
+
+    /// What stands inside an address, a path or an e-mail is no name, with a typo
+    /// or not. All of it may be one, and so may what follows its workspace.
+    #[test]
+    fn a_piece_of_an_address_is_no_name() {
+        let known = [
+            ("default", "lumiar.dev"),
+            ("default", "caderno"),
+            ("outro", "agenda"),
+            ("default", "acme-api"),
+            ("default", "notebooks"),
+        ];
+        let known = known.map(|(workspace, name)| (workspace.to_owned(), name.to_owned()));
+        let names = ProjectNames::new(&known);
+        for (text, named) in [
+            ("https://caderno.lumiar.dev/web", ""),
+            ("https://site.dev/a,caderno", ""),
+            ("https://site.dev/?u=https://lumiar.dev", ""),
+            ("https://lumiar.dev/caderno", ""),
+            ("https://default/caderno", ""),
+            ("www.lumiar.dev lumiar.dev:8443 caderno:8080", ""),
+            ("mailto:plantao@lumiar.dev caderno@site.dev", ""),
+            ("git@site.dev:caderno.git", ""),
+            (
+                "/caderno ./caderno ../caderno ~/caderno caderno/ .caderno",
+                "",
+            ),
+            ("C:\\caderno src\\caderno app/(caderno)/page.tsx", ""),
+            ("caderno/config default/caderno/config src/caderno", ""),
+            // Of another workspace.
+            ("default/agenda", ""),
+            // A typo inside, and an address that is a typo away.
+            ("cadreno.site.dev src/cadreno.rs cadreno@site.dev", ""),
+            ("notebooks.io notebook.rs lumiar.dve default/cadreno", ""),
+            // The controls.
+            ("https://lumiar.dev/", "lumiar.dev"),
+            ("(lumiar.dev).", "lumiar.dev"),
+            ("default/lumiar.dev e outro/agenda?", "lumiar.dev agenda"),
+            ("lumiar.dev,caderno;agenda", "lumiar.dev caderno agenda"),
+            ("plantao@site.dev do caderno", "caderno"),
+            ("src/main.rs do cadreno...", "caderno"),
+            // A repository, whose project has its whole name.
+            ("acme/api", "acme-api"),
+        ] {
+            let found = names.named_in(text);
+            let found: Vec<&str> = found.iter().map(|(_, name)| name.as_str()).collect();
+            assert_eq!(found.join(" "), named, "{text}");
         }
     }
 
@@ -11188,7 +11384,7 @@ mod tests {
 
     #[test]
     fn project_words_keep_the_name_and_its_parts() {
-        let words = project_words(&[
+        let (words, placed) = project_words(&[
             ChatMessage::user("an old message about zebra"),
             ChatMessage::user("one"),
             ChatMessage::assistant("not the person"),
@@ -11211,8 +11407,21 @@ mod tests {
         );
         let long = (0..500).map(|n| format!("w{n} ")).collect::<String>();
         assert_eq!(
-            project_words(&[ChatMessage::user(long)]).len(),
+            project_words(&[ChatMessage::user(long)]).0.len(),
             PROJECT_WORDS
+        );
+        assert!(placed.is_empty());
+        let (words, placed) = project_words(&[ChatMessage::user(
+            "caderno.lumiar.dev, src/caderno.rs ./caderno default/caderno",
+        )]);
+        assert_eq!(
+            words,
+            ["caderno.lumiar.dev", "src/caderno.rs", "default/caderno"]
+        );
+        let pair = |one: &str, other: &str| (one.to_owned(), other.to_owned());
+        assert_eq!(
+            placed,
+            [pair("src", "caderno.rs"), pair("default", "caderno")]
         );
     }
 

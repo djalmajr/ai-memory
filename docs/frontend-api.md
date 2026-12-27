@@ -1216,7 +1216,10 @@ and shows apart what it finds elsewhere:
   read. Case, accents and small typos in the name do not matter, and the exact name
   may have any number of words. A name that is one everyday word, such as `web` or
   `notes`, counts only when it is written as a name: in quotes, after an "@", after its
-  workspace and a `/`, or beside the word "project". Every readable project of that name
+  workspace and a `/`, or beside the word "project". A name that is only a piece of an
+  address, a path, a file name or an e-mail does not count, with a typo or not:
+  `notebook.example.dev` names neither `notebook` nor `example.dev`, while
+  `https://example.dev` and `default/notebook` name their projects. Every readable project of that name
   is searched, up to four in all, and the result tells which were left out. The open
   project has at least five of the ten results and those of the last question share the
   rest; what one side does not use goes to the other. A project that only the question
@@ -1241,7 +1244,8 @@ A search of one project that finds from one to four pages also gives the model u
 titles of other pages there, without their text. When the searches of a turn have
 shown no page, the server searches once more with the words of the person: those that
 matter, all those of the question without its punctuation, and those of the question
-before. None of them is taken for search syntax. That search is
+before. None of them is taken for search syntax, and in the text with all the words a
+name such as `my-app` or an address is looked for whole. That search is
 a `step` event and takes none of the model's steps. The server searches on its own at most once in a turn.
 
 Before the answer the server may read up to three pages that the search showed with

@@ -1200,7 +1200,10 @@ parte o que acha fora dele:
   Maiúsculas, acentos e pequenos erros de digitação no nome não importam, e o nome
   exato pode ter qualquer número de palavras. Um nome que é uma só palavra corrente,
   como `web` ou `notes`, só conta quando está escrito como nome: entre aspas, depois de
-  "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Todo projeto
+  "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Um nome que é
+  só um pedaço de um endereço, caminho, nome de arquivo ou e-mail não conta, com erro de
+  digitação ou sem: `notebook.example.dev` não nomeia `notebook` nem `example.dev`, e
+  `https://example.dev` e `default/notebook` nomeiam seus projetos. Todo projeto
   legível com esse nome é buscado, até quatro no total, e o resultado diz quais ficaram
   de fora. O projeto aberto fica com pelo menos cinco dos dez resultados, e os da última
   pergunta dividem o resto; o que um lado não usa vai para o outro. Um projeto que só a
@@ -1225,7 +1228,8 @@ A busca em um só projeto que acha de uma a quatro páginas também dá ao model
 títulos de outras páginas dele, sem o texto. Quando as buscas de um turno não mostraram
 nenhuma página, o servidor busca mais uma vez com as palavras da pessoa: as que
 importam, todas as da pergunta, sem a pontuação, e as da pergunta anterior. Nenhuma delas
-vale como sintaxe de busca. Essa busca é um evento
+vale como sintaxe de busca e, no texto com todas as palavras, um nome como `my-app` ou um
+endereço é procurado inteiro. Essa busca é um evento
 `step` e não gasta passo do modelo. O servidor busca por conta própria no máximo uma vez por turno.
 
 Antes da resposta, o servidor pode ler até três páginas que a busca mostrou com

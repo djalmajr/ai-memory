@@ -12590,6 +12590,139 @@ async fn a_project_the_question_names_is_searched_beside_the_open_one() {
     assert!(!system.contains("say that you did not find it in this project"));
 }
 
+/// A project counts as named when the person wrote its name, and not when the
+/// name is a piece of an address, a path or an e-mail. With a project open the
+/// steps tell which ones were searched; without one, the prompt tells which were
+/// named.
+#[tokio::test]
+async fn a_name_inside_an_address_a_path_or_an_e_mail_names_no_project() {
+    let h = harness(vec![], true).await;
+    let body = "O prazo de entrega.";
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/prazo.md", body).await;
+    for name in ["lumiar.dev", "caderno", "my-app", "user_id"] {
+        seed_open_project(&h, name, "notes/entrega.md", body).await;
+    }
+    for (written, named) in [
+        ("caderno.lumiar.dev", None),
+        ("https://caderno.lumiar.dev/web", None),
+        ("plantao@lumiar.dev", None),
+        ("caderno/config/espera.toml", None),
+        ("src/caderno.rs", None),
+        ("caderno.toml", None),
+        ("src/caderno", None),
+        ("cadreno.toml", None),
+        ("src/cadreno.rs", None),
+        ("cadreno@site.dev", None),
+        ("lumiar.dev", Some("lumiar.dev")),
+        ("lumiar.dev?", Some("lumiar.dev")),
+        ("\"lumiar.dev\"", Some("lumiar.dev")),
+        ("https://lumiar.dev", Some("lumiar.dev")),
+        ("default/caderno", Some("caderno")),
+        ("@caderno", Some("caderno")),
+        ("caderno", Some("caderno")),
+        ("Caderno,", Some("caderno")),
+        ("projeto caderno", Some("caderno")),
+        ("cadreno", Some("caderno")),
+        ("my-app", Some("my-app")),
+        ("my app", Some("my-app")),
+        ("user_id", Some("user_id")),
+    ] {
+        let question = format!("Qual o prazo de entrega em {written}");
+        let script = || {
+            vec![
+                tool("search", json!({"query": "prazo entrega"})),
+                answer("", vec!["none.md"]),
+            ]
+        };
+        let alice = || Asker::Session(&h.alice);
+        let messages = || vec![asked(&question, vec![])];
+        let (events, _) = question_turn(&h, alice(), Some(DRAFTS), messages(), script()).await;
+        let steps = summaries(&events);
+        let searched = named.map_or("in default/drafts".to_owned(), |name| {
+            format!("in default/drafts, default/{name}")
+        });
+        assert!(steps[0].ends_with(&searched), "{written}: {steps:?}");
+
+        let (_, fake) = question_turn(&h, alice(), None, messages(), script()).await;
+        let system = fake.recorded_requests()[0].system.clone().unwrap();
+        let told = system
+            .split_once("named by the person:\n")
+            .map_or("", |(_, rest)| {
+                rest.split("most recently active:").next().unwrap()
+            });
+        let line = named.map_or(String::new(), |name| {
+            format!("workspace: default | project: {name}\n")
+        });
+        assert_eq!(told, line, "{written}");
+    }
+    // The prompt also lists what the third question back names, by the same rule.
+    for (written, named) in [("default/caderno", true), ("src/caderno", false)] {
+        let messages = vec![
+            asked(&format!("Fale de {written}"), vec![]),
+            asked("Qual o prazo?", vec![]),
+            asked("E a entrega?", vec![]),
+        ];
+        let alice = Asker::Session(&h.alice);
+        let (_, fake) = question_turn(&h, alice, None, messages, never_searches()).await;
+        let system = fake.recorded_requests()[0].system.clone().unwrap();
+        let told = "named by the person:\nworkspace: default | project: caderno\n";
+        assert_eq!(system.contains(told), named, "{written}: {system}");
+    }
+}
+
+/// When the engine searches, a name with a sign inside or an address is looked
+/// for whole: its page comes before the many that have only a part of it. Those
+/// are still found.
+#[tokio::test]
+async fn a_name_with_a_sign_inside_is_searched_whole_by_the_engine() {
+    for (question, body, part) in [
+        (
+            "Quem cuida do my-app?",
+            "O my-app fica com a Berenice.",
+            "O app da loja, o app do caixa.",
+        ),
+        (
+            "Para que serve user_id?",
+            "O user_id marca o dono.",
+            "O id do user da loja.",
+        ),
+        (
+            "O que roda em caderno.lumiar.dev?",
+            "No caderno.lumiar.dev fica a loja.",
+            "O dev do caderno e o lumiar da loja.",
+        ),
+    ] {
+        let h = harness(vec![], true).await;
+        for n in 0..14 {
+            let path = format!("notes/z{n:02}.md");
+            seed_page(&h.wiki, h.ws, h.scratch, &path, part).await;
+        }
+        seed_page(&h.wiki, h.ws, h.scratch, "notes/alvo.md", body).await;
+        for scope in [None, Some("scratch")] {
+            let messages = vec![asked(question, vec![])];
+            let alice = Asker::Session(&h.alice);
+            let (events, fake) = question_turn(&h, alice, scope, messages, never_searches()).await;
+            let shown = shown_pages(&fake.sent_tool_blocks()[0]);
+            let at = shown.iter().position(|page| page.ends_with("alvo.md"));
+            assert!(
+                at.is_some_and(|at| at < 3),
+                "{question} {scope:?} {at:?}: {:?}",
+                summaries(&events)
+            );
+            assert!(shown.len() > 5, "{question} {scope:?}: {shown:?}");
+        }
+    }
+    // What only a common part of the name finds is still found.
+    let h = harness(vec![], true).await;
+    let body = "# Sobre\n\nSomos uma cooperativa.";
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/sobre.md", body).await;
+    let messages = vec![asked("O que tem em Sobre/Contato?", vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (_, fake) = question_turn(&h, alice, None, messages, never_searches()).await;
+    let block = &fake.sent_tool_blocks()[0];
+    assert!(block.contains("notes/sobre.md"), "{block}");
+}
+
 /// A name that is not a project the person may read answers like one that
 /// nothing has: every request to the model is the same, but for the name.
 #[tokio::test]
@@ -12601,7 +12734,8 @@ async fn naming_a_hidden_project_is_like_naming_none() {
     let hidden = hidden.await.unwrap();
     seed_page(&h.wiki, h.ws, hidden, "notes/carga.md", body).await;
     let turn = async |name: &str, words: &str| {
-        let question = format!("{words} {name}?");
+        let space = if words.ends_with('/') { "" } else { " " };
+        let question = format!("{words}{space}{name}?");
         let script = vec![
             tool("search", json!({"query": words})),
             answer("", vec!["none.md"]),
@@ -12620,7 +12754,20 @@ async fn naming_a_hidden_project_is_like_naming_none() {
         assert!(!told.contains("carga.md"), "{told}");
         // A typo of it is no better.
         assert_eq!(told, turn("secrte", words).await);
+        // Nor is it after its workspace.
+        let after = format!("{words} default/");
+        let placed = turn("secret", &after).await;
+        assert_eq!(placed, turn("nowhere", &after).await);
+        assert!(!placed.contains("carga.md"), "{placed}");
     }
+    // Nor without a project open, where the prompt lists the names.
+    let listed = async |who: Asker<'_>, name: &str| {
+        let messages = vec![asked(&format!("prazo em {name}"), vec![])];
+        let (_, fake) = question_turn(&h, who, None, messages, never_searches()).await;
+        whole_requests(&fake).contains("project: secret")
+    };
+    assert!(!listed(Asker::Session(&h.alice), "default/secret").await);
+    assert!(listed(Asker::Session(&h.root), "default/secret").await);
     // The control: root may read it.
     let question = "Quanto peso o elevador do secret aguenta?";
     let block = search_block(&h, Asker::Session(&h.root), DRAFTS, question).await;
