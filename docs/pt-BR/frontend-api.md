@@ -1197,11 +1197,18 @@ quando não há um. A partir de um `scope`, a busca vai além em dois casos e mo
 parte o que acha fora dele:
 
 - A última pergunta, ou a anterior, nomeia outro projeto que a pessoa pode ler.
-  Maiúsculas, acentos e pequenos erros de digitação no nome não importam. Até dois
-  desses projetos são buscados junto com o aberto.
+  Maiúsculas, acentos e pequenos erros de digitação no nome não importam, e o nome
+  exato pode ter qualquer número de palavras. Um nome que é uma só palavra corrente,
+  como `web` ou `notes`, só conta quando está escrito como nome: entre aspas, depois de
+  "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Todo projeto
+  legível com esse nome é buscado, até quatro no total, e o resultado diz quais ficaram
+  de fora. O projeto aberto e os da última pergunta dividem dez resultados por igual, e
+  o que um não usa vai para os outros, primeiro para o aberto. Um projeto que só a
+  pergunta anterior nomeia fica com o que sobrar.
 - Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
   em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
-  buscados.
+  buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando
+  ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem.
 
 Um projeto que a pessoa não pode ler nunca é nomeado, e nomeá-lo dá o mesmo resultado
 que nomear um que não existe. Quem chega por proxy confiável fica no projeto da

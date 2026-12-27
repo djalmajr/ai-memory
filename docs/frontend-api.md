@@ -1213,11 +1213,18 @@ person may read when there is none. From a `scope` it goes further in two cases,
 and shows apart what it finds elsewhere:
 
 - The last question, or the one before it, names another project the person may
-  read. Case, accents and small typos in the name do not matter. Up to two such
-  projects are searched together with the open one.
+  read. Case, accents and small typos in the name do not matter, and the exact name
+  may have any number of words. A name that is one everyday word, such as `web` or
+  `notes`, counts only when it is written as a name: in quotes, after an "@", after its
+  workspace and a `/`, or beside the word "project". Every readable project of that name
+  is searched, up to four in all, and the result tells which were left out. The open
+  project and those of the last question share ten results equally, and what one does
+  not use goes to the others, the open one first. A project that only the question before
+  names has what is left.
 - No page found has at least half of the words that matter in the question or in one
   wording of the search. The other projects the person may read are then searched
-  too.
+  too. An acronym counts as a word that matters, also one of two letters. When it is
+  spelled like a common word, as in "IT", its capitals tell them apart.
 
 A project the person may not read is never named, and naming it gives the same
 result as naming one that does not exist. A trusted-proxy caller stays in the

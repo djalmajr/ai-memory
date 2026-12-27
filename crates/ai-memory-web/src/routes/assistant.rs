@@ -46,7 +46,7 @@
 //! diagnosis after its last event has left, and one that was answered can be rated
 //! by who asked: see `assistant_cases`. Nothing reads either back into a turn.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -144,19 +144,22 @@ const PROJECT_WORD_MESSAGES: usize = 3;
 /// Readable projects, the most recently active first, whose names are compared
 /// with what the person wrote, to find one written with a typo.
 const PROJECTS_COMPARED: usize = 1_000;
-/// Words in a row that may be one project's name.
+/// Words in a row that may be one project's name written with a typo. As it is
+/// written, a name may have any number of them.
 const PROJECT_NAME_WORDS: usize = 4;
-/// Projects the person named that a search of the open one covers too.
-const NAMED_PROJECTS_SEARCHED: usize = 2;
-/// Words of one text that count as what it is about.
+/// Texts of one question compared with the names for a typo.
+const TYPO_WINDOWS: usize = 400;
+/// Projects the person named that a search of the open one covers too. The
+/// result names those left out.
+const NAMED_PROJECTS_SEARCHED: usize = 4;
+/// Words that count when a page is compared with what was asked: a page has
+/// enough with half of them, however long the question.
 const CONTENT_WORDS: usize = 24;
 /// Wordings one `search` takes in `queries`, besides its `query`.
 const SEARCH_QUERIES: usize = 4;
 /// Characters of one wording that are searched; the rest is ignored. Long
 /// enough for a question of a few sentences.
 const SEARCH_WORDING_CHARS: usize = 400;
-/// Characters of a search the engine writes itself.
-const ENGINE_QUERY_CHARS: usize = 200;
 /// The same call asked for again this many times in a row ends the planning: the
 /// model has nothing else to look at.
 const MAX_REPEATS_IN_A_ROW: usize = 2;
@@ -185,8 +188,6 @@ const MAX_EXCERPT_READS: usize = 3;
 /// Characters the turn may have gathered before each of those reads. With the
 /// page itself, never more than two whole results.
 const EXCERPT_READS_ROOM: usize = TOOL_RESULT_MAX_CHARS;
-/// Letters a word needs before it can tie a page's title to the question.
-const TITLE_WORD_MIN_CHARS: usize = 5;
 /// Pages named in each list of the final phase's coverage block.
 const COVERAGE_LISTED: usize = 40;
 /// What one step may list as `missing` and as `citations`, and the characters of
@@ -1142,9 +1143,11 @@ struct TurnContext {
     /// Without them the model takes a listed project for the one it was asked
     /// about.
     named_projects: Vec<(String, String)>,
-    /// On a turn with a scope, the other projects that the last question or the
-    /// one before it names. Only those the person may read are ever here.
+    /// On a turn with a scope, the projects that the last question names. Only
+    /// those the person may read are ever here.
     named_elsewhere: Vec<(String, String)>,
+    /// Those that only the question before it names.
+    named_before: Vec<(String, String)>,
     /// The words that say what the last question is about, folded.
     question_words: Vec<String>,
     /// The question before the last one, as the person wrote it.
@@ -1533,24 +1536,16 @@ impl SourceRegistry {
     /// The unread pages whose title or file name shares a word with the
     /// question, most shared words first.
     fn unread_about(&self, question: &str) -> Vec<SeenPage> {
-        let words = |text: &str| -> Vec<String> {
-            text.split(|letter: char| !letter.is_alphanumeric())
-                .filter(|word| word.chars().count() >= TITLE_WORD_MIN_CHARS)
-                .map(str::to_lowercase)
-                .collect()
-        };
-        let asked = words(question);
+        let asked = folded_words(&content_words(question).join(" "));
         let mut about: Vec<(usize, &SeenPage)> = self
             .seen
             .iter()
             .filter(|page| !self.is_read(page))
             .map(|page| {
                 let file = page.path.rsplit('/').next().unwrap_or(&page.path);
-                let named = words(&format!("{} {file}", page.title));
-                (
-                    asked.iter().filter(|word| named.contains(word)).count(),
-                    page,
-                )
+                let file = file.strip_suffix(".md").unwrap_or(file);
+                let named = sorted_words(&format!("{} {file}", page.title));
+                (words_in(&asked, &named), page)
             })
             .filter(|(shared, _)| *shared > 0)
             .collect();
@@ -1568,7 +1563,7 @@ impl SourceRegistry {
             .filter_map(|page| {
                 let excerpt = page.excerpt.as_deref()?;
                 let text = format!("{} {} {excerpt}", page.title, page.path);
-                Some((words_in(asked, &folded_words(&text)), page))
+                Some((words_in(asked, &sorted_words(&text)), page))
             })
             .filter(|(shared, _)| *shared > 0)
             .collect();
@@ -1911,37 +1906,43 @@ pub(super) async fn turn_handler(
     let question = questions.next().unwrap_or_default();
     let previous_question = questions.next().unwrap_or_default();
     drop(questions);
-    let (projects, named_projects, named_elsewhere) = if caller == ScopeCaller::ProxyUser {
-        (ReadableProjects::default(), Vec::new(), Vec::new())
-    } else {
-        let words = project_words(&conversation);
-        let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let mut exact = if words.is_empty() {
-            Vec::new()
+    let (projects, named_projects, named_elsewhere, named_before) =
+        if caller == ScopeCaller::ProxyUser {
+            (
+                ReadableProjects::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         } else {
-            list_projects(&words, PROJECTS_LISTED).await.names
+            let words = project_words(&conversation);
+            let words: Vec<&str> = words.iter().map(String::as_str).collect();
+            let mut exact = if words.is_empty() {
+                Vec::new()
+            } else {
+                list_projects(&words, PROJECTS_LISTED).await.names
+            };
+            let readable = list_projects(&[], PROJECTS_COMPARED).await;
+            let known: Vec<(String, String)> = exact
+                .iter()
+                .chain(readable.names.iter().filter(|name| !exact.contains(name)))
+                .cloned()
+                .collect();
+            let names = ProjectNames::new(&known);
+            let named = names.named_in(&question);
+            let mut before = names.named_in(&previous_question);
+            before.retain(|name| !named.contains(name));
+            if scope.is_some() {
+                (ReadableProjects::default(), Vec::new(), named, before)
+            } else {
+                for name in named.into_iter().chain(before) {
+                    if !exact.contains(&name) {
+                        exact.push(name);
+                    }
+                }
+                (readable, exact, Vec::new(), Vec::new())
+            }
         };
-        let readable = list_projects(&[], PROJECTS_COMPARED).await;
-        let known: Vec<(String, String)> = exact
-            .iter()
-            .chain(readable.names.iter().filter(|name| !exact.contains(name)))
-            .cloned()
-            .collect();
-        let mut named = projects_named(&[&question, &previous_question], &known);
-        match &scope {
-            Some(open) => {
-                named.retain(|(workspace, project)| {
-                    (workspace, project) != (&open.workspace, &open.project)
-                });
-                (ReadableProjects::default(), Vec::new(), named)
-            }
-            None => {
-                named.retain(|name| !exact.contains(name));
-                exact.extend(named);
-                (readable, exact, Vec::new())
-            }
-        }
-    };
     // After the project names were taken from the words of the person alone.
     show_earlier_mentions(&mut conversation, &mentions);
     let mut ctx = TurnContext {
@@ -1954,6 +1955,7 @@ pub(super) async fn turn_handler(
         projects,
         named_projects,
         named_elsewhere,
+        named_before,
         question_words: folded_words(&content_words(&question).join(" ")),
         previous_question,
         mentions: Mentions::default(),
@@ -3187,32 +3189,16 @@ impl Planning<'_> {
     }
 
     /// Search for what the person asked when the model did not, or found nothing.
-    /// Only the words of
-    /// the person that say what the question is about are searched: what the
-    /// model calls missing is often a path it made up, or a note to itself. A
-    /// question may only be understood with the one before it, so the words of
-    /// both are a second wording. The result goes back to the model like any
-    /// other.
+    /// Only the words of the person are searched: what the model calls missing is
+    /// often a path it made up, or a note to itself. The result goes back to the
+    /// model like any other.
     async fn search_for_the_model(&mut self) -> Result<(), TurnOutcome> {
         self.engine_searched = true;
         self.repeats = 0;
         let missing = std::mem::take(&mut self.missing);
-        let cut = |words: Vec<String>| -> String {
-            words.join(" ").chars().take(ENGINE_QUERY_CHARS).collect()
-        };
-        let mut asked = content_words(&self.question);
-        let mut both = content_words(&self.ctx.previous_question);
-        if asked.is_empty() && both.is_empty() {
-            // Nothing but common words: they are all there is to search for.
-            asked = surface_words(&self.question);
-        }
-        both.retain(|word| !asked.contains(word));
-        let mut queries = Vec::new();
-        if !both.is_empty() {
-            both.extend(asked.iter().cloned());
-            queries.push(cut(both));
-        }
-        let args = serde_json::json!({"query": cut(asked), "queries": queries});
+        let mut wordings = engine_wordings(&self.question, &self.ctx.previous_question);
+        let query = wordings.remove(0);
+        let args = serde_json::json!({"query": query, "queries": wordings});
         self.messages.push(ChatMessage::assistant(echo_call(
             &missing,
             self.asked_for_a_change(),
@@ -4611,7 +4597,20 @@ const COMMON_WORDS: &str = "\
     most much many please tell show mean want know \
     el la los las lo un unos unas y del al en con sin es son fue hay cual cuales quien cuando \
     cuanto cuanta cuantos cuantas donde pero mi mis tu tus su sus nuestro nuestra este ese eso \
-    esto muy mas tiene tienen hacer hace";
+    esto muy mas tiene tienen hacer hace \
+    ha ir vi ve vc tb ok oi hi oh ne ta ca he ya yo le te si ni va ll re";
+
+/// Words that are the whole name of many projects and that people write all the
+/// time without speaking of one.
+const GENERIC_NAMES: &str = "\
+    web app apps api site blog notes notas note nota docs doc wiki test tests teste testes \
+    demo main home work default core tools scripts config backup server servidor client \
+    cliente clientes code codigo data dados";
+
+/// Whether `list`, which has one space between its words, has the folded `word`.
+fn listed(list: &str, word: &str) -> bool {
+    list.split_whitespace().any(|one| one == word)
+}
 
 /// The words of `text` as written, without punctuation.
 fn surface_words(text: &str) -> Vec<String> {
@@ -4624,23 +4623,100 @@ fn surface_words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether `word` has letters and all of them are capitals.
+fn in_capitals(word: &str) -> bool {
+    word.chars().any(char::is_uppercase) && !word.chars().any(char::is_lowercase)
+}
+
 /// The words of `text` that say what it is about, as written and each once: not
-/// the common ones nor the shortest, unless they have a number.
+/// the common ones, unless they are written as an acronym, nor a letter that is
+/// not a capital, as in the C language.
+///
+/// "IT" and "it" are one word to the search, and only the capitals tell them
+/// apart. They say nothing in a sentence that is all in capitals; one of a word
+/// or two is too short to know, and the rest of the text tells.
 fn content_words(text: &str) -> Vec<String> {
+    let mixed = |text: &str| text.chars().any(char::is_lowercase);
     let mut known = HashSet::new();
-    let mut words = surface_words(text);
-    words.retain(|word| {
-        let folded = folded_words(word).concat();
-        let long = folded.chars().count() > 2
-            || !folded.is_ascii()
-            || folded.contains(|letter: char| letter.is_ascii_digit());
-        long && !COMMON_WORDS
-            .split_whitespace()
-            .any(|common| common == folded)
-            && known.insert(folded)
-    });
-    words.truncate(CONTENT_WORDS);
+    let mut words = Vec::new();
+    for sentence in text.split(['.', '!', '?', ';', '\n']) {
+        let said = surface_words(sentence);
+        let tells = mixed(sentence) || said.len() < 3 && mixed(text);
+        for word in said {
+            let folded = folded_words(&word).concat();
+            let acronym = tells && in_capitals(&word);
+            let one_letter =
+                folded.len() == 1 && folded.contains(|letter: char| letter.is_ascii_alphabetic());
+            let common = listed(COMMON_WORDS, &folded);
+            let says = if one_letter {
+                acronym && !common
+            } else {
+                acronym || !common
+            };
+            if says && !folded.is_empty() && known.insert(folded) {
+                words.push(word);
+            }
+        }
+    }
     words
+}
+
+/// What the engine searches for `question`, one text or more: its words that
+/// matter, or all of them when none does, so that the question itself is always
+/// searched. A long one takes several texts, and past [`SEARCH_QUERIES`] it is
+/// the middle that is left out: the start and the end say what is asked. A
+/// question may only be understood with the one before it, so the last text has
+/// the words of both, half of the room for each.
+fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
+    // As many words as fit in `room` characters, and how many they are.
+    let fitting = |words: &[String], room: usize| -> (String, usize) {
+        let mut text = String::new();
+        let mut taken = 0;
+        for word in words {
+            let more = word.chars().count() + usize::from(taken > 0);
+            if taken > 0 && text.chars().count() + more > room {
+                break;
+            }
+            if taken > 0 {
+                text.push(' ');
+            }
+            text.push_str(&cut_chars(word, room));
+            taken += 1;
+        }
+        (text, taken)
+    };
+    let content = content_words(question);
+    let asked = if content.is_empty() {
+        surface_words(question)
+    } else {
+        content.clone()
+    };
+    let folded = |word: &String| folded_words(word).concat();
+    let known: HashSet<String> = content.iter().map(folded).collect();
+    let mut before = content_words(previous);
+    before.retain(|word| !known.contains(&folded(word)));
+
+    let mut texts = Vec::new();
+    let mut left = asked.as_slice();
+    while !left.is_empty() {
+        let (text, taken) = fitting(left, SEARCH_WORDING_CHARS);
+        texts.push(text);
+        left = &left[taken..];
+    }
+    if texts.is_empty() {
+        texts.push(question.to_owned());
+    }
+    let room = 1 + SEARCH_QUERIES - usize::from(!before.is_empty());
+    if texts.len() > room {
+        texts.drain(1..=texts.len() - room);
+    }
+    if !before.is_empty() {
+        let half = SEARCH_WORDING_CHARS / 2;
+        let (before, _) = fitting(&before, half - 1);
+        let (asked, _) = fitting(&content, half);
+        texts.push(format!("{before} {asked}").trim_end().to_owned());
+    }
+    texts
 }
 
 /// `wording` without its common words, unless it has no other or uses the
@@ -4650,9 +4726,11 @@ fn without_common_words(wording: &str) -> String {
     if wording.contains(['"', '(', '*', ':']) || wording.split_whitespace().any(operator) {
         return wording.to_owned();
     }
+    let mixed = wording.chars().any(char::is_lowercase);
     let common = |word: &str| {
         let folded = folded_words(word);
-        matches!(folded.as_slice(), [only] if COMMON_WORDS.split_whitespace().any(|one| one == only))
+        let acronym = mixed && in_capitals(word) && surface_words(word).concat().len() > 1;
+        matches!(folded.as_slice(), [only] if !acronym && listed(COMMON_WORDS, only))
     };
     let kept: Vec<&str> = wording
         .split_whitespace()
@@ -4663,6 +4741,14 @@ fn without_common_words(wording: &str) -> String {
     } else {
         kept.join(" ")
     }
+}
+
+/// The folded words of `text`, in order and each once, as [`words_in`] takes them.
+fn sorted_words(text: &str) -> Vec<String> {
+    let mut words = folded_words(text);
+    words.sort_unstable();
+    words.dedup();
+    words
 }
 
 /// Whether two folded words are one, but for the end that a plural or a verb
@@ -4677,24 +4763,33 @@ fn same_word(one: &str, other: &str) -> bool {
     shorter >= 4 && one_len.abs_diff(other_len) <= 2 && same.count() >= (shorter - 1).max(4)
 }
 
-/// How many of the `asked` words are in `text`, both folded.
+/// How many of the `asked` words are in `text`, both folded and `text` sorted.
 fn words_in(asked: &[String], text: &[String]) -> usize {
-    asked
-        .iter()
-        .filter(|word| text.iter().any(|own| same_word(word, own)))
-        .count()
+    // Two forms of one word have the first letters in common, see `same_word`:
+    // only the words that start with them are compared.
+    let has = |word: &String| {
+        let end = word.char_indices().nth(4).map_or(word.len(), |(at, _)| at);
+        let start = &word[..end];
+        let from = text.partition_point(|own| own.as_str() < start);
+        text[from..]
+            .iter()
+            .take_while(|own| own.starts_with(start))
+            .any(|own| same_word(word, own))
+    };
+    asked.iter().filter(|word| has(word)).count()
 }
 
-/// Whether `written` is `name` with at most `most` letters missing, added,
-/// changed or swapped with the next one.
-fn is_a_typo(written: &[char], name: &[char], most: usize) -> bool {
+/// How many letters are missing, added, changed or swapped with the next one
+/// between `written` and `name`, when they are at most `most`.
+fn typos_between(written: &[char], name: &[char], most: usize) -> Option<usize> {
     if written.len().abs_diff(name.len()) > most {
-        return false;
+        return None;
     }
     let mut before: Vec<usize> = Vec::new();
     let mut last: Vec<usize> = (0..=name.len()).collect();
     for (row, letter) in written.iter().enumerate() {
-        let mut next = vec![row + 1];
+        let mut next = Vec::with_capacity(name.len() + 1);
+        next.push(row + 1);
         for (column, other) in name.iter().enumerate() {
             let mut cost = (last[column] + usize::from(letter != other))
                 .min(last[column + 1] + 1)
@@ -4706,55 +4801,232 @@ fn is_a_typo(written: &[char], name: &[char], most: usize) -> bool {
         }
         before = std::mem::replace(&mut last, next);
     }
-    last[name.len()] <= most
+    Some(last[name.len()]).filter(|typos| *typos <= most)
 }
 
-/// The projects of `known` that `texts` name, whatever the case, the accents and
-/// what joins the words of the name. A name that nothing has is taken for the
-/// one a typo away. `known` has only projects the person may read, so a name
-/// they may not read is like one that does not exist.
-fn projects_named(texts: &[&str], known: &[(String, String)]) -> Vec<(String, String)> {
-    let known: Vec<(Vec<char>, &(String, String))> = known
-        .iter()
-        .map(|project| (folded_words(&project.1).concat().chars().collect(), project))
-        .collect();
-    let mut named: Vec<(String, String)> = Vec::new();
-    for text in texts {
-        let mut words = folded_words(text);
-        words.truncate(PROJECT_WORDS);
-        for count in 1..=PROJECT_NAME_WORDS {
-            for window in words.windows(count) {
-                let common = |word: &String| COMMON_WORDS.split_whitespace().any(|one| one == word);
-                if common(&window[0]) || common(&window[count - 1]) {
-                    continue;
+/// Which letters a text has, one bit for each remainder of 64. A typo takes at
+/// most one letter from each of two texts, so those with more letters of their
+/// own than the typos allowed need no comparison.
+fn letters_of(text: &[char]) -> u64 {
+    text.iter()
+        .fold(0, |bits, letter| bits | 1 << (u32::from(*letter) % 64))
+}
+
+/// A word of a question, as a project's name is looked for in it.
+struct NameWord {
+    folded: String,
+    /// Nothing but a separator stands between it and the next word: "my-app".
+    joined: bool,
+    /// The person wrote it as a name: in quotes, after an "@" or beside the word
+    /// "project".
+    as_a_name: bool,
+}
+
+/// The words of `text`, in order.
+fn name_words(text: &str) -> Vec<NameWord> {
+    let mut words: Vec<NameWord> = Vec::new();
+    for chunk in text.split_whitespace() {
+        let marked = chunk.starts_with(['`', '"', '\'', '@', '\u{201C}', '\u{2018}', '\u{AB}']);
+        let folded = folded_words(chunk);
+        let count = folded.len();
+        for (at, folded) in folded.into_iter().enumerate() {
+            words.push(NameWord {
+                folded,
+                joined: at + 1 < count,
+                as_a_name: marked || at > 0 && chunk.contains('/'),
+            });
+        }
+    }
+    let beside =
+        |word: &NameWord| listed("projeto projetos project projects proyecto", &word.folded);
+    for at in 0..words.len() {
+        let near = at > 0 && beside(&words[at - 1]) || words.get(at + 1).is_some_and(beside);
+        words[at].as_a_name |= near;
+    }
+    words
+}
+
+/// The name of a project as it is compared: folded, with nothing between its
+/// words.
+struct KnownName<'a> {
+    letters: Vec<char>,
+    has: u64,
+    /// The name has more than one word.
+    several: bool,
+    /// The one word of the name is an everyday word.
+    everyday: bool,
+    project: &'a (String, String),
+}
+
+/// The names of projects the person may read, to find those a text names. A name
+/// they may not read is never here, so it is like one that does not exist.
+struct ProjectNames<'a> {
+    known: Vec<KnownName<'a>>,
+    /// Those of each name as it is compared.
+    written: HashMap<String, Vec<usize>>,
+    longest: usize,
+}
+
+/// Whether a word alone says little of being a name.
+fn is_everyday(folded: &str) -> bool {
+    listed(COMMON_WORDS, folded) || listed(GENERIC_NAMES, folded)
+}
+
+impl<'a> ProjectNames<'a> {
+    fn new(projects: &'a [(String, String)]) -> Self {
+        let mut known = Vec::with_capacity(projects.len());
+        let mut written: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut longest = 0;
+        for project in projects {
+            let words = folded_words(&project.1);
+            let name = words.concat();
+            if name.is_empty() {
+                continue;
+            }
+            let letters: Vec<char> = name.chars().collect();
+            longest = longest.max(letters.len());
+            known.push(KnownName {
+                has: letters_of(&letters),
+                letters,
+                several: words.len() > 1,
+                everyday: words.len() == 1 && is_everyday(&name),
+                project,
+            });
+            written.entry(name).or_default().push(known.len() - 1);
+        }
+        Self {
+            known,
+            written,
+            longest,
+        }
+    }
+
+    /// The projects `text` names, in the order it names them, whatever the case,
+    /// the accents and what joins the words of the name. The longest name wins
+    /// over the names inside it. What is no name is taken for the nearest one a
+    /// typo or two away.
+    fn named_in(&self, text: &str) -> Vec<(String, String)> {
+        let words = name_words(text);
+        let mut taken = vec![false; words.len()];
+        let mut found = self.as_written(&words, &mut taken);
+        found.extend(self.with_typos(&words, &taken));
+        found.sort_by_key(|(at, _)| *at);
+        let mut named: Vec<(String, String)> = Vec::new();
+        for (_, project) in found {
+            if !named.contains(project) {
+                named.push(project.clone());
+            }
+        }
+        named
+    }
+
+    /// The names that are in `words` as they are, each with where it starts, and
+    /// mark their words as taken.
+    fn as_written(
+        &self,
+        words: &[NameWord],
+        taken: &mut [bool],
+    ) -> Vec<(usize, &'a (String, String))> {
+        let mut found: Vec<(usize, usize, &'a (String, String))> = Vec::new();
+        for start in 0..words.len() {
+            let mut written = String::new();
+            let mut letters = 0;
+            for end in start..words.len() {
+                written.push_str(&words[end].folded);
+                letters += words[end].folded.chars().count();
+                if letters > self.longest {
+                    break;
                 }
-                let written: Vec<char> = window.concat().chars().collect();
-                // The nearest name: as written, then one letter away, then two.
-                // A short name has too many neighbours for that.
-                let found = (0..=2).find_map(|typos: usize| {
-                    let near: Vec<&(String, String)> = known
-                        .iter()
-                        .filter(|(name, _)| {
-                            let most = match name.len() {
-                                0..=4 => 0,
-                                5..=7 => 1,
-                                _ => 2,
-                            };
-                            !name.is_empty() && typos <= most && is_a_typo(&written, name, typos)
-                        })
-                        .map(|(_, project)| *project)
-                        .collect();
-                    (!near.is_empty()).then_some(near)
-                });
-                for project in found.into_iter().flatten() {
-                    if !named.contains(project) {
-                        named.push(project.clone());
+                let window = &words[start..=end];
+                let joined = window[..end - start].iter().all(|word| word.joined);
+                let edges = [&words[start], &words[end]];
+                for at in self.written.get(&written).into_iter().flatten() {
+                    let known = &self.known[*at];
+                    let is_named = if start == end {
+                        words[start].as_a_name || !is_everyday(&written)
+                    } else {
+                        known.several
+                            || joined
+                            || !edges.iter().any(|word| listed(COMMON_WORDS, &word.folded))
+                    };
+                    if is_named {
+                        found.push((start, end, known.project));
                     }
                 }
             }
         }
+        found.sort_by_key(|(start, end, _)| std::cmp::Reverse(end - start));
+        let mut kept: Vec<(usize, usize, &'a (String, String))> = Vec::new();
+        for (start, end, project) in found {
+            // Projects of one name stand on the same words.
+            let same = kept
+                .iter()
+                .any(|(from, to, _)| (*from, *to) == (start, end));
+            if same || !taken[start..=end].contains(&true) {
+                taken[start..=end].fill(true);
+                kept.push((start, end, project));
+            }
+        }
+        kept.into_iter()
+            .map(|(start, _, project)| (start, project))
+            .collect()
     }
-    named
+
+    /// The nearest names to what is left of `words`. A short name has too many
+    /// neighbours for that, and an everyday one is not guessed.
+    fn with_typos(&self, words: &[NameWord], taken: &[bool]) -> Vec<(usize, &'a (String, String))> {
+        let mut found = Vec::new();
+        let mut compared: HashSet<Vec<char>> = HashSet::new();
+        for start in 0..words.len() {
+            for end in start..words.len().min(start + PROJECT_NAME_WORDS) {
+                let window = &words[start..=end];
+                let joined = end > start && window[..end - start].iter().all(|word| word.joined);
+                let edges = [&words[start], &words[end]];
+                let common = edges.iter().any(|word| listed(COMMON_WORDS, &word.folded));
+                let everyday = start == end && is_everyday(&words[start].folded);
+                if taken[start..=end].contains(&true) || everyday || common && !joined {
+                    continue;
+                }
+                let written: Vec<char> =
+                    window.iter().flat_map(|word| word.folded.chars()).collect();
+                if compared.len() == TYPO_WINDOWS {
+                    return found;
+                }
+                if !compared.insert(written.clone()) {
+                    continue;
+                }
+                let has = letters_of(&written);
+                let mut nearest: Vec<&'a (String, String)> = Vec::new();
+                let mut fewest = 2;
+                for known in &self.known {
+                    let most = match known.letters.len() {
+                        0..=4 => 0,
+                        5..=7 => 1,
+                        _ => 2,
+                    };
+                    let most = fewest.min(most);
+                    let own = |one: u64, other: u64| (one & !other).count_ones() as usize;
+                    if known.everyday
+                        || most == 0
+                        || written.len().abs_diff(known.letters.len()) > most
+                        || own(has, known.has) > most
+                        || own(known.has, has) > most
+                    {
+                        continue;
+                    }
+                    if let Some(typos) = typos_between(&written, &known.letters, most) {
+                        if typos < fewest {
+                            nearest.clear();
+                            fewest = typos;
+                        }
+                        nearest.push(known.project);
+                    }
+                }
+                found.extend(nearest.into_iter().map(|project| (start, project)));
+            }
+        }
+        found
+    }
 }
 
 /// A name from the database on one line and of bounded length, so it cannot
@@ -5743,6 +6015,26 @@ fn only_payload(parts: &[(String, String)]) -> String {
 /// How many results each of `projects` keeps of the `limit` of one call.
 fn share_of(limit: usize, projects: usize) -> usize {
     (limit / projects.max(1)).max(MIN_RESULTS_PER_PROJECT)
+}
+
+/// Divide the `limit` results of one call between projects that have `found`
+/// each. The first `firm` have an equal share, and what one does not use goes to
+/// the others, the first before the rest. The projects after them have only what
+/// is left.
+fn share_out(found: &[usize], firm: usize, limit: usize) -> Vec<usize> {
+    let share = share_of(limit, firm);
+    let mut kept: Vec<usize> = found
+        .iter()
+        .enumerate()
+        .map(|(at, found)| if at < firm { share.min(*found) } else { 0 })
+        .collect();
+    let mut left = limit.saturating_sub(kept.iter().sum());
+    for (kept, found) in kept.iter_mut().zip(found) {
+        let more = left.min(found - *kept);
+        *kept += more;
+        left -= more;
+    }
+    kept
 }
 
 /// [`optional_read_target`] for a tool that needs one project.
@@ -7521,7 +7813,7 @@ async fn tool_search(
                     .is_some_and(|open| open.project_id == ids.1)
             {
                 let named = named_projects(state, ctx, ids.1).await;
-                if !named.is_empty() {
+                if !named.projects.is_empty() {
                     return search_with_named(
                         state,
                         ctx,
@@ -7537,7 +7829,7 @@ async fn tool_search(
             if proxy
                 || (found.lexical_match
                     && !found.hits.is_empty()
-                    && about_the_question(state, ctx, &wordings, &found.hits).await)
+                    && about_the_question(state, ctx, &wordings, None, &found.hits).await)
             {
                 let lines = hit_lines(state, ctx, &found.hits, sources).await;
                 let titles = if (1..FEW_RESULTS).contains(&lines.len()) {
@@ -7661,17 +7953,25 @@ async fn other_titles(
 /// Whether some page of `hits` is about what was asked: it has at least half of
 /// the words that matter in the question, or in one wording of the search. A
 /// page found by a common word, or by one word of many, is not. The bodies are
-/// those of pages the search already gave under the grant.
+/// those of pages the search already gave under the grant. `project` is the name
+/// of theirs when the person wrote it: its words say where to look, and are
+/// neither asked of a page there nor count for it.
 async fn about_the_question(
     state: &WebState,
     ctx: &TurnContext,
     wordings: &[&str],
+    project: Option<&str>,
     hits: &[ai_memory_store::PageHit],
 ) -> bool {
+    let place = folded_words(project.unwrap_or_default());
     let asked: Vec<Vec<String>> = wordings
         .iter()
         .map(|wording| folded_words(&content_words(wording).join(" ")))
         .chain(std::iter::once(ctx.question_words.clone()))
+        .map(|mut words| {
+            words.retain(|word| !place.contains(word));
+            words
+        })
         .filter(|words| !words.is_empty())
         .collect();
     if asked.is_empty() {
@@ -7691,53 +7991,89 @@ async fn about_the_question(
     };
     hits.iter().any(|hit| {
         let body = bodies.get(&hit.id).map_or("", String::as_str);
-        let mut text = folded_words(&format!("{} {} {body}", hit.title, hit.path));
-        text.sort_unstable();
-        text.dedup();
+        let text = sorted_words(&format!("{} {} {body}", hit.title, hit.path));
         asked
             .iter()
-            .any(|words| 2 * words_in(words, &text) >= words.len())
+            .any(|words| 2 * words_in(words, &text) >= words.len().min(CONTENT_WORDS))
     })
 }
 
 /// The projects the person named besides the open one, as a search takes them.
-/// The grant is asked for again: it can end during the turn.
-async fn named_projects(
-    state: &WebState,
-    ctx: &TurnContext,
-    open: ProjectId,
-) -> Vec<(String, (WorkspaceId, ProjectId))> {
-    let mut named = Vec::new();
-    for (workspace, project) in &ctx.named_elsewhere {
-        if named.len() == NAMED_PROJECTS_SEARCHED {
-            break;
-        }
-        if let Ok(ids) = grant_target(state, ctx, workspace, project).await
-            && ids.1 != open
-        {
-            let name = format!("{}/{}", one_line(workspace), one_line(project));
-            named.push((name, ids));
+struct NamedProjects {
+    /// Those of the last question, and then those only the one before it names.
+    projects: Vec<(String, (WorkspaceId, ProjectId))>,
+    /// How many are of the last question.
+    asked: usize,
+    /// The names of those past [`NAMED_PROJECTS_SEARCHED`].
+    left_out: Vec<String>,
+}
+
+/// Resolve the projects the person named. The grant is asked for again: it can
+/// end during the turn. Several may answer to one name, and all of them are
+/// meant: those the person may not read are neither found nor counted.
+async fn named_projects(state: &WebState, ctx: &TurnContext, open: ProjectId) -> NamedProjects {
+    let mut found: Vec<ProjectCandidate> = Vec::new();
+    let mut asked = 0;
+    for (names, is_asked) in [(&ctx.named_elsewhere, true), (&ctx.named_before, false)] {
+        for (workspace, project) in names {
+            let same = candidates(state, ctx, Some(workspace), project).await;
+            for one in same.unwrap_or_default() {
+                if one.project_id != open
+                    && !found.iter().any(|known| known.project_id == one.project_id)
+                    && matches!(may_read(state, ctx, &one).await, Ok(true))
+                {
+                    found.push(one);
+                    asked += usize::from(is_asked);
+                }
+            }
         }
     }
-    named
+    let shown =
+        |one: &ProjectCandidate| format!("{}/{}", one_line(&one.workspace), one_line(&one.project));
+    let mut projects: Vec<(String, (WorkspaceId, ProjectId))> = found
+        .iter()
+        .map(|one| (shown(one), (one.workspace_id, one.project_id)))
+        .collect();
+    let left_out = projects.split_off(projects.len().min(NAMED_PROJECTS_SEARCHED));
+    NamedProjects {
+        asked: asked.min(projects.len()),
+        projects,
+        left_out: left_out.into_iter().map(|(name, _)| name).collect(),
+    }
+}
+
+/// What a project's part of a result says: its pages, how they relate to what
+/// was asked, and whether some that were found are not shown.
+fn part_text(lines: &[String], note: Option<&str>, found: usize) -> String {
+    if found == 0 {
+        return "no results".to_owned();
+    }
+    let mut text = lines.join("\n");
+    if let Some(note) = note.filter(|_| !lines.is_empty()) {
+        text = format!("{note}\n{text}");
+    }
+    if lines.len() < found {
+        let more = "(others were found and are not shown: search this project alone to see them)";
+        text = format!("{text}\n{more}").trim_start().to_owned();
+    }
+    text
 }
 
 /// Finish a search of the open project when the person named others: each is
-/// searched too and shown apart, sharing the results. When none of them has the
-/// words that matter, the rest of what the person may read is shown as well.
+/// searched too and shown apart, sharing the results: what one does not use goes
+/// to the open one first. When none of them has the words that matter, the rest of what the person may read is shown as well.
 async fn search_with_named(
     state: &WebState,
     ctx: &TurnContext,
     asked: &Asked<'_>,
     (open, open_id): (String, ProjectId),
     own: crate::recall::ProjectHits,
-    named: &[(String, (WorkspaceId, ProjectId))],
+    named: &NamedProjects,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let limit = share_of(SEARCH_LIMIT, named.len() + 1);
     let mut found = vec![(open.clone(), Some(own))];
-    for (name, ids) in named {
-        let (wordings, embedded) = (asked.wordings, asked.embedded);
+    for (name, ids) in &named.projects {
+        let (wordings, embedded, limit) = (asked.wordings, asked.embedded, SEARCH_LIMIT);
         let hits =
             crate::recall::search_wordings(state, *ids, wordings, embedded, limit, &ctx.owner)
                 .await
@@ -7748,31 +8084,51 @@ async fn search_with_named(
         }
         found.push((name.clone(), hits));
     }
+    let counts: Vec<usize> = found
+        .iter()
+        .map(|(_, hits)| hits.as_ref().map_or(0, |hits| hits.hits.len()))
+        .collect();
+    let shares = share_out(&counts, 1 + named.asked, SEARCH_LIMIT);
     let mut parts = Vec::with_capacity(found.len());
     let mut shown = Vec::new();
     let mut results = 0;
     let mut answers = false;
-    for (name, hits) in found {
+    for ((name, hits), share) in found.into_iter().zip(shares) {
         let Some(mut hits) = hits else {
             let failed = "the search of this project failed: it was not looked at";
             parts.push((name, failed.to_owned()));
             continue;
         };
-        hits.hits.truncate(limit);
-        let about =
-            hits.lexical_match && about_the_question(state, ctx, asked.wordings, &hits.hits).await;
+        let count = hits.hits.len();
+        hits.hits.truncate(share);
+        let place = (name != open).then_some(name.as_str());
+        let about = hits.lexical_match
+            && about_the_question(state, ctx, asked.wordings, place, &hits.hits).await;
         answers |= about;
         let lines = hit_lines(state, ctx, &hits.hits, sources).await;
         results += lines.len();
-        let text = match lines.as_slice() {
-            [] => "no results".to_owned(),
-            lines if about => lines.join("\n"),
-            lines if hits.lexical_match => format!("{FEW_WORDS_ONLY}\n{}", lines.join("\n")),
-            lines => format!("{NEAREST_ONLY}\n{}", lines.join("\n")),
+        let note = match (about, hits.lexical_match) {
+            (true, _) => None,
+            (false, true) => Some(FEW_WORDS_ONLY),
+            (false, false) => Some(NEAREST_ONLY),
         };
-        parts.push((name, text));
+        // A page the person may no longer read is not said to exist.
+        let count = if lines.len() < hits.hits.len() {
+            lines.len()
+        } else {
+            count
+        };
+        parts.push((name, part_text(&lines, note, count)));
         shown.extend(hits.hits.into_iter().map(|hit| hit.id));
     }
+    let left_out = if named.left_out.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\n\nnamed by the person too, and not searched: {}",
+            named.left_out.join(", ")
+        )
+    };
     let names: Vec<&str> = parts.iter().map(|(name, _)| name.as_str()).collect();
     let summary = format!(
         "{results} results for {} in {}",
@@ -7785,11 +8141,14 @@ async fn search_with_named(
         search_everywhere(state, ctx, asked, Some(open_id), sources).await
     };
     let Some(mut others) = others else {
-        return (summary, data_block("search", "ok", &only_payload(&parts)));
+        let payload = format!("{}{left_out}", only_payload(&parts));
+        return (summary, data_block("search", "ok", &payload));
     };
     others.hits.retain(|hit| !shown.contains(&hit.id));
-    others.whole &= others.hits.len() <= SEARCH_LIMIT / 2;
-    others.hits.truncate(SEARCH_LIMIT / 2);
+    // Half of the results at least, and what the named ones did not use.
+    let left = (SEARCH_LIMIT / 2).max(SEARCH_LIMIT.saturating_sub(results));
+    others.whole &= others.hits.len() <= left;
+    others.hits.truncate(left);
     let lines = hit_lines(state, ctx, &others.hits, sources).await;
     let rest = match lines.as_slice() {
         [] => "no results".to_owned(),
@@ -7806,7 +8165,7 @@ async fn search_with_named(
             "ok",
             &format!(
                 "covers: {}, then every other project the person may read\n\n{}\n\n\
-                 in OTHER projects, none of it from {open}:\n{rest}{}",
+                 in OTHER projects, none of it from {open}:\n{rest}{}{left_out}",
                 names.join(", "),
                 own.join("\n\n"),
                 others.limit_note()
@@ -7824,36 +8183,46 @@ async fn search_only(
     projects: &[(String, (WorkspaceId, ProjectId))],
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let limit = share_of(SEARCH_LIMIT, projects.len());
-    let mut parts = Vec::with_capacity(projects.len());
-    let mut results = 0;
-    let mut searched = Vec::new();
+    let mut found = Vec::with_capacity(projects.len());
     for (name, ids) in projects {
-        let found = crate::recall::search_wordings(
+        let hits = crate::recall::search_wordings(
             state,
             *ids,
             asked.wordings,
             asked.embedded,
-            limit,
+            SEARCH_LIMIT,
             &ctx.owner,
         )
-        .await;
-        let text = match found {
-            Ok(found) => {
+        .await
+        .map_err(|e| tracing::warn!(error = %e, "assistant search failed"))
+        .ok();
+        found.push((name, hits));
+    }
+    let counts: Vec<usize> = found
+        .iter()
+        .map(|(_, hits)| hits.as_ref().map_or(0, |hits| hits.hits.len()))
+        .collect();
+    let shares = share_out(&counts, projects.len(), SEARCH_LIMIT);
+    let mut parts = Vec::with_capacity(projects.len());
+    let mut results = 0;
+    let mut searched = Vec::new();
+    for ((name, hits), share) in found.into_iter().zip(shares) {
+        let text = match hits {
+            Some(hits) => {
                 sources.searches.push(format!("{} in {name}", asked.shown));
                 searched.push(name.as_str());
-                let lines = hit_lines(state, ctx, &found.hits, sources).await;
+                let share = &hits.hits[..share];
+                let lines = hit_lines(state, ctx, share, sources).await;
                 results += lines.len();
-                match lines.as_slice() {
-                    [] => "no results".to_owned(),
-                    lines if found.lexical_match => lines.join("\n"),
-                    lines => format!("{NEAREST_ONLY}\n{}", lines.join("\n")),
-                }
+                let count = if lines.len() < share.len() {
+                    lines.len()
+                } else {
+                    hits.hits.len()
+                };
+                let note = (!hits.lexical_match).then_some(NEAREST_ONLY);
+                part_text(&lines, note, count)
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "assistant search failed");
-                "the search of this project failed: it was not looked at".to_owned()
-            }
+            None => "the search of this project failed: it was not looked at".to_owned(),
         };
         parts.push((name.clone(), text));
     }
@@ -8350,14 +8719,25 @@ async fn tool_recent(
         LookTarget::Missing(name) if widens => (name, "no such project".to_owned()),
         LookTarget::Missing(_) => return refusal("recent", ToolRefusal::NotFound, None),
         LookTarget::Everywhere => {
-            let Some(list) = recent_list(state, ctx, None, folder, 1, sources).await else {
+            let Some(list) =
+                recent_list(state, ctx, None, folder, RecentLimits::of(folder), sources).await
+            else {
                 return refusal("recent", ToolRefusal::Failed, None);
             };
             let payload = format!("{}\nnow: {now}\n\n{}", coverage_line(None), list.text);
             return (list.summary, data_block("recent", "ok", &payload));
         }
         LookTarget::Project { name, ids } => {
-            let Some(list) = recent_list(state, ctx, Some(ids), folder, 1, sources).await else {
+            let Some(list) = recent_list(
+                state,
+                ctx,
+                Some(ids),
+                folder,
+                RecentLimits::of(folder),
+                sources,
+            )
+            .await
+            else {
                 return refusal("recent", ToolRefusal::Failed, None);
             };
             if !(list.empty && widens) {
@@ -8371,7 +8751,9 @@ async fn tool_recent(
             (name, list.text)
         }
     };
-    let Some(others) = recent_list(state, ctx, None, folder, 1, sources).await else {
+    let Some(others) =
+        recent_list(state, ctx, None, folder, RecentLimits::of(folder), sources).await
+    else {
         return refusal("recent", ToolRefusal::Failed, None);
     };
     (
@@ -8394,10 +8776,22 @@ async fn recent_only(
     now: &str,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
+    // How much each has, to divide the entries as a search does.
+    let whole = RecentLimits::of(folder);
+    let mut found = (Vec::new(), Vec::new());
+    for (_, ids) in projects {
+        let entries = recent_entries(state, ctx, Some(*ids), folder, whole).await;
+        let entries = entries.unwrap_or_default();
+        found.0.push(entries.0.len().min(whole.pages));
+        found.1.push(entries.1.len());
+    }
+    let pages = share_out(&found.0, projects.len(), whole.pages);
+    let sessions = share_out(&found.1, projects.len(), whole.sessions);
     let mut parts = Vec::with_capacity(projects.len());
     let mut summaries = Vec::new();
-    for (name, ids) in projects {
-        let list = recent_list(state, ctx, Some(*ids), folder, projects.len(), sources).await;
+    for ((name, ids), (pages, sessions)) in projects.iter().zip(pages.into_iter().zip(sessions)) {
+        let limits = RecentLimits { pages, sessions };
+        let list = recent_list(state, ctx, Some(*ids), folder, limits, sources).await;
         let text = match list {
             Some(list) => {
                 summaries.push(format!("{} in {name}", list.summary));
@@ -8557,52 +8951,75 @@ struct RecentList {
     empty: bool,
 }
 
+/// How many entries one listing of `recent` shows.
+#[derive(Clone, Copy)]
+struct RecentLimits {
+    pages: usize,
+    sessions: usize,
+}
+
+impl RecentLimits {
+    /// Those of a whole call. Sessions are a list of their own: only their folder
+    /// brings them along.
+    fn of(folder: Option<&str>) -> Self {
+        let with_sessions = matches!(folder, None | Some("sessions/"));
+        Self {
+            pages: folder.map_or(RECENT_LIMIT, |_| RECENT_FOLDER_LIMIT),
+            sessions: if with_sessions { RECENT_LIMIT } else { 0 },
+        }
+    }
+}
+
+/// The entries of one listing, with one page more than it shows, to know whether
+/// the list is whole. `None` when a query failed.
+async fn recent_entries(
+    state: &WebState,
+    ctx: &TurnContext,
+    scope: Option<(WorkspaceId, ProjectId)>,
+    folder: Option<&str>,
+    limits: RecentLimits,
+) -> Option<(
+    Vec<ai_memory_store::PageHitWithMeta>,
+    Vec<ai_memory_store::RecentSession>,
+)> {
+    let filter = PageFilter {
+        path_prefix: folder,
+        ..PageFilter::default()
+    };
+    let reader = &state.reader;
+    let pages = reader
+        .recent_pages_without_sessions(scope, limits.pages + 1, ctx.caller, filter)
+        .await;
+    let sessions = reader
+        .recent_sessions(
+            scope,
+            limits.sessions,
+            ctx.caller,
+            ctx.session_owner.clone(),
+        )
+        .await;
+    match (pages, sessions) {
+        (Ok(pages), Ok(sessions)) => Some((pages, sessions)),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(error = %e, "assistant recent activity failed");
+            None
+        }
+    }
+}
+
 /// List one project, or every project the person may read, and record its pages
-/// as seen by title. `sharing` is how many listings the call makes: they divide
-/// its entries. `None` when a query failed.
+/// as seen by title. `None` when a query failed.
 async fn recent_list(
     state: &WebState,
     ctx: &TurnContext,
     scope: Option<(WorkspaceId, ProjectId)>,
     folder: Option<&str>,
-    sharing: usize,
+    limits: RecentLimits,
     sources: &mut SourceRegistry,
 ) -> Option<RecentList> {
-    let filter = PageFilter {
-        path_prefix: folder,
-        ..PageFilter::default()
-    };
-    let limit = match folder {
-        Some(_) => share_of(RECENT_FOLDER_LIMIT, sharing),
-        None => share_of(RECENT_LIMIT, sharing),
-    };
-    // One more than shown, to know whether the list is whole.
-    let pages = state
-        .reader
-        .recent_pages_without_sessions(scope, limit + 1, ctx.caller, filter)
-        .await;
-    // Sessions are a list of their own: only their folder brings them along.
+    let limit = limits.pages;
     let with_sessions = matches!(folder, None | Some("sessions/"));
-    let sessions = if with_sessions {
-        state
-            .reader
-            .recent_sessions(
-                scope,
-                share_of(RECENT_LIMIT, sharing),
-                ctx.caller,
-                ctx.session_owner.clone(),
-            )
-            .await
-    } else {
-        Ok(Vec::new())
-    };
-    let (mut pages, sessions) = match (pages, sessions) {
-        (Ok(pages), Ok(sessions)) => (pages, sessions),
-        (Err(e), _) | (_, Err(e)) => {
-            tracing::warn!(error = %e, "assistant recent activity failed");
-            return None;
-        }
-    };
+    let (mut pages, sessions) = recent_entries(state, ctx, scope, folder, limits).await?;
     let whole = pages.len() <= limit;
     pages.truncate(limit);
     sources.listed = true;
@@ -9095,8 +9512,169 @@ mod tests {
             ("O forno 2 e o Forno 2", "forno 2"),
             ("E o que é?", ""),
             ("\u{6771}\u{4eac}?", "\u{6771}\u{4eac}"),
+            // Two letters are a word, in capitals or not.
+            ("Como funciona o CI?", "funciona CI"),
+            (
+                "e o ci, a db, a ui, o pr, a ia, a ti e o go?",
+                "ci db ui pr ia ti go",
+            ),
+            // Capitals tell an acronym from a common word, and only them.
+            ("Quem cuida do IT?", "cuida IT"),
+            ("Qual OS usamos no ME?", "OS usamos ME"),
+            ("is it on the os list", "list"),
+            ("Os fornos e as portas", "fornos portas"),
+            // Not in a sentence that is all in capitals.
+            ("QUEM CUIDA DOS FORNOS DA IT?", "CUIDA FORNOS"),
+            ("QUEM ESTA AI COM O FORNO? E o IT?", "AI FORNO IT"),
+            // A short sentence is told by the rest of the text.
+            ("Fale do forno. E IT?", "Fale forno IT"),
+            ("E IT?", ""),
+            // One letter only as a capital.
+            ("Como compilar C e R? E a d'água", "compilar C R agua"),
         ] {
-            assert_eq!(content_words(text).join(" "), words, "{text}");
+            let folded = |text: &str| folded_words(text).join(" ");
+            assert_eq!(
+                folded(&content_words(text).join(" ")),
+                folded(words),
+                "{text}"
+            );
+        }
+    }
+
+    /// The question itself is always searched, whole when none of its words
+    /// matters, and the one before it is never searched instead.
+    #[test]
+    fn the_engine_always_searches_the_question_itself() {
+        let before = "Qual o prazo do contrato?";
+        assert_eq!(
+            engine_wordings("E o CI?", before),
+            ["CI", "prazo contrato CI"]
+        );
+        assert_eq!(
+            engine_wordings("E por quê?", before),
+            ["E por quê", "prazo contrato"]
+        );
+        assert_eq!(
+            engine_wordings("E o prazo?", before),
+            ["prazo", "contrato prazo"]
+        );
+        // A long question before does not push the words of this one out.
+        let long = "cacto vaso estufa ".repeat(3)
+            + &(0..200).map(|n| format!("planta{n} ")).collect::<String>();
+        let texts = engine_wordings("E o CI do forno?", &long);
+        assert!(texts[1].ends_with(" CI forno"), "{texts:?}");
+        assert!(texts[1].chars().count() <= SEARCH_WORDING_CHARS);
+    }
+
+    /// A long question is searched to its end, where it often asks.
+    #[test]
+    fn the_engine_searches_both_ends_of_a_long_question() {
+        let story =
+            |words: usize| -> String { (0..words).map(|n| format!("assunto{n:04} ")).collect() };
+        for (words, texts) in [(60, 2), (600, SEARCH_QUERIES + 1)] {
+            let question = format!("{}e o prazo do CI?", story(words));
+            let searched = engine_wordings(&question, "");
+            assert_eq!(searched.len(), texts, "{searched:?}");
+            assert!(searched[0].starts_with("assunto0000 "), "{searched:?}");
+            assert!(searched[texts - 1].ends_with(" prazo CI"), "{searched:?}");
+            let long = |text: &String| text.chars().count() > SEARCH_WORDING_CHARS;
+            assert!(!searched.iter().any(long), "{searched:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_project_does_not_use_goes_to_the_others_and_to_the_first_before() {
+        for (found, firm, kept) in [
+            (vec![10, 0], 2, vec![10, 0]),
+            (vec![10, 10], 2, vec![5, 5]),
+            (vec![2, 10], 2, vec![2, 8]),
+            (vec![10, 1, 10], 3, vec![6, 1, 3]),
+            // One that only the question before names has what is left.
+            (vec![10, 10], 1, vec![10, 0]),
+            (vec![4, 10, 10], 1, vec![4, 6, 0]),
+            (vec![6; 10], 10, vec![2; 10]),
+        ] {
+            assert_eq!(share_out(&found, firm, 10), kept, "{found:?} {firm}");
+        }
+    }
+
+    #[test]
+    fn a_long_name_and_an_everyday_one_are_told_apart() {
+        let known = [
+            "my-app",
+            "how-to",
+            "acme-portal-do-cliente-web",
+            "portal",
+            "ecommerce",
+            "web",
+            "notes",
+            "o-e-a",
+        ];
+        let known = known.map(|name| ("w".to_owned(), name.to_owned()));
+        let names = ProjectNames::new(&known);
+        for (text, named) in [
+            ("o elevador do my-app aguenta?", vec!["my-app"]),
+            ("o elevador do My App aguenta?", vec!["my-app"]),
+            ("veja how-to", vec!["how-to"]),
+            // The longest name, and not the one inside it.
+            (
+                "no acme portal do cliente web",
+                vec!["acme-portal-do-cliente-web"],
+            ),
+            ("no portal e no my-app", vec!["portal", "my-app"]),
+            ("o e-commerce", vec!["ecommerce"]),
+            // One everyday word is a name only when written as one.
+            ("a página web tem notes?", vec![]),
+            ("no projeto web", vec!["web"]),
+            ("the notes project", vec!["notes"]),
+            ("o `web` e default/notes", vec!["web", "notes"]),
+            ("a wev", vec![]),
+        ] {
+            let found = names.named_in(text);
+            let found: Vec<&str> = found.iter().map(|(_, name)| name.as_str()).collect();
+            assert_eq!(found, named, "{text}");
+        }
+    }
+
+    /// The comparison that skips most names finds the same as one that skips
+    /// none: every typo of one or two letters of a long name, and of one of a
+    /// name of six.
+    #[test]
+    fn every_small_typo_of_a_name_is_found() {
+        for (name, most) in [("galpaonorte", 2), ("jardim", 1)] {
+            let known = [("w".to_owned(), name.to_owned())];
+            let names = ProjectNames::new(&known);
+            let letters: Vec<char> = name.chars().collect();
+            let typos = |letters: &[char]| -> Vec<Vec<char>> {
+                let mut typos = Vec::new();
+                for at in 0..letters.len() {
+                    let mut less = letters.to_vec();
+                    less.remove(at);
+                    let mut more = letters.to_vec();
+                    more.insert(at, 'x');
+                    let mut other = letters.to_vec();
+                    other[at] = 'z';
+                    let mut swapped = letters.to_vec();
+                    swapped.swap(at, (at + 1).min(letters.len() - 1));
+                    typos.extend([less, more, other, swapped]);
+                }
+                typos
+            };
+            let mut written = typos(&letters);
+            if most == 2 {
+                // One at each end, so that they stay two.
+                let ends = typos(&letters[7..]);
+                let both = |start: &Vec<char>, end: &Vec<char>| {
+                    [start.as_slice(), &letters[4..7], end.as_slice()].concat()
+                };
+                for start in typos(&letters[..4]) {
+                    written.extend(ends.iter().map(|end| both(&start, end)));
+                }
+            }
+            for typo in written {
+                let typo: String = typo.into_iter().collect();
+                assert_eq!(names.named_in(&typo).len(), 1, "{typo}");
+            }
         }
     }
 
@@ -9106,6 +9684,8 @@ mod tests {
             ("como se cuida dos cactos?", "cuida cactos?"),
             ("the ai-memory of it", "ai-memory"),
             ("como é", "como é"),
+            ("who runs the IT and it OS", "runs IT OS"),
+            ("the CI", "CI"),
             ("prazo NOT de entrega", "prazo NOT de entrega"),
             ("\"prazo de entrega\"", "\"prazo de entrega\""),
         ] {
@@ -9133,7 +9713,7 @@ mod tests {
         let known = ["oficina", "ai-memory", "galpão", "api", "oficinas"];
         let known = known.map(|name| ("w".to_owned(), name.to_owned()));
         let named = |text: &str| -> Vec<String> {
-            let named = projects_named(&[text], &known);
+            let named = ProjectNames::new(&known).named_in(text);
             named.into_iter().map(|(_, project)| project).collect()
         };
         assert_eq!(named("o elevador da oficina"), ["oficina"]);
@@ -9149,7 +9729,6 @@ mod tests {
     use ai_memory_llm::{ChatResponse, DeltaStream, LlmError, LlmResult};
     use ai_memory_store::Store;
     use std::cell::Cell;
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -9318,6 +9897,7 @@ mod tests {
             projects: ReadableProjects::default(),
             named_projects: Vec::new(),
             named_elsewhere: Vec::new(),
+            named_before: Vec::new(),
             question_words: Vec::new(),
             previous_question: String::new(),
             mentions: Mentions::default(),
