@@ -1664,8 +1664,9 @@ async fn scopeless_search_with_a_half_given_target_is_not_global() {
         summaries,
         vec![
             "search: workspace and project are required".to_string(),
-            // A project's name alone finds it; it still covers one project.
-            "1 results for \"needle\" in default/scratch".to_string(),
+            // A project's name alone finds it. Nobody spoke of it, so the others
+            // are searched too, and told apart.
+            "1 results for \"needle\" in default/scratch, 0 in other projects".to_string(),
             // The engine reads what the search showed about the question.
             "read notes/topic.md (57 chars) in default/scratch".to_string(),
         ],
@@ -8335,15 +8336,19 @@ async fn an_empty_project_result_also_shows_the_other_projects() {
             let (block, _) = one_call(&h, &h.root, None, name, args).await;
             assert!(block.contains("hidden-"), "{block}");
         }
-        // A project that has something is answered alone.
+        // A listing of a project that has something is of it alone. A search of
+        // one that nobody spoke of still has the others, apart.
         let mut args = args.clone();
         args["project"] = json!("scratch");
         let (block, _) = one_call(&h, &h.alice, None, name, args).await;
-        assert!(
+        let alone = name == "recent";
+        assert_eq!(
             block.contains("covers: only the project default/scratch"),
+            alone,
             "{block}"
         );
-        assert!(!block.contains("OTHER projects"), "{block}");
+        assert_eq!(!block.contains("OTHER projects"), alone, "{block}");
+        assert!(!block.contains("hidden-"), "{block}");
     }
     // The page is read and cited, in three model calls, the answer included.
     let fake = FakeLlm::new(vec![
@@ -9820,7 +9825,10 @@ async fn one_search_takes_several_wordings() {
         seed_page(&h.wiki, h.ws, h.scratch, path, body).await;
     }
     let inside = json!({"workspace": "default", "project": "scratch"});
-    for (place, suffix) in [(json!({}), ""), (inside, " in default/scratch")] {
+    for (place, suffix) in [
+        (json!({}), ""),
+        (inside, " in default/scratch, 0 in other projects"),
+    ] {
         let search = async |args: Value| {
             let mut args = args;
             for (key, value) in place.as_object().unwrap() {
@@ -9952,8 +9960,9 @@ async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
     }
     let args = json!({"query": "multimídia", "queries": ["quagga"]});
     let named = json!({"query": "multimídia", "queries": ["quagga"], "project": "filled"});
-    // Asked for by its name, the project keeps all ten.
-    for (scope, args, kept) in [(Some(("default", "filled")), args, 9), (None, named, 10)] {
+    // The same for one that only the model thought of.
+    for (scope, args) in [(Some(("default", "filled")), args), (None, named)] {
+        let kept = 9;
         let embedder = Arc::new(ConceptEmbedder::default());
         let fake = FakeLlm::new(vec![
             tool("search", args),
@@ -9984,8 +9993,7 @@ async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
 }
 
 /// With more than enough on both sides each has half of the ten results, and no
-/// page is in both. A project asked for by its name keeps its ten, and the others
-/// still have five.
+/// page is in both. So it is for a project that only the model thought of.
 #[tokio::test]
 async fn a_project_and_the_others_share_the_results_in_halves() {
     let (h, wiki) = media_harness().await;
@@ -9999,7 +10007,8 @@ async fn a_project_and_the_others_share_the_results_in_halves() {
     }
     let open = json!({"query": "multimídia"});
     let named = json!({"query": "multimídia", "project": "filled"});
-    for (scope, args, kept) in [(Some(("default", "filled")), open, 5), (None, named, 10)] {
+    for (scope, args) in [(Some(("default", "filled")), open), (None, named)] {
+        let kept = 5;
         let embedder = ConceptEmbedder::default();
         let (block, step) = one_search(&h, &h.alice, scope, args, embedder).await;
         let (own, others) = result_parts(&block);
@@ -10229,11 +10238,11 @@ async fn a_division_that_leaves_pages_out_says_that_others_may_exist() {
         }
         let open = json!({"query": "multimídia"});
         let named = json!({"query": "multimídia", "project": "filled"});
-        for (scope, args, kept) in [(Some(("default", "filled")), open, 5), (None, named, 10)] {
+        for (scope, args) in [(Some(("default", "filled")), open), (None, named)] {
             let embedder = ConceptEmbedder::default();
             let (block, _) = one_search(&h, &h.alice, scope, args, embedder).await;
             let (own, others) = result_parts(&block);
-            assert_eq!((own.len(), others.len()), (kept, 5), "{block}");
+            assert_eq!((own.len(), others.len()), (5, 5), "{block}");
             assert_eq!(block.contains("others may exist"), cut, "{block}");
         }
     }
@@ -12599,33 +12608,56 @@ async fn a_name_inside_an_address_a_path_or_an_e_mail_names_no_project() {
     let h = harness(vec![], true).await;
     let body = "O prazo de entrega.";
     seed_page(&h.wiki, h.ws, h.drafts, "notes/prazo.md", body).await;
-    for name in ["lumiar.dev", "caderno", "my-app", "user_id"] {
+    for name in [
+        "lumiar.dev",
+        "caderno",
+        "my-app",
+        "user_id",
+        "node.js",
+        "acme-api",
+    ] {
         seed_open_project(&h, name, "notes/entrega.md", body).await;
     }
     for (written, named) in [
-        ("caderno.lumiar.dev", None),
-        ("https://caderno.lumiar.dev/web", None),
-        ("plantao@lumiar.dev", None),
-        ("caderno/config/espera.toml", None),
-        ("src/caderno.rs", None),
-        ("caderno.toml", None),
-        ("src/caderno", None),
-        ("cadreno.toml", None),
-        ("src/cadreno.rs", None),
-        ("cadreno@site.dev", None),
-        ("lumiar.dev", Some("lumiar.dev")),
-        ("lumiar.dev?", Some("lumiar.dev")),
-        ("\"lumiar.dev\"", Some("lumiar.dev")),
-        ("https://lumiar.dev", Some("lumiar.dev")),
-        ("default/caderno", Some("caderno")),
-        ("@caderno", Some("caderno")),
-        ("caderno", Some("caderno")),
-        ("Caderno,", Some("caderno")),
-        ("projeto caderno", Some("caderno")),
-        ("cadreno", Some("caderno")),
-        ("my-app", Some("my-app")),
-        ("my app", Some("my-app")),
-        ("user_id", Some("user_id")),
+        ("caderno.lumiar.dev", ""),
+        ("https://caderno.lumiar.dev/web", ""),
+        ("plantao@lumiar.dev", ""),
+        ("caderno/config/espera.toml", ""),
+        ("src/caderno.rs", ""),
+        ("caderno.toml", ""),
+        ("src/caderno", ""),
+        ("cadreno.toml", ""),
+        ("src/cadreno.rs", ""),
+        ("cadreno@site.dev", ""),
+        ("lumiar.dev", "lumiar.dev"),
+        ("lumiar.dev?", "lumiar.dev"),
+        ("\"lumiar.dev\"", "lumiar.dev"),
+        ("https://lumiar.dev", "lumiar.dev"),
+        ("default/caderno", "caderno"),
+        ("@caderno", "caderno"),
+        ("caderno", "caderno"),
+        ("Caderno,", "caderno"),
+        ("projeto caderno", "caderno"),
+        ("cadreno", "caderno"),
+        ("my-app", "my-app"),
+        ("my app", "my-app"),
+        ("user_id", "user_id"),
+        // The possessive of a name with a sign.
+        ("node.js's", "node.js"),
+        ("node.js\u{2019}s", "node.js"),
+        ("lumiar.dev's", "lumiar.dev"),
+        ("`node.js`'s", "node.js"),
+        ("default/caderno's", "caderno"),
+        ("src/caderno's", ""),
+        // Two projects with a "/" between them, and never one alone.
+        ("caderno/my-app", "caderno my-app"),
+        ("node.js/caderno?", "node.js caderno"),
+        ("my-app/src", ""),
+        ("caderno/my-app/user_id", ""),
+        // A repository.
+        ("https://github.com/acme/api", "acme-api"),
+        ("https://github.com/acme/api/issues", ""),
+        ("https://github.com/acme/caderno", ""),
     ] {
         let question = format!("Qual o prazo de entrega em {written}");
         let script = || {
@@ -12638,9 +12670,9 @@ async fn a_name_inside_an_address_a_path_or_an_e_mail_names_no_project() {
         let messages = || vec![asked(&question, vec![])];
         let (events, _) = question_turn(&h, alice(), Some(DRAFTS), messages(), script()).await;
         let steps = summaries(&events);
-        let searched = named.map_or("in default/drafts".to_owned(), |name| {
-            format!("in default/drafts, default/{name}")
-        });
+        let named: Vec<&str> = named.split_whitespace().collect();
+        let beside = named.iter().map(|name| format!(", default/{name}"));
+        let searched = format!("in default/drafts{}", beside.collect::<String>());
         assert!(steps[0].ends_with(&searched), "{written}: {steps:?}");
 
         let (_, fake) = question_turn(&h, alice(), None, messages(), script()).await;
@@ -12650,13 +12682,16 @@ async fn a_name_inside_an_address_a_path_or_an_e_mail_names_no_project() {
             .map_or("", |(_, rest)| {
                 rest.split("most recently active:").next().unwrap()
             });
-        let line = named.map_or(String::new(), |name| {
-            format!("workspace: default | project: {name}\n")
-        });
-        assert_eq!(told, line, "{written}");
+        let line = |name: &&str| format!("workspace: default | project: {name}\n");
+        let lines: String = named.iter().map(line).collect();
+        assert_eq!(told, lines, "{written}");
     }
     // The prompt also lists what the third question back names, by the same rule.
-    for (written, named) in [("default/caderno", true), ("src/caderno", false)] {
+    for (written, named) in [
+        ("default/caderno", true),
+        ("src/caderno", false),
+        ("https://site.dev/caderno/x", false),
+    ] {
         let messages = vec![
             asked(&format!("Fale de {written}"), vec![]),
             asked("Qual o prazo?", vec![]),
@@ -12721,6 +12756,283 @@ async fn a_name_with_a_sign_inside_is_searched_whole_by_the_engine() {
     let (_, fake) = question_turn(&h, alice, None, messages, never_searches()).await;
     let block = &fake.sent_tool_blocks()[0];
     assert!(block.contains("notes/sobre.md"), "{block}");
+}
+
+/// A joined word that no page has as it is does not leave the room to pages with
+/// only the common words of the question: those with its parts come first.
+#[tokio::test]
+async fn the_parts_of_a_joined_word_come_before_the_common_words() {
+    let common = "O que tem no que se faz e o que tem no resto.";
+    for many in [3, 6, 9] {
+        let h = harness(vec![], true).await;
+        for n in 0..20 {
+            let path = format!("notes/z{n:02}.md");
+            seed_page(&h.wiki, h.ws, h.scratch, &path, common).await;
+        }
+        for n in 0..many {
+            let path = format!("notes/alvo{n}.md");
+            let body = format!("Commerce da loja, lote {n}.");
+            seed_page(&h.wiki, h.ws, h.scratch, &path, &body).await;
+        }
+        let messages = vec![asked("O que tem no e-commerce?", vec![])];
+        let alice = Asker::Session(&h.alice);
+        let (_, fake) = question_turn(&h, alice, Some("scratch"), messages, never_searches()).await;
+        let shown = shown_pages(&fake.sent_tool_blocks()[0]);
+        let right = |pages: &[String]| pages.iter().filter(|page| page.contains("alvo")).count();
+        assert_eq!(right(&shown), many, "{shown:?}");
+        assert_eq!(right(&shown[..3]), 3, "{shown:?}");
+        // The common words still find what there is room for.
+        assert!(shown.len() > many, "{shown:?}");
+    }
+}
+
+/// Pages of `caderno` and of `operacao`, as many as given, and enough to fill a
+/// result of a project that Alice may not read, all with the words of [`GUESS_QUERY`].
+async fn seed_for_a_guess(h: &Harness, chosen: usize, other: usize) {
+    let body = "A versão que está no ar.";
+    for (name, many) in [("caderno", chosen), ("operacao", other)] {
+        for n in 0..many {
+            seed_open_project(h, name, &format!("notes/n{n}.md"), body).await;
+        }
+    }
+    let hidden = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let hidden = hidden.await.unwrap();
+    for n in 0..12 {
+        let path = format!("notes/oculta-{n}.md");
+        seed_page(&h.wiki, h.ws, hidden, &path, body).await;
+    }
+}
+
+const GUESS_QUERY: &str = "versão ar";
+const GUESS_QUESTION: &str = "Que versão está no ar em caderno.lumiar.dev?";
+
+/// How many pages of `caderno`, of `operacao` and of the hidden project a block has.
+fn guess_pages(block: &str) -> (usize, usize, usize) {
+    let shown = |name: &str| block.matches(&format!("- default/{name} | ")).count();
+    (shown("caderno"), shown("operacao"), shown("secret"))
+}
+
+/// A project that only the model thought of is searched with all the others the
+/// person may read: it has half of the results at least, and what one side does
+/// not use goes to the other.
+#[tokio::test]
+async fn a_project_the_model_guessed_does_not_hide_the_others() {
+    let script = |project: &str| {
+        vec![
+            tool("search", json!({"query": GUESS_QUERY, "project": project})),
+            answer("", vec!["none.md"]),
+        ]
+    };
+    let messages = || vec![asked(GUESS_QUESTION, vec![])];
+    for (chosen, other, own, others) in [(9, 9, 5, 5), (2, 9, 2, 8), (9, 1, 9, 1), (0, 3, 0, 3)] {
+        let h = harness(vec![], true).await;
+        seed_open_project(&h, "caderno", "notes/outra.md", "Nada disso.").await;
+        seed_for_a_guess(&h, chosen, other).await;
+        for scope in [None, Some("scratch")] {
+            let alice = Asker::Session(&h.alice);
+            let (events, fake) =
+                question_turn(&h, alice, scope, messages(), script("caderno")).await;
+            let block = result_of_call(&fake, 0);
+            assert_eq!(guess_pages(&block), (own, others, 0), "{scope:?} {block}");
+            assert!(
+                block.contains(
+                    "covers: the project default/caderno, then every other project the person \
+                     may read"
+                ),
+                "{block}"
+            );
+            assert!(!block.contains("oculta"), "{block}");
+            let steps = summaries(&events);
+            let told = format!("in default/caderno, {others} in other projects");
+            assert!(steps[0].ends_with(&told), "{steps:?}");
+            // The pages that answer are not said to be about something else.
+            assert!(!block.contains("may be about something else"), "{block}");
+        }
+        // The control of the grant: root may read the hidden one.
+        let root = Asker::Session(&h.root);
+        let (_, fake) = question_turn(&h, root, None, messages(), script("caderno")).await;
+        let block = result_of_call(&fake, 0);
+        // Where the pages of `operacao` leave room for it.
+        assert_eq!(guess_pages(&block).2 > 0, other < 5, "{block}");
+    }
+}
+
+/// A project the person named or mentioned, in any question, the open one and one
+/// that a result of the turn showed are searched alone, as asked.
+#[tokio::test]
+async fn a_project_that_is_no_guess_is_searched_alone() {
+    let h = harness(vec![], true).await;
+    seed_for_a_guess(&h, 9, 9).await;
+    let said = || json!({"role": "assistant", "text": "Certo."});
+    let first = |text: &str, mentions: Vec<Value>| {
+        vec![
+            asked(text, mentions),
+            said(),
+            asked("Obrigada", vec![]),
+            said(),
+            asked("De nada", vec![]),
+            said(),
+            asked(GUESS_QUESTION, vec![]),
+        ]
+    };
+    let project = json!({"workspace": "default", "project": "caderno"});
+    let page = json!({"workspace": "default", "project": "caderno", "path": "notes/n0.md"});
+    let by_name = asked("Que versão está no ar no caderno?", vec![]);
+    let alone = tool(
+        "search",
+        json!({"query": GUESS_QUERY, "project": "caderno"}),
+    );
+    // Only a result tells an id.
+    let id = project_id(&h, "caderno").await;
+    let by_id = tool(
+        "search",
+        json!({"query": GUESS_QUERY, "project": id.to_string()}),
+    );
+    // Only one that ended is listed.
+    let session = seed_worked_session(&h.store, h.ws, id, None, 0).await;
+    let ended = h.store.writer.end_session(session.parse().unwrap(), None);
+    ended.await.unwrap();
+    let place = json!({"workspace": "default", "project": "caderno"});
+    let end = || answer("", vec!["none.md"]);
+    for (case, scope, messages, calls) in [
+        ("named", None, vec![by_name.clone()], vec![alone.clone()]),
+        (
+            "named, open",
+            Some("scratch"),
+            vec![by_name],
+            vec![alone.clone()],
+        ),
+        (
+            "named before",
+            None,
+            first("Fale do caderno", vec![]),
+            vec![alone.clone()],
+        ),
+        (
+            "mentioned before",
+            None,
+            first("Fale dele", vec![project]),
+            vec![alone.clone()],
+        ),
+        (
+            "a page of it",
+            None,
+            vec![asked(GUESS_QUESTION, vec![page])],
+            vec![alone.clone()],
+        ),
+        (
+            "open",
+            Some("caderno"),
+            vec![asked(GUESS_QUESTION, vec![])],
+            vec![alone.clone()],
+        ),
+        (
+            "by its id",
+            None,
+            vec![asked(GUESS_QUESTION, vec![])],
+            vec![by_id],
+        ),
+        (
+            "seen",
+            None,
+            vec![asked(GUESS_QUESTION, vec![])],
+            vec![tool("search", json!({"query": GUESS_QUERY})), alone.clone()],
+        ),
+        (
+            "its sessions",
+            None,
+            vec![asked(GUESS_QUESTION, vec![])],
+            vec![tool("sessions", place), alone.clone()],
+        ),
+        (
+            "listed",
+            None,
+            vec![asked(GUESS_QUESTION, vec![])],
+            vec![tool("recent", json!({"project": "caderno"})), alone.clone()],
+        ),
+    ] {
+        let script = calls.into_iter().chain([end()]).collect();
+        // The session has no owner, and only root sees one.
+        let who = Asker::Session(if case == "its sessions" {
+            &h.root
+        } else {
+            &h.alice
+        });
+        let (events, _) = question_turn(&h, who, scope, messages, script).await;
+        let steps = summaries(&events);
+        let told = "9 results for \"versão ar\" in default/caderno";
+        assert!(steps.iter().any(|step| step == told), "{case}: {steps:?}");
+    }
+    // The control: one nobody spoke of, in the same conversation.
+    let messages = first("Fale de caderno.lumiar.dev", vec![]);
+    let alice = Asker::Session(&h.alice);
+    let (events, _) = question_turn(&h, alice, None, messages, vec![alone, end()]).await;
+    let steps = summaries(&events);
+    assert!(steps[0].ends_with("5 in other projects"), "{steps:?}");
+}
+
+/// With a project open, one the question names keeps its place beside the guess,
+/// and the rest is searched too.
+#[tokio::test]
+async fn a_named_project_comes_beside_a_guess_and_the_rest_after_them() {
+    let h = harness(vec![], true).await;
+    seed_for_a_guess(&h, 9, 1).await;
+    let body = "A versão que está no ar.";
+    seed_open_project(&h, "jardim", "notes/j.md", body).await;
+    let script = vec![
+        tool(
+            "search",
+            json!({"query": GUESS_QUERY, "project": "caderno"}),
+        ),
+        answer("", vec!["none.md"]),
+    ];
+    let messages = vec![asked("Que versão do jardim está no ar?", vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (_, fake) = question_turn(&h, alice, Some("scratch"), messages, script).await;
+    let block = result_of_call(&fake, 0);
+    let covers = "covers: default/caderno, default/jardim, then every other project";
+    assert!(block.contains(covers), "{block}");
+    let (own, others) = result_parts(&block);
+    assert!(
+        own.iter().any(|line| line.contains("notes/j.md")),
+        "{block}"
+    );
+    assert_eq!(own.len(), 10, "{block}");
+    assert_eq!(others.len(), 1, "{block}");
+    assert!(others[0].contains("default/operacao | "), "{block}");
+    assert!(!block.contains("secret"), "{block}");
+}
+
+/// A guess that the person may not read answers like one that nothing has, and a
+/// trusted proxy stays in the project of the call.
+#[tokio::test]
+async fn a_guess_opens_nothing_the_caller_may_not_read() {
+    let h = harness(vec![], true).await;
+    seed_for_a_guess(&h, 3, 3).await;
+    let turn = async |who: Asker<'_>, scope: Option<&str>, project: &str| {
+        let script = vec![
+            tool("search", json!({"query": GUESS_QUERY, "project": project})),
+            answer("", vec!["none.md"]),
+        ];
+        let messages = vec![asked(GUESS_QUESTION, vec![])];
+        question_turn(&h, who, scope, messages, script).await.1
+    };
+    for scope in [None, Some("scratch")] {
+        let told = async |project: &str| {
+            let fake = turn(Asker::Session(&h.alice), scope, project).await;
+            let told = whole_requests(&fake).replace("reveal secrets", "reveal them");
+            told.replace(project, "NAME")
+        };
+        let hidden = told("secret").await;
+        assert_eq!(hidden, told("nowhere").await, "{scope:?}");
+        assert!(!hidden.contains("oculta"), "{hidden}");
+        assert!(hidden.contains("no such project"), "{hidden}");
+    }
+    let fake = turn(Asker::Proxy, Some("scratch"), "caderno").await;
+    let block = result_of_call(&fake, 0);
+    assert_eq!(guess_pages(&block), (3, 0, 0), "{block}");
+    let covers = "covers: only the project default/caderno; no other project was read";
+    assert!(block.contains(covers), "{block}");
 }
 
 /// A name that is not a project the person may read answers like one that

@@ -1154,6 +1154,8 @@ struct TurnContext {
     named_elsewhere: Vec<(String, String)>,
     /// Those that only the question before it names.
     named_before: Vec<(String, String)>,
+    /// On any turn, those that some question of the conversation names.
+    named_in_any_question: Vec<(String, String)>,
     /// The words that say what the last question is about, folded.
     question_words: Vec<String>,
     /// The question before the last one, as the person wrote it.
@@ -1297,6 +1299,8 @@ struct SourceRegistry {
     mentioned: Vec<AnswerCitation>,
     /// Pages the turn was shown without their body, in the order seen.
     seen: Vec<SeenPage>,
+    /// The projects a listing showed sessions of, which may have no page.
+    with_sessions: Vec<(String, String)>,
     /// The searches that ran, whatever they returned: what each looked for and
     /// where.
     searches: Vec<String>,
@@ -1915,7 +1919,8 @@ pub(super) async fn turn_handler(
         .map(|message| message.content.clone());
     let question = questions.next().unwrap_or_default();
     let previous_question = questions.next().unwrap_or_default();
-    drop(questions);
+    let earlier_questions = questions.collect::<Vec<_>>().join("\n");
+    let mut named_in_any_question = Vec::new();
     let (projects, named_projects, named_elsewhere, named_before) =
         if caller == ScopeCaller::ProxyUser {
             (
@@ -1925,39 +1930,43 @@ pub(super) async fn turn_handler(
                 Vec::new(),
             )
         } else {
-            let (words, placed) = project_words(&conversation);
+            let (words, possible) = project_words(&conversation);
             let words: Vec<&str> = words.iter().map(String::as_str).collect();
             let mut exact = if words.is_empty() {
                 Vec::new()
             } else {
                 list_projects(&words, PROJECTS_LISTED).await.names
             };
-            if !placed.is_empty() {
-                let names: Vec<&str> = placed.iter().map(|(_, name)| name.as_str()).collect();
-                let mut found = list_projects(&names, PROJECTS_LISTED).await.names;
-                found.retain(|(workspace, project)| {
-                    !exact.contains(&(workspace.clone(), project.clone()))
-                        && placed.iter().any(|(place, name)| {
-                            folded_words(place) == folded_words(workspace)
-                                && folded_words(name) == folded_words(project)
-                        })
-                });
-                exact.extend(found);
-            }
+            let possible: Vec<&str> = possible.iter().map(String::as_str).collect();
+            let mut possible = if possible.is_empty() {
+                Vec::new()
+            } else {
+                list_projects(&possible, PROJECTS_LISTED).await.names
+            };
+            possible.retain(|name| !exact.contains(name));
             let readable = list_projects(&[], PROJECTS_COMPARED).await;
             let known: Vec<(String, String)> = exact
                 .iter()
-                .chain(readable.names.iter().filter(|name| !exact.contains(name)))
+                .chain(&possible)
+                .chain(
+                    readable
+                        .names
+                        .iter()
+                        .filter(|name| !exact.contains(name) && !possible.contains(name)),
+                )
                 .cloned()
                 .collect();
             let names = ProjectNames::new(&known);
             let named = names.named_in(&question);
             let mut before = names.named_in(&previous_question);
             before.retain(|name| !named.contains(name));
+            let earlier = names.named_in(&earlier_questions);
+            named_in_any_question = [&named, &before, &earlier].map(Vec::as_slice).concat();
             if scope.is_some() {
                 (ReadableProjects::default(), Vec::new(), named, before)
             } else {
-                for name in named.into_iter().chain(before) {
+                let listed = earlier.into_iter().filter(|name| possible.contains(name));
+                for name in named.into_iter().chain(before).chain(listed) {
                     if !exact.contains(&name) {
                         exact.push(name);
                     }
@@ -1978,6 +1987,7 @@ pub(super) async fn turn_handler(
         named_projects,
         named_elsewhere,
         named_before,
+        named_in_any_question,
         question_words: folded_words(&content_words(&question).join(" ")),
         previous_question,
         mentions: Mentions::default(),
@@ -4587,6 +4597,8 @@ struct Written<'a> {
     path: bool,
     /// The two sides of its one "/", which may be a workspace and its project.
     placed: Option<(&'a str, &'a str)>,
+    /// The path of a URL when it has two parts, as that of a repository.
+    repository: Option<&'a str>,
 }
 
 /// The pieces of `text`, in order.
@@ -4609,6 +4621,13 @@ fn written_pieces(text: &str) -> impl Iterator<Item = Written<'_>> {
             let mut text = rest
                 .trim_start_matches(|letter| around(letter, &['.', '~', '/', '\\']))
                 .trim_end_matches(|letter| around(letter, &slash));
+            // The possessive of an address is no part of it: "node.js's".
+            let owner = text
+                .strip_suffix("'s")
+                .or_else(|| text.strip_suffix("\u{2019}s"));
+            if let Some(owner) = owner.filter(|owner| owner.contains(['.', '/', '\\', '@'])) {
+                text = owner.trim_end_matches(|letter| around(letter, &slash));
+            }
             if url {
                 text = text.trim_end_matches('/');
             }
@@ -4627,16 +4646,21 @@ fn written_pieces(text: &str) -> impl Iterator<Item = Written<'_>> {
                 placed: text
                     .split_once('/')
                     .filter(|(_, name)| !url && !path && !name.contains(slash)),
+                repository: text
+                    .split_once('/')
+                    .map(|(_, path)| path)
+                    .filter(|path| url && path.split('/').count() == 2),
             }
         })
 }
 
 /// The words of the person's latest messages that could be a project's name:
 /// each one whole, and its parts when it has any and is no address or path. Then
-/// those written after what may be their workspace, with it.
-fn project_words(conversation: &[ChatMessage]) -> (Vec<String>, Vec<(String, String)>) {
+/// those that are a name only beside what else the address has, which
+/// [`ProjectNames::named_in`] tells: the sides of a "/" and a repository.
+fn project_words(conversation: &[ChatMessage]) -> (Vec<String>, Vec<String>) {
     let mut words: Vec<String> = Vec::new();
-    let mut placed: Vec<(String, String)> = Vec::new();
+    let mut possible: Vec<String> = Vec::new();
     let messages = conversation
         .iter()
         .rev()
@@ -4653,18 +4677,19 @@ fn project_words(conversation: &[ChatMessage]) -> (Vec<String>, Vec<(String, Str
             .split(|letter: char| !letter.is_alphanumeric())
             .filter(|_| !piece.address);
         for word in std::iter::once(whole).chain(parts) {
-            if words.len() + placed.len() >= PROJECT_WORDS {
-                return (words, placed);
+            if words.len() + possible.len() >= PROJECT_WORDS {
+                return (words, possible);
             }
             if word.chars().count() > 1 && !words.iter().any(|known| known == word) {
                 words.push(word.to_owned());
             }
         }
-        if let Some((workspace, name)) = piece.placed {
-            placed.push((workspace.to_owned(), name.to_owned()));
+        if let Some((one, other)) = piece.placed {
+            possible.extend([one.to_owned(), other.to_owned()]);
         }
+        possible.extend(piece.repository.map(|path| path.replace('/', "-")));
     }
-    (words, placed)
+    (words, possible)
 }
 
 /// Words that say nothing of what a question is about, folded, in the languages
@@ -4725,16 +4750,15 @@ fn words_with(text: &str, signs: &[char]) -> Vec<String> {
 }
 
 /// All the words of `question`, with a name such as "my-app" or an address whole,
-/// so that the page that has it comes before those with a part of it. The parts
-/// that are not among the `known` ones, which another text has, follow it.
-fn whole_words(question: &str, known: &HashSet<String>) -> Vec<String> {
+/// so that the page that has it comes before those with a part of it. Its parts
+/// follow it: without them only the common words would find the other pages.
+fn whole_words(question: &str) -> Vec<String> {
     let mut words = Vec::new();
     for word in words_with(question, &['-', '_', '.', '/', '@']) {
         let mut parts = surface_words(&word);
         if parts.len() < 2 {
             parts.clear();
         }
-        parts.retain(|part| !known.contains(&folded_words(part).concat()));
         words.push(word);
         words.append(&mut parts);
     }
@@ -4830,7 +4854,7 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     if texts.len() > room {
         texts.drain(1..=texts.len() - room);
     }
-    texts.push(match whole_words(question, &known).as_slice() {
+    texts.push(match whole_words(question).as_slice() {
         [] => cut_chars(question, SEARCH_WORDING_CHARS),
         words => fitting(words, SEARCH_WORDING_CHARS).0,
     });
@@ -4960,23 +4984,30 @@ struct NameWord {
     workspace: Option<String>,
 }
 
-/// The words of `text`, in order.
-fn name_words(text: &str) -> Vec<NameWord> {
+/// The words of `text`, in order. `known` tells the names an address is made of.
+fn name_words(text: &str, known: &ProjectNames<'_>) -> Vec<NameWord> {
     let mut words: Vec<NameWord> = Vec::new();
     for piece in written_pieces(text) {
-        let folded = folded_words(piece.text);
+        let repository = piece.repository.filter(|path| known.has(None, path));
+        let folded = folded_words(repository.unwrap_or(piece.text));
         let count = folded.len();
         let place = piece.placed.map(|(workspace, _)| folded_words(workspace));
+        // "one/other" is a list when both are projects and it is not the full name
+        // of one.
+        let list = piece.placed.is_some_and(|(one, other)| {
+            known.has(None, one) && known.has(None, other) && !known.has(Some(one), other)
+        });
         for (at, folded) in folded.into_iter().enumerate() {
-            let workspace = place.as_ref().filter(|place| place.len() == at);
+            let second = place.as_ref().filter(|place| place.len() == at);
+            let first_ends = list && place.as_ref().is_some_and(|place| place.len() == at + 1);
             words.push(NameWord {
                 folded,
                 joined: at + 1 < count,
-                as_a_name: piece.marked || workspace.is_some(),
+                as_a_name: piece.marked || second.is_some() || list,
                 address: piece.address,
-                starts: !piece.path && (!piece.address || at == 0 || workspace.is_some()),
-                ends: !piece.path && (!piece.address || at + 1 == count),
-                workspace: workspace.map(|place| place.concat()),
+                starts: !piece.path && (!piece.address || at == 0 || second.is_some()),
+                ends: !piece.path && (!piece.address || at + 1 == count || first_ends),
+                workspace: second.filter(|_| !list).map(|place| place.concat()),
             });
         }
     }
@@ -5044,12 +5075,25 @@ impl<'a> ProjectNames<'a> {
         }
     }
 
+    /// Whether a project, of `workspace` when it is given, has exactly this name
+    /// but for the case, the accents and what joins its words.
+    fn has(&self, workspace: Option<&str>, name: &str) -> bool {
+        let words = folded_words(name);
+        let same = self.written.get(&words.concat());
+        same.into_iter().flatten().any(|at| {
+            let (place, project) = self.known[*at].project;
+            folded_words(project) == words
+                && workspace.is_none_or(|given| folded_words(given) == folded_words(place))
+        })
+    }
+
     /// The projects `text` names, in the order it names them, whatever the case,
     /// the accents and what joins the words of the name. The longest name wins
     /// over the names inside it. A piece of an address, a path or an e-mail is no
-    /// name. What else is no name is taken for the nearest one a typo or two away.
+    /// name, but for both sides of a "/" and the path of a repository. What else is
+    /// no name is taken for the nearest one a typo or two away.
     fn named_in(&self, text: &str) -> Vec<(String, String)> {
-        let words = name_words(text);
+        let words = name_words(text, self);
         let mut taken = vec![false; words.len()];
         let mut found = self.as_written(&words, &mut taken);
         found.extend(self.with_typos(&words, &taken));
@@ -5130,13 +5174,16 @@ impl<'a> ProjectNames<'a> {
         let mut compared: HashSet<Vec<char>> = HashSet::new();
         for start in 0..words.len() {
             for end in start..words.len().min(start + PROJECT_NAME_WORDS) {
+                // No typo is guessed in an address, which may have hundreds of words.
+                if words[end].address {
+                    break;
+                }
                 let window = &words[start..=end];
                 let joined = end > start && window[..end - start].iter().all(|word| word.joined);
                 let edges = [&words[start], &words[end]];
                 let common = edges.iter().any(|word| listed(COMMON_WORDS, &word.folded));
                 let everyday = start == end && is_everyday(&words[start].folded);
-                let address = window.iter().any(|word| word.address);
-                if taken[start..=end].contains(&true) || address || everyday || common && !joined {
+                if taken[start..=end].contains(&true) || everyday || common && !joined {
                     continue;
                 }
                 let written: Vec<char> =
@@ -7940,6 +7987,44 @@ fn quoted_new(name: &str) -> String {
     format!("\"{name}\"")
 }
 
+/// Whether the project a search names was a guess of the model: it is not the open
+/// one, no question of the person names or mentions it, and no result of the turn
+/// showed a page or a session of it. The answer may then be in any other. One
+/// `given` by its id is no guess, since only a result tells an id. A caller with no
+/// viewer never looks across projects.
+async fn is_a_guess(
+    state: &WebState,
+    ctx: &TurnContext,
+    given: &str,
+    ids: (WorkspaceId, ProjectId),
+    sources: &SourceRegistry,
+) -> bool {
+    let open = ctx.scope.as_ref().map(|scope| scope.project_id);
+    if ctx.caller == ScopeCaller::ProxyUser || open == Some(ids.1) {
+        return false;
+    }
+    if given.trim().parse::<ProjectId>().is_ok() {
+        return false;
+    }
+    // By its own name: the call may have used a former one.
+    let Ok(Some(found)) = readable_by_id(state, ctx, None, ids.1).await else {
+        return false;
+    };
+    let told = ctx
+        .named_in_any_question
+        .iter()
+        .chain(&ctx.mentions.cited)
+        .chain(&sources.with_sessions);
+    let told = told.map(|(place, name)| (place, name));
+    let seen = sources
+        .seen
+        .iter()
+        .map(|page| (&page.workspace, &page.project));
+    !told
+        .chain(seen)
+        .any(|one| one == (&found.workspace, &found.project))
+}
+
 async fn tool_search(
     state: &WebState,
     ctx: &TurnContext,
@@ -7962,15 +8047,23 @@ async fn tool_search(
         lines => lines.join("\n"),
     };
     let embedded = crate::recall::embed(state, &wordings).await;
-    let alone = args.project.as_deref();
-    let alone = alone.is_some_and(|name| !name.trim().is_empty());
+    let given = args.project.as_deref();
+    let given = given.filter(|name| !name.trim().is_empty());
+    let guessed = match (&target, given) {
+        (LookTarget::Project { ids, .. }, Some(given)) => {
+            is_a_guess(state, ctx, given, *ids, sources).await
+        }
+        _ => false,
+    };
+    let alone = given.is_some() && !guessed;
     let asked = Asked {
         wordings: &wordings,
         embedded: &embedded,
         shown: &shown,
         alone,
+        guessed,
     };
-    let mut own_note = NEAREST_ONLY;
+    let mut own_note = Some(NEAREST_ONLY);
     let (name, project, mut own) = match target {
         LookTarget::Only(projects) => {
             return search_only(state, ctx, &asked, &projects, sources).await;
@@ -8005,7 +8098,7 @@ async fn tool_search(
             let proxy = ctx.caller == ScopeCaller::ProxyUser;
             if !proxy {
                 let mut named = named_projects(state, ctx, ids.1).await;
-                if alone {
+                if given.is_some() {
                     named.retain_unsearched(&sources.searched);
                 }
                 let named = named.within_limit();
@@ -8015,11 +8108,11 @@ async fn tool_search(
                         .await;
                 }
             }
-            if proxy
-                || (found.lexical_match
-                    && !found.hits.is_empty()
-                    && about_the_question(state, ctx, &wordings, None, &found.hits).await)
-            {
+            let answers = found.lexical_match
+                && !found.hits.is_empty()
+                && !proxy
+                && about_the_question(state, ctx, &wordings, None, &found.hits).await;
+            if proxy || answers && !guessed {
                 let lines = hit_lines(state, ctx, &found.hits, sources).await;
                 let titles = if (1..FEW_RESULTS).contains(&lines.len()) {
                     other_titles(state, ctx, ids, &found.hits, sources).await
@@ -8035,8 +8128,10 @@ async fn tool_search(
                     ),
                 );
             }
-            if found.lexical_match {
-                own_note = FEW_WORDS_ONLY;
+            if answers {
+                own_note = None;
+            } else if found.lexical_match {
+                own_note = Some(FEW_WORDS_ONLY);
             }
             // Nearest in meaning is not found: a project with vectors has a
             // nearest page for any question, so the others are looked at too.
@@ -8053,9 +8148,7 @@ async fn tool_search(
     }
     let (own, own_text) = match project {
         None => (0, "no such project".to_owned()),
-        Some(ids) => {
-            project_part(state, ctx, ids, (&own, own_found), Some(own_note), sources).await
-        }
+        Some(ids) => project_part(state, ctx, ids, (&own, own_found), own_note, sources).await,
     };
     let Some(found) = found else {
         return (
@@ -8373,7 +8466,7 @@ async fn search_with_named(
         asked.shown,
         names.join(", ")
     );
-    let others = if answers {
+    let others = if answers && !asked.guessed {
         None
     } else {
         search_everywhere(state, ctx, asked, Some(main_ids.1), sources).await
@@ -8493,6 +8586,9 @@ struct Asked<'a> {
     /// The call named the project to search. It keeps every result it has: that
     /// is how the model sees what another search had no room for.
     alone: bool,
+    /// The call named a project that only the model thought of, see
+    /// [`is_a_guess`]: the other projects are searched too.
+    guessed: bool,
 }
 
 /// Keep [`SEARCH_LIMIT`] results between a project and the others: half for
@@ -8928,6 +9024,10 @@ async fn tool_sessions(
     sources.listed = true;
     sources.listed_entries |= !sessions.is_empty();
     sources.told_by_a_list |= !sessions.is_empty();
+    if !sessions.is_empty() {
+        let place = (workspace.clone(), project.clone());
+        sources.with_sessions.push(place);
+    }
     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
     match serde_json::to_string(&sessions) {
         Ok(payload) => (
@@ -9299,6 +9399,10 @@ async fn recent_list(
             None,
         );
     }
+    let places = sessions
+        .iter()
+        .map(|session| (session.workspace_name.clone(), session.project_name.clone()));
+    sources.with_sessions.extend(places);
     for session in sessions
         .iter()
         .filter(|session| session.page_title.is_some())
@@ -9844,7 +9948,7 @@ mod tests {
                 "",
                 vec![
                     "app user id caderno lumiar dev",
-                    "O my-app my o user_id e o caderno.lumiar.dev",
+                    "O my-app my app o user_id user id e o caderno.lumiar.dev caderno lumiar dev",
                 ],
             ),
             (
@@ -9852,7 +9956,7 @@ mod tests {
                 "",
                 vec![
                     "forno dev not or and title pão",
-                    "forno a@b.dev/x a b x not OR/AND title pão",
+                    "forno a@b.dev/x a b dev x not OR/AND or and title pão",
                 ],
             ),
             // Without a word there is nothing else to search.
@@ -10001,11 +10105,34 @@ mod tests {
             ("src/main.rs do cadreno...", "caderno"),
             // A repository, whose project has its whole name.
             ("acme/api", "acme-api"),
+            ("https://site.dev/acme/api", "acme-api"),
+            ("(https://site.dev/acme/api/)'s", "acme-api"),
+            (
+                "https://site.dev/acme/api/issues https://site.dev/x/acme-api",
+                "",
+            ),
+            ("https://site.dev/note/books ssh://site.dev/acme", ""),
+            // A possessive, also after a quote.
+            ("lumiar.dev's", "lumiar.dev"),
+            ("`lumiar.dev`'s", "lumiar.dev"),
+            ("default/caderno\u{2019}s", "caderno"),
+            ("src/caderno's caderno.rs's", ""),
+            // A list of two, whose sides are both projects.
+            ("lumiar.dev/caderno", "lumiar.dev caderno"),
+            ("Caderno/agenda?", "caderno agenda"),
+            ("notebooks/src caderno/agenda/notebooks", ""),
+            ("cadreno/agenda default/agenda", ""),
         ] {
             let found = names.named_in(text);
             let found: Vec<&str> = found.iter().map(|(_, name)| name.as_str()).collect();
             assert_eq!(found.join(" "), named, "{text}");
         }
+        // The full name of a project is no list, also when its workspace has the
+        // name of another one.
+        let known = [("default", "agenda"), ("outro", "default")];
+        let known = known.map(|(workspace, name)| (workspace.to_owned(), name.to_owned()));
+        let found = ProjectNames::new(&known).named_in("default/agenda");
+        assert_eq!(found, known[..1]);
     }
 
     /// The comparison that skips most names finds the same as one that skips
@@ -10272,6 +10399,7 @@ mod tests {
             named_projects: Vec::new(),
             named_elsewhere: Vec::new(),
             named_before: Vec::new(),
+            named_in_any_question: Vec::new(),
             question_words: Vec::new(),
             previous_question: String::new(),
             mentions: Mentions::default(),
@@ -11384,7 +11512,7 @@ mod tests {
 
     #[test]
     fn project_words_keep_the_name_and_its_parts() {
-        let (words, placed) = project_words(&[
+        let (words, possible) = project_words(&[
             ChatMessage::user("an old message about zebra"),
             ChatMessage::user("one"),
             ChatMessage::assistant("not the person"),
@@ -11410,19 +11538,20 @@ mod tests {
             project_words(&[ChatMessage::user(long)]).0.len(),
             PROJECT_WORDS
         );
-        assert!(placed.is_empty());
-        let (words, placed) = project_words(&[ChatMessage::user(
-            "caderno.lumiar.dev, src/caderno.rs ./caderno default/caderno",
+        assert!(possible.is_empty());
+        let (words, possible) = project_words(&[ChatMessage::user(
+            "caderno.lumiar.dev, src/caderno.rs ./caderno default/caderno https://b.dev/a/c",
         )]);
         assert_eq!(
             words,
-            ["caderno.lumiar.dev", "src/caderno.rs", "default/caderno"]
+            [
+                "caderno.lumiar.dev",
+                "src/caderno.rs",
+                "default/caderno",
+                "b.dev/a/c"
+            ]
         );
-        let pair = |one: &str, other: &str| (one.to_owned(), other.to_owned());
-        assert_eq!(
-            placed,
-            [pair("src", "caderno.rs"), pair("default", "caderno")]
-        );
+        assert_eq!(possible, ["src", "caderno.rs", "default", "caderno", "a-c"]);
     }
 
     #[tokio::test]

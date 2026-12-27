@@ -1219,18 +1219,28 @@ and shows apart what it finds elsewhere:
   workspace and a `/`, or beside the word "project". A name that is only a piece of an
   address, a path, a file name or an e-mail does not count, with a typo or not:
   `notebook.example.dev` names neither `notebook` nor `example.dev`, while
-  `https://example.dev` and `default/notebook` name their projects. Every readable project of that name
+  `https://example.dev` and `default/notebook` name their projects. Two names with one
+  `/` between them, as in `notebook/garden`, count when both are projects, and a URL whose
+  path has exactly two parts names the project of that repository:
+  `https://example.com/acme/api` names `acme-api`. Every readable project of that name
   is searched, up to four in all, and the result tells which were left out. The open
   project has at least five of the ten results and those of the last question share the
   rest; what one side does not use goes to the other. A project that only the question
   before names has what is left. A search that passes `project` gives that one all ten
-  results, the open one included. The projects named and not yet searched in the turn
+  results, the open one included, unless only the model thought of it, as told below. The projects named and not yet searched in the turn
   then come apart, with up to three results more in all. When a result leaves out pages
   it found in a project, it says which call shows them.
 - No page found has at least half of the words that matter in the question or in one
   wording of the search. The other projects the person may read are then searched
   too. An acronym counts as a word that matters, also one of two letters. When it is
   spelled like a common word, as in "IT", its capitals tell them apart.
+
+A search may also pass, in `project`, one that only the model thought of: it is not
+the open one, no question of the conversation names or mentions it, and no result of the
+turn showed a page or a session of it. One passed by its id was told by a result. The other projects the person may read are then searched too,
+with or without a `scope`. The one passed has at least five of the ten results, what one
+side does not use goes to the other, and the result says what it covered. A turn whose
+last question mentions a project stays as the mentions say.
 
 A search of every project looks for each wording as it was written, and those results
 come first. When a wording has common words, such as "how" or "the", the server also
@@ -1245,7 +1255,7 @@ titles of other pages there, without their text. When the searches of a turn hav
 shown no page, the server searches once more with the words of the person: those that
 matter, all those of the question without its punctuation, and those of the question
 before. None of them is taken for search syntax, and in the text with all the words a
-name such as `my-app` or an address is looked for whole. That search is
+name such as `my-app` or an address is looked for whole and by its parts. That search is
 a `step` event and takes none of the model's steps. The server searches on its own at most once in a turn.
 
 Before the answer the server may read up to three pages that the search showed with
