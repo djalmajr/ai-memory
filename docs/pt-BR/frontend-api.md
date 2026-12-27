@@ -1190,6 +1190,34 @@ Uma menção passa pela mesma verificação de leitura de qualquer chamada de
 ferramenta. A que não existe e a que a pessoa não pode ler recebem a mesma
 resposta, e o turno segue sem ela.
 
+#### Onde uma pergunta é procurada
+
+Sem menções, `search` cobre o projeto do `scope`, ou tudo o que a pessoa pode ler
+quando não há um. A partir de um `scope`, a busca vai além em dois casos e mostra à
+parte o que acha fora dele:
+
+- A última pergunta, ou a anterior, nomeia outro projeto que a pessoa pode ler.
+  Maiúsculas, acentos e pequenos erros de digitação no nome não importam. Até dois
+  desses projetos são buscados junto com o aberto.
+- Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
+  em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
+  buscados.
+
+Um projeto que a pessoa não pode ler nunca é nomeado, e nomeá-lo dá o mesmo resultado
+que nomear um que não existe. Quem chega por proxy confiável fica no projeto da
+chamada.
+
+A busca em um só projeto que acha de uma a quatro páginas também dá ao modelo até dez
+títulos de outras páginas dele, sem o texto. Quando as buscas de um turno não mostraram
+nenhuma página, o servidor busca mais uma vez com as palavras da pessoa, inclusive as
+da pergunta anterior. Essa busca é um evento `step` e não gasta passo do modelo. O
+servidor busca por conta própria no máximo uma vez por turno.
+
+Antes da resposta, o servidor pode ler até três páginas que a busca mostrou com
+palavras da pergunta e que o modelo não nomeou, cada uma como um evento `step` de
+`read_page`. Nenhuma dessas leituras começa depois que o turno juntou mais de 20.000
+caracteres.
+
 ### 4.20 Imagens no assistente
 
 ```

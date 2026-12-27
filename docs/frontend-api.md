@@ -1206,6 +1206,34 @@ ignores the list.
 A mention passes the same read check as any tool call. One that does not exist and
 one the person may not read get the same answer, and the turn goes on without it.
 
+#### Where a question is looked for
+
+Without mentions, `search` covers the project of the `scope`, or everything the
+person may read when there is none. From a `scope` it goes further in two cases,
+and shows apart what it finds elsewhere:
+
+- The last question, or the one before it, names another project the person may
+  read. Case, accents and small typos in the name do not matter. Up to two such
+  projects are searched together with the open one.
+- No page found has at least half of the words that matter in the question or in one
+  wording of the search. The other projects the person may read are then searched
+  too.
+
+A project the person may not read is never named, and naming it gives the same
+result as naming one that does not exist. A trusted-proxy caller stays in the
+project of the call.
+
+A search of one project that finds from one to four pages also gives the model up to ten
+titles of other pages there, without their text. When the searches of a turn have
+shown no page, the server searches once more with the words of the person, those of
+the question before included. That search is a `step` event and takes none of the
+model's steps. The server searches on its own at most once in a turn.
+
+Before the answer the server may read up to three pages that the search showed with
+words of the question and that the model did not name, each one a `step` event of
+`read_page`. None of these reads starts once the turn has gathered more than 20,000
+characters.
+
 ### 4.20 Assistant images
 
 ```

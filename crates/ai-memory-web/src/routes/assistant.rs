@@ -59,7 +59,7 @@ use ai_memory_core::{
 use ai_memory_llm::{AdmissionWaitMeter, ChatMessage, ChatRequest, LlmError, LlmProvider, Role};
 use ai_memory_store::{
     AutoImproveProposalStatus, PageFilter, ProjectAccess, ProjectCandidate, ReadableProjects,
-    ScopeCaller, ScopeResolutionError, lookup_existing_scope_guarded_for_caller,
+    ScopeCaller, ScopeResolutionError, folded_words, lookup_existing_scope_guarded_for_caller,
     lookup_existing_workspace, lookup_project_id_guarded_for_caller,
 };
 use axum::Json;
@@ -123,6 +123,9 @@ const MAX_PROPOSALS_PER_TURN: usize = 3;
 const MAX_PROPOSED_CONTENT_BYTES: usize = 1024 * 1024;
 const PROPOSAL_SUMMARY_MAX_CHARS: usize = 300;
 const SEARCH_LIMIT: usize = 10;
+/// A search of one project that found fewer pages than this also gives titles of
+/// others there, at most as many as [`SEARCH_LIMIT`].
+const FEW_RESULTS: usize = 5;
 const SESSIONS_LIMIT: usize = 20;
 const BRIEFING_RECENT_PAGES: usize = 10;
 /// `recent` lists this many pages and this many sessions, each title cut so
@@ -138,6 +141,15 @@ const PROJECTS_LISTED: usize = 12;
 /// of the person they come from.
 const PROJECT_WORDS: usize = 100;
 const PROJECT_WORD_MESSAGES: usize = 3;
+/// Readable projects, the most recently active first, whose names are compared
+/// with what the person wrote, to find one written with a typo.
+const PROJECTS_COMPARED: usize = 1_000;
+/// Words in a row that may be one project's name.
+const PROJECT_NAME_WORDS: usize = 4;
+/// Projects the person named that a search of the open one covers too.
+const NAMED_PROJECTS_SEARCHED: usize = 2;
+/// Words of one text that count as what it is about.
+const CONTENT_WORDS: usize = 24;
 /// Wordings one `search` takes in `queries`, besides its `query`.
 const SEARCH_QUERIES: usize = 4;
 /// Characters of one wording that are searched; the rest is ignored. Long
@@ -167,6 +179,12 @@ const MAX_READS_BEFORE_ANSWER: usize = 5;
 /// Reads above [`MAX_READS_BEFORE_ANSWER`], for the whole turn, kept for pages
 /// the model names after it saw what the engine read.
 const EXTRA_NAMED_READS: usize = 2;
+/// Reads above both, for the whole turn, of pages a search showed and nobody
+/// named: an answer in several pages is whole only with all of them.
+const MAX_EXCERPT_READS: usize = 3;
+/// Characters the turn may have gathered before each of those reads. With the
+/// page itself, never more than two whole results.
+const EXCERPT_READS_ROOM: usize = TOOL_RESULT_MAX_CHARS;
 /// Letters a word needs before it can tie a page's title to the question.
 const TITLE_WORD_MIN_CHARS: usize = 5;
 /// Pages named in each list of the final phase's coverage block.
@@ -518,6 +536,42 @@ impl schemars::JsonSchema for ImageTurnStep {
 impl From<ImageTurnStep> for TurnStep {
     fn from(step: ImageTurnStep) -> Self {
         step.0
+    }
+}
+
+/// The step of a model that was shown nothing yet. It has one shape, a call:
+/// offered the shape that answers, a model wrote that it was going to search,
+/// or the path of a page it made up, and closed the step without searching. It
+/// has no `missing` either, where it wrote so: everything is missing. Answering
+/// without a search is the call `answer`, for a message that needs none.
+#[derive(Debug)]
+struct FirstStep(TurnStep);
+
+/// The schema of [`FirstStep`]. What comes is read like any step, because a
+/// provider may ignore the schema.
+#[derive(schemars::JsonSchema)]
+#[schemars(extend("required" = ["asks_for_change", "tool", "args"]))]
+#[expect(dead_code, reason = "only its schema is used")]
+struct FirstCall {
+    asks_for_change: bool,
+    tool: String,
+    #[schemars(schema_with = "any_value")]
+    args: serde_json::Value,
+}
+
+impl<'de> Deserialize<'de> for FirstStep {
+    fn deserialize<D: serde::Deserializer<'de>>(step: D) -> Result<Self, D::Error> {
+        TurnStep::deserialize(step).map(Self)
+    }
+}
+
+impl schemars::JsonSchema for FirstStep {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "FirstStep".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        FirstCall::json_schema(generator)
     }
 }
 
@@ -1088,6 +1142,13 @@ struct TurnContext {
     /// Without them the model takes a listed project for the one it was asked
     /// about.
     named_projects: Vec<(String, String)>,
+    /// On a turn with a scope, the other projects that the last question or the
+    /// one before it names. Only those the person may read are ever here.
+    named_elsewhere: Vec<(String, String)>,
+    /// The words that say what the last question is about, folded.
+    question_words: Vec<String>,
+    /// The question before the last one, as the person wrote it.
+    previous_question: String,
     /// What the person picked with "@".
     mentions: Mentions,
     /// Some question of the conversation carries an image.
@@ -1350,8 +1411,8 @@ struct SeenPage {
     project: String,
     path: String,
     title: String,
-    /// A search result showed a piece of its text.
-    excerpt: bool,
+    /// The piece of its text that a search result showed, if one did.
+    excerpt: Option<String>,
 }
 
 impl SeenPage {
@@ -1410,19 +1471,23 @@ impl SourceRegistry {
         (workspace, project): (&str, &str),
         path: &str,
         title: &str,
-        excerpt: bool,
+        excerpt: Option<&str>,
     ) {
         let known = self.seen.iter_mut().find(|page| {
             page.workspace == workspace && page.project == project && page.path == path
         });
         match known {
-            Some(page) => page.excerpt |= excerpt,
+            Some(page) => {
+                if let Some(excerpt) = excerpt {
+                    page.excerpt = Some(excerpt.to_owned());
+                }
+            }
             None => self.seen.push(SeenPage {
                 workspace: workspace.to_owned(),
                 project: project.to_owned(),
                 path: path.to_owned(),
                 title: title.to_owned(),
-                excerpt,
+                excerpt: excerpt.map(str::to_owned),
             }),
         }
     }
@@ -1493,6 +1558,24 @@ impl SourceRegistry {
         about.into_iter().map(|(_, page)| page.clone()).collect()
     }
 
+    /// The unread pages a search showed with a word of `asked` in their name or
+    /// in the piece of text shown, those with most of the words first.
+    fn unread_with(&self, asked: &[String]) -> Vec<SeenPage> {
+        let mut with: Vec<(usize, &SeenPage)> = self
+            .seen
+            .iter()
+            .filter(|page| !self.is_read(page))
+            .filter_map(|page| {
+                let excerpt = page.excerpt.as_deref()?;
+                let text = format!("{} {} {excerpt}", page.title, page.path);
+                Some((words_in(asked, &folded_words(&text)), page))
+            })
+            .filter(|(shared, _)| *shared > 0)
+            .collect();
+        with.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
+        with.into_iter().map(|(_, page)| page.clone()).collect()
+    }
+
     /// The full name of the page read last.
     fn last_read(&self) -> Option<&str> {
         self.reads.last().map(|page| page.full_name.as_str())
@@ -1533,7 +1616,7 @@ impl SourceRegistry {
         let unread = |excerpt: bool| {
             self.seen
                 .iter()
-                .filter(|page| page.excerpt == excerpt && !self.is_read(page))
+                .filter(|page| page.excerpt.is_some() == excerpt && !self.is_read(page))
                 .map(SeenPage::full_name)
                 .collect()
         };
@@ -1810,27 +1893,54 @@ pub(super) async fn turn_handler(
     };
     // Without a scope the model has to name a project, and it invents names it
     // was not given. A proxy caller never reads across projects.
-    let list_projects = async |named: &[&str]| {
+    let list_projects = async |named: &[&str], limit: usize| {
         state
             .reader
-            .readable_projects(caller, named, PROJECTS_LISTED)
+            .readable_projects(caller, named, limit)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "assistant project listing failed");
                 ReadableProjects::default()
             })
     };
-    let (projects, named_projects) = if scope.is_none() && caller != ScopeCaller::ProxyUser {
+    let mut questions = conversation
+        .iter()
+        .rev()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.clone());
+    let question = questions.next().unwrap_or_default();
+    let previous_question = questions.next().unwrap_or_default();
+    drop(questions);
+    let (projects, named_projects, named_elsewhere) = if caller == ScopeCaller::ProxyUser {
+        (ReadableProjects::default(), Vec::new(), Vec::new())
+    } else {
         let words = project_words(&conversation);
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        let named = if words.is_empty() {
+        let mut exact = if words.is_empty() {
             Vec::new()
         } else {
-            list_projects(&words).await.names
+            list_projects(&words, PROJECTS_LISTED).await.names
         };
-        (list_projects(&[]).await, named)
-    } else {
-        (ReadableProjects::default(), Vec::new())
+        let readable = list_projects(&[], PROJECTS_COMPARED).await;
+        let known: Vec<(String, String)> = exact
+            .iter()
+            .chain(readable.names.iter().filter(|name| !exact.contains(name)))
+            .cloned()
+            .collect();
+        let mut named = projects_named(&[&question, &previous_question], &known);
+        match &scope {
+            Some(open) => {
+                named.retain(|(workspace, project)| {
+                    (workspace, project) != (&open.workspace, &open.project)
+                });
+                (ReadableProjects::default(), Vec::new(), named)
+            }
+            None => {
+                named.retain(|name| !exact.contains(name));
+                exact.extend(named);
+                (readable, exact, Vec::new())
+            }
+        }
     };
     // After the project names were taken from the words of the person alone.
     show_earlier_mentions(&mut conversation, &mentions);
@@ -1843,6 +1953,9 @@ pub(super) async fn turn_handler(
         permissions,
         projects,
         named_projects,
+        named_elsewhere,
+        question_words: folded_words(&content_words(&question).join(" ")),
+        previous_question,
         mentions: Mentions::default(),
         images: have_images(&conversation),
         tells_notices: state.notice_settings.enabled,
@@ -2398,6 +2511,8 @@ struct Planning<'a> {
     engine_reads: usize,
     /// The engine already searched on the model's behalf in this turn.
     engine_searched: bool,
+    /// Pages the engine read for the words of the question in their excerpt.
+    excerpt_reads: usize,
     /// Calls in a row that had already run.
     repeats: usize,
 }
@@ -2499,6 +2614,7 @@ async fn run_turn(
         limits,
         engine_reads: 0,
         engine_searched: false,
+        excerpt_reads: 0,
         repeats: 0,
     };
     match planning.gather(llm).await {
@@ -2588,6 +2704,13 @@ impl Planning<'_> {
                     // It looks for more, so the notices were not all of it.
                     self.only_notices = false;
                     self.run_tool(&tool, args).await?;
+                    if self.searched_in_vain() {
+                        // Like the pages the engine reads, it takes no call of the
+                        // model, and so none of its steps.
+                        let steps = self.steps;
+                        self.search_for_the_model().await?;
+                        self.steps = steps;
+                    }
                 }
                 TurnStep::Answer {
                     missing,
@@ -3049,26 +3172,47 @@ impl Planning<'_> {
             && !self.proposing()
     }
 
-    /// Search for what the model said was missing and never looked for, in its
-    /// words and the person's. Punctuation goes, so none of it is read as
-    /// search syntax. The result goes back to the model like any other.
+    /// Whether the turn searched and was shown no page at all. The model chose
+    /// the words, and those of the person may find what its own did not. The
+    /// engine still searches at most once.
+    fn searched_in_vain(&self) -> bool {
+        let somewhere = self.ctx.scope.is_some() || self.ctx.caller != ScopeCaller::ProxyUser;
+        !self.engine_searched
+            && somewhere
+            && !self.sources.searches.is_empty()
+            && self.sources.seen.is_empty()
+            && self.sources.reads.is_empty()
+            && !self.not_permitted
+            && !self.in_a_change()
+    }
+
+    /// Search for what the person asked when the model did not, or found nothing.
+    /// Only the words of
+    /// the person that say what the question is about are searched: what the
+    /// model calls missing is often a path it made up, or a note to itself. A
+    /// question may only be understood with the one before it, so the words of
+    /// both are a second wording. The result goes back to the model like any
+    /// other.
     async fn search_for_the_model(&mut self) -> Result<(), TurnOutcome> {
         self.engine_searched = true;
         self.repeats = 0;
         let missing = std::mem::take(&mut self.missing);
-        let words = |text: &str| -> String {
-            let words: Vec<&str> = text
-                .split(|letter: char| !letter.is_alphanumeric())
-                .filter(|word| !word.is_empty())
-                .collect();
+        let cut = |words: Vec<String>| -> String {
             words.join(" ").chars().take(ENGINE_QUERY_CHARS).collect()
         };
-        // The question alone too: what the model called missing can pull the
-        // meaning of the first text away from what the person asked.
-        let args = serde_json::json!({
-            "query": words(&format!("{} {}", missing.join(" "), self.question)),
-            "queries": [words(&self.question)],
-        });
+        let mut asked = content_words(&self.question);
+        let mut both = content_words(&self.ctx.previous_question);
+        if asked.is_empty() && both.is_empty() {
+            // Nothing but common words: they are all there is to search for.
+            asked = surface_words(&self.question);
+        }
+        both.retain(|word| !asked.contains(word));
+        let mut queries = Vec::new();
+        if !both.is_empty() {
+            both.extend(asked.iter().cloned());
+            queries.push(cut(both));
+        }
+        let args = serde_json::json!({"query": cut(asked), "queries": queries});
         self.messages.push(ChatMessage::assistant(echo_call(
             &missing,
             self.asked_for_a_change(),
@@ -3122,6 +3266,34 @@ impl Planning<'_> {
             });
             self.run_tool("read_page", args).await?;
         }
+        self.read_excerpts().await
+    }
+
+    /// Read the pages a search showed with words of the question that nobody
+    /// named, while the turn has room for their text: the model names the pages
+    /// it takes for the answer, and leaves out one that has a part of it.
+    async fn read_excerpts(&mut self) -> Result<(), TurnOutcome> {
+        if self.answers_from_notices() || self.in_a_change() {
+            return Ok(());
+        }
+        let ctx = self.ctx;
+        // They leave the model the step that says which pages answer.
+        let steps = self.steps;
+        for page in self.sources.unread_with(&ctx.question_words) {
+            let gathered: usize = self.blocks.iter().map(|block| block.chars().count()).sum();
+            if self.excerpt_reads >= MAX_EXCERPT_READS || gathered > EXCERPT_READS_ROOM {
+                break;
+            }
+            self.excerpt_reads += 1;
+            let project = self.project_of(&page).await;
+            let args = serde_json::json!({
+                "path": page.path,
+                "workspace": page.workspace,
+                "project": project,
+            });
+            self.run_tool("read_page", args).await?;
+        }
+        self.steps = steps;
         Ok(())
     }
 
@@ -3399,6 +3571,20 @@ impl Planning<'_> {
         }
     }
 
+    /// Whether the turn has nothing to answer from yet: no page, no list and no
+    /// search that ran. A path that does not exist leaves it so.
+    fn has_nothing_yet(&self) -> bool {
+        let sources = &self.sources;
+        sources.reads.is_empty()
+            && sources.seen.is_empty()
+            && sources.searches.is_empty()
+            && sources.notices.is_none()
+            && !sources.listed
+            && !sources.told_by_a_list
+            && !self.not_permitted
+            && !self.proposing()
+    }
+
     /// The structured call of one step, in the shape the turn is in.
     async fn ask_for_a_step(
         &self,
@@ -3413,6 +3599,10 @@ impl Planning<'_> {
             ai_memory_llm::complete_structured_counted::<ImageTurnStep>(llm.as_ref(), request)
                 .await
                 .map(|(step, usage)| (step.into(), usage))
+        } else if self.has_nothing_yet() {
+            ai_memory_llm::complete_structured_counted::<FirstStep>(llm.as_ref(), request)
+                .await
+                .map(|(FirstStep(step), usage)| (step, usage))
         } else {
             ai_memory_llm::complete_structured_counted::<TurnStep>(llm.as_ref(), request).await
         }
@@ -3975,9 +4165,10 @@ fn system_prompt(ctx: &TurnContext) -> String {
     } else if ctx.caller == ScopeCaller::ProxyUser {
         ""
     } else {
-        " When they name none, leave both out: do not guess a project, and do not go through the \
+        " Without one, a `search` from a project's page also looks in another one the person named. \
+         When they name none, leave both out: do not guess a project, and do not go through the \
          projects one by one.\n\
-         - A `search` that matches no word in one project, or a `folder` listing that finds \
+         - A `search` that finds none of the words that matter in one project, or a `folder` listing that finds \
          nothing there, also shows, apart, what the other projects have. Say which project a page belongs to when it is not the one \
          the person named."
     };
@@ -4120,6 +4311,7 @@ fn system_prompt(ctx: &TurnContext) -> String {
          which agents worked there, for whom and when.\n\
          {recent_line}\n\
          {notices_line}\
+         {ANSWER_CALL}\
          {propose_lines}\
          {operation_lines}\
          {scope_line}\n\
@@ -4327,6 +4519,11 @@ const WIKI_FOLDERS: &str = "Folders the wiki uses: `decisions/` for decisions, `
          `gotchas/` for problems and their fixes, `procedures/` for how to do something, \
          `concepts/` for explanations and `notes/` for everything else.";
 
+/// How a model answers without a search in the step that has only calls.
+const ANSWER_CALL: &str = "- answer {citations?} — ends the looking. Before any result, only for a \
+         greeting, a thank-you, a question about this conversation itself or a request you must \
+         refuse: any other message is searched first.\n";
+
 /// The projects a scopeless turn can name, fenced like every other piece of
 /// database content, after how many there are and how to cover them all.
 fn projects_block(projects: &ReadableProjects, named: &[(String, String)]) -> String {
@@ -4391,6 +4588,173 @@ fn project_words(conversation: &[ChatMessage]) -> Vec<String> {
         }
     }
     words
+}
+
+/// Words that say nothing of what a question is about, folded, in the languages
+/// of the interface and in Spanish. One of another language is searched too,
+/// which only costs precision.
+const COMMON_WORDS: &str = "\
+    a o e as os um uma uns umas de do da dos das em no na nos nas ao aos por pelo pela pelos \
+    pelas para pra com sem sob sobre ate entre desde que quem qual quais quando quanto quanta \
+    quantos quantas onde como porque pois se nem mas mais menos muito muita muitos muitas ja \
+    ainda tambem so eu tu ele ela eles elas voce voces nosso nossa nossos nossas meu minha \
+    meus minhas seu sua seus suas gente este esta estes estas esse essa esses essas isso isto \
+    aquele aquela aqueles aquelas aquilo ser sou era eram foi foram sao estao estava estou \
+    ter tem temos tenho tinha haver houve fazer faz fazem fez feito pode podem posso deve devem \
+    devo cada todo toda todos todas outro outra outros outras algum alguma alguns algumas \
+    qualquer mesmo mesma aqui ali entao agora refiro quero queria saber sabe diga diz dizer \
+    mostre favor nao sim \
+    the an and or but of to in on at by for from with without about into is are was were be been \
+    am do does did done has have had can could should would will may must what which who whom \
+    whose when where why how this that these those there here it its we our you your they them \
+    their he she his her my me us i if than then so not yes any some all each every other more \
+    most much many please tell show mean want know \
+    el la los las lo un unos unas y del al en con sin es son fue hay cual cuales quien cuando \
+    cuanto cuanta cuantos cuantas donde pero mi mis tu tus su sus nuestro nuestra este ese eso \
+    esto muy mas tiene tienen hacer hace";
+
+/// The words of `text` as written, without punctuation.
+fn surface_words(text: &str) -> Vec<String> {
+    // A letter may carry its accent apart from it.
+    let joins =
+        |letter: char| letter.is_alphanumeric() || ('\u{300}'..='\u{36f}').contains(&letter);
+    text.split(|letter: char| !joins(letter))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The words of `text` that say what it is about, as written and each once: not
+/// the common ones nor the shortest, unless they have a number.
+fn content_words(text: &str) -> Vec<String> {
+    let mut known = HashSet::new();
+    let mut words = surface_words(text);
+    words.retain(|word| {
+        let folded = folded_words(word).concat();
+        let long = folded.chars().count() > 2
+            || !folded.is_ascii()
+            || folded.contains(|letter: char| letter.is_ascii_digit());
+        long && !COMMON_WORDS
+            .split_whitespace()
+            .any(|common| common == folded)
+            && known.insert(folded)
+    });
+    words.truncate(CONTENT_WORDS);
+    words
+}
+
+/// `wording` without its common words, unless it has no other or uses the
+/// operators of the search. Every other word stays as written.
+fn without_common_words(wording: &str) -> String {
+    let operator = |word: &str| matches!(word, "AND" | "OR" | "NOT" | "NEAR");
+    if wording.contains(['"', '(', '*', ':']) || wording.split_whitespace().any(operator) {
+        return wording.to_owned();
+    }
+    let common = |word: &str| {
+        let folded = folded_words(word);
+        matches!(folded.as_slice(), [only] if COMMON_WORDS.split_whitespace().any(|one| one == only))
+    };
+    let kept: Vec<&str> = wording
+        .split_whitespace()
+        .filter(|word| !common(word))
+        .collect();
+    if kept.is_empty() {
+        wording.to_owned()
+    } else {
+        kept.join(" ")
+    }
+}
+
+/// Whether two folded words are one, but for the end that a plural or a verb
+/// changes.
+fn same_word(one: &str, other: &str) -> bool {
+    if one == other {
+        return true;
+    }
+    let (one_len, other_len) = (one.chars().count(), other.chars().count());
+    let shorter = one_len.min(other_len);
+    let same = one.chars().zip(other.chars()).take_while(|(a, b)| a == b);
+    shorter >= 4 && one_len.abs_diff(other_len) <= 2 && same.count() >= (shorter - 1).max(4)
+}
+
+/// How many of the `asked` words are in `text`, both folded.
+fn words_in(asked: &[String], text: &[String]) -> usize {
+    asked
+        .iter()
+        .filter(|word| text.iter().any(|own| same_word(word, own)))
+        .count()
+}
+
+/// Whether `written` is `name` with at most `most` letters missing, added,
+/// changed or swapped with the next one.
+fn is_a_typo(written: &[char], name: &[char], most: usize) -> bool {
+    if written.len().abs_diff(name.len()) > most {
+        return false;
+    }
+    let mut before: Vec<usize> = Vec::new();
+    let mut last: Vec<usize> = (0..=name.len()).collect();
+    for (row, letter) in written.iter().enumerate() {
+        let mut next = vec![row + 1];
+        for (column, other) in name.iter().enumerate() {
+            let mut cost = (last[column] + usize::from(letter != other))
+                .min(last[column + 1] + 1)
+                .min(next[column] + 1);
+            if row > 0 && column > 0 && *letter == name[column - 1] && written[row - 1] == *other {
+                cost = cost.min(before[column - 1] + 1);
+            }
+            next.push(cost);
+        }
+        before = std::mem::replace(&mut last, next);
+    }
+    last[name.len()] <= most
+}
+
+/// The projects of `known` that `texts` name, whatever the case, the accents and
+/// what joins the words of the name. A name that nothing has is taken for the
+/// one a typo away. `known` has only projects the person may read, so a name
+/// they may not read is like one that does not exist.
+fn projects_named(texts: &[&str], known: &[(String, String)]) -> Vec<(String, String)> {
+    let known: Vec<(Vec<char>, &(String, String))> = known
+        .iter()
+        .map(|project| (folded_words(&project.1).concat().chars().collect(), project))
+        .collect();
+    let mut named: Vec<(String, String)> = Vec::new();
+    for text in texts {
+        let mut words = folded_words(text);
+        words.truncate(PROJECT_WORDS);
+        for count in 1..=PROJECT_NAME_WORDS {
+            for window in words.windows(count) {
+                let common = |word: &String| COMMON_WORDS.split_whitespace().any(|one| one == word);
+                if common(&window[0]) || common(&window[count - 1]) {
+                    continue;
+                }
+                let written: Vec<char> = window.concat().chars().collect();
+                // The nearest name: as written, then one letter away, then two.
+                // A short name has too many neighbours for that.
+                let found = (0..=2).find_map(|typos: usize| {
+                    let near: Vec<&(String, String)> = known
+                        .iter()
+                        .filter(|(name, _)| {
+                            let most = match name.len() {
+                                0..=4 => 0,
+                                5..=7 => 1,
+                                _ => 2,
+                            };
+                            !name.is_empty() && typos <= most && is_a_typo(&written, name, typos)
+                        })
+                        .map(|(_, project)| *project)
+                        .collect();
+                    (!near.is_empty()).then_some(near)
+                });
+                for project in found.into_iter().flatten() {
+                    if !named.contains(project) {
+                        named.push(project.clone());
+                    }
+                }
+            }
+        }
+    }
+    named
 }
 
 /// A name from the database on one line and of bounded length, so it cannot
@@ -4766,7 +5130,8 @@ fn final_phase_system_prompt(
     };
     // On a question about a mention the open project may not have been searched.
     let elsewhere = if searched && !ctx.mentions.guide() {
-        "say that you did not find it in this project, and name the other project"
+        "when it answers the question, give the answer and say which project it is from, and do not \
+         say that it was not found"
     } else {
         "name the other project"
     };
@@ -7118,6 +7483,7 @@ async fn tool_search(
         embedded: &embedded,
         shown: &shown,
     };
+    let mut own_note = NEAREST_ONLY;
     let (name, project, mut own) = match target {
         LookTarget::Only(projects) => {
             return search_only(state, ctx, &asked, &projects, sources).await;
@@ -7147,18 +7513,49 @@ async fn tool_search(
                 }
             };
             sources.searches.push(format!("{shown} in {name}"));
-            if ctx.caller == ScopeCaller::ProxyUser
-                || (found.lexical_match && !found.hits.is_empty())
+            let proxy = ctx.caller == ScopeCaller::ProxyUser;
+            if !proxy
+                && ctx
+                    .scope
+                    .as_ref()
+                    .is_some_and(|open| open.project_id == ids.1)
+            {
+                let named = named_projects(state, ctx, ids.1).await;
+                if !named.is_empty() {
+                    return search_with_named(
+                        state,
+                        ctx,
+                        &asked,
+                        (name, ids.1),
+                        found,
+                        &named,
+                        sources,
+                    )
+                    .await;
+                }
+            }
+            if proxy
+                || (found.lexical_match
+                    && !found.hits.is_empty()
+                    && about_the_question(state, ctx, &wordings, &found.hits).await)
             {
                 let lines = hit_lines(state, ctx, &found.hits, sources).await;
+                let titles = if (1..FEW_RESULTS).contains(&lines.len()) {
+                    other_titles(state, ctx, ids, &found.hits, sources).await
+                } else {
+                    String::new()
+                };
                 return (
                     format!("{} results for {shown} in {name}", lines.len()),
                     data_block(
                         "search",
                         "ok",
-                        &format!("{}\n{}", coverage_line(Some(&name)), text(&lines)),
+                        &format!("{}\n{}{titles}", coverage_line(Some(&name)), text(&lines)),
                     ),
                 );
+            }
+            if found.lexical_match {
+                own_note = FEW_WORDS_ONLY;
             }
             // Nearest in meaning is not found: a project with vectors has a
             // nearest page for any question, so the others are looked at too.
@@ -7176,7 +7573,7 @@ async fn tool_search(
     let own_text = match (project, own.as_slice()) {
         (None, _) => "no such project".to_owned(),
         (Some(_), []) => text(&own),
-        (Some(_), lines) => format!("{NEAREST_ONLY}\n{}", text(lines)),
+        (Some(_), lines) => format!("{own_note}\n{}", text(lines)),
     };
     let Some(found) = found else {
         return (
@@ -7208,6 +7605,211 @@ async fn tool_search(
                 &name,
                 &own_text,
                 &format!("{}{}", text(&others), found.limit_note()),
+            ),
+        ),
+    )
+}
+
+/// The titles of other pages of a project whose search found few: the page with
+/// the answer may use none of the words searched, and a model that does not know
+/// of it cannot ask for it. Under the grant of the turn, like `recent`.
+async fn other_titles(
+    state: &WebState,
+    ctx: &TurnContext,
+    project: (WorkspaceId, ProjectId),
+    hits: &[ai_memory_store::PageHit],
+    sources: &mut SourceRegistry,
+) -> String {
+    let limit = SEARCH_LIMIT + hits.len();
+    let pages = state
+        .reader
+        .recent_pages_without_sessions(Some(project), limit, ctx.caller, PageFilter::default())
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "assistant could not list the titles beside a search");
+            Vec::new()
+        });
+    let mut lines = Vec::new();
+    for page in &pages {
+        if lines.len() == SEARCH_LIMIT || hits.iter().any(|hit| hit.path == page.path) {
+            continue;
+        }
+        sources.record_seen(
+            (&page.workspace_name, &page.project_name),
+            page.path.as_str(),
+            &page.title,
+            None,
+        );
+        lines.push(recent_line(
+            &page.workspace_name,
+            &page.project_name,
+            &page.title,
+            page.path.as_str(),
+            page.rank as i64,
+        ));
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\nother pages of this project, by title only, which may say it in other words \
+         (project | title | path | changed):\n{}",
+        lines.join("\n")
+    )
+}
+
+/// Whether some page of `hits` is about what was asked: it has at least half of
+/// the words that matter in the question, or in one wording of the search. A
+/// page found by a common word, or by one word of many, is not. The bodies are
+/// those of pages the search already gave under the grant.
+async fn about_the_question(
+    state: &WebState,
+    ctx: &TurnContext,
+    wordings: &[&str],
+    hits: &[ai_memory_store::PageHit],
+) -> bool {
+    let asked: Vec<Vec<String>> = wordings
+        .iter()
+        .map(|wording| folded_words(&content_words(wording).join(" ")))
+        .chain(std::iter::once(ctx.question_words.clone()))
+        .filter(|words| !words.is_empty())
+        .collect();
+    if asked.is_empty() {
+        return true;
+    }
+    let ids = hits.iter().map(|hit| hit.id).collect();
+    let bodies = match state
+        .reader
+        .page_body_prefixes(ids, TOOL_RESULT_MAX_CHARS)
+        .await
+    {
+        Ok(bodies) => bodies,
+        Err(e) => {
+            tracing::warn!(error = %e, "assistant could not compare the pages with the question");
+            return true;
+        }
+    };
+    hits.iter().any(|hit| {
+        let body = bodies.get(&hit.id).map_or("", String::as_str);
+        let mut text = folded_words(&format!("{} {} {body}", hit.title, hit.path));
+        text.sort_unstable();
+        text.dedup();
+        asked
+            .iter()
+            .any(|words| 2 * words_in(words, &text) >= words.len())
+    })
+}
+
+/// The projects the person named besides the open one, as a search takes them.
+/// The grant is asked for again: it can end during the turn.
+async fn named_projects(
+    state: &WebState,
+    ctx: &TurnContext,
+    open: ProjectId,
+) -> Vec<(String, (WorkspaceId, ProjectId))> {
+    let mut named = Vec::new();
+    for (workspace, project) in &ctx.named_elsewhere {
+        if named.len() == NAMED_PROJECTS_SEARCHED {
+            break;
+        }
+        if let Ok(ids) = grant_target(state, ctx, workspace, project).await
+            && ids.1 != open
+        {
+            let name = format!("{}/{}", one_line(workspace), one_line(project));
+            named.push((name, ids));
+        }
+    }
+    named
+}
+
+/// Finish a search of the open project when the person named others: each is
+/// searched too and shown apart, sharing the results. When none of them has the
+/// words that matter, the rest of what the person may read is shown as well.
+async fn search_with_named(
+    state: &WebState,
+    ctx: &TurnContext,
+    asked: &Asked<'_>,
+    (open, open_id): (String, ProjectId),
+    own: crate::recall::ProjectHits,
+    named: &[(String, (WorkspaceId, ProjectId))],
+    sources: &mut SourceRegistry,
+) -> (String, String) {
+    let limit = share_of(SEARCH_LIMIT, named.len() + 1);
+    let mut found = vec![(open.clone(), Some(own))];
+    for (name, ids) in named {
+        let (wordings, embedded) = (asked.wordings, asked.embedded);
+        let hits =
+            crate::recall::search_wordings(state, *ids, wordings, embedded, limit, &ctx.owner)
+                .await
+                .map_err(|e| tracing::warn!(error = %e, "assistant search failed"))
+                .ok();
+        if hits.is_some() {
+            sources.searches.push(format!("{} in {name}", asked.shown));
+        }
+        found.push((name.clone(), hits));
+    }
+    let mut parts = Vec::with_capacity(found.len());
+    let mut shown = Vec::new();
+    let mut results = 0;
+    let mut answers = false;
+    for (name, hits) in found {
+        let Some(mut hits) = hits else {
+            let failed = "the search of this project failed: it was not looked at";
+            parts.push((name, failed.to_owned()));
+            continue;
+        };
+        hits.hits.truncate(limit);
+        let about =
+            hits.lexical_match && about_the_question(state, ctx, asked.wordings, &hits.hits).await;
+        answers |= about;
+        let lines = hit_lines(state, ctx, &hits.hits, sources).await;
+        results += lines.len();
+        let text = match lines.as_slice() {
+            [] => "no results".to_owned(),
+            lines if about => lines.join("\n"),
+            lines if hits.lexical_match => format!("{FEW_WORDS_ONLY}\n{}", lines.join("\n")),
+            lines => format!("{NEAREST_ONLY}\n{}", lines.join("\n")),
+        };
+        parts.push((name, text));
+        shown.extend(hits.hits.into_iter().map(|hit| hit.id));
+    }
+    let names: Vec<&str> = parts.iter().map(|(name, _)| name.as_str()).collect();
+    let summary = format!(
+        "{results} results for {} in {}",
+        asked.shown,
+        names.join(", ")
+    );
+    let others = if answers {
+        None
+    } else {
+        search_everywhere(state, ctx, asked, Some(open_id), sources).await
+    };
+    let Some(mut others) = others else {
+        return (summary, data_block("search", "ok", &only_payload(&parts)));
+    };
+    others.hits.retain(|hit| !shown.contains(&hit.id));
+    others.whole &= others.hits.len() <= SEARCH_LIMIT / 2;
+    others.hits.truncate(SEARCH_LIMIT / 2);
+    let lines = hit_lines(state, ctx, &others.hits, sources).await;
+    let rest = match lines.as_slice() {
+        [] => "no results".to_owned(),
+        lines => lines.join("\n"),
+    };
+    let own: Vec<String> = parts
+        .iter()
+        .map(|(name, text)| format!("in {name}:\n{text}"))
+        .collect();
+    (
+        format!("{summary}, {} in other projects", lines.len()),
+        data_block(
+            "search",
+            "ok",
+            &format!(
+                "covers: {}, then every other project the person may read\n\n{}\n\n\
+                 in OTHER projects, none of it from {open}:\n{rest}{}",
+                names.join(", "),
+                own.join("\n\n"),
+                others.limit_note()
             ),
         ),
     )
@@ -7271,6 +7873,11 @@ async fn search_only(
 /// What stands before the pages of a project where no word of the search is.
 const NEAREST_ONLY: &str = "no word of the search matched here; these are only the nearest in \
          meaning, and may be about something else:";
+
+/// What stands before the pages of a project that have only words of the search
+/// that say little of what was asked.
+const FEW_WORDS_ONLY: &str = "these pages have few of the words that matter in the question, and may \
+         be about something else:";
 
 /// What stands after the pages of a project when the search of the others failed.
 const OTHERS_NOT_SEARCHED: &str = "(the search of the other projects failed: they were not looked \
@@ -7355,10 +7962,19 @@ async fn search_everywhere(
     excluded: Option<ProjectId>,
     sources: &mut SourceRegistry,
 ) -> Option<FoundEverywhere> {
+    // Among all the pages, those with the common words of a question fill the
+    // result before the one that has its rare word. The meaning is still that of
+    // the whole wording.
+    let words: Vec<String> = asked
+        .wordings
+        .iter()
+        .map(|wording| without_common_words(wording))
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
     // One more than shown, to know whether the result is whole.
     let mut hits = crate::recall::search_everywhere(
         state,
-        asked.wordings,
+        &words,
         asked.embedded,
         SEARCH_LIMIT + 1,
         ctx.caller,
@@ -7413,7 +8029,7 @@ async fn hit_lines(
             (&meta.workspace_name, &meta.project_name),
             &meta.path,
             &hit.title,
-            true,
+            Some(&ai_memory_store::plain_snippet(&hit.snippet)),
         );
         lines.push(format!(
             "- {}/{} | {} | {} — {}",
@@ -7603,7 +8219,7 @@ async fn tool_briefing(
     {
         sources.listed_entries = true;
         sources.told_by_a_list = true;
-        sources.record_seen((&workspace, &project), &page.path, &page.title, false);
+        sources.record_seen((&workspace, &project), &page.path, &page.title, None);
     }
     let name = format!("{}/{}", one_line(&workspace), one_line(&project));
     match serde_json::to_string(&briefing) {
@@ -7996,7 +8612,7 @@ async fn recent_list(
             (&page.workspace_name, &page.project_name),
             page.path.as_str(),
             &page.title,
-            false,
+            None,
         );
     }
     for session in sessions
@@ -8007,7 +8623,7 @@ async fn recent_list(
             (&session.workspace_name, &session.project_name),
             &format!("sessions/{}.md", session.session_id),
             session.page_title.as_deref().unwrap_or_default(),
-            false,
+            None,
         );
     }
     let pages: Vec<String> = pages
@@ -8468,6 +9084,68 @@ mod tests {
         assert_eq!(finished_prose("Veja:"), None);
         assert_eq!(finished_prose("1. "), None);
     }
+    #[test]
+    fn a_question_is_about_the_words_that_are_not_common() {
+        for (text, words) in [
+            (
+                "Quanto peso o elevador da oficina aguenta?",
+                "peso elevador oficina aguenta",
+            ),
+            ("Where is the needle?", "needle"),
+            ("O forno 2 e o Forno 2", "forno 2"),
+            ("E o que é?", ""),
+            ("\u{6771}\u{4eac}?", "\u{6771}\u{4eac}"),
+        ] {
+            assert_eq!(content_words(text).join(" "), words, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_wide_search_drops_only_the_common_words() {
+        for (wording, words) in [
+            ("como se cuida dos cactos?", "cuida cactos?"),
+            ("the ai-memory of it", "ai-memory"),
+            ("como é", "como é"),
+            ("prazo NOT de entrega", "prazo NOT de entrega"),
+            ("\"prazo de entrega\"", "\"prazo de entrega\""),
+        ] {
+            assert_eq!(without_common_words(wording), words);
+        }
+    }
+
+    #[test]
+    fn a_word_is_the_same_with_another_ending_and_no_more() {
+        for (one, other, same) in [
+            ("cactos", "cacto", true),
+            ("molham", "molhar", true),
+            ("elevador", "elevadores", true),
+            ("peso", "pesado", false),
+            ("mar", "mares", false),
+            ("porta", "portaria", false),
+        ] {
+            assert_eq!(same_word(one, other), same, "{one} {other}");
+            assert_eq!(same_word(other, one), same, "{other} {one}");
+        }
+    }
+
+    #[test]
+    fn a_project_is_named_with_a_typo_only_when_no_other_is_nearer() {
+        let known = ["oficina", "ai-memory", "galpão", "api", "oficinas"];
+        let known = known.map(|name| ("w".to_owned(), name.to_owned()));
+        let named = |text: &str| -> Vec<String> {
+            let named = projects_named(&[text], &known);
+            named.into_iter().map(|(_, project)| project).collect()
+        };
+        assert_eq!(named("o elevador da oficina"), ["oficina"]);
+        assert_eq!(named("o elevador da OFCINA"), ["oficina"]);
+        assert_eq!(named("a oifcina"), ["oficina"]);
+        assert_eq!(named("no galpao"), ["galpão"]);
+        assert_eq!(named("o ai memory"), ["ai-memory"]);
+        assert_eq!(named("o ai-memori"), ["ai-memory"]);
+        // Two letters away in a short name, and one in a very short one.
+        assert!(named("a ofcna, o apo e o galo").is_empty());
+    }
+
     use ai_memory_llm::{ChatResponse, DeltaStream, LlmError, LlmResult};
     use ai_memory_store::Store;
     use std::cell::Cell;
@@ -8639,6 +9317,9 @@ mod tests {
             },
             projects: ReadableProjects::default(),
             named_projects: Vec::new(),
+            named_elsewhere: Vec::new(),
+            question_words: Vec::new(),
+            previous_question: String::new(),
             mentions: Mentions::default(),
             images: false,
             tells_notices: true,
@@ -9463,7 +10144,7 @@ mod tests {
                 PageId::new(),
             );
         }
-        sources.record_seen(("w", "p"), "notes/seen.md", "Vista", true);
+        sources.record_seen(("w", "p"), "notes/seen.md", "Vista", Some(""));
         let paths = |written: &[&str], text: &str| -> Vec<String> {
             let written: Vec<String> = written.iter().map(|&name| name.to_owned()).collect();
             let cited = sources.cited(&written, text);
@@ -9554,7 +10235,7 @@ mod tests {
     fn an_entry_names_a_page_only_by_a_whole_name() {
         let mut sources = SourceRegistry::default();
         for (project, path) in [("p", "a.md"), ("p", "docs/a.md"), ("q", "a.md")] {
-            sources.record_seen(("w", project), path, "t", true);
+            sources.record_seen(("w", project), path, "t", Some(""));
         }
         for (entry, named) in [
             ("a.md", vec!["w/p/a.md", "w/q/a.md"]),
@@ -9786,10 +10467,11 @@ mod tests {
             .iter()
             .filter(|event| matches!(event, TurnEvent::Step { .. }))
             .count();
-        assert_eq!(steps, MAX_TURN_STEPS, "eight steps run");
+        // The search of the engine, after the first one in vain, is apart.
+        assert_eq!(steps, MAX_TURN_STEPS + 1, "eight steps run");
         assert!(
             matches!(
-                events.get(MAX_TURN_STEPS + 1),
+                events.get(MAX_TURN_STEPS + 2),
                 Some(TurnEvent::Answer { text, .. }) if text == "what was read"
             ),
             "the budget leads to an answer: {events:?}"
@@ -9965,7 +10647,8 @@ mod tests {
                 ScriptedLlm::new(eight_searches()).with_deltas(vec!["ok".into()]),
                 long,
                 "step_limit",
-                "8",
+                // Eight of the model and the search of the engine.
+                "9",
             ),
             (
                 ScriptedLlm::new(vec![answer()]).slow(long),
@@ -10271,7 +10954,10 @@ mod tests {
             let prompt =
                 final_phase_system_prompt(&ctx(Some(("default", "scratch"))), looked, false, 0);
             assert!(prompt.contains("Never present what another project's page says"));
-            assert!(prompt.contains("name the other project"));
+            // What another project answers is an answer, not something not found.
+            assert_eq!(prompt.contains("say which project it is from"), looked);
+            assert_eq!(prompt.contains("name the other project"), !looked);
+            assert!(!prompt.contains("did not find it in this project"));
             assert_eq!(prompt.contains("did not find it"), looked, "{prompt}");
             assert_eq!(prompt.contains("do not claim a search"), !looked);
         }
@@ -10307,12 +10993,12 @@ mod tests {
             let llm = Arc::new(llm);
             let events = run_collected(Arc::clone(&llm), ctx(None), Duration::from_secs(20)).await;
             assert_eq!(steps_and_answer(&events), (steps, "ok"));
-            // The search asks for what the model said was missing, which the
-            // person's own question does not name.
+            // The search asks for the words of the person, and for none that only
+            // the model wrote.
             let searched = llm.recorded_requests().iter().any(|request| {
                 request.messages.iter().any(|message| {
                     message.content.contains("\"tool\":\"search\"")
-                        && message.content.contains("\"query\":\"the needle ")
+                        && message.content.contains("\"query\":\"hi\"")
                 })
             });
             assert_eq!(searched, steps == 1);
@@ -11396,7 +12082,7 @@ mod tests {
             );
         }
         for &(workspace, project, path) in listed {
-            sources.record_seen((workspace, project), path, "listed", true);
+            sources.record_seen((workspace, project), path, "listed", Some(""));
         }
         let evidence = Evidence {
             only_notices: false,

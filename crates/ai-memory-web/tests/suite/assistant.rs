@@ -1359,7 +1359,8 @@ async fn the_step_budget_ends_a_turn_that_never_answers() {
     assert_eq!(outcome.status, StatusCode::OK);
     let events = parse_sse(&outcome.text);
     let steps = events.iter().filter(|(event, _)| *event == "step").count();
-    assert_eq!(steps, 8, "eight steps run");
+    // The engine's own read of the page found takes no step of the budget.
+    assert_eq!(steps, 9, "eight steps run, and one page is read");
     // The budget leads to an answer from what was found, not to an error.
     assert!(!events.iter().any(|(event, _)| event == "error"));
     assert!(events.iter().any(|(event, _)| event == "answer"));
@@ -1664,7 +1665,9 @@ async fn scopeless_search_with_a_half_given_target_is_not_global() {
         vec![
             "search: workspace and project are required".to_string(),
             // A project's name alone finds it; it still covers one project.
-            "1 results for \"needle\" in default/scratch".to_string()
+            "1 results for \"needle\" in default/scratch".to_string(),
+            // The engine reads what the search showed about the question.
+            "read notes/topic.md (57 chars) in default/scratch".to_string(),
         ],
         "{summaries:?}"
     );
@@ -1720,6 +1723,7 @@ async fn scopeless_search_with_blank_only_targets_stays_global() {
             "1 results for \"the needle\"".to_string(),
             "1 results for \"needle topic\"".to_string(),
             "search: workspace and project are required".to_string(),
+            "read notes/topic.md (57 chars) in default/scratch".to_string(),
         ],
         "{summaries:?}"
     );
@@ -3656,7 +3660,8 @@ async fn a_proxy_global_search_stays_out_of_private_profiles() {
             // LIMIT — the private-profile window is never contested.
             "search: projectless search unavailable for this access".to_string(),
             // The scoped search reaches `scratch` (open) normally.
-            "1 results for \"needle\" in default/scratch".to_string()
+            "1 results for \"needle\" in default/scratch".to_string(),
+            "read notes/topic.md (57 chars) in default/scratch".to_string(),
         ],
         "the scopeless search is refused; the scoped hits stay: {summaries:?}"
     );
@@ -7329,8 +7334,10 @@ async fn a_listed_page_the_question_is_about_is_read_without_being_asked_for() {
     for steps in [1, 8] {
         let fake = about_it(steps);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
-        let read: Vec<String> = summaries(&events).split_off(steps);
-        assert_eq!(read.len(), 1, "{read:?}");
+        let mut read = summaries(&events);
+        read.retain(|step| step.starts_with("read "));
+        // After a search in vain the engine's own shows the other needle too.
+        assert_eq!(read.len(), if steps == 8 { 2 } else { 1 }, "{read:?}");
         assert!(read[0].starts_with("read notes/lost-needle.md"), "{read:?}");
         let sent = final_requests(&fake);
         assert!(sent[0].contains("in the haystack"), "{sent:?}");
@@ -7540,7 +7547,7 @@ async fn an_answer_that_never_looked_is_searched_by_the_engine() {
         let fake = FakeLlm::new(vec![lacking.clone(), second, answer("", vec![TOPIC])]);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
         let steps = summaries(&events);
-        assert!(steps[0].contains("results for \"needle "), "{steps:?}");
+        assert!(steps[0].ends_with("results for \"needle\""), "{steps:?}");
         assert!(steps[1].starts_with("read notes/topic.md"), "{steps:?}");
         assert_eq!(steps.len(), 2, "{steps:?}");
         assert_eq!(fake.call_count(), 3);
@@ -7554,7 +7561,8 @@ async fn an_answer_that_never_looked_is_searched_by_the_engine() {
         .iter()
         .filter(|step| step.contains("results for"))
         .count();
-    assert_eq!((searches, fake.call_count()), (1, 3));
+    // The fourth call only asks which of the pages the engine read answer.
+    assert_eq!((searches, fake.call_count()), (1, 4));
     let fake = FakeLlm::new(vec![answer("", vec![])]);
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     assert!(summaries(&events).is_empty());
@@ -7719,7 +7727,10 @@ async fn two_repeats_in_a_row_end_the_planning() {
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     assert_eq!(fake.call_count(), 3);
     let steps = summaries(&events);
-    assert_eq!(steps[1..], ["already done in this turn"; 2], "{steps:?}");
+    assert_eq!(steps[1..3], ["already done in this turn"; 2], "{steps:?}");
+    // Then only the page the search showed is read.
+    assert_eq!(steps.len(), 4, "{steps:?}");
+    assert!(steps[3].starts_with("read notes/topic.md"), "{steps:?}");
     assert!(names(&events).contains(&"answer"), "{events:?}");
     assert!(final_requests(&fake)[0].contains(NEEDLE.split(' ').next().unwrap()));
 
@@ -8007,14 +8018,21 @@ async fn the_search_after_two_cuts_shows_only_what_the_person_may_read() {
 async fn nothing_found_is_said_only_after_a_search_and_a_listing() {
     let h = harness(vec![], true).await;
     let nothing = || answer("", vec![]);
+    // No page has a word of the question either.
+    let turn = async |fake: &Arc<FakeLlm>| {
+        let alice = Asker::Session(&h.alice);
+        let question = vec![asked("who owns the quokka?", vec![])];
+        let outcome = conversation_turn(&h, alice, None, question, fake).await;
+        parse_sse(&outcome.text)
+    };
     let fake = FakeLlm::new(vec![
         tool("search", json!({"query": "zebra"})),
         nothing(),
         tool("recent", json!({})),
         nothing(),
     ]);
-    let events = scripted_turn(&h, &h.alice, None, &fake).await;
-    assert_eq!(summaries(&events).len(), 2, "{events:?}");
+    let events = turn(&fake).await;
+    assert_eq!(summaries(&events).len(), 3, "{events:?}");
     assert!(
         fake.sent_messages()
             .contains("this turn has not listed any pages")
@@ -8023,9 +8041,9 @@ async fn nothing_found_is_said_only_after_a_search_and_a_listing() {
 
     // A model that insists is not held: the answer is told its limits.
     let fake = FakeLlm::new(vec![tool("search", json!({"query": "zebra"})), nothing()]);
-    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    let events = turn(&fake).await;
     assert_eq!(fake.call_count(), 3);
-    assert_eq!(names(&events), ["step", "delta", "answer", "done"]);
+    assert_eq!(names(&events), ["step", "step", "delta", "answer", "done"]);
     assert!(final_requests(&fake)[0].contains("did not both search and list"));
 
     let secret = json!({"query": "zebra", "workspace": "default", "project": "secret"});
@@ -9275,7 +9293,9 @@ async fn deciding_again_fits_in_the_step_budget() {
         script.push(search(9));
         let fake = FakeLlm::new(script);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
-        assert_eq!(summaries(&events).len(), 8);
+        // Eight, and two of the engine that take none of them: its search after the
+        // first one in vain, and the page that search showed.
+        assert_eq!(summaries(&events).len(), 10);
         assert_eq!(asked_again(&fake), asked);
         assert_eq!(fake.call_count(), 7);
         assert!(!names(&events).contains(&"error"), "{events:?}");
@@ -9644,17 +9664,34 @@ async fn a_page_in_other_words_is_found_across_every_project() {
         assert!(!block.contains(MEDIA), "{args}: {block}");
     }
 
-    let lacking = json!({"missing": ["multimídia"], "kind": "answer", "citations": []});
+    let lacking = json!({"missing": ["notes/som.md"], "kind": "answer", "citations": []});
     let fake = FakeLlm::new(vec![lacking.clone(), lacking, answer("", vec![MEDIA])]);
     let embedder = Arc::new(ConceptEmbedder::default());
-    let events = embedded_turn(&h, &h.alice, None, &fake, embedder.clone()).await;
+    let recall = Recall {
+        embedder: Some(embedder.clone()),
+        rerank: None,
+    };
+    let llm = Some(fake.clone() as Arc<dyn LlmProvider>);
+    let router = mount_router_with_recall(&h.store, &h.wiki, &h.auth, llm, false, recall);
+    let question = json!({"messages": [asked("o que temos de multimídia?", vec![])]});
+    let outcome = call(
+        &router,
+        "POST",
+        "/api/v1/assistant/turn",
+        Some(&h.alice),
+        Some(&h.alice.csrf),
+        None,
+        Body::from(question.to_string()),
+    )
+    .await;
+    let events = parse_sse(&outcome.text);
     let steps = summaries(&events);
+    // The words of the person alone: one wording, embedded once.
     assert!(
-        steps[0]
-            .contains("results for \"multimídia where is the needle\", \"where is the needle\""),
+        steps[0].ends_with("results for \"multimídia\""),
         "{steps:?}"
     );
-    assert_eq!(embedder.queries.load(Ordering::SeqCst), 2);
+    assert_eq!(embedder.queries.load(Ordering::SeqCst), 1);
     assert!(fake.sent_tool_blocks()[0].contains(MEDIA));
     assert_eq!(answer_event(&events)["citations"][0]["path"], MEDIA);
 }
@@ -9790,7 +9827,9 @@ async fn one_search_takes_several_wordings() {
                 args[key] = value.clone();
             }
             let (block, steps) = one_call(&h, &h.alice, None, "search", args).await;
-            let paths: Vec<String> = block
+            // Not the titles that come after few results.
+            let found = block.split("by title only").next().unwrap();
+            let paths: Vec<String> = found
                 .lines()
                 .filter(|line| line.starts_with("- "))
                 .map(|line| line.split(" | ").nth(1).unwrap().to_owned())
@@ -10101,7 +10140,7 @@ async fn a_failed_search_of_the_others_keeps_the_results_of_the_project() {
         (
             fake.sent_tool_blocks().remove(0),
             summaries(&events).remove(0),
-            covered.contains("in every project the person may read"),
+            covered.contains("\"multimídia\", \"quagga\" in every project the person may read"),
         )
     };
     // The control: while the others can be searched, both parts are there.
@@ -12364,4 +12403,552 @@ async fn sending_the_same_proposal_again_ends_the_planning() {
         ask.contains("Cards shown to the person in this turn: 1"),
         "{ask}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Finding the page: the first step, the words searched, the other projects and
+// the pages that have a part of the answer
+// ---------------------------------------------------------------------------
+
+/// A project everybody who is signed in may read, with one page.
+async fn seed_open_project(h: &Harness, name: &str, path: &str, body: &str) {
+    let project = h.store.writer.get_or_create_project(h.ws, name, None);
+    let project = project.await.unwrap();
+    seed_page(&h.wiki, h.ws, project, path, body).await;
+}
+
+/// One question of Alice, or of whoever `who` is, answered from `script`.
+async fn question_turn(
+    h: &Harness,
+    who: Asker<'_>,
+    scope: Option<&str>,
+    messages: Vec<Value>,
+    script: Vec<Value>,
+) -> (Vec<(String, Option<Value>)>, Arc<FakeLlm>) {
+    let fake = FakeLlm::new(script);
+    let outcome = conversation_turn(h, who, scope, messages, &fake).await;
+    assert_eq!(outcome.status, StatusCode::OK, "{}", outcome.text);
+    (parse_sse(&outcome.text), fake)
+}
+
+/// The block of the first search of a question asked from `scope`.
+async fn search_block(h: &Harness, who: Asker<'_>, scope: &str, question: &str) -> String {
+    let search = tool("search", json!({"query": question}));
+    let script = vec![search, answer("", vec!["none.md"])];
+    let asked = vec![asked(question, vec![])];
+    let (_, fake) = question_turn(h, who, Some(scope), asked, script).await;
+    fake.sent_tool_blocks().remove(0)
+}
+
+/// While the turn has nothing, the step has one shape, a call, with no place to
+/// say that a search is still to be made. Once something was found the model may
+/// answer, and a path that does not exist is not something.
+#[tokio::test]
+async fn a_step_with_nothing_read_can_only_be_a_call() {
+    let h = harness(vec![], true).await;
+    let fake = FakeLlm::new(vec![
+        guess("notes/made-up.md"),
+        tool("search", json!({"query": "needle"})),
+        answer("", vec![TOPIC]),
+    ]);
+    let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    assert_eq!(answer_event(&events)["citations"][0]["path"], TOPIC);
+    let schemas = fake.schemas();
+    assert_eq!(schemas.len(), 3);
+    for first in &schemas[..2] {
+        assert!(first.get("anyOf").is_none(), "{first}");
+        let names: Vec<&String> = first["properties"].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["asks_for_change", "tool", "args"], "{first}");
+        assert_eq!(first["required"], json!(names), "{first}");
+    }
+    let shapes = schemas[2]["anyOf"].as_array().unwrap();
+    assert!(
+        shapes
+            .iter()
+            .any(|shape| shape["properties"].get("citations").is_some())
+    );
+}
+
+/// The call `answer` ends a turn that needs no search: a greeting searches
+/// nothing.
+#[tokio::test]
+async fn a_greeting_is_answered_by_a_call_and_searches_nothing() {
+    let h = harness(vec![], true).await;
+    let script = vec![tool("answer", json!({}))];
+    let hello = vec![asked("bom dia!", vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (events, fake) = question_turn(&h, alice, None, hello, script).await;
+    assert_eq!(names(&events), ["delta", "answer", "done"]);
+    let system = fake.recorded_requests()[0].system.clone().unwrap();
+    assert!(system.contains("- answer {citations?}"), "{system}");
+}
+
+/// The engine searches with the words of the person that matter, and with those
+/// of the question before when there is one. What the model calls missing, a
+/// made-up path or a note to itself, is never searched.
+#[tokio::test]
+async fn the_engine_searches_the_words_of_the_person_and_not_of_the_model() {
+    let h = harness(vec![], true).await;
+    let lacking = json!({"missing": ["notes/inventada.md", "search for 'zebra' in the project"],
+                         "kind": "answer", "citations": []});
+    let script = || {
+        vec![
+            lacking.clone(),
+            lacking.clone(),
+            answer("", vec!["none.md"]),
+        ]
+    };
+    let first = asked("Quem guarda o quagga?", vec![]);
+    let said = json!({"role": "assistant", "text": "A Berenice, no xilofone."});
+    let next = asked("E o outro prazo, qual é?", vec![]);
+    for (messages, searched) in [
+        (vec![next.clone()], "results for \"prazo\""),
+        (
+            vec![first, said, next],
+            "results for \"prazo\", \"guarda quagga prazo\"",
+        ),
+        // Nothing but common words: they are all there is.
+        (
+            vec![asked("E o que é?", vec![])],
+            "results for \"E o que é\"",
+        ),
+    ] {
+        let alice = Asker::Session(&h.alice);
+        let (events, _) = question_turn(&h, alice, None, messages, script()).await;
+        let steps = summaries(&events);
+        assert!(steps[0].ends_with(searched), "{steps:?}");
+        assert_eq!(searches(&steps), 1, "{steps:?}");
+    }
+}
+
+/// A question that names another project looks there too, whatever the accent or
+/// the typo, and the page is read and cited as of that project.
+#[tokio::test]
+async fn a_project_the_question_names_is_searched_beside_the_open_one() {
+    let h = harness(vec![], true).await;
+    // Both have all the words, so nothing but the name brings in the other.
+    let body = "O elevador aguenta muito peso.";
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/monta.md", body).await;
+    seed_open_project(&h, "oficina-sul", "notes/carga.md", body).await;
+    for name in ["oficina-sul", "Oficina Sul", "ofícina sul", "oficna sul"] {
+        let question = format!("Quanto peso o elevador da {name} aguenta?");
+        let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, &question).await;
+        assert!(
+            block.contains("covers: only default/drafts, default/oficina-sul;"),
+            "{name}: {block}"
+        );
+        assert!(
+            block.contains("- default/oficina-sul | notes/carga.md"),
+            "{block}"
+        );
+        assert!(
+            block.contains("- default/drafts | notes/monta.md"),
+            "{block}"
+        );
+    }
+    // The control: a question that names no project stays in the open one.
+    let question = "Quanto peso o elevador aguenta?";
+    let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, question).await;
+    assert!(
+        block.contains("covers: only the project default/drafts;"),
+        "{block}"
+    );
+    assert!(!block.contains("oficina"), "{block}");
+    // The question before may be the one that names it.
+    let script = vec![
+        tool("search", json!({"query": "peso elevador"})),
+        answer("", vec!["default/oficina-sul/notes/carga.md"]),
+    ];
+    let messages = vec![
+        asked("Fale da oficina sul", vec![]),
+        json!({"role": "assistant", "text": "O que quer saber?"}),
+        asked("Quanto peso o elevador aguenta?", vec![]),
+    ];
+    let alice = Asker::Session(&h.alice);
+    let (events, fake) = question_turn(&h, alice, Some(DRAFTS), messages, script).await;
+    assert_eq!(
+        answer_event(&events)["citations"][0]["project"],
+        "oficina-sul"
+    );
+    let system = fake.stream_recorded_requests()[0].system.clone().unwrap();
+    assert!(system.contains("say which project it is from"), "{system}");
+    assert!(!system.contains("say that you did not find it in this project"));
+}
+
+/// A name that is not a project the person may read answers like one that
+/// nothing has: every request to the model is the same, but for the name.
+#[tokio::test]
+async fn naming_a_hidden_project_is_like_naming_none() {
+    let h = harness(vec![], true).await;
+    let body = "O elevador aguenta muito peso.";
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/monta.md", body).await;
+    let hidden = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let hidden = hidden.await.unwrap();
+    seed_page(&h.wiki, h.ws, hidden, "notes/carga.md", body).await;
+    let turn = async |name: &str, words: &str| {
+        let question = format!("{words} {name}?");
+        let script = vec![
+            tool("search", json!({"query": words})),
+            answer("", vec!["none.md"]),
+        ];
+        let messages = vec![asked(&question, vec![])];
+        let alice = Asker::Session(&h.alice);
+        let (_, fake) = question_turn(&h, alice, Some(DRAFTS), messages, script).await;
+        // The prompt itself speaks of secrets.
+        let told = whole_requests(&fake).replace("reveal secrets", "reveal them");
+        told.replace(name, "NAME")
+    };
+    // Found in the open project, and found nowhere: the second search widens.
+    for words in ["peso do elevador", "quagga"] {
+        let told = turn("secret", words).await;
+        assert_eq!(told, turn("nowhere", words).await);
+        assert!(!told.contains("carga.md"), "{told}");
+        // A typo of it is no better.
+        assert_eq!(told, turn("secrte", words).await);
+    }
+    // The control: root may read it.
+    let question = "Quanto peso o elevador do secret aguenta?";
+    let block = search_block(&h, Asker::Session(&h.root), DRAFTS, question).await;
+    assert!(
+        block.contains("- default/secret | notes/carga.md"),
+        "{block}"
+    );
+}
+
+/// The open project has pages with words of the question that say nothing of it:
+/// the others are shown too, apart. With the words that matter it stays alone.
+#[tokio::test]
+async fn pages_without_the_words_that_matter_also_show_the_other_projects() {
+    let h = harness(vec![], true).await;
+    let weak = "O forno desliga quando a porta fica aberta. Quanto tempo? Os 40 segundos.";
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/forno.md", weak).await;
+    seed_open_project(
+        &h,
+        "jardim",
+        "notes/rega.md",
+        "Os cactos: molhar a cada 20 dias.",
+    )
+    .await;
+    let hidden = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let hidden = hidden.await.unwrap();
+    seed_page(
+        &h.wiki,
+        h.ws,
+        hidden,
+        "notes/estufa.md",
+        "Os cactos se molham pouco.",
+    )
+    .await;
+
+    let question = "De quanto em quanto tempo se molham os cactos?";
+    let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, question).await;
+    let (own, others) = result_parts(&block);
+    assert!(
+        own.iter().any(|line| line.contains("notes/forno.md")),
+        "{block}"
+    );
+    assert!(block.contains("few of the words that matter"), "{block}");
+    assert!(
+        others[0].contains("default/jardim | notes/rega.md"),
+        "{block}"
+    );
+    assert!(
+        !block.contains("estufa") && !block.contains("secret"),
+        "{block}"
+    );
+    // The control of the grant: root reads the hidden one.
+    let block = search_block(&h, Asker::Session(&h.root), DRAFTS, question).await;
+    assert!(block.contains("notes/estufa.md"), "{block}");
+
+    let question = "Quando o forno desliga com a porta aberta?";
+    let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, question).await;
+    assert!(
+        block.contains("covers: only the project default/drafts;"),
+        "{block}"
+    );
+    assert!(!block.contains("few of the words"), "{block}");
+}
+
+/// A project named by chance, that has nothing on the question, does not keep
+/// the search from the project that has.
+#[tokio::test]
+async fn a_named_project_without_the_answer_leaves_the_others_in_sight() {
+    let h = harness(vec![], true).await;
+    seed_open_project(&h, "painel", "notes/cores.md", "Azul e branco. Tempo seco.").await;
+    seed_open_project(
+        &h,
+        "jardim",
+        "notes/rega.md",
+        "Os cactos: molhar a cada 20 dias.",
+    )
+    .await;
+    let question = "No painel, de quanto em quanto tempo se molham os cactos?";
+    let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, question).await;
+    let (_, others) = result_parts(&block);
+    assert!(block.contains("in default/painel:"), "{block}");
+    assert!(
+        others[0].contains("default/jardim | notes/rega.md"),
+        "{block}"
+    );
+    assert_eq!(block.matches("notes/cores.md").count(), 1, "{block}");
+}
+
+/// A trusted proxy never reads across projects: neither the name in the question
+/// nor pages without its words take the search out of the open project.
+#[tokio::test]
+async fn a_proxy_search_stays_in_the_open_project() {
+    let h = harness(vec![], true).await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "notes/forno.md",
+        "Quanto tempo? 40 segundos.",
+    )
+    .await;
+    seed_open_project(
+        &h,
+        "jardim",
+        "notes/rega.md",
+        "Os cactos: molhar a cada 20 dias.",
+    )
+    .await;
+    for question in [
+        "Quanto tempo leva para molhar os cactos?",
+        "No jardim, quanto tempo leva para molhar os cactos?",
+    ] {
+        let block = search_block(&h, Asker::Proxy, "scratch", question).await;
+        assert!(
+            block.contains("covers: only the project default/scratch;"),
+            "{block}"
+        );
+        assert!(!block.contains("jardim"), "{block}");
+        // The control: a person who may read it sees it.
+        let block = search_block(&h, Asker::Session(&h.alice), "scratch", question).await;
+        assert!(block.contains("default/jardim | notes/rega.md"), "{block}");
+    }
+}
+
+/// A page the search showed with a word of the question is read even when the
+/// model names only another one; one that shares no word is not.
+#[tokio::test]
+async fn a_page_with_a_part_of_the_answer_is_read_too() {
+    let h = harness(vec![], true).await;
+    for (path, body) in [
+        ("notes/a.md", "A prensa Norte faz 520 caixas por minuto."),
+        (
+            "notes/b.md",
+            "Medição da Prata: 310 caixas/min com três pessoas.",
+        ),
+        ("notes/c.md", "Visitas entram com crachá pelo portão."),
+    ] {
+        seed_page(&h.wiki, h.ws, h.scratch, path, body).await;
+    }
+    let search = json!({"query": "caixas", "queries": ["crachá"]});
+    let script = vec![
+        tool("search", search),
+        answer("", vec!["default/scratch/notes/a.md"]),
+    ];
+    let question = vec![asked("Quantas caixas por minuto cada prensa faz?", vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (events, fake) = question_turn(&h, alice, Some("scratch"), question, script).await;
+    let sent = final_requests(&fake).remove(0);
+    assert!(sent.contains("page: default/scratch/notes/b.md"), "{sent}");
+    assert!(!sent.contains("page: default/scratch/notes/c.md"), "{sent}");
+    assert_eq!(fake.call_count(), 2);
+    // The model did not cite it, and the text does not name it.
+    assert_eq!(cited_paths(&events), ["notes/a.md"]);
+}
+
+/// Those reads are three at most, and none starts once the turn has a whole
+/// result of text.
+#[tokio::test]
+async fn the_pages_nobody_named_are_read_within_a_limit() {
+    let reads = async |bodies: Vec<String>| {
+        let h = harness(vec![], true).await;
+        for (n, body) in bodies.iter().enumerate() {
+            seed_page(&h.wiki, h.ws, h.scratch, &format!("notes/p{n}.md"), body).await;
+        }
+        let script = vec![
+            tool("search", json!({"query": "caixas"})),
+            answer("", vec!["default/scratch/notes/p0.md"]),
+        ];
+        let question = vec![asked("Quantas caixas?", vec![])];
+        let alice = Asker::Session(&h.alice);
+        let (events, _) = question_turn(&h, alice, Some("scratch"), question, script).await;
+        let steps = summaries(&events);
+        steps
+            .iter()
+            .filter(|step| step.starts_with("read "))
+            .count()
+    };
+    let short = "São 10 caixas.".to_owned();
+    let long = format!("São 10 caixas. {}", "palavra ".repeat(3_000));
+    // The cited page and three more.
+    assert_eq!(reads(vec![short.clone(); 7]).await, 4);
+    // The cited page alone fills the room.
+    let mut one_long = vec![short; 6];
+    one_long.insert(0, long);
+    assert_eq!(reads(one_long).await, 1);
+}
+
+/// Over every project the common words of a question are in most pages: those do
+/// not take the place of the page that has the rare word.
+#[tokio::test]
+async fn common_words_do_not_hide_the_page_in_a_wide_search() {
+    let h = harness(vec![], true).await;
+    let noise = "Como se faz: de como se faz, com que se faz, dos que se faz.";
+    for n in 0..14 {
+        let path = format!("notes/como-se-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, noise).await;
+    }
+    let long = format!(
+        "Os cactos bebem pouco. {}",
+        "Vaso novo na estufa. ".repeat(60)
+    );
+    seed_open_project(&h, "jardim", "notes/rega.md", &long).await;
+    // Two of the wordings do not have the rare word: by their common ones alone
+    // the other pages would win.
+    let args = json!({"query": "como é que se cuida dos cactos",
+                      "queries": ["com que se cuida", "de como se cuida dos que se tem"]});
+    let block = one_call(&h, &h.alice, None, "search", args).await.0;
+    assert!(block.contains("default/jardim | notes/rega.md"), "{block}");
+    assert!(!block.contains("notes/como-se-"), "{block}");
+}
+
+/// A name that only a hidden project has is looked for like one that nothing
+/// has, so the readable project one letter away is found: the hidden one leaves
+/// no trace in what is not found either.
+#[tokio::test]
+async fn a_hidden_name_does_not_keep_the_nearest_one_from_being_found() {
+    let h = harness(vec![], true).await;
+    let body = "O elevador aguenta muito peso.";
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/monta.md", body).await;
+    seed_open_project(&h, "secrets", "notes/carga.md", body).await;
+    let question = "Quanto peso o elevador do secret aguenta?";
+    let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, question).await;
+    assert!(
+        block.contains("covers: only default/drafts, default/secrets;"),
+        "{block}"
+    );
+    // The control: root has a project of that very name.
+    let block = search_block(&h, Asker::Session(&h.root), DRAFTS, question).await;
+    assert!(
+        block.contains("covers: only default/drafts, default/secret;"),
+        "{block}"
+    );
+}
+
+/// The grant of a project the question names is asked for again by the search:
+/// one that ended since the turn began leaves nothing of the project.
+#[tokio::test]
+async fn a_grant_that_ends_during_the_turn_closes_the_named_project() {
+    for revoked in [false, true] {
+        let h = harness(vec![], true).await;
+        let body = "O elevador aguenta muito peso.";
+        seed_page(&h.wiki, h.ws, h.drafts, "notes/monta.md", body).await;
+        seed_page(&h.wiki, h.ws, h.scratch, "notes/carga.md", body).await;
+        let question = "Quanto peso o elevador do drafts aguenta?";
+        let fake = FakeLlm::new(vec![
+            tool("search", json!({"query": question})),
+            answer("", vec!["none.md"]),
+        ]);
+        let (open, gate) = tokio::sync::mpsc::channel(1);
+        fake.pause_on_call(1, gate);
+        let messages = vec![asked(question, vec![])];
+        let who = Asker::Session(&h.alice);
+        let running = conversation_turn(&h, who, Some("scratch"), messages, &fake);
+        let revoking = async {
+            while fake.call_count() == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if revoked {
+                let writer = &h.store.writer;
+                let ended = writer.revoke_memory(h.alice_id, h.drafts, None).await;
+                assert!(ended.unwrap());
+            }
+            open.send(()).await.unwrap();
+        };
+        let (outcome, ()) = tokio::join!(running, revoking);
+        assert_eq!(outcome.status, StatusCode::OK);
+        let block = result_of_call(&fake, 0);
+        assert!(block.contains("notes/carga.md"), "{block}");
+        assert_eq!(block.contains("default/drafts"), !revoked, "{block}");
+    }
+}
+
+/// The words the model chose find nothing: the engine tries those of the person,
+/// once, without a call of the model in between.
+#[tokio::test]
+async fn a_search_in_vain_is_tried_with_the_words_of_the_person() {
+    let h = harness(vec![], true).await;
+    let body = "O seu Raul prefere bilhete na porta.";
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/raul.md", body).await;
+    let turn = async |question: &str| {
+        let script = vec![
+            tool("search", json!({"query": "xerus contact"})),
+            answer("", vec!["none.md"]),
+        ];
+        let alice = Asker::Session(&h.alice);
+        let asked = vec![asked(question, vec![])];
+        let (events, fake) = question_turn(&h, alice, None, asked, script).await;
+        (summaries(&events), fake)
+    };
+    let (steps, fake) = turn("O que o Raul prefere?").await;
+    assert_eq!(steps[1], "1 results for \"Raul prefere\"", "{steps:?}");
+    assert!(result_of_call(&fake, 0).contains("notes/raul.md"));
+    assert!(final_requests(&fake)[0].contains("bilhete na porta"));
+    // Nothing there either: it is not tried again.
+    let (steps, _) = turn("Quem comprou o wombat?").await;
+    assert_eq!(searches(&steps), 2, "{steps:?}");
+    // The control: a search that found something stands alone.
+    let script = vec![
+        tool("search", json!({"query": "bilhete"})),
+        answer("", vec!["none.md"]),
+    ];
+    let question = vec![asked("Quem comprou o wombat?", vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (events, _) = question_turn(&h, alice, None, question, script).await;
+    assert_eq!(searches(&summaries(&events)), 1);
+}
+
+/// A search of one project with few pages also gives the titles of the others,
+/// so the model may read one that uses none of the words; one with enough does
+/// not, and neither brings a page from elsewhere.
+#[tokio::test]
+async fn a_search_with_few_pages_also_gives_the_other_titles() {
+    let h = harness(vec![], true).await;
+    let prensa = "A prensa trabalha rápido.";
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/prensa.md", prensa).await;
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "decisions/norte.md",
+        "520 caixas.",
+    )
+    .await;
+    let question = "Qual prensa é a mais rápida?";
+    let block = search_block(&h, Asker::Session(&h.alice), "scratch", question).await;
+    let (found, titles) = block.split_once("by title only").expect(&block);
+    assert!(found.contains("notes/prensa.md"), "{block}");
+    assert!(titles.contains("| decisions/norte.md |"), "{block}");
+    assert!(!titles.contains("notes/prensa.md"), "{block}");
+    assert!(!block.contains("520 caixas"), "{block}");
+    assert!(!block.contains("default/drafts"), "{block}");
+    // The page is known, so it is read when the model names it.
+    let script = vec![
+        tool("search", json!({"query": "prensa"})),
+        answer("", vec!["default/scratch/decisions/norte.md"]),
+    ];
+    let alice = Asker::Session(&h.alice);
+    let messages = vec![asked(question, vec![])];
+    let (events, _) = question_turn(&h, alice, Some("scratch"), messages, script).await;
+    assert_eq!(cited_paths(&events), ["decisions/norte.md"]);
+    for n in 0..5 {
+        let path = format!("notes/prensa-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, prensa).await;
+    }
+    let block = search_block(&h, Asker::Session(&h.alice), "scratch", question).await;
+    assert!(!block.contains("by title only"), "{block}");
 }

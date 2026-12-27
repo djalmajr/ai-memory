@@ -116,6 +116,15 @@ fn fold_words(text: &str, out: &mut String) {
     out.truncate(out.trim_end().len());
 }
 
+/// The words of `text` without case or accents, as the search by name compares
+/// them: two texts have a word in common whatever way each was typed.
+#[must_use]
+pub fn folded_words(text: &str) -> Vec<String> {
+    let mut folded = String::new();
+    fold_words(text, &mut folded);
+    folded.split_whitespace().map(str::to_owned).collect()
+}
+
 /// Whether a word of `folded` starts with `word`.
 fn has_word(folded: &str, word: &str) -> bool {
     folded.split(' ').any(|own| own.starts_with(word))
