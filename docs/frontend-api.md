@@ -1227,8 +1227,11 @@ and shows apart what it finds elsewhere:
 - No page found has at least half of the words that matter in the question or in one
   wording of the search. The other projects the person may read are then searched
   too. An acronym counts as a word that matters, also one of two letters. When it is
-  spelled like a common word, as in "IT", its capitals tell them apart. So does the
-  capital of a name inside the sentence, as in "What happened in May?".
+  spelled like a common word, as in "IT", its capitals tell them apart.
+
+A search of every project looks for each wording as it was written, and those results
+come first. When a wording has common words, such as "how" or "the", the server also
+searches without them and adds up to five pages that the first search did not show.
 
 A project the person may not read is never named, and naming it gives the same
 result as naming one that does not exist. A trusted-proxy caller stays in the
@@ -1236,9 +1239,9 @@ project of the call.
 
 A search of one project that finds from one to four pages also gives the model up to ten
 titles of other pages there, without their text. When the searches of a turn have
-shown no page, the server searches once more with the words of the person, those of
-the question before included. That search is a `step` event and takes none of the
-model's steps. The server searches on its own at most once in a turn.
+shown no page, the server searches once more with the words of the person: those that
+matter, the question as it was written, and those of the question before. That search is
+a `step` event and takes none of the model's steps. The server searches on its own at most once in a turn.
 
 Before the answer the server may read up to three pages that the search showed with
 words of the question and that the model did not name, each one a `step` event of

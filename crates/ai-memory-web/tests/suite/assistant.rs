@@ -7547,7 +7547,8 @@ async fn an_answer_that_never_looked_is_searched_by_the_engine() {
         let fake = FakeLlm::new(vec![lacking.clone(), second, answer("", vec![TOPIC])]);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
         let steps = summaries(&events);
-        assert!(steps[0].ends_with("results for \"needle\""), "{steps:?}");
+        let searched = "results for \"needle\", \"where is the needle?\"";
+        assert!(steps[0].ends_with(searched), "{steps:?}");
         assert!(steps[1].starts_with("read notes/topic.md"), "{steps:?}");
         assert_eq!(steps.len(), 2, "{steps:?}");
         assert_eq!(fake.call_count(), 3);
@@ -9686,12 +9687,11 @@ async fn a_page_in_other_words_is_found_across_every_project() {
     .await;
     let events = parse_sse(&outcome.text);
     let steps = summaries(&events);
-    // The words of the person alone: one wording, embedded once.
-    assert!(
-        steps[0].ends_with("results for \"multimídia\""),
-        "{steps:?}"
-    );
-    assert_eq!(embedder.queries.load(Ordering::SeqCst), 1);
+    // The words of the person alone: two wordings, each embedded once, and none
+    // for the search without the common words.
+    let searched = "results for \"multimídia\", \"o que temos de multimídia?\"";
+    assert!(steps[0].ends_with(searched), "{steps:?}");
+    assert_eq!(embedder.queries.load(Ordering::SeqCst), 2);
     assert!(fake.sent_tool_blocks()[0].contains(MEDIA));
     assert_eq!(answer_event(&events)["citations"][0]["path"], MEDIA);
 }
@@ -12495,8 +12495,8 @@ async fn a_greeting_is_answered_by_a_call_and_searches_nothing() {
     assert!(system.contains("- answer {citations?}"), "{system}");
 }
 
-/// The engine searches with the words of the person that matter, and with those
-/// of the question before when there is one. What the model calls missing, a
+/// The engine searches with the words of the person that matter, with the question
+/// as it was written, and with the words of the one before when there is one. What the model calls missing, a
 /// made-up path or a note to itself, is never searched.
 #[tokio::test]
 async fn the_engine_searches_the_words_of_the_person_and_not_of_the_model() {
@@ -12514,15 +12514,18 @@ async fn the_engine_searches_the_words_of_the_person_and_not_of_the_model() {
     let said = json!({"role": "assistant", "text": "A Berenice, no xilofone."});
     let next = asked("E o outro prazo, qual é?", vec![]);
     for (messages, searched) in [
-        (vec![next.clone()], "results for \"prazo\""),
+        (
+            vec![next.clone()],
+            "results for \"prazo\", \"E o outro prazo, qual é?\"",
+        ),
         (
             vec![first, said, next],
-            "results for \"prazo\", \"guarda quagga prazo\"",
+            "results for \"prazo\", \"E o outro prazo, qual é?\", \"guarda quagga prazo\"",
         ),
         // Nothing but common words: they are all there is.
         (
             vec![asked("E o que é?", vec![])],
-            "results for \"E o que é\"",
+            "results for \"E o que é?\"",
         ),
     ] {
         let alice = Asker::Session(&h.alice);
@@ -12804,8 +12807,8 @@ async fn the_pages_nobody_named_are_read_within_a_limit() {
     assert_eq!(reads(one_long).await, 1);
 }
 
-/// Over every project the common words of a question are in most pages: those do
-/// not take the place of the page that has the rare word.
+/// Over every project the common words of a question are in most pages: the page
+/// that has the rare word is still shown.
 #[tokio::test]
 async fn common_words_do_not_hide_the_page_in_a_wide_search() {
     let h = harness(vec![], true).await;
@@ -12825,7 +12828,258 @@ async fn common_words_do_not_hide_the_page_in_a_wide_search() {
                       "queries": ["com que se cuida", "de como se cuida dos que se tem"]});
     let block = one_call(&h, &h.alice, None, "search", args).await.0;
     assert!(block.contains("default/jardim | notes/rega.md"), "{block}");
-    assert!(!block.contains("notes/como-se-"), "{block}");
+
+    // Here the wording as written does not show it: the common ones fill the ten.
+    let h = harness(vec![], true).await;
+    seed_common_and_rare(&h, "jardim", 1).await;
+    let args = json!({"query": COMMON_QUERY});
+    let block = one_call(&h, &h.alice, None, "search", args).await.0;
+    let shown = shown_pages(&block);
+    assert_eq!(shown.len(), 11, "{block}");
+    assert_eq!(shown[10], "default/jardim | notes/rega-00.md", "{block}");
+}
+
+/// The pages a search result shows, in order: project and path.
+fn shown_pages(block: &str) -> Vec<String> {
+    let lines = block.lines().filter_map(|line| line.strip_prefix("- "));
+    let page = |line: &str| {
+        line.splitn(3, " | ")
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    lines.map(page).collect()
+}
+
+/// Fourteen pages of only common words, which fill the results of
+/// [`COMMON_QUERY`], and `rare` ones of `project`, which do not come among them.
+async fn seed_common_and_rare(h: &Harness, project: &str, rare: usize) {
+    for n in 0..14 {
+        let path = format!("notes/como-se-{n}.md");
+        let noise = "Como se faz: de como se faz, com que se faz, dos que se faz.";
+        seed_page(&h.wiki, h.ws, h.scratch, &path, noise).await;
+    }
+    // A word that more than half of the pages have weighs nothing.
+    for n in 0..24 {
+        let path = format!("notes/solta-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "Linha solta.").await;
+    }
+    seed_rare(h, project, 0..rare).await;
+}
+
+/// Long pages with the rare word of [`COMMON_QUERY`].
+async fn seed_rare(h: &Harness, project: &str, numbers: std::ops::Range<usize>) {
+    let long = format!("Os cactos. {}", "Vaso novo na estufa. ".repeat(60));
+    for n in numbers {
+        seed_open_project(h, project, &format!("notes/rega-{n:02}.md"), &long).await;
+    }
+}
+
+const COMMON_QUERY: &str = "como é que se faz com os cactos de que se fala, dos que se tem";
+
+/// The search without the common words adds five pages at most and says that
+/// there are more. A wording without common words is searched once, so nothing
+/// is added to its ten.
+#[tokio::test]
+async fn a_wide_search_adds_at_most_five_pages() {
+    let h = harness(vec![], true).await;
+    seed_common_and_rare(&h, "jardim", 0).await;
+    let mut seeded = 0;
+    for (rare, query, common, added) in [
+        (3, COMMON_QUERY, 10, 3),
+        (5, COMMON_QUERY, 10, 5),
+        (14, COMMON_QUERY, 10, 5),
+        (14, "cactos", 0, 10),
+    ] {
+        seed_rare(&h, "jardim", seeded..rare).await;
+        seeded = rare;
+        let args = json!({"query": query});
+        let block = one_call(&h, &h.alice, None, "search", args).await.0;
+        let shown = shown_pages(&block);
+        let (first, last) = shown.split_at(common);
+        assert!(
+            first.iter().all(|page| page.contains("como-se-")),
+            "{block}"
+        );
+        assert!(last.iter().all(|page| page.contains("rega-")), "{block}");
+        assert_eq!(last.len(), added, "{rare} {query}: {block}");
+        assert!(block.contains("only the best matches"), "{block}");
+    }
+    // The store ignores "IT" beside other words, so the wording as written finds
+    // nothing: that five of the seven were added is all there is to say it.
+    for (pages, added) in [(5, 5), (7, 5)] {
+        for n in 0..pages {
+            let path = format!("notes/sala-{n}.md");
+            seed_open_project(&h, "jardim", &path, "IT owns this room.").await;
+        }
+        let args = json!({"query": "quem da IT"});
+        let block = one_call(&h, &h.alice, None, "search", args).await.0;
+        assert_eq!(shown_pages(&block).len(), added, "{block}");
+        let more = block.contains("only the best matches");
+        assert_eq!(more, pages > added, "{block}");
+    }
+}
+
+/// The added pages also come beside those of an open project, where the others
+/// have less room, and beside a project the question names. None comes twice.
+#[tokio::test]
+async fn a_search_that_widens_adds_the_page_with_the_rare_word() {
+    let h = harness(vec![], true).await;
+    seed_common_and_rare(&h, "jardim", 1).await;
+    for n in 0..8 {
+        let path = format!("notes/d{n}.md");
+        seed_page(&h.wiki, h.ws, h.drafts, &path, "Como se faz.").await;
+    }
+    seed_open_project(&h, "padaria", "notes/pao.md", "Como se faz.").await;
+    for question in [
+        COMMON_QUERY.to_owned(),
+        format!("No padaria, {COMMON_QUERY}"),
+    ] {
+        let block = search_block(&h, Asker::Session(&h.alice), DRAFTS, &question).await;
+        assert!(block.contains("OTHER projects"), "{block}");
+        let mut shown = shown_pages(&block);
+        let rare = "default/jardim | notes/rega-00.md";
+        assert_eq!(shown.last().unwrap(), rare, "{block}");
+        let count = shown.len();
+        shown.sort();
+        shown.dedup();
+        assert_eq!(shown.len(), count, "{block}");
+    }
+}
+
+/// Every page that a wording finds as it was written, the first ten, comes first
+/// and in the same order, whatever the wording: what the search without common
+/// words does can only add.
+#[tokio::test]
+async fn a_wide_search_shows_all_that_the_wording_as_written_finds() {
+    let h = harness(vec![], true).await;
+    let bodies = [
+        "May: the oven broke twice.",
+        "The events hall opens at nine.",
+        "O forno da padaria: como se limpa e quem cuida.",
+        "Los hornos de la panaderia: como se limpian.",
+        "What to do when the deploy fails.",
+        "O deploy sai na sexta.",
+        "IT owns the server room.",
+        "Como sempre, para o estoque.",
+        "Quem cuida do estoque e da entrega.",
+        "It is on the list of the day.",
+    ];
+    for (n, body) in bodies.iter().cycle().take(40).enumerate() {
+        let text = format!("{body} {}", "Linha solta. ".repeat(n / 10));
+        let path = format!("notes/p{n:02}.md");
+        if n % 2 == 0 {
+            seed_page(&h.wiki, h.ws, h.scratch, &path, &text).await;
+        } else {
+            seed_open_project(&h, "jardim", &path, &text).await;
+        }
+    }
+    let mut added = 0;
+    for query in [
+        "What happened in May",
+        "events in May",
+        "May events",
+        "May 2026 events",
+        "What to Do When the Deploy Fails",
+        "Como se limpa o forno da padaria?",
+        "Dúvida: Como sai o deploy?",
+        "quem cuida do estoque",
+        "¿Cómo se limpian los hornos de la panaderia?",
+        "Quién cuida del horno",
+        "deploy",
+        "May",
+        "como",
+        "e o que é",
+        "it is on the",
+        "forno padaria limpeza",
+        "Who runs the IT server room?",
+        "\"deploy sai\"",
+    ] {
+        let reader = &h.store.reader;
+        let written: Vec<String> = reader
+            .search_everywhere(&[query], &[], 10, Some(h.alice_id), None)
+            .await
+            .unwrap()
+            .iter()
+            .map(|hit| hit.path.to_string())
+            .collect();
+        let args = json!({"query": query});
+        let block = one_call(&h, &h.alice, None, "search", args).await.0;
+        let shown = shown_pages(&block);
+        let shown: Vec<&str> = shown
+            .iter()
+            .map(|page| page.rsplit(" | ").next().unwrap())
+            .collect();
+        assert!(shown.len() <= written.len() + 5, "{query}: {block}");
+        assert_eq!(shown[..written.len()], written, "{query}: {block}");
+        assert!(!written.is_empty(), "{query}");
+        let once: std::collections::HashSet<&&str> = shown.iter().collect();
+        assert_eq!(once.len(), shown.len(), "{query}: {block}");
+        added += shown.len() - written.len();
+    }
+    assert!(added > 0);
+}
+
+/// The month of the question is found whatever the wording, also when another
+/// page has the other word of it.
+#[tokio::test]
+async fn a_month_beside_another_page_is_found() {
+    for query in [
+        "What happened in May",
+        "events in May",
+        "May events",
+        "May 2026 events",
+    ] {
+        let h = harness(vec![], true).await;
+        let body = "May: the oven broke twice.";
+        seed_page(&h.wiki, h.ws, h.scratch, "notes/oven.md", body).await;
+        let other = "The events hall opens at nine.";
+        seed_page(&h.wiki, h.ws, h.scratch, "notes/fair.md", other).await;
+        let script = vec![
+            tool("search", json!({"query": query})),
+            answer("", vec!["none.md"]),
+        ];
+        let messages = vec![asked("What happened in May?", vec![])];
+        let alice = Asker::Session(&h.alice);
+        let (_, fake) = question_turn(&h, alice, None, messages, script).await;
+        assert!(final_requests(&fake)[0].contains(body), "{query}");
+    }
+}
+
+/// A capital does not make a common word one that matters: no page is read for
+/// it, and the one with the answer is found.
+#[tokio::test]
+async fn a_capital_does_not_make_a_common_word_matter() {
+    let h = harness(vec![], true).await;
+    let body = "O deploy sai na sexta.";
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/deploy.md", body).await;
+    for n in 0..12 {
+        let path = format!("notes/z{n}.md");
+        let noise = "Como sempre, para o estoque.";
+        seed_page(&h.wiki, h.ws, h.scratch, &path, noise).await;
+    }
+    for question in [
+        "Como sai o deploy?",
+        "Dúvida: Como sai o deploy?",
+        "Oi pessoal, Como sai o deploy?",
+        "olá\nComo sai o deploy\nPara o cliente",
+    ] {
+        for scope in [None, Some("scratch")] {
+            let searched = vec![
+                tool("search", json!({"query": question})),
+                answer("", vec!["none.md"]),
+            ];
+            for script in [never_searches(), searched] {
+                let messages = vec![asked(question, vec![])];
+                let alice = Asker::Session(&h.alice);
+                let (events, fake) = question_turn(&h, alice, scope, messages, script).await;
+                let steps = summaries(&events);
+                let noise = steps.iter().any(|step| step.starts_with("read notes/z"));
+                assert!(!noise, "{question} {scope:?}: {steps:?}");
+                assert!(final_requests(&fake)[0].contains(body), "{steps:?}");
+            }
+        }
+    }
 }
 
 /// A name that only a hidden project has is looked for like one that nothing
@@ -12907,7 +13161,8 @@ async fn a_search_in_vain_is_tried_with_the_words_of_the_person() {
         (summaries(&events), fake)
     };
     let (steps, fake) = turn("O que o Raul prefere?").await;
-    assert_eq!(steps[1], "1 results for \"Raul prefere\"", "{steps:?}");
+    let searched = "1 results for \"Raul prefere\", \"O que o Raul prefere?\"";
+    assert_eq!(steps[1], searched, "{steps:?}");
     assert!(result_of_call(&fake, 0).contains("notes/raul.md"));
     assert!(final_requests(&fake)[0].contains("bilhete na porta"));
     // Nothing there either: it is not tried again.
@@ -13006,8 +13261,8 @@ async fn a_short_question_is_not_lost_behind_the_one_before() {
     let contract = "O prazo do contrato termina em maio.";
     seed_page(&h.wiki, h.ws, h.scratch, "notes/entrega.md", contract).await;
     for (question, searched) in [
-        ("E o CI?", "\"CI\", \"prazo contrato CI\""),
-        ("E por quê?", "\"E por quê\", \"prazo contrato\""),
+        ("E o CI?", "\"CI\", \"E o CI?\", \"prazo contrato CI\""),
+        ("E por quê?", "\"E por quê?\", \"prazo contrato\""),
     ] {
         let messages = vec![
             asked("Qual o prazo do contrato?", vec![]),
@@ -13582,26 +13837,26 @@ async fn an_odd_question_still_ends_in_an_answer() {
     }
 }
 
-/// A person or a month spelled like a common word is found, with a project open
-/// or not, and whatever the model searched for.
+/// A month spelled like a common word is found, with a project open or not, and
+/// whatever the model searched for or when it did not search.
 #[tokio::test]
 async fn a_name_spelled_like_a_common_word_is_found() {
-    let stock = "takes care of the warehouse stock.";
-    let (will, bruno) = (format!("Will {stock}"), format!("Bruno {stock}"));
+    let bruno = "Bruno takes care of the warehouse stock.";
     let oven = "May: the oven broke twice.";
     for (question, query, body) in [
-        ("What does Will own?", "Will own", will.as_str()),
-        ("What does Will own?", "Will responsibilities", &will),
-        ("What happened in May?", "May events", oven),
-        ("What does Bruno own?", "Bruno own", &bruno),
+        ("What happened in May?", Some("May events"), oven),
+        ("What happened in May?", None, oven),
+        ("What does Bruno own?", Some("Bruno own"), bruno),
     ] {
         for scope in [None, Some("scratch")] {
             let h = harness(vec![], true).await;
             seed_page(&h.wiki, h.ws, h.scratch, "notes/p.md", body).await;
-            let script = vec![
-                tool("search", json!({"query": query})),
-                answer("", vec!["none.md"]),
-            ];
+            let script = query.map_or_else(never_searches, |query| {
+                vec![
+                    tool("search", json!({"query": query})),
+                    answer("", vec!["none.md"]),
+                ]
+            });
             let messages = vec![asked(question, vec![])];
             let alice = Asker::Session(&h.alice);
             let (events, fake) = question_turn(&h, alice, scope, messages, script).await;
@@ -13614,10 +13869,9 @@ async fn a_name_spelled_like_a_common_word_is_found() {
     }
 }
 
-/// A search of every project that finds nothing without its common words is made
-/// again with them: in the same step, and under the same grant.
+/// The search of the wording as written is one step, under the grant of the person.
 #[tokio::test]
-async fn a_wide_search_in_vain_is_made_again_as_it_was_written() {
+async fn the_wide_search_as_written_stays_inside_the_grant() {
     let h = harness(vec![], true).await;
     let body = "May: the oven broke twice.";
     seed_page(&h.wiki, h.ws, h.scratch, "notes/oven.md", body).await;
@@ -13641,6 +13895,37 @@ async fn a_wide_search_in_vain_is_made_again_as_it_was_written() {
         let block = fake.sent_tool_blocks().remove(0);
         assert_eq!(block.contains("notes/oven.md"), shown == 1, "{block}");
         assert_eq!(block.contains("notes/hidden-"), shown == 10, "{block}");
+    }
+}
+
+/// So is the one without the common words: hidden pages with the rare word take
+/// none of the places it adds, and are not hinted at.
+#[tokio::test]
+async fn the_wide_search_without_common_words_stays_inside_the_grant() {
+    let h = harness(vec![], true).await;
+    seed_common_and_rare(&h, "jardim", 1).await;
+    let hidden = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let hidden = hidden.await.unwrap();
+    // Nearer to the rare word than the readable page, and more than are added.
+    // They are too long to come among the pages of the common words.
+    let near = format!("Os cactos. {}", "Vaso novo na estufa. ".repeat(50));
+    for n in 0..16 {
+        let path = format!("notes/hidden-{n:02}.md");
+        seed_page(&h.wiki, h.ws, hidden, &path, &near).await;
+    }
+    for (who, readable) in [(&h.alice, true), (&h.root, false)] {
+        let args = json!({"query": COMMON_QUERY});
+        let (block, steps) = one_call(&h, who, None, "search", args).await;
+        let shown = shown_pages(&block);
+        let added = &shown[10..];
+        assert_eq!(added.len(), if readable { 1 } else { 5 }, "{block}");
+        let page = if readable {
+            "notes/rega-00.md"
+        } else {
+            "notes/hidden-"
+        };
+        assert!(added.iter().all(|one| one.contains(page)), "{block}");
+        assert_eq!(searches(&steps), 1, "{steps:?}");
     }
 }
 

@@ -359,7 +359,9 @@ version in [`docs/changelog/`](docs/changelog/):
   words that matter in the question no longer hide the other projects. An answer found in
   another project says which one. Up to three pages that the search showed with
   words of the question, and that the model did not name, are read before the
-  answer. A search that shows no page is tried once more with the words of the
+  answer. A search of every project shows what each text finds as it was written, and
+  adds up to five pages found without its common words. A search that shows no page is
+  tried once more with the words of the
   person, and one of a single project that finds fewer than five pages also gives
   the titles of others there. All of it stays inside what the person may read, and a trusted proxy
   still never reads across projects. A search of one project by its name gives all the

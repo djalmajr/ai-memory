@@ -123,6 +123,9 @@ const MAX_PROPOSALS_PER_TURN: usize = 3;
 const MAX_PROPOSED_CONTENT_BYTES: usize = 1024 * 1024;
 const PROPOSAL_SUMMARY_MAX_CHARS: usize = 300;
 const SEARCH_LIMIT: usize = 10;
+/// How many pages a search of every project adds to those, found without the
+/// common words of what was searched.
+const ADDED_RESULTS: usize = 5;
 /// A search of one project that found fewer pages than this also gives titles of
 /// others there, at most as many as [`SEARCH_LIMIT`].
 const FEW_RESULTS: usize = 5;
@@ -4635,20 +4638,8 @@ fn in_capitals(word: &str) -> bool {
     word.chars().any(char::is_uppercase) && !word.chars().any(char::is_lowercase)
 }
 
-/// Whether each word of a sentence begins with a capital that tells a name from
-/// a common word, as "May" and "Will": not the first one, nor any when no word
-/// begins with a small letter, as in a title.
-fn name_capitals(sentence: &[&str]) -> Vec<bool> {
-    let begins = |word: &str, is: fn(char) -> bool| {
-        word.chars().find(|c| c.is_alphanumeric()).is_some_and(is)
-    };
-    let tells = sentence.iter().any(|word| begins(word, char::is_lowercase));
-    let named = |(at, word): (usize, &&str)| tells && at > 0 && begins(word, char::is_uppercase);
-    sentence.iter().enumerate().map(named).collect()
-}
-
 /// The words of `text` that say what it is about, as written and each once: not
-/// the common ones, unless they are written as an acronym or a name, nor a letter that is
+/// the common ones, unless they are written as an acronym, nor a letter that is
 /// not a capital, as in the C language.
 ///
 /// "IT" and "it" are one word to the search, and only the capitals tell them
@@ -4661,8 +4652,7 @@ fn content_words(text: &str) -> Vec<String> {
     for sentence in text.split(['.', '!', '?', ';', '\n']) {
         let said = surface_words(sentence);
         let tells = mixed(sentence) || said.len() < 3 && mixed(text);
-        let names = name_capitals(&said.iter().map(String::as_str).collect::<Vec<_>>());
-        for (word, name) in said.into_iter().zip(names) {
+        for word in said {
             let folded = folded_words(&word).concat();
             let acronym = tells && in_capitals(&word);
             let one_letter =
@@ -4671,7 +4661,7 @@ fn content_words(text: &str) -> Vec<String> {
             let says = if one_letter {
                 acronym && !common
             } else {
-                acronym || name || !common
+                acronym || !common
             };
             if says && !folded.is_empty() && known.insert(folded) {
                 words.push(word);
@@ -4681,14 +4671,12 @@ fn content_words(text: &str) -> Vec<String> {
     words
 }
 
-/// What the engine searches for `question`, one text or more: its words that
-/// matter, or all of them when none does, so that the question itself is always
-/// searched. A long one takes several texts, and past [`SEARCH_QUERIES`] it is
-/// the middle that is left out: the start and the end say what is asked. A name
-/// spelled like a common word has a text of its own, because the store ignores
-/// such a word beside others. A
-/// question may only be understood with the one before it, so the last text has
-/// the words of both, half of the room for each.
+/// What the engine searches for `question`: its words that matter, and then the
+/// question as it was written, so that no word is lost. A long one takes several
+/// texts, and past [`SEARCH_QUERIES`] it is the middle that is left out: the
+/// start and the end say what is asked. A question may only be understood with
+/// the one before it, so the last text has the words of both, half of the room
+/// for each.
 fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     // As many words as fit in `room` characters, and how many they are.
     let fitting = |words: &[String], room: usize| -> (String, usize) {
@@ -4708,36 +4696,23 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
         (text, taken)
     };
     let content = content_words(question);
-    let asked = if content.is_empty() {
-        surface_words(question)
-    } else {
-        content.clone()
-    };
     let folded = |word: &String| folded_words(word).concat();
     let known: HashSet<String> = content.iter().map(folded).collect();
     let mut before = content_words(previous);
     before.retain(|word| !known.contains(&folded(word)));
 
     let mut texts = Vec::new();
-    let mut left = asked.as_slice();
+    let mut left = content.as_slice();
     while !left.is_empty() {
         let (text, taken) = fitting(left, SEARCH_WORDING_CHARS);
         texts.push(text);
         left = &left[taken..];
     }
-    if texts.is_empty() {
-        texts.push(question.to_owned());
-    }
-    let common = |word: &&String| listed(COMMON_WORDS, &folded(word));
-    let names: Vec<String> = content.iter().filter(common).cloned().collect();
-    let named = !names.is_empty() && names.len() < content.len();
-    let room = 1 + SEARCH_QUERIES - usize::from(!before.is_empty()) - usize::from(named);
+    let room = SEARCH_QUERIES - usize::from(!before.is_empty());
     if texts.len() > room {
         texts.drain(1..=texts.len() - room);
     }
-    if named {
-        texts.push(fitting(&names, SEARCH_WORDING_CHARS).0);
-    }
+    texts.push(question.chars().take(SEARCH_WORDING_CHARS).collect());
     if !before.is_empty() {
         let half = SEARCH_WORDING_CHARS / 2;
         let (before, _) = fitting(&before, half - 1);
@@ -4755,18 +4730,14 @@ fn without_common_words(wording: &str) -> String {
         return wording.to_owned();
     }
     let mixed = wording.chars().any(char::is_lowercase);
-    let common = |word: &str, name: bool| {
+    let common = |word: &&str| {
         let folded = folded_words(word);
-        let long = surface_words(word).concat().len() > 1;
-        let told = long && (name || mixed && in_capitals(word));
-        matches!(folded.as_slice(), [only] if !told && listed(COMMON_WORDS, only))
+        let acronym = mixed && in_capitals(word) && surface_words(word).concat().len() > 1;
+        matches!(folded.as_slice(), [only] if !acronym && listed(COMMON_WORDS, only))
     };
-    let words: Vec<&str> = wording.split_whitespace().collect();
-    let kept: Vec<&str> = words
-        .split_inclusive(|word| word.ends_with(['.', '!', '?', ';']))
-        .flat_map(|sentence| sentence.iter().zip(name_capitals(sentence)))
-        .filter(|(word, name)| !common(word, *name))
-        .map(|(word, _)| *word)
+    let kept: Vec<&str> = wording
+        .split_whitespace()
+        .filter(|word| !common(word))
         .collect();
     if kept.is_empty() {
         wording.to_owned()
@@ -7863,9 +7834,10 @@ async fn tool_search(
             return search_only(state, ctx, &asked, &projects, sources).await;
         }
         LookTarget::Everywhere => {
-            let Some(found) = search_everywhere(state, ctx, &asked, None, sources).await else {
+            let Some(mut found) = search_everywhere(state, ctx, &asked, None, sources).await else {
                 return refusal("search", ToolRefusal::Failed, None);
             };
+            found.keep(SEARCH_LIMIT, &[]);
             return everywhere_result(state, ctx, &shown, &found, sources).await;
         }
         LookTarget::Missing(name) => (name, None, Vec::new()),
@@ -8268,11 +8240,9 @@ async fn search_with_named(
         let payload = format!("{}{left_out}", only_payload(&parts));
         return (summary, data_block("search", "ok", &payload));
     };
-    others.hits.retain(|hit| !shown.contains(&hit.id));
     // Half of the results at least, and what the named ones did not use.
     let left = (SEARCH_LIMIT / 2).max(SEARCH_LIMIT.saturating_sub(results));
-    others.whole &= others.hits.len() <= left;
-    others.hits.truncate(left);
+    others.keep(left, &shown);
     let lines = hit_lines(state, ctx, &others.hits, sources).await;
     let rest = match lines.as_slice() {
         [] => "no results".to_owned(),
@@ -8396,8 +8366,7 @@ fn share_results(
         own.truncate(half.max(SEARCH_LIMIT.saturating_sub(others.hits.len())));
     }
     let left = SEARCH_LIMIT.saturating_sub(own.len()).max(half);
-    others.whole &= others.hits.len() <= left;
-    others.hits.truncate(left);
+    others.keep(left, &[]);
 }
 
 /// The wordings of a search as the step and the coverage block show them, each
@@ -8413,11 +8382,28 @@ fn shown_wordings(wordings: &[String]) -> String {
 /// What one search over every project found.
 struct FoundEverywhere {
     hits: Vec<ai_memory_store::PageHit>,
+    /// What the same wordings find without their common words.
+    without_common: Vec<ai_memory_store::PageHit>,
     /// No match was left out.
     whole: bool,
 }
 
 impl FoundEverywhere {
+    /// Keep the first `limit` results of the wordings as written, and after them
+    /// up to [`ADDED_RESULTS`] that only the search without common words shows.
+    /// The pages `shown` elsewhere count for neither.
+    fn keep(&mut self, limit: usize, shown: &[PageId]) {
+        self.hits.retain(|hit| !shown.contains(&hit.id));
+        self.whole &= self.hits.len() <= limit;
+        self.hits.truncate(limit);
+        let mut added = std::mem::take(&mut self.without_common);
+        let known = |id| shown.contains(&id) || self.hits.iter().any(|hit| hit.id == id);
+        added.retain(|hit| !known(hit.id));
+        self.whole &= added.len() <= ADDED_RESULTS;
+        added.truncate(ADDED_RESULTS);
+        self.hits.extend(added);
+    }
+
     fn limit_note(&self) -> &'static str {
         if self.whole {
             ""
@@ -8450,7 +8436,9 @@ async fn everywhere_result(
     )
 }
 
-/// Search every project the person may read, but for `excluded`. The viewer's filter runs in the
+/// Search every project the person may read, but for `excluded`: the wordings as
+/// written, and again without their common words when they have any. The caller
+/// shows them with [`FoundEverywhere::keep`]. The viewer's filter runs in each
 /// query, before its limit; the callers never get here for a proxy caller,
 /// which has no viewer (rev3 F1). `None` when the search failed.
 async fn search_everywhere(
@@ -8460,7 +8448,18 @@ async fn search_everywhere(
     excluded: Option<ProjectId>,
     sources: &mut SourceRegistry,
 ) -> Option<FoundEverywhere> {
-    // Among all the pages, those with the common words of a question fill the
+    let search = async |words: &[&str], limit: usize| {
+        // One more than shown, to know whether the result is whole.
+        let limit = limit + 1;
+        crate::recall::search_everywhere(state, words, asked.embedded, limit, ctx.caller, excluded)
+            .await
+            .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
+            .ok()
+    };
+    let mut hits = search(asked.wordings, SEARCH_LIMIT).await?;
+    let mut whole = hits.len() <= SEARCH_LIMIT;
+    hits.truncate(SEARCH_LIMIT);
+    // Among all the pages, those with the common words of a question may fill the
     // result before the one that has its rare word. The meaning is still that of
     // the whole wording.
     let words: Vec<String> = asked
@@ -8469,26 +8468,22 @@ async fn search_everywhere(
         .map(|wording| without_common_words(wording))
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let search = async |words: &[&str]| {
-        // One more than shown, to know whether the result is whole.
-        let limit = SEARCH_LIMIT + 1;
-        crate::recall::search_everywhere(state, words, asked.embedded, limit, ctx.caller, excluded)
-            .await
-            .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
-            .ok()
-    };
-    let mut hits = search(&words).await?;
-    // What was left out may be the name that the page has.
-    if hits.is_empty() && words != asked.wordings {
-        hits = search(asked.wordings).await?;
+    let mut without_common = Vec::new();
+    if words != asked.wordings {
+        let limit = SEARCH_LIMIT + ADDED_RESULTS;
+        let found = search(&words, limit).await;
+        whole &= found.as_ref().is_some_and(|found| found.len() <= limit);
+        without_common = found.unwrap_or_default();
     }
-    let whole = hits.len() <= SEARCH_LIMIT;
-    hits.truncate(SEARCH_LIMIT);
     sources.searches.push(format!(
         "{} in every project the person may read",
         asked.shown
     ));
-    Some(FoundEverywhere { hits, whole })
+    Some(FoundEverywhere {
+        hits,
+        without_common,
+        whole,
+    })
 }
 
 /// One line per hit the person may read, recorded as seen and citable.
@@ -9659,13 +9654,9 @@ mod tests {
             // A short sentence is told by the rest of the text.
             ("Fale do forno. E IT?", "Fale forno IT"),
             ("E IT?", ""),
-            // So does the capital of a name, but not the one that opens a
-            // sentence, nor in a title.
-            ("What happened in May?", "happened May"),
-            ("What does Will own?", "Will own"),
-            ("May the oven stay open? Will it?", "oven stay open"),
-            ("What Happened In May?", "Happened"),
-            ("WHAT HAPPENED IN MAY?", "HAPPENED"),
+            // The capital of any other word tells nothing.
+            ("What happened in May?", "happened"),
+            ("D\u{fa}vida: Como sai o deploy?", "D\u{fa}vida sai deploy"),
             // One letter only as a capital.
             ("Como compilar C e R? E a d'água", "compilar C R agua"),
         ] {
@@ -9678,35 +9669,37 @@ mod tests {
         }
     }
 
-    /// The question itself is always searched, whole when none of its words
-    /// matters, and the one before it is never searched instead.
+    /// The question is always searched as it was written, and the one before it
+    /// is never searched instead.
     #[test]
     fn the_engine_always_searches_the_question_itself() {
         let before = "Qual o prazo do contrato?";
-        assert_eq!(
-            engine_wordings("E o CI?", before),
-            ["CI", "prazo contrato CI"]
-        );
-        assert_eq!(
-            engine_wordings("E por quê?", before),
-            ["E por quê", "prazo contrato"]
-        );
-        assert_eq!(
-            engine_wordings("E o prazo?", before),
-            ["prazo", "contrato prazo"]
-        );
-        // The store ignores a common word beside others, but not alone.
-        assert_eq!(
-            engine_wordings("What does Will own?", ""),
-            ["Will own", "Will"]
-        );
-        assert_eq!(engine_wordings("E o do Will?", ""), ["Will"]);
+        for (question, before, texts) in [
+            (
+                "E o CI?",
+                before,
+                vec!["CI", "E o CI?", "prazo contrato CI"],
+            ),
+            ("E por quê?", before, vec!["E por quê?", "prazo contrato"]),
+            (
+                "E o prazo?",
+                before,
+                vec!["prazo", "E o prazo?", "contrato prazo"],
+            ),
+            (
+                "What happened in May?",
+                "",
+                vec!["happened", "What happened in May?"],
+            ),
+        ] {
+            assert_eq!(engine_wordings(question, before), texts);
+        }
         // A long question before does not push the words of this one out.
         let long = "cacto vaso estufa ".repeat(3)
             + &(0..200).map(|n| format!("planta{n} ")).collect::<String>();
         let texts = engine_wordings("E o CI do forno?", &long);
-        assert!(texts[1].ends_with(" CI forno"), "{texts:?}");
-        assert!(texts[1].chars().count() <= SEARCH_WORDING_CHARS);
+        assert!(texts[2].ends_with(" CI forno"), "{texts:?}");
+        assert!(texts[2].chars().count() <= SEARCH_WORDING_CHARS);
     }
 
     /// A long question is searched to its end, where it often asks.
@@ -9714,12 +9707,13 @@ mod tests {
     fn the_engine_searches_both_ends_of_a_long_question() {
         let story =
             |words: usize| -> String { (0..words).map(|n| format!("assunto{n:04} ")).collect() };
-        for (words, texts) in [(60, 2), (600, SEARCH_QUERIES + 1)] {
+        for (words, texts) in [(60, 3), (600, SEARCH_QUERIES + 1)] {
             let question = format!("{}e o prazo do CI?", story(words));
             let searched = engine_wordings(&question, "");
             assert_eq!(searched.len(), texts, "{searched:?}");
             assert!(searched[0].starts_with("assunto0000 "), "{searched:?}");
-            assert!(searched[texts - 1].ends_with(" prazo CI"), "{searched:?}");
+            assert!(searched[texts - 2].ends_with(" prazo CI"), "{searched:?}");
+            assert!(question.starts_with(&searched[texts - 1]), "{searched:?}");
             let long = |text: &String| text.chars().count() > SEARCH_WORDING_CHARS;
             assert!(!searched.iter().any(long), "{searched:?}");
         }
@@ -9849,9 +9843,7 @@ mod tests {
             ("como é", "como é"),
             ("who runs the IT and it OS", "runs IT OS"),
             ("the CI", "CI"),
-            ("what happened in May", "happened May"),
-            ("the oven. May it open", "oven. open"),
-            ("What Happened In May", "Happened"),
+            ("what happened in May", "happened"),
             ("May events", "events"),
             ("prazo NOT de entrega", "prazo NOT de entrega"),
             ("\"prazo de entrega\"", "\"prazo de entrega\""),

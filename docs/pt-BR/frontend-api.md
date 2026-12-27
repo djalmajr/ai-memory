@@ -1211,9 +1211,11 @@ parte o que acha fora dele:
 - Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
   em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
   buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando
-  ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem. O
-  mesmo vale para a inicial maiúscula de um nome dentro da frase, como em "What
-  happened in May?".
+  ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem.
+
+A busca em todos os projetos procura cada texto como foi escrito, e esses resultados
+vêm primeiro. Quando um texto tem palavras comuns, como "como" ou "que", o servidor
+também busca sem elas e acrescenta até cinco páginas que a primeira busca não mostrou.
 
 Um projeto que a pessoa não pode ler nunca é nomeado, e nomeá-lo dá o mesmo resultado
 que nomear um que não existe. Quem chega por proxy confiável fica no projeto da
@@ -1221,9 +1223,9 @@ chamada.
 
 A busca em um só projeto que acha de uma a quatro páginas também dá ao modelo até dez
 títulos de outras páginas dele, sem o texto. Quando as buscas de um turno não mostraram
-nenhuma página, o servidor busca mais uma vez com as palavras da pessoa, inclusive as
-da pergunta anterior. Essa busca é um evento `step` e não gasta passo do modelo. O
-servidor busca por conta própria no máximo uma vez por turno.
+nenhuma página, o servidor busca mais uma vez com as palavras da pessoa: as que
+importam, a pergunta como foi escrita e as da pergunta anterior. Essa busca é um evento
+`step` e não gasta passo do modelo. O servidor busca por conta própria no máximo uma vez por turno.
 
 Antes da resposta, o servidor pode ler até três páginas que a busca mostrou com
 palavras da pergunta e que o modelo não nomeou, cada uma como um evento `step` de
