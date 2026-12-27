@@ -349,6 +349,24 @@ version in [`docs/changelog/`](docs/changelog/):
   job. (#18)
 
 ### Fixed
+- Fixed the web assistant answering that it did not find what the memory has, or
+  giving only a part of it. A turn that has nothing yet now begins with a tool
+  call, so the model no longer says that it is going to search and ends without
+  searching. When the server searches on its behalf it uses the words of the
+  person, those of the question before included, as plain words and not as search
+  syntax, and never a path the model made up. With a project open, a question that names another one searches it too, also
+  when the name has a typo or lacks an accent and when several projects have that name, and pages that have few of the
+  words that matter in the question no longer hide the other projects. An answer found in
+  another project says which one. Up to three pages that the search showed with
+  words of the question, and that the model did not name, are read before the
+  answer. A search of every project shows what each text finds as it was written, and
+  adds up to five pages found without its common words. A search that shows no page is
+  tried once more with the words of the
+  person, and one of a single project that finds fewer than five pages also gives
+  the titles of others there. All of it stays inside what the person may read, and a trusted proxy
+  still never reads across projects. A search of one project by its name gives all the
+  results to that one, so no page of the open project is out of reach when the question
+  names another. (#93)
 - Fixed the web assistant leaving out of its search results the pages of a project
   whose name another project also answers to.
 - Fixed the web assistant answering `error` instead of `not_found` for a name shared

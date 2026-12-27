@@ -484,27 +484,32 @@ async fn a_list_that_the_engine_asks_for_does_not_hide_that_nothing_was_found() 
     let recent = || tool("recent", json!({}));
     let none = || answer("", vec![]);
     let lacks = || json!({"missing": ["the zzyzx key"], "citations": []});
+    // The first search in vain is tried once more, with the words of the person.
     for (name, script, tools) in [
-        ("no list", vec![search("zzyzx"), none()], vec!["search"]),
+        (
+            "no list",
+            vec![search("zzyzx"), none()],
+            vec!["search", "search"],
+        ),
         (
             "as the prompt asks",
             vec![search("zzyzx"), search("qqxqq"), recent(), none()],
-            vec!["search", "search", "recent"],
+            vec!["search", "search", "search", "recent"],
         ),
         (
             "as the engine asks",
             vec![search("zzyzx"), none(), recent(), none()],
-            vec!["search", "recent"],
+            vec!["search", "search", "recent"],
         ),
         (
             "missing, and then empty",
             vec![search("zzyzx"), lacks(), recent(), none()],
-            vec!["search", "recent"],
+            vec!["search", "search", "recent"],
         ),
         (
             "missing until the end",
             vec![search("zzyzx"), recent(), lacks()],
-            vec!["search", "recent"],
+            vec!["search", "search", "recent"],
         ),
         // The search found something, and the answer still cites nothing of it.
         (

@@ -1206,6 +1206,49 @@ ignores the list.
 A mention passes the same read check as any tool call. One that does not exist and
 one the person may not read get the same answer, and the turn goes on without it.
 
+#### Where a question is looked for
+
+Without mentions, `search` covers the project of the `scope`, or everything the
+person may read when there is none. From a `scope` it goes further in two cases,
+and shows apart what it finds elsewhere:
+
+- The last question, or the one before it, names another project the person may
+  read. Case, accents and small typos in the name do not matter, and the exact name
+  may have any number of words. A name that is one everyday word, such as `web` or
+  `notes`, counts only when it is written as a name: in quotes, after an "@", after its
+  workspace and a `/`, or beside the word "project". Every readable project of that name
+  is searched, up to four in all, and the result tells which were left out. The open
+  project has at least five of the ten results and those of the last question share the
+  rest; what one side does not use goes to the other. A project that only the question
+  before names has what is left. A search that passes `project` gives that one all ten
+  results, the open one included. The projects named and not yet searched in the turn
+  then come apart, with up to three results more in all. When a result leaves out pages
+  it found in a project, it says which call shows them.
+- No page found has at least half of the words that matter in the question or in one
+  wording of the search. The other projects the person may read are then searched
+  too. An acronym counts as a word that matters, also one of two letters. When it is
+  spelled like a common word, as in "IT", its capitals tell them apart.
+
+A search of every project looks for each wording as it was written, and those results
+come first. When a wording has common words, such as "how" or "the", the server also
+searches without them and adds up to five pages that the first search did not show.
+
+A project the person may not read is never named, and naming it gives the same
+result as naming one that does not exist. A trusted-proxy caller stays in the
+project of the call.
+
+A search of one project that finds from one to four pages also gives the model up to ten
+titles of other pages there, without their text. When the searches of a turn have
+shown no page, the server searches once more with the words of the person: those that
+matter, all those of the question without its punctuation, and those of the question
+before. None of them is taken for search syntax. That search is
+a `step` event and takes none of the model's steps. The server searches on its own at most once in a turn.
+
+Before the answer the server may read up to three pages that the search showed with
+words of the question and that the model did not name, each one a `step` event of
+`read_page`. None of these reads starts once the turn has gathered more than 20,000
+characters.
+
 ### 4.20 Assistant images
 
 ```

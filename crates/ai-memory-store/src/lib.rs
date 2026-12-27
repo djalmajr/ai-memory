@@ -81,7 +81,7 @@ pub use grants::{
 };
 pub use maintenance::MaintenanceJob;
 pub use migrations::{SchemaStatus, schema_status};
-pub use names::{NameMatches, NameQuery, NamedPage, NamedProject};
+pub use names::{NameMatches, NameQuery, NamedPage, NamedProject, folded_words};
 pub use notices::{
     AccessQuestion, DiskSpace, FailedSummaries, MISSING_EMBEDDINGS_COUNTED, MissingEmbeddings,
     NoticeProject, Overdue, ProjectBacklog, ProjectLint, SharedNameProject, SharedProjectName,

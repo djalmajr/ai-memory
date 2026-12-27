@@ -1190,6 +1190,49 @@ Uma menção passa pela mesma verificação de leitura de qualquer chamada de
 ferramenta. A que não existe e a que a pessoa não pode ler recebem a mesma
 resposta, e o turno segue sem ela.
 
+#### Onde uma pergunta é procurada
+
+Sem menções, `search` cobre o projeto do `scope`, ou tudo o que a pessoa pode ler
+quando não há um. A partir de um `scope`, a busca vai além em dois casos e mostra à
+parte o que acha fora dele:
+
+- A última pergunta, ou a anterior, nomeia outro projeto que a pessoa pode ler.
+  Maiúsculas, acentos e pequenos erros de digitação no nome não importam, e o nome
+  exato pode ter qualquer número de palavras. Um nome que é uma só palavra corrente,
+  como `web` ou `notes`, só conta quando está escrito como nome: entre aspas, depois de
+  "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Todo projeto
+  legível com esse nome é buscado, até quatro no total, e o resultado diz quais ficaram
+  de fora. O projeto aberto fica com pelo menos cinco dos dez resultados, e os da última
+  pergunta dividem o resto; o que um lado não usa vai para o outro. Um projeto que só a
+  pergunta anterior nomeia fica com o que sobrar. A busca que passa `project` dá os dez
+  resultados a esse projeto, inclusive ao aberto. Os projetos nomeados e ainda não
+  buscados no turno vêm então à parte, com até três resultados a mais no total. Quando o
+  resultado deixa de fora páginas que achou em um projeto, ele diz qual chamada as mostra.
+- Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
+  em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
+  buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando
+  ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem.
+
+A busca em todos os projetos procura cada texto como foi escrito, e esses resultados
+vêm primeiro. Quando um texto tem palavras comuns, como "como" ou "que", o servidor
+também busca sem elas e acrescenta até cinco páginas que a primeira busca não mostrou.
+
+Um projeto que a pessoa não pode ler nunca é nomeado, e nomeá-lo dá o mesmo resultado
+que nomear um que não existe. Quem chega por proxy confiável fica no projeto da
+chamada.
+
+A busca em um só projeto que acha de uma a quatro páginas também dá ao modelo até dez
+títulos de outras páginas dele, sem o texto. Quando as buscas de um turno não mostraram
+nenhuma página, o servidor busca mais uma vez com as palavras da pessoa: as que
+importam, todas as da pergunta, sem a pontuação, e as da pergunta anterior. Nenhuma delas
+vale como sintaxe de busca. Essa busca é um evento
+`step` e não gasta passo do modelo. O servidor busca por conta própria no máximo uma vez por turno.
+
+Antes da resposta, o servidor pode ler até três páginas que a busca mostrou com
+palavras da pergunta e que o modelo não nomeou, cada uma como um evento `step` de
+`read_page`. Nenhuma dessas leituras começa depois que o turno juntou mais de 20.000
+caracteres.
+
 ### 4.20 Imagens no assistente
 
 ```
