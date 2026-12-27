@@ -1202,9 +1202,12 @@ parte o que acha fora dele:
   como `web` ou `notes`, só conta quando está escrito como nome: entre aspas, depois de
   "@", depois do workspace e de uma `/`, ou ao lado da palavra "projeto". Todo projeto
   legível com esse nome é buscado, até quatro no total, e o resultado diz quais ficaram
-  de fora. O projeto aberto e os da última pergunta dividem dez resultados por igual, e
-  o que um não usa vai para os outros, primeiro para o aberto. Um projeto que só a
-  pergunta anterior nomeia fica com o que sobrar.
+  de fora. O projeto aberto fica com pelo menos cinco dos dez resultados, e os da última
+  pergunta dividem o resto; o que um lado não usa vai para o outro. Um projeto que só a
+  pergunta anterior nomeia fica com o que sobrar. A busca que passa `project` dá os dez
+  resultados a esse projeto, inclusive ao aberto. Os projetos nomeados e ainda não
+  buscados no turno vêm então à parte, com até três resultados a mais no total. Quando o
+  resultado deixa de fora páginas que achou em um projeto, ele diz qual chamada as mostra.
 - Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
   em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
   buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando

@@ -152,6 +152,9 @@ const TYPO_WINDOWS: usize = 400;
 /// Projects the person named that a search of the open one covers too. The
 /// result names those left out.
 const NAMED_PROJECTS_SEARCHED: usize = 4;
+/// Results of the projects the person named, all together, beside those of a
+/// search that asks for one project: that one keeps all of its own.
+const NAMED_BESIDE_ONE: usize = 3;
 /// Words that count when a page is compared with what was asked: a page has
 /// enough with half of them, however long the question.
 const CONTENT_WORDS: usize = 24;
@@ -1294,6 +1297,8 @@ struct SourceRegistry {
     /// The searches that ran, whatever they returned: what each looked for and
     /// where.
     searches: Vec<String>,
+    /// The projects a search of the turn looked in by themselves.
+    searched: HashSet<ProjectId>,
     /// A listing ran, whatever it returned.
     listed: bool,
     /// A listing had at least one entry.
@@ -1537,17 +1542,21 @@ impl SourceRegistry {
     /// question, most shared words first.
     fn unread_about(&self, question: &str) -> Vec<SeenPage> {
         let asked = folded_words(&content_words(question).join(" "));
+        // A year or a number is in the names of many pages that have nothing to
+        // do with the question: it needs another word beside it.
+        let digits = |word: &String| word.chars().all(char::is_numeric);
+        let telling: Vec<String> = asked.iter().filter(|word| !digits(word)).cloned().collect();
         let mut about: Vec<(usize, &SeenPage)> = self
             .seen
             .iter()
             .filter(|page| !self.is_read(page))
-            .map(|page| {
+            .filter_map(|page| {
                 let file = page.path.rsplit('/').next().unwrap_or(&page.path);
                 let file = file.strip_suffix(".md").unwrap_or(file);
                 let named = sorted_words(&format!("{} {file}", page.title));
-                (words_in(&asked, &named), page)
+                let tells = words_in(&telling, &named) > 0;
+                tells.then(|| (words_in(&asked, &named), page))
             })
-            .filter(|(shared, _)| *shared > 0)
             .collect();
         about.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
         about.into_iter().map(|(_, page)| page.clone()).collect()
@@ -6018,22 +6027,62 @@ fn share_of(limit: usize, projects: usize) -> usize {
 }
 
 /// Divide the `limit` results of one call between projects that have `found`
-/// each. The first `firm` have an equal share, and what one does not use goes to
-/// the others, the first before the rest. The projects after them have only what
-/// is left.
-fn share_out(found: &[usize], firm: usize, limit: usize) -> Vec<usize> {
-    let share = share_of(limit, firm);
-    let mut kept: Vec<usize> = found
-        .iter()
-        .enumerate()
-        .map(|(at, found)| if at < firm { share.min(*found) } else { 0 })
-        .collect();
-    let mut left = limit.saturating_sub(kept.iter().sum());
+/// each: an equal share, and what one does not use goes to the others, the first
+/// before the rest.
+fn share_out(found: &[usize], limit: usize) -> Vec<usize> {
+    let share = share_of(limit, found.len());
+    let mut kept: Vec<usize> = found.iter().map(|found| share.min(*found)).collect();
+    let left = limit.saturating_sub(kept.iter().sum());
+    give_the_rest(&mut kept, found, left);
+    kept
+}
+
+/// Give `left` more results to the projects that have more than they `kept`, the
+/// first before the rest.
+fn give_the_rest(kept: &mut [usize], found: &[usize], mut left: usize) {
     for (kept, found) in kept.iter_mut().zip(found) {
         let more = left.min(found - *kept);
         *kept += more;
         left -= more;
     }
+}
+
+/// Divide the results of a search between the project it is of, the first of
+/// `found`, and those the person named. When the call asked for that project
+/// (`alone`) it keeps all of its own, and the others have [`NAMED_BESIDE_ONE`]
+/// besides. Otherwise they share [`SEARCH_LIMIT`]: half at least is of the
+/// first, and what a side does not use goes to the other. The first `asked` of
+/// the named ones divide their part, and the rest have what those leave.
+fn share_with_named(found: &[usize], asked: usize, alone: bool) -> Vec<usize> {
+    let Some((own, named)) = found.split_first() else {
+        return Vec::new();
+    };
+    let room = if alone {
+        NAMED_BESIDE_ONE
+    } else {
+        SEARCH_LIMIT / 2
+    };
+    // One at a time, so that none is without a result while another has two.
+    let mut kept = vec![0; named.len()];
+    let mut left = room;
+    for round in 0..room {
+        for (kept, found) in kept.iter_mut().zip(named).take(asked) {
+            if left > 0 && *found > round {
+                *kept += 1;
+                left -= 1;
+            }
+        }
+    }
+    let used = room - left;
+    let own = if alone {
+        *own
+    } else {
+        let own = (*own).min(SEARCH_LIMIT - used);
+        left = SEARCH_LIMIT - used - own;
+        own
+    };
+    give_the_rest(&mut kept, named, left);
+    kept.insert(0, own);
     kept
 }
 
@@ -7770,10 +7819,13 @@ async fn tool_search(
         lines => lines.join("\n"),
     };
     let embedded = crate::recall::embed(state, &wordings).await;
+    let alone = args.project.as_deref();
+    let alone = alone.is_some_and(|name| !name.trim().is_empty());
     let asked = Asked {
         wordings: &wordings,
         embedded: &embedded,
         shown: &shown,
+        alone,
     };
     let mut own_note = NEAREST_ONLY;
     let (name, project, mut own) = match target {
@@ -7805,25 +7857,18 @@ async fn tool_search(
                 }
             };
             sources.searches.push(format!("{shown} in {name}"));
+            sources.searched.insert(ids.1);
             let proxy = ctx.caller == ScopeCaller::ProxyUser;
-            if !proxy
-                && ctx
-                    .scope
-                    .as_ref()
-                    .is_some_and(|open| open.project_id == ids.1)
-            {
-                let named = named_projects(state, ctx, ids.1).await;
+            if !proxy {
+                let mut named = named_projects(state, ctx, ids.1).await;
+                if alone {
+                    named.retain_unsearched(&sources.searched);
+                }
+                let named = named.within_limit();
                 if !named.projects.is_empty() {
-                    return search_with_named(
-                        state,
-                        ctx,
-                        &asked,
-                        (name, ids.1),
-                        found,
-                        &named,
-                        sources,
-                    )
-                    .await;
+                    let own = (name, ids);
+                    return search_with_named(state, ctx, &asked, own, found, &named, sources)
+                        .await;
                 }
             }
             if proxy
@@ -7851,28 +7896,26 @@ async fn tool_search(
             }
             // Nearest in meaning is not found: a project with vectors has a
             // nearest page for any question, so the others are looked at too.
-            (name, Some(ids.1), found.hits)
+            (name, Some(ids), found.hits)
         }
     };
-    let mut found = search_everywhere(state, ctx, &asked, project, sources).await;
+    let mut found = search_everywhere(state, ctx, &asked, project.map(|ids| ids.1), sources).await;
+    let own_found = own.len();
     match &mut found {
-        Some(found) => share_results(&mut own, found),
+        Some(found) => share_results(&mut own, found, alone),
         // No project of that name was searched either: there is nothing to keep.
         None if project.is_none() => return refusal("search", ToolRefusal::Failed, None),
         None => {}
     }
-    let own = hit_lines(state, ctx, &own, sources).await;
-    let own_text = match (project, own.as_slice()) {
-        (None, _) => "no such project".to_owned(),
-        (Some(_), []) => text(&own),
-        (Some(_), lines) => format!("{own_note}\n{}", text(lines)),
+    let (own, own_text) = match project {
+        None => (0, "no such project".to_owned()),
+        Some(ids) => {
+            project_part(state, ctx, ids, (&own, own_found), Some(own_note), sources).await
+        }
     };
     let Some(found) = found else {
         return (
-            format!(
-                "{} results for {shown} in {name}, other projects not searched",
-                own.len()
-            ),
+            format!("{own} results for {shown} in {name}, other projects not searched"),
             data_block(
                 "search",
                 "ok",
@@ -7886,8 +7929,7 @@ async fn tool_search(
     let others = hit_lines(state, ctx, &found.hits, sources).await;
     (
         format!(
-            "{} results for {shown} in {name}, {} in other projects",
-            own.len(),
+            "{own} results for {shown} in {name}, {} in other projects",
             others.len()
         ),
         data_block(
@@ -7998,7 +8040,7 @@ async fn about_the_question(
     })
 }
 
-/// The projects the person named besides the open one, as a search takes them.
+/// The projects the person named besides the one a search is of, as it takes them.
 struct NamedProjects {
     /// Those of the last question, and then those only the one before it names.
     projects: Vec<(String, (WorkspaceId, ProjectId))>,
@@ -8008,17 +8050,38 @@ struct NamedProjects {
     left_out: Vec<String>,
 }
 
+impl NamedProjects {
+    /// Leave out those the turn already searched.
+    fn retain_unsearched(&mut self, searched: &HashSet<ProjectId>) {
+        let new = |(_, ids): &(String, (WorkspaceId, ProjectId))| !searched.contains(&ids.1);
+        self.asked = self.projects[..self.asked]
+            .iter()
+            .filter(|one| new(one))
+            .count();
+        self.projects.retain(new);
+    }
+
+    /// At most [`NAMED_PROJECTS_SEARCHED`], with the names of the rest.
+    fn within_limit(mut self) -> Self {
+        let kept = self.projects.len().min(NAMED_PROJECTS_SEARCHED);
+        let rest = self.projects.split_off(kept);
+        self.left_out = rest.into_iter().map(|(name, _)| name).collect();
+        self.asked = self.asked.min(kept);
+        self
+    }
+}
+
 /// Resolve the projects the person named. The grant is asked for again: it can
 /// end during the turn. Several may answer to one name, and all of them are
 /// meant: those the person may not read are neither found nor counted.
-async fn named_projects(state: &WebState, ctx: &TurnContext, open: ProjectId) -> NamedProjects {
+async fn named_projects(state: &WebState, ctx: &TurnContext, main: ProjectId) -> NamedProjects {
     let mut found: Vec<ProjectCandidate> = Vec::new();
     let mut asked = 0;
     for (names, is_asked) in [(&ctx.named_elsewhere, true), (&ctx.named_before, false)] {
         for (workspace, project) in names {
             let same = candidates(state, ctx, Some(workspace), project).await;
             for one in same.unwrap_or_default() {
-                if one.project_id != open
+                if one.project_id != main
                     && !found.iter().any(|known| known.project_id == one.project_id)
                     && matches!(may_read(state, ctx, &one).await, Ok(true))
                 {
@@ -8030,48 +8093,83 @@ async fn named_projects(state: &WebState, ctx: &TurnContext, open: ProjectId) ->
     }
     let shown =
         |one: &ProjectCandidate| format!("{}/{}", one_line(&one.workspace), one_line(&one.project));
-    let mut projects: Vec<(String, (WorkspaceId, ProjectId))> = found
-        .iter()
-        .map(|one| (shown(one), (one.workspace_id, one.project_id)))
-        .collect();
-    let left_out = projects.split_off(projects.len().min(NAMED_PROJECTS_SEARCHED));
     NamedProjects {
-        asked: asked.min(projects.len()),
-        projects,
-        left_out: left_out.into_iter().map(|(name, _)| name).collect(),
+        projects: found
+            .iter()
+            .map(|one| (shown(one), (one.workspace_id, one.project_id)))
+            .collect(),
+        asked,
+        left_out: Vec::new(),
     }
 }
 
-/// What a project's part of a result says: its pages, how they relate to what
-/// was asked, and whether some that were found are not shown.
-fn part_text(lines: &[String], note: Option<&str>, found: usize) -> String {
+/// The lines of a project's part of a result, how many they are, and what it says:
+/// its pages, how they relate to what was asked, and whether some of the
+/// `found` are not shown. Then it says which call shows them.
+async fn project_part(
+    state: &WebState,
+    ctx: &TurnContext,
+    ids: (WorkspaceId, ProjectId),
+    (hits, found): (&[ai_memory_store::PageHit], usize),
+    note: Option<&str>,
+    sources: &mut SourceRegistry,
+) -> (usize, String) {
+    let lines = hit_lines(state, ctx, hits, sources).await;
+    // A page the person may no longer read is not said to exist.
+    let found = if lines.len() < hits.len() {
+        lines.len()
+    } else {
+        found
+    };
     if found == 0 {
-        return "no results".to_owned();
+        return (0, "no results".to_owned());
     }
     let mut text = lines.join("\n");
     if let Some(note) = note.filter(|_| !lines.is_empty()) {
         text = format!("{note}\n{text}");
     }
-    if lines.len() < found {
-        let more = "(others were found and are not shown: search this project alone to see them)";
+    if lines.len() < found
+        && let Some(call) = target_of(state, ctx, ids.1).await
+    {
+        let more = format!(
+            "(others were found and are not shown: search this project alone to see them, \
+             with {call})"
+        );
         text = format!("{text}\n{more}").trim_start().to_owned();
     }
-    text
+    if text.is_empty() {
+        text = "no results".to_owned();
+    }
+    (lines.len(), text)
 }
 
-/// Finish a search of the open project when the person named others: each is
-/// searched too and shown apart, sharing the results: what one does not use goes
-/// to the open one first. When none of them has the words that matter, the rest of what the person may read is shown as well.
+/// The arguments that point a tool at one project: its names, or its id when
+/// others answer to them. `None` when the person may not read it any more.
+async fn target_of(state: &WebState, ctx: &TurnContext, id: ProjectId) -> Option<String> {
+    let found = readable_by_id(state, ctx, None, id).await.ok()??;
+    let (workspace, project) = (&found.workspace, &found.project);
+    let granted = grant_target(state, ctx, workspace, project).await;
+    let as_shown = one_line(workspace) == *workspace && one_line(project) == *project;
+    Some(if as_shown && granted.is_ok_and(|ids| ids.1 == id) {
+        format!("`workspace` \"{workspace}\" and `project` \"{project}\"")
+    } else {
+        format!("`project` \"{id}\"")
+    })
+}
+
+/// Finish a search of one project when the person named others: each is searched
+/// too and shown apart, see [`share_with_named`]. When none of them has the words
+/// that matter, the rest of what the person may read is shown as well.
 async fn search_with_named(
     state: &WebState,
     ctx: &TurnContext,
     asked: &Asked<'_>,
-    (open, open_id): (String, ProjectId),
+    (main, main_ids): (String, (WorkspaceId, ProjectId)),
     own: crate::recall::ProjectHits,
     named: &NamedProjects,
     sources: &mut SourceRegistry,
 ) -> (String, String) {
-    let mut found = vec![(open.clone(), Some(own))];
+    let mut found = vec![(main.clone(), main_ids, Some(own))];
     for (name, ids) in &named.projects {
         let (wordings, embedded, limit) = (asked.wordings, asked.embedded, SEARCH_LIMIT);
         let hits =
@@ -8081,19 +8179,20 @@ async fn search_with_named(
                 .ok();
         if hits.is_some() {
             sources.searches.push(format!("{} in {name}", asked.shown));
+            sources.searched.insert(ids.1);
         }
-        found.push((name.clone(), hits));
+        found.push((name.clone(), *ids, hits));
     }
     let counts: Vec<usize> = found
         .iter()
-        .map(|(_, hits)| hits.as_ref().map_or(0, |hits| hits.hits.len()))
+        .map(|(_, _, hits)| hits.as_ref().map_or(0, |hits| hits.hits.len()))
         .collect();
-    let shares = share_out(&counts, 1 + named.asked, SEARCH_LIMIT);
+    let shares = share_with_named(&counts, named.asked, asked.alone);
     let mut parts = Vec::with_capacity(found.len());
     let mut shown = Vec::new();
     let mut results = 0;
     let mut answers = false;
-    for ((name, hits), share) in found.into_iter().zip(shares) {
+    for ((name, ids, hits), share) in found.into_iter().zip(shares) {
         let Some(mut hits) = hits else {
             let failed = "the search of this project failed: it was not looked at";
             parts.push((name, failed.to_owned()));
@@ -8101,24 +8200,19 @@ async fn search_with_named(
         };
         let count = hits.hits.len();
         hits.hits.truncate(share);
-        let place = (name != open).then_some(name.as_str());
+        let place = (name != main).then_some(name.as_str());
         let about = hits.lexical_match
             && about_the_question(state, ctx, asked.wordings, place, &hits.hits).await;
         answers |= about;
-        let lines = hit_lines(state, ctx, &hits.hits, sources).await;
-        results += lines.len();
         let note = match (about, hits.lexical_match) {
             (true, _) => None,
             (false, true) => Some(FEW_WORDS_ONLY),
             (false, false) => Some(NEAREST_ONLY),
         };
-        // A page the person may no longer read is not said to exist.
-        let count = if lines.len() < hits.hits.len() {
-            lines.len()
-        } else {
-            count
-        };
-        parts.push((name, part_text(&lines, note, count)));
+        let part = (hits.hits.as_slice(), count);
+        let (lines, text) = project_part(state, ctx, ids, part, note, sources).await;
+        results += lines;
+        parts.push((name, text));
         shown.extend(hits.hits.into_iter().map(|hit| hit.id));
     }
     let left_out = if named.left_out.is_empty() {
@@ -8138,7 +8232,7 @@ async fn search_with_named(
     let others = if answers {
         None
     } else {
-        search_everywhere(state, ctx, asked, Some(open_id), sources).await
+        search_everywhere(state, ctx, asked, Some(main_ids.1), sources).await
     };
     let Some(mut others) = others else {
         let payload = format!("{}{left_out}", only_payload(&parts));
@@ -8165,7 +8259,7 @@ async fn search_with_named(
             "ok",
             &format!(
                 "covers: {}, then every other project the person may read\n\n{}\n\n\
-                 in OTHER projects, none of it from {open}:\n{rest}{}{left_out}",
+                 in OTHER projects, none of it from {main}:\n{rest}{}{left_out}",
                 names.join(", "),
                 own.join("\n\n"),
                 others.limit_note()
@@ -8196,31 +8290,26 @@ async fn search_only(
         .await
         .map_err(|e| tracing::warn!(error = %e, "assistant search failed"))
         .ok();
-        found.push((name, hits));
+        found.push((name, ids, hits));
     }
     let counts: Vec<usize> = found
         .iter()
-        .map(|(_, hits)| hits.as_ref().map_or(0, |hits| hits.hits.len()))
+        .map(|(_, _, hits)| hits.as_ref().map_or(0, |hits| hits.hits.len()))
         .collect();
-    let shares = share_out(&counts, projects.len(), SEARCH_LIMIT);
+    let shares = share_out(&counts, SEARCH_LIMIT);
     let mut parts = Vec::with_capacity(projects.len());
     let mut results = 0;
     let mut searched = Vec::new();
-    for ((name, hits), share) in found.into_iter().zip(shares) {
+    for ((name, ids, hits), share) in found.into_iter().zip(shares) {
         let text = match hits {
             Some(hits) => {
                 sources.searches.push(format!("{} in {name}", asked.shown));
                 searched.push(name.as_str());
-                let share = &hits.hits[..share];
-                let lines = hit_lines(state, ctx, share, sources).await;
-                results += lines.len();
-                let count = if lines.len() < share.len() {
-                    lines.len()
-                } else {
-                    hits.hits.len()
-                };
+                let part = (&hits.hits[..share], hits.hits.len());
                 let note = (!hits.lexical_match).then_some(NEAREST_ONLY);
-                part_text(&lines, note, count)
+                let (lines, text) = project_part(state, ctx, *ids, part, note, sources).await;
+                results += lines;
+                text
             }
             None => "the search of this project failed: it was not looked at".to_owned(),
         };
@@ -8259,14 +8348,24 @@ struct Asked<'a> {
     embedded: &'a [Option<ai_memory_llm::QueryVector>],
     /// The wordings as the person and the model see them.
     shown: &'a str,
+    /// The call named the project to search. It keeps every result it has: that
+    /// is how the model sees what another search had no room for.
+    alone: bool,
 }
 
 /// Keep [`SEARCH_LIMIT`] results between a project and the others: half for
-/// each, and what one does not use goes to the other.
-fn share_results(own: &mut Vec<ai_memory_store::PageHit>, others: &mut FoundEverywhere) {
+/// each, and what one does not use goes to the other. A project the call asked
+/// for (`alone`) keeps all of its own, and the others still have their half.
+fn share_results(
+    own: &mut Vec<ai_memory_store::PageHit>,
+    others: &mut FoundEverywhere,
+    alone: bool,
+) {
     let half = SEARCH_LIMIT / 2;
-    own.truncate(half.max(SEARCH_LIMIT.saturating_sub(others.hits.len())));
-    let left = SEARCH_LIMIT.saturating_sub(own.len());
+    if !alone {
+        own.truncate(half.max(SEARCH_LIMIT.saturating_sub(others.hits.len())));
+    }
+    let left = SEARCH_LIMIT.saturating_sub(own.len()).max(half);
     others.whole &= others.hits.len() <= left;
     others.hits.truncate(left);
 }
@@ -8785,8 +8884,8 @@ async fn recent_only(
         found.0.push(entries.0.len().min(whole.pages));
         found.1.push(entries.1.len());
     }
-    let pages = share_out(&found.0, projects.len(), whole.pages);
-    let sessions = share_out(&found.1, projects.len(), whole.sessions);
+    let pages = share_out(&found.0, whole.pages);
+    let sessions = share_out(&found.1, whole.sessions);
     let mut parts = Vec::with_capacity(projects.len());
     let mut summaries = Vec::new();
     for ((name, ids), (pages, sessions)) in projects.iter().zip(pages.into_iter().zip(sessions)) {
@@ -9584,17 +9683,37 @@ mod tests {
 
     #[test]
     fn what_a_project_does_not_use_goes_to_the_others_and_to_the_first_before() {
-        for (found, firm, kept) in [
-            (vec![10, 0], 2, vec![10, 0]),
-            (vec![10, 10], 2, vec![5, 5]),
-            (vec![2, 10], 2, vec![2, 8]),
-            (vec![10, 1, 10], 3, vec![6, 1, 3]),
-            // One that only the question before names has what is left.
-            (vec![10, 10], 1, vec![10, 0]),
-            (vec![4, 10, 10], 1, vec![4, 6, 0]),
-            (vec![6; 10], 10, vec![2; 10]),
+        for (found, kept) in [
+            (vec![10, 0], vec![10, 0]),
+            (vec![10, 10], vec![5, 5]),
+            (vec![2, 10], vec![2, 8]),
+            (vec![10, 1, 10], vec![6, 1, 3]),
+            (vec![6; 10], vec![2; 10]),
         ] {
-            assert_eq!(share_out(&found, firm, 10), kept, "{found:?} {firm}");
+            assert_eq!(share_out(&found, 10), kept, "{found:?}");
+        }
+    }
+
+    #[test]
+    fn the_searched_project_has_half_or_all_of_its_results_beside_the_named_ones() {
+        for (found, asked, alone, kept) in [
+            (vec![10, 0], 1, false, vec![10, 0]),
+            (vec![10, 10], 1, false, vec![5, 5]),
+            (vec![2, 10], 1, false, vec![2, 8]),
+            (vec![10, 10, 10, 10], 3, false, vec![5, 2, 2, 1]),
+            (vec![10, 1, 10], 2, false, vec![5, 1, 4]),
+            (vec![10, 10, 10, 10, 10], 4, false, vec![5, 2, 1, 1, 1]),
+            // One that only the question before names has what is left.
+            (vec![10, 10], 0, false, vec![10, 0]),
+            (vec![4, 10, 10], 0, false, vec![4, 6, 0]),
+            (vec![10, 2, 10], 1, false, vec![8, 2, 0]),
+            // Asked for by its name, it gives nothing up.
+            (vec![10, 10], 1, true, vec![10, 3]),
+            (vec![0, 10], 1, true, vec![0, 3]),
+            (vec![10, 10, 10, 10, 10], 4, true, vec![10, 1, 1, 1, 0]),
+            (vec![10, 1, 10], 1, true, vec![10, 1, 2]),
+        ] {
+            assert_eq!(share_with_named(&found, asked, alone), kept, "{found:?}");
         }
     }
 
@@ -11795,9 +11914,11 @@ mod tests {
             let llm = ScriptedLlm::new(script)
                 .with_deltas(vec!["ok".into()])
                 .slow_stream(millis(500))
+                // The two leave 400 ms for the third to begin in. Were it given its
+                // whole second, the final phase would not end within the turn.
                 .slow_calls(&[
-                    (asked + 1, millis(850)),
-                    (asked + 2, millis(850)),
+                    (asked + 1, millis(700)),
+                    (asked + 2, millis(700)),
                     (asked + 3, Duration::from_secs(60)),
                 ]);
             (Arc::new(llm), asked + 3)

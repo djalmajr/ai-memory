@@ -362,7 +362,9 @@ version in [`docs/changelog/`](docs/changelog/):
   answer. A search that shows no page is tried once more with the words of the
   person, and one of a single project that finds fewer than five pages also gives
   the titles of others there. All of it stays inside what the person may read, and a trusted proxy
-  still never reads across projects. (#93)
+  still never reads across projects. A search of one project by its name gives all the
+  results to that one, so no page of the open project is out of reach when the question
+  names another. (#93)
 - Fixed the web assistant leaving out of its search results the pages of a project
   whose name another project also answers to.
 - Fixed the web assistant answering `error` instead of `not_found` for a name shared

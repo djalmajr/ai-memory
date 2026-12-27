@@ -9952,7 +9952,8 @@ async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
     }
     let args = json!({"query": "multimídia", "queries": ["quagga"]});
     let named = json!({"query": "multimídia", "queries": ["quagga"], "project": "filled"});
-    for (scope, args) in [(Some(("default", "filled")), args), (None, named)] {
+    // Asked for by its name, the project keeps all ten.
+    for (scope, args, kept) in [(Some(("default", "filled")), args, 9), (None, named, 10)] {
         let embedder = Arc::new(ConceptEmbedder::default());
         let fake = FakeLlm::new(vec![
             tool("search", args),
@@ -9964,7 +9965,7 @@ async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
         assert_eq!(others.len(), 1, "{block}");
         assert!(others[0].contains(MEDIA), "{block}");
         // What the others do not use stays with the project.
-        assert_eq!(own.len(), 9, "{block}");
+        assert_eq!(own.len(), kept, "{block}");
         assert!(own.iter().all(|line| line.contains("default/filled | ")));
         assert!(
             block.contains("no word of the search matched here"),
@@ -9972,7 +9973,9 @@ async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
         );
         assert_eq!(
             summaries(&events)[0],
-            "9 results for \"multimídia\", \"quagga\" in default/filled, 1 in other projects"
+            format!(
+                "{kept} results for \"multimídia\", \"quagga\" in default/filled, 1 in other projects"
+            )
         );
         assert_eq!(answer_event(&events)["citations"][0]["path"], MEDIA);
         // Both searches share the embedding of each wording.
@@ -9981,7 +9984,8 @@ async fn a_project_that_is_only_near_in_meaning_also_shows_the_others() {
 }
 
 /// With more than enough on both sides each has half of the ten results, and no
-/// page is in both.
+/// page is in both. A project asked for by its name keeps its ten, and the others
+/// still have five.
 #[tokio::test]
 async fn a_project_and_the_others_share_the_results_in_halves() {
     let (h, wiki) = media_harness().await;
@@ -9993,19 +9997,24 @@ async fn a_project_and_the_others_share_the_results_in_halves() {
             seed_page(&wiki, h.ws, project, &path, "vídeo").await;
         }
     }
-    let args = json!({"query": "multimídia", "project": "filled"});
-    let embedder = ConceptEmbedder::default();
-    let (block, step) = one_search(&h, &h.alice, None, args, embedder).await;
-    let (own, others) = result_parts(&block);
-    assert_eq!((own.len(), others.len()), (5, 5), "{block}");
-    assert!(own.iter().all(|line| line.contains("default/filled | ")));
-    assert!(
-        others
-            .iter()
-            .all(|line| line.contains("default/scratch | "))
-    );
-    assert!(block.contains("others may exist"), "{block}");
-    assert!(step.ends_with("5 results for \"multimídia\" in default/filled, 5 in other projects"));
+    let open = json!({"query": "multimídia"});
+    let named = json!({"query": "multimídia", "project": "filled"});
+    for (scope, args, kept) in [(Some(("default", "filled")), open, 5), (None, named, 10)] {
+        let embedder = ConceptEmbedder::default();
+        let (block, step) = one_search(&h, &h.alice, scope, args, embedder).await;
+        let (own, others) = result_parts(&block);
+        assert_eq!((own.len(), others.len()), (kept, 5), "{block}");
+        assert!(own.iter().all(|line| line.contains("default/filled | ")));
+        assert!(
+            others
+                .iter()
+                .all(|line| line.contains("default/scratch | "))
+        );
+        assert!(block.contains("others may exist"), "{block}");
+        let told =
+            format!("{kept} results for \"multimídia\" in default/filled, 5 in other projects");
+        assert!(step.ends_with(&told), "{step}");
+    }
 }
 
 /// A word of any wording in the project is a match: the result is the
@@ -10218,12 +10227,15 @@ async fn a_division_that_leaves_pages_out_says_that_others_may_exist() {
             let path = format!("notes/fora-{cut}-{n}.md");
             seed_page(&wiki, h.ws, h.scratch, &path, "vídeo").await;
         }
-        let args = json!({"query": "multimídia", "project": "filled"});
-        let embedder = ConceptEmbedder::default();
-        let (block, _) = one_search(&h, &h.alice, None, args, embedder).await;
-        let (own, others) = result_parts(&block);
-        assert_eq!((own.len(), others.len()), (5, 5), "{block}");
-        assert_eq!(block.contains("others may exist"), cut, "{block}");
+        let open = json!({"query": "multimídia"});
+        let named = json!({"query": "multimídia", "project": "filled"});
+        for (scope, args, kept) in [(Some(("default", "filled")), open, 5), (None, named, 10)] {
+            let embedder = ConceptEmbedder::default();
+            let (block, _) = one_search(&h, &h.alice, scope, args, embedder).await;
+            let (own, others) = result_parts(&block);
+            assert_eq!((own.len(), others.len()), (kept, 5), "{block}");
+            assert_eq!(block.contains("others may exist"), cut, "{block}");
+        }
     }
 }
 
@@ -13277,4 +13289,295 @@ async fn the_named_projects_left_out_are_told() {
         block.contains("named by the person too, and not searched: default/escritorio"),
         "{block}"
     );
+}
+
+/// What the result says to do shows the pages it left out. A search of the open
+/// project by its name gives it all the results, whatever the question names.
+#[tokio::test]
+async fn the_open_project_asked_for_alone_keeps_all_its_results() {
+    let h = harness(vec![], true).await;
+    let body = "O prazo do deploy. Prazo do deploy, deploy no prazo.";
+    for n in 0..7 {
+        seed_page(&h.wiki, h.ws, h.scratch, &format!("notes/n{n}.md"), body).await;
+    }
+    let long = "Texto de apoio longo. ".repeat(80);
+    let long = format!("O prazo do deploy e sexta as 18h. {long}");
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/resposta.md", &long).await;
+    for n in 0..6 {
+        let path = format!("notes/d{n}.md");
+        seed_open_project(&h, "deploy", &path, "O prazo de outra coisa.").await;
+    }
+    let script = vec![
+        tool("search", json!({"query": "prazo deploy"})),
+        tool(
+            "search",
+            json!({"query": "prazo deploy", "workspace": "default", "project": "scratch"}),
+        ),
+        tool(
+            "search",
+            json!({"query": "prazo do deploy", "project": "scratch"}),
+        ),
+        answer("", vec!["none.md"]),
+    ];
+    let messages = vec![asked(DEADLINE, vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (_, fake) = question_turn(&h, alice, Some("scratch"), messages, script).await;
+    let more = "search this project alone to see them, with `workspace` \"default\" and \
+                `project` \"scratch\"";
+    let pages = |block: &str| {
+        let shown = |name: &str| block.matches(&format!("- default/{name} | ")).count();
+        (shown("scratch"), shown("deploy"))
+    };
+    let first = result_of_call(&fake, 0);
+    assert_eq!(pages(&first), (5, 5), "{first}");
+    assert!(first.contains(more), "{first}");
+    assert!(!first.contains("notes/resposta.md"), "{first}");
+    for call in [1, 2] {
+        let block = result_of_call(&fake, call);
+        assert_eq!(pages(&block), (8, 0), "{block}");
+        assert!(block.contains("notes/resposta.md"), "{block}");
+        assert!(!block.contains("are not shown"), "{block}");
+    }
+}
+
+/// A project the question names and the turn has not searched comes beside the
+/// one asked for, in three results; once searched, it does not come again.
+#[tokio::test]
+async fn a_named_project_comes_beside_the_one_asked_for_until_it_was_searched() {
+    let h = harness(vec![], true).await;
+    let body = "O prazo do deploy é sexta.";
+    let hidden = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let hidden = hidden.await.unwrap();
+    for n in 0..10 {
+        let path = format!("notes/n{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, body).await;
+        seed_page(&h.wiki, h.ws, hidden, &path, body).await;
+        seed_open_project(&h, "deploy", &path, body).await;
+    }
+    let script = |first: &str| {
+        vec![
+            tool("search", json!({"query": "prazo deploy", "project": first})),
+            tool(
+                "search",
+                json!({"query": "o prazo deploy", "project": "scratch"}),
+            ),
+            answer("", vec!["none.md"]),
+        ]
+    };
+    let turn = async |question: &str, first: &str| {
+        let alice = Asker::Session(&h.alice);
+        let messages = vec![asked(question, vec![])];
+        let (events, fake) =
+            question_turn(&h, alice, Some("scratch"), messages, script(first)).await;
+        let pages = |call: usize| {
+            let block = result_of_call(&fake, call);
+            let shown = |name: &str| block.matches(&format!("- default/{name} | ")).count();
+            (shown("scratch"), shown("deploy"), block)
+        };
+        let told = format!("{} {events:?}", whole_requests(&fake));
+        (pages(0), pages(1), told)
+    };
+    let (first, second, _) = turn(DEADLINE, "scratch").await;
+    assert_eq!((first.0, first.1), (10, 3), "{}", first.2);
+    let call = "with `workspace` \"default\" and `project` \"deploy\"";
+    assert!(first.2.contains(call), "{}", first.2);
+    assert_eq!((second.0, second.1), (10, 0), "{}", second.2);
+    // Searched by its own name it has all of its results, and was searched.
+    let (first, second, _) = turn(DEADLINE, "deploy").await;
+    assert_eq!((first.0, first.1), (0, 10), "{}", first.2);
+    assert_eq!((second.0, second.1), (10, 0), "{}", second.2);
+    // One the person may not read is like one that does not exist.
+    let (first, second, hidden) = turn("Qual o prazo do secret?", "scratch").await;
+    assert_eq!((first.0, second.0), (10, 10), "{}", first.2);
+    let (_, _, nowhere) = turn("Qual o prazo do nowher?", "scratch").await;
+    let same = |told: &str| {
+        told.replace("reveal secrets", "")
+            .replace("secret", "NAME")
+            .replace("nowher", "NAME")
+    };
+    assert_eq!(same(&hidden), same(&nowhere));
+}
+
+/// A project asked for by its name keeps its results also when they say little of
+/// the question and the other projects are shown too.
+#[tokio::test]
+async fn a_weak_search_of_one_project_is_seen_whole() {
+    let h = harness(vec![], true).await;
+    for n in 0..8 {
+        let path = format!("notes/n{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "Tempo seco.").await;
+        seed_open_project(&h, "jardim", &path, "Tempo de molhar os cactos.").await;
+    }
+    let query = "tempo molhar cactos";
+    let script = vec![
+        tool("search", json!({"query": query})),
+        tool("search", json!({"query": query, "project": "scratch"})),
+        answer("", vec!["none.md"]),
+    ];
+    let messages = vec![asked("Quanto tempo para molhar os cactos?", vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (_, fake) = question_turn(&h, alice, Some("scratch"), messages, script).await;
+    for (call, own) in [(0, 5), (1, 8)] {
+        let block = result_of_call(&fake, call);
+        let shown = |name: &str| block.matches(&format!("- default/{name} | ")).count();
+        assert_eq!((shown("scratch"), shown("jardim")), (own, 5), "{block}");
+        assert_eq!(block.contains("are not shown"), own == 5, "{block}");
+        assert!(block.contains("name a project to search inside"), "{block}");
+    }
+}
+
+/// Several names that are ordinary words of the question leave the open project
+/// at least half of the results, and share the rest.
+#[tokio::test]
+async fn several_named_projects_leave_half_to_the_open_one() {
+    let projects = [("deploy", 10), ("portal", 10), ("producao", 10)];
+    let question = "Qual o prazo do deploy do portal em produção?";
+    let (own, others, block) = shared_search(&projects, vec![asked(question, vec![])]).await;
+    assert_eq!(own, 5, "{block}");
+    assert_eq!(others.iter().sum::<usize>(), 5, "{block}");
+    assert!(others.iter().all(|shown| *shown > 0), "{block}");
+}
+
+/// The call a result gives for the pages it left out works also for a project
+/// whose name others answer to: it is then named by its id.
+#[tokio::test]
+async fn the_call_for_the_pages_left_out_works_for_a_shared_name() {
+    let h = harness(vec![], true).await;
+    let body = "O elevador aguenta muito peso.";
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/monta.md", body).await;
+    for n in 0..9 {
+        let path = format!("notes/n{n}.md");
+        seed_page(&h.wiki, h.ws, h.drafts, &path, body).await;
+        seed_open_project(&h, "oficina", &path, body).await;
+    }
+    seed_open_project(&h, "galpao", "notes/x.md", "Nada.").await;
+    let conn = rusqlite::Connection::open(h._tmp.path().join("db/memory.sqlite")).unwrap();
+    let named = "UPDATE projects SET legacy_name = 'oficina' WHERE name = 'galpao'";
+    assert_eq!(conn.execute(named, []).unwrap(), 1);
+    let id = project_id(&h, "oficina").await.to_string();
+    let question = "Quanto peso o elevador da oficina aguenta?";
+    let script = vec![
+        tool("search", json!({"query": question})),
+        tool("search", json!({"query": question, "project": id})),
+        answer("", vec!["none.md"]),
+    ];
+    let messages = vec![asked(question, vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (_, fake) = question_turn(&h, alice, Some(DRAFTS), messages, script).await;
+    let first = result_of_call(&fake, 0);
+    let call = format!("to see them, with `project` \"{id}\"");
+    assert!(first.contains(&call), "{first}");
+    assert_eq!(first.matches("- default/oficina | ").count(), 5, "{first}");
+    let alone = result_of_call(&fake, 1);
+    assert_eq!(alone.matches("- default/oficina | ").count(), 9, "{alone}");
+}
+
+/// Past the projects one search covers, those left out come with the next one.
+#[tokio::test]
+async fn a_named_project_left_out_comes_with_the_next_search() {
+    let h = harness(vec![], true).await;
+    let names = ["padaria", "oficina", "jardim", "galpao", "escritorio"];
+    let body = "Peso máximo permitido no elevador de carga.";
+    for name in names {
+        seed_open_project(&h, name, "notes/x.md", body).await;
+    }
+    // The open project answers too, so that no search goes on to every project.
+    seed_page(&h.wiki, h.ws, h.drafts, "notes/x.md", body).await;
+    let question = format!(
+        "Peso máximo permitido no elevador de carga em {}?",
+        names.join(", ")
+    );
+    let script = vec![
+        tool("search", json!({"query": question})),
+        tool("search", json!({"query": question, "project": DRAFTS})),
+        answer("", vec!["none.md"]),
+    ];
+    let messages = vec![asked(&question, vec![])];
+    let alice = Asker::Session(&h.alice);
+    let (_, fake) = question_turn(&h, alice, Some(DRAFTS), messages, script).await;
+    let page = "- default/escritorio | notes/x.md";
+    let (first, second) = (result_of_call(&fake, 0), result_of_call(&fake, 1));
+    assert!(!first.contains(page), "{first}");
+    assert!(second.contains(page), "{second}");
+    assert!(!second.contains("not searched"), "{second}");
+    assert!(!second.contains("OTHER projects"), "{second}");
+}
+
+/// A mentioned project whose pages had no room is seen whole when it is asked for.
+#[tokio::test]
+async fn a_mentioned_project_asked_for_alone_is_seen_whole() {
+    let h = harness(vec![], true).await;
+    for name in ["um", "dois"] {
+        for n in 0..12 {
+            seed_open_project(&h, name, &format!("notes/n{n:02}.md"), "shared needle").await;
+        }
+    }
+    let one = json!({"workspace": "default", "project": "dois"});
+    let mut search = one.clone();
+    search["query"] = json!("needle");
+    let script = vec![
+        tool("search", json!({"query": "needle"})),
+        tool("search", search),
+        tool("recent", json!({})),
+        tool("recent", one),
+        answer("", vec!["none.md"]),
+    ];
+    let mentions = vec![at_project("um"), at_project("dois")];
+    let (_, fake) = mention_turn(&h, &h.alice, None, mentions, script).await;
+    for (call, shown) in [(0, 5), (1, 10), (2, 7), (3, 12)] {
+        let block = result_of_call(&fake, call);
+        assert_eq!(block.matches("- default/dois | ").count(), shown, "{block}");
+    }
+}
+
+/// A year is in the name of many pages: alone it does not make one about the
+/// question. With another word of it, the page is read.
+#[tokio::test]
+async fn a_number_alone_does_not_make_a_listed_page_about_the_question() {
+    let h = harness(vec![], true).await;
+    for n in 0..8 {
+        let path = format!("notes/2026-10-1{n}-ata.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "Reuniao sem pauta.").await;
+    }
+    let path = "notes/2026-wombat.md";
+    for with_page in [false, true] {
+        if with_page {
+            seed_page(&h.wiki, h.ws, h.scratch, path, "Foi a Ana.").await;
+        }
+        let script = vec![
+            tool("recent", json!({"folder": "notes"})),
+            answer("", vec!["none.md"]),
+        ];
+        let messages = vec![asked("Quem comprou o wombat em 2026?", vec![])];
+        let alice = Asker::Session(&h.alice);
+        let (events, _) = question_turn(&h, alice, Some("scratch"), messages, script).await;
+        let steps = summaries(&events);
+        let read = steps.iter().filter(|step| step.starts_with("read "));
+        let read: Vec<&String> = read.collect();
+        assert_eq!(read.len(), usize::from(with_page), "{steps:?}");
+        assert!(read.iter().all(|step| step.contains(path)), "{steps:?}");
+    }
+}
+
+/// Only punctuation, only common words, one endless word: the turn answers.
+#[tokio::test]
+async fn an_odd_question_still_ends_in_an_answer() {
+    let h = harness(vec![], true).await;
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/esteira.md", CI_BODY).await;
+    for question in [
+        "?!".to_owned(),
+        "...".to_owned(),
+        "🙂".to_owned(),
+        "e o que é?".to_owned(),
+        "x".repeat(3000),
+        "\"' * ( : NOT".to_owned(),
+        "palavra ".repeat(900),
+    ] {
+        let alice = Asker::Session(&h.alice);
+        let messages = vec![asked(&question, vec![])];
+        let (events, _) =
+            question_turn(&h, alice, Some("scratch"), messages, never_searches()).await;
+        assert!(names(&events).contains(&"answer"), "{events:?}");
+        assert!(!names(&events).contains(&"error"), "{events:?}");
+    }
 }
