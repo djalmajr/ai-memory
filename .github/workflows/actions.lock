@@ -17,6 +17,7 @@ workflows:
         - 'taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df'
     '.github/workflows/codeql.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
+        - 'dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d'
         - 'github/codeql-action@536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
     '.github/workflows/desktop.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'

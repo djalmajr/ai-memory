@@ -6,11 +6,21 @@ name: CodeQL
 # fixtures. Languages, triggers and the weekly schedule match what default
 # setup ran. Rust runs the same code-scanning suite through the CLI so the
 # repository's local model pack is loaded explicitly.
+#
+# Swift needs a macOS runner, which a fork may wait for until the job is
+# cancelled. Set the repository variable CODEQL_SWIFT_PATHS_ONLY to `true` to
+# analyze Swift only in the pull requests that change the macOS companion. The
+# pushes to main and the weekly run always analyze it, and so does the
+# `full-ci` label. Without the variable every pull request does. A pull request
+# analyzed without Swift leaves GitHub's own `CodeQL` check neutral instead of
+# green when there is no new alert, because main has a Swift analysis to compare
+# with and the pull request has none. A new high-severity alert still fails it.
 
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   schedule:
     - cron: "23 4 * * 1"
   workflow_dispatch:
@@ -23,9 +33,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: detect Swift changes
+    runs-on: ubuntu-latest
+    permissions:
+      # `dorny/paths-filter` lists the changed files through the GitHub API.
+      pull-requests: read
+    outputs:
+      # Swift is left out only when the filter answered that nothing of it
+      # changed: a filter that failed has no answer, and Swift runs. It also runs
+      # when the pull request has more files than the API lists (3000).
+      skip: >-
+        ${{ github.event_name == 'pull_request' &&
+        steps.filter.outputs.swift == 'false' &&
+        github.event.pull_request.changed_files < 3000 &&
+        !contains(github.event.pull_request.labels.*.name, 'full-ci') &&
+        '[{"language":"swift"}]' || '[]' }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        if: github.event_name == 'pull_request' && vars.CODEQL_SWIFT_PATHS_ONLY == 'true'
+        continue-on-error: true
+        with:
+          filters: |
+            swift:
+              - 'companions/ai-memory-macos/**'
+
   analyze:
     name: analyze (${{ matrix.language }})
-    runs-on: ${{ matrix.os }}
+    needs: changes
+    # Without the answer of `changes` every language is analyzed.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.language == 'swift' && 'macos-latest' || 'ubuntu-latest' }}
     permissions:
       contents: read
       security-events: write
@@ -33,12 +72,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { language: actions, build-mode: none, os: ubuntu-latest }
-          - { language: javascript-typescript, build-mode: none, os: ubuntu-latest }
-          - { language: python, build-mode: none, os: ubuntu-latest }
-          - { language: rust, build-mode: none, os: ubuntu-latest }
-          - { language: swift, build-mode: manual, os: macos-latest }
+        language: [actions, javascript-typescript, python, rust, swift]
+        exclude: ${{ fromJSON(needs.changes.outputs.skip || '[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,7 +82,7 @@ jobs:
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
-          build-mode: ${{ matrix.build-mode }}
+          build-mode: ${{ matrix.language == 'swift' && 'manual' || 'none' }}
       - name: Build the macOS companion
         if: matrix.language == 'swift'
         run: swift build --package-path companions/ai-memory-macos
