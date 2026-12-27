@@ -3108,7 +3108,8 @@ impl Planning<'_> {
         // The tools that return the text of a page. A list (`recent`, `sessions`)
         // has only names, and a model that first said "no change" often lists and
         // then corrects itself: that one still gets its second chance.
-        let reads_text = |tool: &str| matches!(tool, "read_page" | "search" | "briefing");
+        let reads_text =
+            |tool: &str| matches!(tool, "read_page" | "search" | "search in part" | "briefing");
         let has_text =
             !self.sources.reads.is_empty() || self.calls.iter().any(|(tool, _)| reads_text(tool));
         self.change_from_a_page |=
@@ -4646,6 +4647,11 @@ fn written_pieces(text: &str) -> impl Iterator<Item = Written<'_>> {
             }
             if url {
                 text = text.trim_end_matches('/');
+            } else if let Some((name, number)) = text.rsplit_once('#')
+                && number.chars().all(|one| one.is_ascii_digit())
+            {
+                // The number of an issue: "acme/api#7".
+                text = name;
             }
             let path = text.starts_with(slash)
                 || text.starts_with("~/")
@@ -10173,6 +10179,10 @@ mod tests {
             ("src/main.rs do cadreno...", "caderno"),
             // A repository, whose project has its whole name.
             ("acme/api", "acme-api"),
+            ("acme/api#7", "acme-api"),
+            ("(acme/api#7)", "acme-api"),
+            ("acme/api#7's", "acme-api"),
+            ("src/caderno#7 acme/api#x7 acme/api/x#7", ""),
             ("https://site.dev/acme/api", "acme-api"),
             ("(https://site.dev/acme/api/)'s", "acme-api"),
             (

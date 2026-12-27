@@ -1221,14 +1221,15 @@ and shows apart what it finds elsewhere:
   nor `example.dev`. These do name their projects: `https://example.dev`,
   `default/notebook`, `notebook/garden` when both are projects, and the URL of a
   repository, such as `https://example.com/acme/api` for `acme-api`, also with `.git`,
-  `#…` or `?…` at its end. Every readable project of that name is searched, up to four
-  in all, and the result tells which were left out. The open project has at least five
-  of the ten results and those of the last question share the rest; what one side does
-  not use goes to the other. A project that only the question before names has what is
-  left. A search that passes `project` gives that one all ten results, the open one
-  included, but for the case told below. The projects named and not yet searched in the
-  turn then come apart, with up to three results more in all. When a result leaves out
-  pages it found in a project, it says which call shows them.
+  `#…` or `?…` at its end. So does an issue of it, `acme/api#7`. Every readable project
+  of that name is searched, up to four in all, and the result tells which were left out.
+  The open project has at least five of the ten results and those of the last question
+  share the rest; what one side does not use goes to the other. A project that only the
+  question before names has what is left. A search that passes `project` gives that one
+  all ten results, the open one included, but for the case told below. The projects
+  named and not yet searched in the turn then come apart, with up to three results more
+  in all. When a result leaves out pages it found in a project, it says which call shows
+  them.
 - No page found has at least half of the words that matter in the question or in one
   wording of the search. The other projects the person may read are then searched
   too. An acronym counts as a word that matters, also one of two letters. When it is

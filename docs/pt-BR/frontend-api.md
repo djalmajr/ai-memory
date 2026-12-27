@@ -1205,15 +1205,15 @@ parte o que acha fora dele:
   nomeia `notebook` nem `example.dev`. Estes nomeiam seus projetos:
   `https://example.dev`, `default/notebook`, `notebook/garden` quando os dois são
   projetos, e a URL de um repositório, como `https://example.com/acme/api` para
-  `acme-api`, também com `.git`, `#…` ou `?…` no fim. Todo projeto legível com esse nome
-  é buscado, até quatro no total, e o resultado diz quais ficaram de fora. O projeto
-  aberto fica com pelo menos cinco dos dez resultados, e os da última pergunta dividem o
-  resto; o que um lado não usa vai para o outro. Um projeto que só a pergunta anterior
-  nomeia fica com o que sobrar. A busca que passa `project` dá os dez resultados a esse
-  projeto, inclusive ao aberto, salvo no caso descrito abaixo. Os projetos nomeados e
-  ainda não buscados no turno vêm então à parte, com até três resultados a mais no
-  total. Quando o resultado deixa de fora páginas que achou em um projeto, ele diz qual
-  chamada as mostra.
+  `acme-api`, também com `.git`, `#…` ou `?…` no fim. Uma issue dele, `acme/api#7`,
+  também. Todo projeto legível com esse nome é buscado, até quatro no total, e o
+  resultado diz quais ficaram de fora. O projeto aberto fica com pelo menos cinco dos
+  dez resultados, e os da última pergunta dividem o resto; o que um lado não usa vai
+  para o outro. Um projeto que só a pergunta anterior nomeia fica com o que sobrar. A
+  busca que passa `project` dá os dez resultados a esse projeto, inclusive ao aberto,
+  salvo no caso descrito abaixo. Os projetos nomeados e ainda não buscados no turno vêm
+  então à parte, com até três resultados a mais no total. Quando o resultado deixa de
+  fora páginas que achou em um projeto, ele diz qual chamada as mostra.
 - Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
   em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
   buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando
