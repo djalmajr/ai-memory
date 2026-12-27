@@ -12,8 +12,9 @@ name: CodeQL
 # analyze Swift only in the pull requests that change the macOS companion. The
 # pushes to main and the weekly run always analyze it, and so does the
 # `full-ci` label. Without the variable every pull request does. A pull request
-# analyzed without Swift leaves GitHub's own `CodeQL` check neutral, because main
-# has a Swift analysis to compare with and the pull request has none.
+# analyzed without Swift leaves GitHub's own `CodeQL` check neutral instead of
+# green when there is no new alert, because main has a Swift analysis to compare
+# with and the pull request has none. A new high-severity alert still fails it.
 
 on:
   push:
