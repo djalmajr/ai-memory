@@ -1227,7 +1227,8 @@ and shows apart what it finds elsewhere:
 - No page found has at least half of the words that matter in the question or in one
   wording of the search. The other projects the person may read are then searched
   too. An acronym counts as a word that matters, also one of two letters. When it is
-  spelled like a common word, as in "IT", its capitals tell them apart.
+  spelled like a common word, as in "IT", its capitals tell them apart. So does the
+  capital of a name inside the sentence, as in "What happened in May?".
 
 A project the person may not read is never named, and naming it gives the same
 result as naming one that does not exist. A trusted-proxy caller stays in the

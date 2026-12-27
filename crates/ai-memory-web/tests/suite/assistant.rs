@@ -13581,3 +13581,95 @@ async fn an_odd_question_still_ends_in_an_answer() {
         assert!(!names(&events).contains(&"error"), "{events:?}");
     }
 }
+
+/// A person or a month spelled like a common word is found, with a project open
+/// or not, and whatever the model searched for.
+#[tokio::test]
+async fn a_name_spelled_like_a_common_word_is_found() {
+    let stock = "takes care of the warehouse stock.";
+    let (will, bruno) = (format!("Will {stock}"), format!("Bruno {stock}"));
+    let oven = "May: the oven broke twice.";
+    for (question, query, body) in [
+        ("What does Will own?", "Will own", will.as_str()),
+        ("What does Will own?", "Will responsibilities", &will),
+        ("What happened in May?", "May events", oven),
+        ("What does Bruno own?", "Bruno own", &bruno),
+    ] {
+        for scope in [None, Some("scratch")] {
+            let h = harness(vec![], true).await;
+            seed_page(&h.wiki, h.ws, h.scratch, "notes/p.md", body).await;
+            let script = vec![
+                tool("search", json!({"query": query})),
+                answer("", vec!["none.md"]),
+            ];
+            let messages = vec![asked(question, vec![])];
+            let alice = Asker::Session(&h.alice);
+            let (events, fake) = question_turn(&h, alice, scope, messages, script).await;
+            let steps = summaries(&events);
+            assert!(
+                final_requests(&fake)[0].contains(body),
+                "{scope:?} {steps:?}"
+            );
+        }
+    }
+}
+
+/// A search of every project that finds nothing without its common words is made
+/// again with them: in the same step, and under the same grant.
+#[tokio::test]
+async fn a_wide_search_in_vain_is_made_again_as_it_was_written() {
+    let h = harness(vec![], true).await;
+    let body = "May: the oven broke twice.";
+    seed_page(&h.wiki, h.ws, h.scratch, "notes/oven.md", body).await;
+    let hidden = h.store.writer.get_or_create_project(h.ws, "secret", None);
+    let hidden = hidden.await.unwrap();
+    // Nearer and more than a result holds: counted, they would take every place.
+    for n in 0..12 {
+        let path = format!("notes/hidden-{n}.md");
+        seed_page(&h.wiki, h.ws, hidden, &path, "May").await;
+    }
+    for (who, shown) in [(&h.alice, 1), (&h.root, 10)] {
+        let script = vec![
+            tool("search", json!({"query": "May events"})),
+            answer("", vec!["none.md"]),
+        ];
+        let messages = vec![asked("Anything on the calendar?", vec![])];
+        let (events, fake) = question_turn(&h, Asker::Session(who), None, messages, script).await;
+        let steps = summaries(&events);
+        assert_eq!(steps[0], format!("{shown} results for \"May events\""));
+        assert_eq!(searches(&steps), 1, "{steps:?}");
+        let block = fake.sent_tool_blocks().remove(0);
+        assert_eq!(block.contains("notes/oven.md"), shown == 1, "{block}");
+        assert_eq!(block.contains("notes/hidden-"), shown == 10, "{block}");
+    }
+}
+
+/// A year alone does not make a page that a search showed worth reading. With
+/// another word of the question, it is read.
+#[tokio::test]
+async fn a_number_alone_does_not_make_a_page_found_worth_reading() {
+    let h = harness(vec![], true).await;
+    for n in 0..8 {
+        let path = format!("notes/ata-{n}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, "Reuniao de 2026.").await;
+    }
+    // Its name says nothing of the question: only its text does.
+    let path = "notes/x.md";
+    for with_page in [false, true] {
+        if with_page {
+            seed_page(&h.wiki, h.ws, h.scratch, path, "O wombat de 2026: a Ana.").await;
+        }
+        let script = vec![
+            tool("search", json!({"query": "wombat 2026"})),
+            answer("", vec!["none.md"]),
+        ];
+        let messages = vec![asked("Quem comprou o wombat em 2026?", vec![])];
+        let alice = Asker::Session(&h.alice);
+        let (events, _) = question_turn(&h, alice, Some("scratch"), messages, script).await;
+        let steps = summaries(&events);
+        let read = steps.iter().filter(|step| step.starts_with("read "));
+        let read: Vec<&String> = read.collect();
+        assert_eq!(read.len(), usize::from(with_page), "{steps:?}");
+        assert!(read.iter().all(|step| step.contains(path)), "{steps:?}");
+    }
+}

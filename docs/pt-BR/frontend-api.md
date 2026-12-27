@@ -1211,7 +1211,9 @@ parte o que acha fora dele:
 - Nenhuma página achada tem ao menos metade das palavras que importam na pergunta ou
   em um dos textos da busca. Os outros projetos que a pessoa pode ler também são
   buscados. Uma sigla conta como palavra que importa, também a de duas letras. Quando
-  ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem.
+  ela se escreve como uma palavra comum, caso de "IT", as maiúsculas a distinguem. O
+  mesmo vale para a inicial maiúscula de um nome dentro da frase, como em "What
+  happened in May?".
 
 Um projeto que a pessoa não pode ler nunca é nomeado, e nomeá-lo dá o mesmo resultado
 que nomear um que não existe. Quem chega por proxy confiável fica no projeto da

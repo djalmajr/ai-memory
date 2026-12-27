@@ -1542,10 +1542,7 @@ impl SourceRegistry {
     /// question, most shared words first.
     fn unread_about(&self, question: &str) -> Vec<SeenPage> {
         let asked = folded_words(&content_words(question).join(" "));
-        // A year or a number is in the names of many pages that have nothing to
-        // do with the question: it needs another word beside it.
-        let digits = |word: &String| word.chars().all(char::is_numeric);
-        let telling: Vec<String> = asked.iter().filter(|word| !digits(word)).cloned().collect();
+        let telling = without_numbers(&asked);
         let mut about: Vec<(usize, &SeenPage)> = self
             .seen
             .iter()
@@ -1565,16 +1562,17 @@ impl SourceRegistry {
     /// The unread pages a search showed with a word of `asked` in their name or
     /// in the piece of text shown, those with most of the words first.
     fn unread_with(&self, asked: &[String]) -> Vec<SeenPage> {
+        let telling = without_numbers(asked);
         let mut with: Vec<(usize, &SeenPage)> = self
             .seen
             .iter()
             .filter(|page| !self.is_read(page))
             .filter_map(|page| {
                 let excerpt = page.excerpt.as_deref()?;
-                let text = format!("{} {} {excerpt}", page.title, page.path);
-                Some((words_in(asked, &sorted_words(&text)), page))
+                let text = sorted_words(&format!("{} {} {excerpt}", page.title, page.path));
+                let tells = words_in(&telling, &text) > 0;
+                tells.then(|| (words_in(asked, &text), page))
             })
-            .filter(|(shared, _)| *shared > 0)
             .collect();
         with.sort_by_key(|(shared, _)| std::cmp::Reverse(*shared));
         with.into_iter().map(|(_, page)| page.clone()).collect()
@@ -4637,8 +4635,20 @@ fn in_capitals(word: &str) -> bool {
     word.chars().any(char::is_uppercase) && !word.chars().any(char::is_lowercase)
 }
 
+/// Whether each word of a sentence begins with a capital that tells a name from
+/// a common word, as "May" and "Will": not the first one, nor any when no word
+/// begins with a small letter, as in a title.
+fn name_capitals(sentence: &[&str]) -> Vec<bool> {
+    let begins = |word: &str, is: fn(char) -> bool| {
+        word.chars().find(|c| c.is_alphanumeric()).is_some_and(is)
+    };
+    let tells = sentence.iter().any(|word| begins(word, char::is_lowercase));
+    let named = |(at, word): (usize, &&str)| tells && at > 0 && begins(word, char::is_uppercase);
+    sentence.iter().enumerate().map(named).collect()
+}
+
 /// The words of `text` that say what it is about, as written and each once: not
-/// the common ones, unless they are written as an acronym, nor a letter that is
+/// the common ones, unless they are written as an acronym or a name, nor a letter that is
 /// not a capital, as in the C language.
 ///
 /// "IT" and "it" are one word to the search, and only the capitals tell them
@@ -4651,7 +4661,8 @@ fn content_words(text: &str) -> Vec<String> {
     for sentence in text.split(['.', '!', '?', ';', '\n']) {
         let said = surface_words(sentence);
         let tells = mixed(sentence) || said.len() < 3 && mixed(text);
-        for word in said {
+        let names = name_capitals(&said.iter().map(String::as_str).collect::<Vec<_>>());
+        for (word, name) in said.into_iter().zip(names) {
             let folded = folded_words(&word).concat();
             let acronym = tells && in_capitals(&word);
             let one_letter =
@@ -4660,7 +4671,7 @@ fn content_words(text: &str) -> Vec<String> {
             let says = if one_letter {
                 acronym && !common
             } else {
-                acronym || !common
+                acronym || name || !common
             };
             if says && !folded.is_empty() && known.insert(folded) {
                 words.push(word);
@@ -4673,7 +4684,9 @@ fn content_words(text: &str) -> Vec<String> {
 /// What the engine searches for `question`, one text or more: its words that
 /// matter, or all of them when none does, so that the question itself is always
 /// searched. A long one takes several texts, and past [`SEARCH_QUERIES`] it is
-/// the middle that is left out: the start and the end say what is asked. A
+/// the middle that is left out: the start and the end say what is asked. A name
+/// spelled like a common word has a text of its own, because the store ignores
+/// such a word beside others. A
 /// question may only be understood with the one before it, so the last text has
 /// the words of both, half of the room for each.
 fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
@@ -4715,9 +4728,15 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     if texts.is_empty() {
         texts.push(question.to_owned());
     }
-    let room = 1 + SEARCH_QUERIES - usize::from(!before.is_empty());
+    let common = |word: &&String| listed(COMMON_WORDS, &folded(word));
+    let names: Vec<String> = content.iter().filter(common).cloned().collect();
+    let named = !names.is_empty() && names.len() < content.len();
+    let room = 1 + SEARCH_QUERIES - usize::from(!before.is_empty()) - usize::from(named);
     if texts.len() > room {
         texts.drain(1..=texts.len() - room);
+    }
+    if named {
+        texts.push(fitting(&names, SEARCH_WORDING_CHARS).0);
     }
     if !before.is_empty() {
         let half = SEARCH_WORDING_CHARS / 2;
@@ -4736,20 +4755,31 @@ fn without_common_words(wording: &str) -> String {
         return wording.to_owned();
     }
     let mixed = wording.chars().any(char::is_lowercase);
-    let common = |word: &str| {
+    let common = |word: &str, name: bool| {
         let folded = folded_words(word);
-        let acronym = mixed && in_capitals(word) && surface_words(word).concat().len() > 1;
-        matches!(folded.as_slice(), [only] if !acronym && listed(COMMON_WORDS, only))
+        let long = surface_words(word).concat().len() > 1;
+        let told = long && (name || mixed && in_capitals(word));
+        matches!(folded.as_slice(), [only] if !told && listed(COMMON_WORDS, only))
     };
-    let kept: Vec<&str> = wording
-        .split_whitespace()
-        .filter(|word| !common(word))
+    let words: Vec<&str> = wording.split_whitespace().collect();
+    let kept: Vec<&str> = words
+        .split_inclusive(|word| word.ends_with(['.', '!', '?', ';']))
+        .flat_map(|sentence| sentence.iter().zip(name_capitals(sentence)))
+        .filter(|(word, name)| !common(word, *name))
+        .map(|(word, _)| *word)
         .collect();
     if kept.is_empty() {
         wording.to_owned()
     } else {
         kept.join(" ")
     }
+}
+
+/// The words that are not only digits. A year or a number is in many pages that
+/// have nothing to do with the question: it needs another word beside it.
+fn without_numbers(words: &[String]) -> Vec<String> {
+    let number = |word: &String| word.chars().all(char::is_numeric);
+    words.iter().filter(|word| !number(word)).cloned().collect()
 }
 
 /// The folded words of `text`, in order and each once, as [`words_in`] takes them.
@@ -8439,18 +8469,19 @@ async fn search_everywhere(
         .map(|wording| without_common_words(wording))
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    // One more than shown, to know whether the result is whole.
-    let mut hits = crate::recall::search_everywhere(
-        state,
-        &words,
-        asked.embedded,
-        SEARCH_LIMIT + 1,
-        ctx.caller,
-        excluded,
-    )
-    .await
-    .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
-    .ok()?;
+    let search = async |words: &[&str]| {
+        // One more than shown, to know whether the result is whole.
+        let limit = SEARCH_LIMIT + 1;
+        crate::recall::search_everywhere(state, words, asked.embedded, limit, ctx.caller, excluded)
+            .await
+            .map_err(|e| tracing::warn!(error = %e, "assistant global search failed"))
+            .ok()
+    };
+    let mut hits = search(&words).await?;
+    // What was left out may be the name that the page has.
+    if hits.is_empty() && words != asked.wordings {
+        hits = search(asked.wordings).await?;
+    }
     let whole = hits.len() <= SEARCH_LIMIT;
     hits.truncate(SEARCH_LIMIT);
     sources.searches.push(format!(
@@ -9628,6 +9659,13 @@ mod tests {
             // A short sentence is told by the rest of the text.
             ("Fale do forno. E IT?", "Fale forno IT"),
             ("E IT?", ""),
+            // So does the capital of a name, but not the one that opens a
+            // sentence, nor in a title.
+            ("What happened in May?", "happened May"),
+            ("What does Will own?", "Will own"),
+            ("May the oven stay open? Will it?", "oven stay open"),
+            ("What Happened In May?", "Happened"),
+            ("WHAT HAPPENED IN MAY?", "HAPPENED"),
             // One letter only as a capital.
             ("Como compilar C e R? E a d'água", "compilar C R agua"),
         ] {
@@ -9657,6 +9695,12 @@ mod tests {
             engine_wordings("E o prazo?", before),
             ["prazo", "contrato prazo"]
         );
+        // The store ignores a common word beside others, but not alone.
+        assert_eq!(
+            engine_wordings("What does Will own?", ""),
+            ["Will own", "Will"]
+        );
+        assert_eq!(engine_wordings("E o do Will?", ""), ["Will"]);
         // A long question before does not push the words of this one out.
         let long = "cacto vaso estufa ".repeat(3)
             + &(0..200).map(|n| format!("planta{n} ")).collect::<String>();
@@ -9805,6 +9849,10 @@ mod tests {
             ("como é", "como é"),
             ("who runs the IT and it OS", "runs IT OS"),
             ("the CI", "CI"),
+            ("what happened in May", "happened May"),
+            ("the oven. May it open", "oven. open"),
+            ("What Happened In May", "Happened"),
+            ("May events", "events"),
             ("prazo NOT de entrega", "prazo NOT de entrega"),
             ("\"prazo de entrega\"", "\"prazo de entrega\""),
         ] {
