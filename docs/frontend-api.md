@@ -1249,6 +1249,15 @@ of the other projects the person may read come apart: they have the places that 
 does not fill, and at least five. A mention, an id, a project already searched in the
 turn and a trusted-proxy caller keep that search in the project alone.
 
+When a search of one project alone answers, the server also searches that project
+with the words of the question, once per project per turn, and shows up to five
+pages the search did not show, apart, under their own line. The results of the
+search keep their order, the step still counts only them, and a trusted-proxy
+caller gets no such part. A search over every
+project does the same: the words of the question are looked for in every
+project the person may read, once per turn, and up to five pages the first
+search did not show come apart under the same line.
+
 A search of every project looks for each wording as it was written, and those results
 come first. When a wording has common words, such as "how" or "the", the server also
 searches without them and adds up to five pages that the first search did not show.

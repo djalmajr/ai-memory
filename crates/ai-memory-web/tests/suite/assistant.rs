@@ -9162,13 +9162,27 @@ async fn the_step_limit_cites_both_pages_at_one_path() {
     script.extend((0..6).map(|n| tool("search", json!({"query": format!("zebra{n}")}))));
     let events = scripted_turn(&h, &h.alice, None, &FakeLlm::new(script)).await;
     let answer = answer_event(&events);
-    let projects: Vec<&str> = answer["citations"]
+    let citations: Vec<(&str, &str)> = answer["citations"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|citation| citation["project"].as_str().unwrap())
+        .map(|citation| {
+            (
+                citation["project"].as_str().unwrap(),
+                citation["path"].as_str().unwrap(),
+            )
+        })
         .collect();
-    assert_eq!(projects, ["scratch", DRAFTS]);
+    // Both projects at the one path, and then `notes/topic.md`, shown by
+    // the first search from the words of the question and read for it.
+    assert_eq!(
+        citations,
+        [
+            ("scratch", "notes/same.md"),
+            (DRAFTS, "notes/same.md"),
+            ("scratch", "notes/topic.md"),
+        ]
+    );
 }
 
 /// Two pages whose names share a word with the question of [`turn_body`], so
@@ -9317,9 +9331,10 @@ async fn deciding_again_fits_in_the_step_budget() {
         script.push(search(9));
         let fake = FakeLlm::new(script);
         let events = scripted_turn(&h, &h.alice, None, &fake).await;
-        // Eight, and two of the engine that take none of them: its search after the
-        // first one in vain, and the page that search showed.
-        assert_eq!(summaries(&events).len(), 10);
+        // Eight, and one of the engine that takes none of them: the page
+        // that the first search showed from the words of the question, so
+        // the engine does not search again in vain.
+        assert_eq!(summaries(&events).len(), 9);
         assert_eq!(asked_again(&fake), asked);
         assert_eq!(fake.call_count(), 7);
         assert!(!names(&events).contains(&"error"), "{events:?}");
@@ -9498,9 +9513,12 @@ async fn pages_named_as_the_steps_run_out_have_the_two_reads() {
         looking(2),
     ]);
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
+    // The search over every project also shows `notes/topic.md` from the
+    // words of the question, so the reads by title reach the sixth page
+    // too; the two named ones still come.
     assert_eq!(
         reads_of(&events),
-        (5, drawers[..2].iter().map(ToString::to_string).collect())
+        (6, drawers[..2].iter().map(ToString::to_string).collect())
     );
     assert_eq!(cited_paths(&events), Vec::<String>::new());
     assert!(final_requests(&fake)[0].contains("ran out of steps"));
@@ -9711,10 +9729,11 @@ async fn a_page_in_other_words_is_found_across_every_project() {
     let events = parse_sse(&outcome.text);
     let steps = summaries(&events);
     // The words of the person alone: two wordings, each embedded once, and none
-    // for the search without the common words.
+    // for the search without the common words. The part from the words of
+    // the question embeds them once more.
     let searched = "results for \"multimídia\", \"o que temos de multimídia\"";
     assert!(steps[0].ends_with(searched), "{steps:?}");
-    assert_eq!(embedder.queries.load(Ordering::SeqCst), 2);
+    assert_eq!(embedder.queries.load(Ordering::SeqCst), 4);
     assert!(fake.sent_tool_blocks()[0].contains(MEDIA));
     assert_eq!(answer_event(&events)["citations"][0]["path"], MEDIA);
 }
@@ -9760,9 +9779,9 @@ async fn a_search_by_meaning_stays_inside_the_grant() {
         for hidden in ["oculta", "secret", "_profile", "others may exist"] {
             assert!(!block.contains(hidden), "{hidden}: {block}");
         }
-        // One readable page has a vector, and the count says no more.
-        let shown = block.lines().filter(|line| line.starts_with("- ")).count();
-        assert_eq!(shown, 1, "{block}");
+        // One readable page has a vector, and the count says no more. The
+        // part from the words of the question, apart, is not counted here.
+        assert_eq!(main_and_extra(&block).0.len(), 1, "{block}");
         assert!(step.contains("1 "), "{step}");
         // The controls: root reads the project, and Walt their own profile.
         let (block, _) = search(&h.root).await;
@@ -9853,8 +9872,15 @@ async fn one_search_takes_several_wordings() {
                 args[key] = value.clone();
             }
             let (block, steps) = one_call(&h, &h.alice, None, "search", args).await;
-            // Not the titles that come after few results.
-            let found = block.split("by title only").next().unwrap();
+            // Not the part from the words of the question, nor the titles
+            // that come after few results.
+            let found = block
+                .split("from the words of the question")
+                .next()
+                .unwrap()
+                .split("by title only")
+                .next()
+                .unwrap();
             let paths: Vec<String> = found
                 .lines()
                 .filter(|line| line.starts_with("- "))
@@ -9918,10 +9944,9 @@ async fn several_wordings_keep_the_step_and_result_limits() {
     let events = scripted_turn(&h, &h.alice, None, &fake).await;
     assert_eq!(fake.recorded_requests().len(), 8);
     let block = &fake.sent_tool_blocks()[0];
-    let shown: Vec<&str> = block
-        .lines()
-        .filter(|line| line.starts_with("- "))
-        .collect();
+    // The ten of the search, apart from the part from the words of the
+    // question, which adds `notes/topic.md`.
+    let shown = main_and_extra(block).0;
     assert_eq!(shown.len(), 10, "{block}");
     for word in words {
         assert!(
@@ -10367,9 +10392,11 @@ async fn the_reranker_orders_a_search_inside_one_project() {
         };
         recall_turn(&h, &h.alice, Some(("default", "scratch")), &fake, recall).await;
         let block = fake.sent_tool_blocks().remove(0);
-        let pages = block.lines().filter(|line| line.starts_with("- "));
-        pages
-            .map(|line| line.split(" | ").nth(1).unwrap().to_owned())
+        // The ten of the search: the part from the words of the question,
+        // which adds `notes/topic.md`, comes apart and is not counted here.
+        let (main, _) = main_and_extra(&block);
+        main.iter()
+            .map(|page| page.split(" | ").nth(1).unwrap().to_owned())
             .collect::<Vec<String>>()
     };
     let fused = search(None).await;
@@ -13646,7 +13673,9 @@ async fn common_words_do_not_hide_the_page_in_a_wide_search() {
     seed_common_and_rare(&h, "jardim", 1).await;
     let args = json!({"query": COMMON_QUERY});
     let block = one_call(&h, &h.alice, None, "search", args).await.0;
-    let shown = shown_pages(&block);
+    // The results of the search, apart from the part from the words of
+    // the question, which adds `notes/topic.md`.
+    let shown = main_and_extra(&block).0;
     assert_eq!(shown.len(), 11, "{block}");
     assert_eq!(shown[10], "default/jardim | notes/rega-00.md", "{block}");
 }
@@ -13707,7 +13736,9 @@ async fn a_wide_search_adds_at_most_five_pages() {
         seeded = rare;
         let args = json!({"query": query});
         let block = one_call(&h, &h.alice, None, "search", args).await.0;
-        let shown = shown_pages(&block);
+        // The results of the search, apart from the part from the words of
+        // the question, which adds `notes/topic.md`.
+        let shown = main_and_extra(&block).0;
         let (first, last) = shown.split_at(common);
         assert!(
             first.iter().all(|page| page.contains("como-se-")),
@@ -13726,7 +13757,7 @@ async fn a_wide_search_adds_at_most_five_pages() {
         }
         let args = json!({"query": "quem da IT"});
         let block = one_call(&h, &h.alice, None, "search", args).await.0;
-        assert_eq!(shown_pages(&block).len(), added, "{block}");
+        assert_eq!(main_and_extra(&block).0.len(), added, "{block}");
         let more = block.contains("only the best matches");
         assert_eq!(more, pages > added, "{block}");
     }
@@ -13929,7 +13960,9 @@ async fn a_failed_search_without_common_words_keeps_the_first_results() {
         one_call(&h, &h.alice, None, "search", args).await.0
     };
     let block = search().await;
-    let mut shown = shown_pages(&block);
+    // The ten of the search, apart from the part from the words of the
+    // question, which adds `notes/topic.md`.
+    let mut shown = main_and_extra(&block).0;
     assert_eq!(shown.len(), 5, "{block}");
     assert!(!block.contains("only the best matches"), "{block}");
     // The control: both searches answered, and the second added its page.
@@ -13939,7 +13972,7 @@ async fn a_failed_search_without_common_words_keeps_the_first_results() {
     let broken = "UPDATE pages SET path = '../sala.md' WHERE path = 'notes/sala.md'";
     assert_eq!(conn.execute(broken, []).unwrap(), 1);
     let block = search().await;
-    assert_eq!(shown_pages(&block), shown, "{block}");
+    assert_eq!(main_and_extra(&block).0, shown, "{block}");
     assert!(block.contains("only the best matches"), "{block}");
 }
 
@@ -14058,12 +14091,26 @@ async fn a_search_in_vain_is_tried_with_the_words_of_the_person() {
         (summaries(&events), fake)
     };
     let (steps, fake) = turn("O que o Raul prefere?").await;
-    let searched = "1 results for \"Raul prefere\", \"O que o Raul prefere\"";
-    assert_eq!(steps[1], searched, "{steps:?}");
+    // The search over every project already shows the page from the words
+    // of the question, so it is read at once and no retry is needed.
+    assert!(
+        steps[0].starts_with("0 results for \"xerus contact\""),
+        "{steps:?}"
+    );
+    assert!(steps[1].starts_with("read notes/raul.md"), "{steps:?}");
     assert!(result_of_call(&fake, 0).contains("notes/raul.md"));
     assert!(final_requests(&fake)[0].contains("bilhete na porta"));
-    // Nothing there either: it is not tried again.
-    let (steps, _) = turn("Quem comprou o wombat?").await;
+    // Nothing there either: it is not tried again. In a fresh harness,
+    // where the words of the question find nothing either.
+    let h2 = harness(vec![], true).await;
+    let script = vec![
+        tool("search", json!({"query": "xerus contact"})),
+        answer("", vec!["none.md"]),
+    ];
+    let alice = Asker::Session(&h2.alice);
+    let messages = vec![asked("Quem comprou o wombat?", vec![])];
+    let (events, _) = question_turn(&h2, alice, None, messages, script).await;
+    let steps = summaries(&events);
     assert_eq!(searches(&steps), 2, "{steps:?}");
     // The control: a search that found something stands alone.
     let script = vec![
@@ -14813,7 +14860,9 @@ async fn the_wide_search_without_common_words_stays_inside_the_grant() {
     for (who, readable) in [(&h.alice, true), (&h.root, false)] {
         let args = json!({"query": COMMON_QUERY});
         let (block, steps) = one_call(&h, who, None, "search", args).await;
-        let shown = shown_pages(&block);
+        // The results of the search, apart from the part from the words of
+        // the question, which adds `notes/topic.md`.
+        let shown = main_and_extra(&block).0;
         let added = &shown[10..];
         assert_eq!(added.len(), if readable { 1 } else { 5 }, "{block}");
         let page = if readable {
@@ -14854,4 +14903,586 @@ async fn a_number_alone_does_not_make_a_page_found_worth_reading() {
         assert_eq!(read.len(), usize::from(with_page), "{steps:?}");
         assert!(read.iter().all(|step| step.contains(path)), "{steps:?}");
     }
+}
+
+/// The question whose answer the model's wordings miss, and the wordings of
+/// those: only the common words of the old pages, which fill the ten.
+const QUESTION_ONLY: &str = "Que versão está no ar em notas.lumiar.dev?";
+const MODEL_WORDINGS: &str =
+    r#"{"query": "deploy production", "queries": ["release version", "deploy release"]}"#;
+
+/// Twelve pages of only the model's words. With `current`, the page the
+/// question alone finds, in the same project.
+async fn seed_old_and_current(h: &Harness, current: bool) {
+    for n in 0..12 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("notes/antiga-{n:02}.md"),
+            "Deploy em production, em produção. Release version publicada. \
+             Version de production, deploy, release.",
+        )
+        .await;
+    }
+    if current {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            "status/hoje.md",
+            "No ar em notas.lumiar.dev: versão 7.4, desde 12/12.",
+        )
+        .await;
+    }
+}
+
+/// The ten of today and, apart, those from the words of the question: the
+/// `default/scratch | path` of each, in order.
+fn main_and_extra(block: &str) -> (Vec<String>, Option<Vec<String>>) {
+    let (main, extra) = match block.split_once("\n\nfrom the words of the question:\n") {
+        Some((main, extra)) => (main, Some(extra)),
+        None => (block, None),
+    };
+    (shown_pages(main), extra.map(shown_pages))
+}
+
+fn model_wordings_args() -> Value {
+    serde_json::from_str(MODEL_WORDINGS).unwrap()
+}
+
+/// The words of the question find the page the wordings of the model missed,
+/// apart, and the ten of today keep their order and their places.
+#[tokio::test]
+async fn the_question_finds_the_page_the_models_wordings_missed() {
+    let h = harness(vec![], true).await;
+    seed_old_and_current(&h, true).await;
+    let script = vec![
+        tool("search", model_wordings_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    let (main, extra) = main_and_extra(&block);
+    assert_eq!(main.len(), 10, "{block}");
+    assert!(
+        main.iter().all(|page| page.contains("notes/antiga-")),
+        "{block}"
+    );
+    assert!(
+        !main.iter().any(|page| page.contains("status/hoje.md")),
+        "{block}"
+    );
+    // The page the question alone finds comes first, apart; the rest of
+    // the part holds only pages the ten did not show.
+    let extra = extra.expect("the question found a page apart");
+    assert_eq!(
+        extra.first(),
+        Some(&"default/scratch | status/hoje.md".to_string()),
+        "{block}"
+    );
+    assert!(extra.len() <= 5, "{block}");
+    assert!(extra.iter().all(|page| !main.contains(page)), "{block}");
+    // The step counts only the ten of today.
+    assert!(
+        summaries(&events)[0].starts_with("10 results for \"deploy production\""),
+        "{:?}",
+        summaries(&events)
+    );
+}
+
+/// A page already among the ten is not shown again from the words of the
+/// question.
+#[tokio::test]
+async fn a_page_already_among_the_ten_is_not_repeated_from_the_question() {
+    let h = harness(vec![], true).await;
+    for n in 0..3 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("notes/antiga-{n}.md"),
+            "Deploy em production, em produção. Release version publicada.",
+        )
+        .await;
+    }
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.scratch,
+        "status/hoje.md",
+        "No ar em notas.lumiar.dev: versão 7.4. Deploy em production, release version.",
+    )
+    .await;
+    let script = vec![
+        tool("search", model_wordings_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    assert_eq!(block.matches("status/hoje.md").count(), 1, "{block}");
+    assert!(
+        !block.contains("from the words of the question:"),
+        "{block}"
+    );
+    assert!(
+        summaries(&events)[0].starts_with("4 results for"),
+        "{block}"
+    );
+}
+
+/// More than five pages from the words of the question: five come, apart.
+#[tokio::test]
+async fn the_question_adds_at_most_five_pages() {
+    let h = harness(vec![], true).await;
+    seed_old_and_current(&h, false).await;
+    for n in 0..7 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("status/nova-{n}.md"),
+            "No ar em notas.lumiar.dev: versão 7.4, desde 12/12.",
+        )
+        .await;
+    }
+    let script = vec![
+        tool("search", model_wordings_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    let (main, extra) = main_and_extra(&block);
+    assert_eq!(main.len(), 10, "{block}");
+    assert!(
+        main.iter().all(|page| page.contains("notes/antiga-")),
+        "{block}"
+    );
+    let extra = extra.expect("the question found pages apart");
+    assert_eq!(extra.len(), 5, "{block}");
+    assert!(
+        extra.iter().all(|page| page.contains("status/nova-")),
+        "{block}"
+    );
+    assert!(
+        summaries(&events)[0].starts_with("10 results for"),
+        "{block}"
+    );
+}
+
+/// A second search of the same project in the same turn does not repeat the
+/// part from the words of the question.
+#[tokio::test]
+async fn the_question_is_looked_up_once_per_project_per_turn() {
+    let h = harness(vec![], true).await;
+    seed_old_and_current(&h, true).await;
+    let mut second = model_wordings_args();
+    second["queries"] = json!(["release version"]);
+    let script = vec![
+        tool("search", model_wordings_args()),
+        tool("search", second),
+        answer("", vec!["status/hoje.md"]),
+    ];
+    let (_, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    // The last message of each request: the result of that call. Earlier
+    // results are repeated in the history of later requests.
+    let requests = fake.recorded_requests();
+    let last = |n: usize| requests[n].messages.last().unwrap().content.clone();
+    let first = last(1);
+    let second = last(2);
+    assert!(first.contains("from the words of the question:"), "{first}");
+    assert!(
+        !second.contains("from the words of the question:"),
+        "{second}"
+    );
+    let (main, _) = main_and_extra(&second);
+    assert_eq!(main.len(), 10, "{second}");
+}
+
+/// A page the person may not read is not shown from the words of the question,
+/// and the step and the text stay as in a project where it does not exist.
+#[tokio::test]
+async fn an_unreadable_page_is_not_shown_from_the_question() {
+    let run = async |with_secret: bool| {
+        let h = harness(vec![], true).await;
+        seed_old_and_current(&h, false).await;
+        if with_secret {
+            let secret = h
+                .store
+                .writer
+                .get_or_create_project(h.ws, "secret", None)
+                .await
+                .unwrap();
+            seed_page(
+                &h.wiki,
+                h.ws,
+                secret,
+                "status/hoje.md",
+                "No ar em notas.lumiar.dev: versão 7.4, desde 12/12.",
+            )
+            .await;
+        }
+        let script = vec![
+            tool("search", model_wordings_args()),
+            answer("", vec!["none.md"]),
+        ];
+        let (events, fake) = question_turn(
+            &h,
+            Asker::Session(&h.alice),
+            Some("scratch"),
+            vec![asked(QUESTION_ONLY, vec![])],
+            script,
+        )
+        .await;
+        (fake.sent_tool_blocks().remove(0), summaries(&events))
+    };
+    let (with_secret, without) = (run(true).await, run(false).await);
+    assert!(
+        !with_secret.0.contains("status/hoje.md"),
+        "{}",
+        with_secret.0
+    );
+    assert_eq!(with_secret, without);
+}
+
+/// A proxy call keeps the result as it was: no part from the words of the
+/// question.
+#[tokio::test]
+async fn a_proxy_search_does_not_add_pages_from_the_question() {
+    let h = harness(vec![], true).await;
+    seed_old_and_current(&h, true).await;
+    let mut args = model_wordings_args();
+    args["workspace"] = json!("default");
+    args["project"] = json!("scratch");
+    let script = vec![tool("search", args), answer("", vec!["none.md"])];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Proxy,
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    assert!(
+        !block.contains("from the words of the question:"),
+        "{block}"
+    );
+    assert!(!block.contains("status/hoje.md"), "{block}");
+    let (main, extra) = main_and_extra(&block);
+    assert_eq!(main.len(), 10, "{block}");
+    assert_eq!(extra, None);
+    assert!(
+        summaries(&events)[0].starts_with("10 results for"),
+        "{block}"
+    );
+}
+
+/// Twelve pages of only the model's words in `scratch`, and, when `current`,
+/// the page the question alone finds, in `drafts`.
+async fn seed_everywhere_old_and_current(h: &Harness, current: bool) {
+    for n in 0..12 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("notes/antiga-{n:02}.md"),
+            "Deploy em production, em produção. Release version publicada. \
+             Version de production, deploy, release.",
+        )
+        .await;
+    }
+    if current {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.drafts,
+            "status/hoje.md",
+            "No ar em notas.lumiar.dev: versão 7.4, desde 12/12.",
+        )
+        .await;
+    }
+}
+
+fn everywhere_args() -> Value {
+    json!({"query": "deploy production", "queries": ["release version"], "all_projects": true})
+}
+
+/// A search over every project: the words of the question find the page the
+/// wordings of the model missed, apart, and the results of before stay the
+/// same.
+#[tokio::test]
+async fn a_search_over_every_project_adds_the_page_from_the_question() {
+    let h = harness(vec![], true).await;
+    seed_everywhere_old_and_current(&h, true).await;
+    let script = vec![
+        tool("search", everywhere_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    let (main, extra) = main_and_extra(&block);
+    assert_eq!(main.len(), 10, "{block}");
+    assert!(
+        main.iter().all(|page| page.contains("notes/antiga-")),
+        "{block}"
+    );
+    let extra = extra.expect("the question found a page apart");
+    assert_eq!(
+        extra.first(),
+        Some(&"default/drafts | status/hoje.md".to_string()),
+        "{block}"
+    );
+    assert!(extra.len() <= 5, "{block}");
+    assert!(extra.iter().all(|page| !main.contains(page)), "{block}");
+    // The step counts only the ten of before.
+    assert!(
+        summaries(&events)[0].starts_with("10 results for \"deploy production\""),
+        "{:?}",
+        summaries(&events)
+    );
+}
+
+/// A page already listed is not repeated from the words of the question
+/// over every project, and at most five come apart.
+#[tokio::test]
+async fn a_search_over_every_project_does_not_repeat_or_pass_five() {
+    // Already listed: the page has the words of both searches.
+    let h = harness(vec![], true).await;
+    for n in 0..3 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("notes/antiga-{n}.md"),
+            "Deploy em production, em produção. Release version publicada.",
+        )
+        .await;
+    }
+    seed_page(
+        &h.wiki,
+        h.ws,
+        h.drafts,
+        "status/hoje.md",
+        "No ar em notas.lumiar.dev: versão 7.4. Deploy em production, release version.",
+    )
+    .await;
+    let script = vec![
+        tool("search", everywhere_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    assert_eq!(block.matches("status/hoje.md").count(), 1, "{block}");
+    assert!(
+        !block.contains("from the words of the question:"),
+        "{block}"
+    );
+    // The page drafts already has, `notes/draft.md`, also has "version".
+    assert!(
+        summaries(&events)[0].starts_with("5 results for"),
+        "{block}"
+    );
+
+    // More than five from the question: five come, apart.
+    let h = harness(vec![], true).await;
+    seed_everywhere_old_and_current(&h, false).await;
+    for n in 0..7 {
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.drafts,
+            &format!("status/nova-{n}.md"),
+            "No ar em notas.lumiar.dev: versão 7.4, desde 12/12.",
+        )
+        .await;
+    }
+    let script = vec![
+        tool("search", everywhere_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    let (main, extra) = main_and_extra(&block);
+    assert_eq!(main.len(), 10, "{block}");
+    assert!(
+        main.iter().all(|page| page.contains("notes/antiga-")),
+        "{block}"
+    );
+    let extra = extra.expect("the question found pages apart");
+    assert_eq!(extra.len(), 5, "{block}");
+    assert!(
+        extra.iter().all(|page| page.contains("status/nova-")),
+        "{block}"
+    );
+    assert!(
+        summaries(&events)[0].starts_with("10 results for"),
+        "{block}"
+    );
+}
+
+/// A second search over every project in the same turn does not repeat the
+/// part from the words of the question.
+#[tokio::test]
+async fn a_search_over_every_project_looks_up_the_question_once() {
+    let h = harness(vec![], true).await;
+    seed_everywhere_old_and_current(&h, true).await;
+    let mut second = everywhere_args();
+    second["queries"] = json!(["deploy release"]);
+    let script = vec![
+        tool("search", everywhere_args()),
+        tool("search", second),
+        answer("", vec!["status/hoje.md"]),
+    ];
+    let (_, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    // The last message of each request: the result of that call.
+    let requests = fake.recorded_requests();
+    let last = |n: usize| requests[n].messages.last().unwrap().content.clone();
+    let first = last(1);
+    let second = last(2);
+    assert!(first.contains("from the words of the question:"), "{first}");
+    assert!(
+        !second.contains("from the words of the question:"),
+        "{second}"
+    );
+    let (main, _) = main_and_extra(&second);
+    assert_eq!(main.len(), 10, "{second}");
+}
+
+/// A page of a project the person may not read is not shown from the words
+/// of the question over every project, and the step and the text stay as
+/// when it does not exist.
+#[tokio::test]
+async fn an_unreadable_project_adds_nothing_from_the_question() {
+    let run = async |with_secret: bool| {
+        let h = harness(vec![], true).await;
+        seed_everywhere_old_and_current(&h, false).await;
+        if with_secret {
+            let secret = h
+                .store
+                .writer
+                .get_or_create_project(h.ws, "secret", None)
+                .await
+                .unwrap();
+            seed_page(
+                &h.wiki,
+                h.ws,
+                secret,
+                "status/hoje.md",
+                "No ar em notas.lumiar.dev: versão 7.4, desde 12/12.",
+            )
+            .await;
+        }
+        let script = vec![
+            tool("search", everywhere_args()),
+            answer("", vec!["none.md"]),
+        ];
+        let (events, fake) = question_turn(
+            &h,
+            Asker::Session(&h.alice),
+            Some("scratch"),
+            vec![asked(QUESTION_ONLY, vec![])],
+            script,
+        )
+        .await;
+        (fake.sent_tool_blocks().remove(0), summaries(&events))
+    };
+    let (with_secret, without) = (run(true).await, run(false).await);
+    assert!(
+        !with_secret.0.contains("status/hoje.md"),
+        "{}",
+        with_secret.0
+    );
+    assert_eq!(with_secret, without);
+}
+
+/// A proxy search over every project keeps the refusal of the base: no part
+/// from the words of the question.
+#[tokio::test]
+async fn a_proxy_search_over_every_project_is_refused_as_before() {
+    let h = harness(vec![], true).await;
+    seed_everywhere_old_and_current(&h, true).await;
+    let script = vec![
+        tool("search", everywhere_args()),
+        answer("", vec!["none.md"]),
+    ];
+    let (events, fake) = question_turn(
+        &h,
+        Asker::Proxy,
+        Some("scratch"),
+        vec![asked(QUESTION_ONLY, vec![])],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    assert!(
+        block.contains("projectless search is not available under this access"),
+        "{block}"
+    );
+    assert!(
+        !block.contains("from the words of the question:"),
+        "{block}"
+    );
+    assert!(!block.contains("status/hoje.md"), "{block}");
+    assert!(
+        summaries(&events)[0].contains("projectless search unavailable"),
+        "{:?}",
+        summaries(&events)
+    );
 }

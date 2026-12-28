@@ -1233,6 +1233,14 @@ outros projetos que a pessoa pode ler vêm à parte: ficam com os lugares que aq
 projeto não ocupa, e com pelo menos cinco. Uma menção, um id, um projeto já buscado no
 turno e o proxy confiável mantêm essa busca só no projeto.
 
+Quando uma busca só em um projeto responde, o servidor também busca nesse projeto
+pelas palavras da pergunta, uma vez por projeto em cada turno, e mostra à parte, sob
+linha própria, até cinco páginas que ela não mostrou. Os resultados da busca mantêm a
+ordem, o passo conta só eles e quem chega por proxy confiável não recebe essa parte. Uma busca em todos os
+projetos faz o mesmo: as palavras da pergunta são procuradas em todos os
+projetos que a pessoa pode ler, uma vez por turno, e até cinco páginas que a
+primeira busca não mostrou vêm à parte, sob a mesma linha.
+
 A busca em todos os projetos procura cada texto como foi escrito, e esses resultados
 vêm primeiro. Quando um texto tem palavras comuns, como "como" ou "que", o servidor
 também busca sem elas e acrescenta até cinco páginas que a primeira busca não mostrou.
