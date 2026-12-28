@@ -26,7 +26,6 @@ ARG AI_MEMORY_UI_REPO=https://github.com/djalmajr/ai-memory-ui.git
 # build. It never defaults to main/latest — an empty ref fails the gate
 # below instead of silently building the UI fork's default branch.
 ARG AI_MEMORY_UI_REF
-ARG AI_MEMORY_UI_REPO_API=https://api.github.com/repos/djalmajr/ai-memory-ui
 
 # ---------------------------------------------------------------------------
 # 1) SPA (SolidJS) → /ui/dist
@@ -34,7 +33,6 @@ ARG AI_MEMORY_UI_REPO_API=https://api.github.com/repos/djalmajr/ai-memory-ui
 FROM node:22-slim AS ui
 ARG AI_MEMORY_UI_REPO
 ARG AI_MEMORY_UI_REF
-ARG AI_MEMORY_UI_REPO_API
 ARG VITE_APP_NAME="Memory"
 ARG VITE_APP_TAGLINE="knowledge browser"
 # Reject an invalid ref before any network or install work. The workflow
@@ -46,14 +44,19 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /ui
-# Cache-bust from the exact immutable ref, then fetch it directly. `git fetch`
-# accepts release tags and reachable 40-character SHAs; `git clone --branch`
-# rejected SHAs even though the workflow explicitly permits them.
-ADD ${AI_MEMORY_UI_REPO_API}/commits/${AI_MEMORY_UI_REF} /tmp/ui-tip.json
+# AI_MEMORY_UI_REF is an ARG of this stage, so its value is part of the cache
+# key of every RUN below it: another SHA never reuses the layers of this one,
+# and a full SHA always names the same content. No request to api.github.com is
+# needed for that; the anonymous one that used to be here failed builds with a
+# 403 when the runner's address was over the rate limit.
+#
+# `git fetch` accepts a reachable 40-character SHA; `git clone --branch` does
+# not. The last line fails the build if the checkout is not the ref asked for.
 RUN git init \
  && git remote add origin "${AI_MEMORY_UI_REPO}" \
  && git fetch --depth 1 origin "${AI_MEMORY_UI_REF}" \
- && git checkout --detach FETCH_HEAD
+ && git checkout --detach FETCH_HEAD \
+ && test "$(git rev-parse HEAD)" = "${AI_MEMORY_UI_REF}"
 RUN npm ci
 ENV VITE_APP_NAME=${VITE_APP_NAME}
 ENV VITE_APP_TAGLINE=${VITE_APP_TAGLINE}
