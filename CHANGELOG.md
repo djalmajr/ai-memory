@@ -349,6 +349,10 @@ version in [`docs/changelog/`](docs/changelog/):
   job. (#18)
 
 ### Fixed
+- Fixed the web assistant answering from an old page when the page that says what
+  holds today was in the open project. A search of one project that answers, and a
+  search of every project, now also look for the words of the question themselves,
+  and show apart up to five pages that the wordings of the model did not bring. (#97)
 - Fixed the web assistant answering that it found nothing when no project was open and
   the model searched only the project it had picked. That project keeps all of its
   results, and pages of the other projects the person may read come beside them. (#96)
