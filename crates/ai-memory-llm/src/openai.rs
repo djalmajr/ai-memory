@@ -858,10 +858,14 @@ impl OpenAiProvider {
         operation_id: LlmOperationId,
     ) -> LlmResult<ChatResponse> {
         ensure_images_accepted(self, &request)?;
-        let response = self
+        let mut response = self
             .post(&self.build_request(&request, None), operation_id)
             .await
             .map_err(|error| hide_image_data(error, request.has_images()))?;
+        if request.has_images() {
+            // Errors name the model, and a reply can repeat its input there.
+            response.model.clone_from(&self.model);
+        }
         response.check_structured_length(&response.model)?;
         Ok(self.to_chat_response(response))
     }

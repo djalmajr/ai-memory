@@ -9427,7 +9427,7 @@ mod tests {
         let both = [primary.clone(), reserve];
         assert_eq!(sessions_through_providers(&both).await, waiting);
         for calls in [&primary_calls, &reserve_calls] {
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "then its circuit is open");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "once for each session");
         }
 
         // Nothing can listen on port 0, so the connection fails at once: the
@@ -9440,7 +9440,8 @@ mod tests {
         let (late, late_calls) = changing_gateway(502, 503, NO_BACKEND).await;
         let unreachable = ["http://127.0.0.1:0/v1".to_owned(), late];
         assert_eq!(sessions_through_providers(&unreachable).await, waiting);
-        assert_eq!(late_calls.load(Ordering::SeqCst), 2);
+        // Twice for the first session, and once more for the second.
+        assert_eq!(late_calls.load(Ordering::SeqCst), 3);
 
         // Alone, a provider that rejects the request ends the session at once.
         let (rejecting, _) = refusing_gateway(400, "{}").await;
@@ -9680,7 +9681,10 @@ mod tests {
         }
         assert_eq!(test_job_row(&store, session).0, "failed");
         assert_eq!(reserve_calls.load(Ordering::SeqCst), asked);
-        assert_eq!(primary_calls.load(Ordering::SeqCst), 1, "its circuit held");
+        // Each wait outlasts the primary's circuit, so an attempt that asks
+        // anyone asks the primary once: the circuit holds until the next one.
+        let probes = if asked_again { last as usize } else { 1 };
+        assert_eq!(primary_calls.load(Ordering::SeqCst), probes);
         stop_test_worker(cancel, worker).await;
     }
 

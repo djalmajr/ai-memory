@@ -111,7 +111,7 @@ CASES = [
         "name": "edit-mail-with-read-only-mailbox", "file": "crates/ai-memory-store/src/writer.rs",
         "start": "    fn admits(&self, conn: &Connection) -> Result<(), &'static str> {", "end": "struct WriterInner {",
         "before": "                )) => return Err(reason),",
-        "after": "                )) => {}",
+        "after": "                )) => { let _ = reason; }",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "web_begin_edit_rechecks_revoked_grant_without_holding"],
     },
     {
