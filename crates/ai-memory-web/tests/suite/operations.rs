@@ -2474,6 +2474,13 @@ fn web_edit_request_in_project(
         .unwrap()
 }
 
+/// Only the writer's re-check says "Check project access": a request refused
+/// up front, before the race, proves nothing about it.
+async fn assert_refused_by_the_gate(response: axum::response::Response) {
+    let body = text(response).await;
+    assert!(body.contains("Check project access"), "{body}");
+}
+
 #[tokio::test]
 async fn web_send_rechecks_revoked_grant_without_creating() {
     let (_tmp, store, app, ws, _project, user, entered, release, _server) =
@@ -2485,6 +2492,7 @@ async fn web_send_rechecks_revoked_grant_without_creating() {
     let response = response.unwrap();
     let status = response.status();
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_refused_by_the_gate(response).await;
     assert_eq!(
         store
             .reader
@@ -2524,6 +2532,7 @@ async fn web_send_rechecks_revoked_source_grant_with_distinct_projects() {
     let response = response.unwrap();
     let status = response.status();
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_refused_by_the_gate(response).await;
     assert_eq!(
         store
             .reader
@@ -2563,6 +2572,7 @@ async fn web_send_rechecks_both_revoked_scopes_with_source_refusal() {
     let response = response.unwrap();
     let status = response.status();
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_refused_by_the_gate(response).await;
     assert_eq!(
         store
             .reader
@@ -2611,6 +2621,7 @@ async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
     let response = response.unwrap();
     let status = response.status();
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_refused_by_the_gate(response).await;
     assert_eq!(
         store
             .reader
@@ -2657,6 +2668,7 @@ async fn web_save_edit_rechecks_revoked_grant_without_editing() {
     let response = response.unwrap();
     let status = response.status();
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_refused_by_the_gate(response).await;
     let held = store
         .reader
         .message_in_mailbox(ws, recipient, id)
@@ -2700,6 +2712,7 @@ async fn web_release_edit_rechecks_revoked_grant_without_releasing() {
     let response = response.unwrap();
     let status = response.status();
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_refused_by_the_gate(response).await;
     let held = store
         .reader
         .message_in_mailbox(ws, recipient, id)
@@ -2748,6 +2761,7 @@ async fn assert_web_edit_rechecks_revoked_source(action: &str) {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
+    assert_refused_by_the_gate(response).await;
     let held = store
         .reader
         .message_in_mailbox(ws, recipient, id)

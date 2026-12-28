@@ -36677,6 +36677,17 @@ mod tests {
                 .expect("release barrier");
         }
 
+        /// The gate answers with the code of the up-front refusal and with the
+        /// reason the caller can act on.
+        #[track_caller]
+        fn assert_refused_by_the_gate(race_error: &McpError, control: &McpError) {
+            assert_eq!(control.code, race_error.code);
+            assert_eq!(
+                race_error.message,
+                "project access is restricted; root, the project creator, or a matching grant is required"
+            );
+        }
+
         async fn assert_refused_scope_manifests_are_coherent(
             wiki: &Wiki,
             tmp: &TempDir,
@@ -36689,9 +36700,14 @@ mod tests {
                 .join(ws.to_string())
                 .join("_meta.md");
             let project_manifest = wiki.project_root(ws, proj).join("_meta.md");
-            // A refusal before any write creates no manifest at all; when
-            // one exists it must name this scope, and reindexing must not
-            // resurrect the refused page.
+            // A refusal before any write creates no manifest at all, never only
+            // one; when they exist they must name this scope, and reindexing
+            // must not resurrect the refused page.
+            assert_eq!(
+                workspace_manifest.exists(),
+                project_manifest.exists(),
+                "refused write left incoherent manifests"
+            );
             if let Ok(workspace) = std::fs::read_to_string(&workspace_manifest) {
                 assert!(workspace.contains("workspace: default"), "{workspace}");
             }
@@ -36737,7 +36753,7 @@ mod tests {
                 .memory_write_page(Parameters(write_args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             assert!(
                 !wiki
                     .abs_path(ws, proj, &PagePath::new(path).unwrap())
@@ -36842,7 +36858,7 @@ mod tests {
                 .memory_write_page(Parameters(write_args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             assert_eq!(
                 std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap(),
                 before
@@ -36911,7 +36927,7 @@ mod tests {
                 let (result, _) = tokio::join!(write(), race);
                 let race_error = result.expect_err("the revoked write must be refused");
                 let control = write().await.unwrap_err();
-                assert_eq!(control.code, race_error.code, "create_only={create_only}");
+                assert_refused_by_the_gate(&race_error, &control);
                 let file = wiki.abs_path(ws, proj, &PagePath::new(path).unwrap());
                 assert!(!file.exists(), "create_only={create_only}");
                 assert!(
@@ -37111,7 +37127,7 @@ mod tests {
                 .memory_patch_page(Parameters(patch_args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             let after = wiki
                 .read_page(ws, proj, &PagePath::new(path).unwrap())
                 .unwrap();
@@ -37153,7 +37169,7 @@ mod tests {
                 .memory_delete_page(Parameters(delete_args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             assert_eq!(
                 std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap(),
                 before
@@ -37194,7 +37210,7 @@ mod tests {
                 .memory_delete_page(Parameters(delete_args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             assert_eq!(
                 std::fs::read(wiki.abs_path(ws, proj, &PagePath::new(path).unwrap())).unwrap(),
                 before
@@ -37247,7 +37263,7 @@ mod tests {
                 .memory_write_pages_batch(Parameters(batch_args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             for path in ["notes/mcp-batch-a.md", "notes/mcp-batch-b.md"] {
                 assert!(
                     !wiki
@@ -37511,7 +37527,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
@@ -37562,7 +37578,7 @@ mod tests {
                 .memory_handoff_begin(Parameters(args()), OptionalParts(race_parts(user)))
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
@@ -37734,7 +37750,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
@@ -37792,7 +37808,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
@@ -37861,7 +37877,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, recipient, ai_memory_store::GrantLevel::Write, None)
@@ -37915,7 +37931,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
@@ -37968,7 +37984,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
             store
                 .writer
                 .grant_memory(user, proj, ai_memory_store::GrantLevel::Write, None)
@@ -38111,7 +38127,7 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(control.code, race_error.code);
+            assert_refused_by_the_gate(&race_error, &control);
         }
 
         #[tokio::test]
