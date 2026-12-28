@@ -129,6 +129,10 @@ const ADDED_RESULTS: usize = 5;
 /// A search of one project that found fewer pages than this also gives titles of
 /// others there, at most as many as [`SEARCH_LIMIT`].
 const FEW_RESULTS: usize = 5;
+/// The line above the pages the engine adds by searching for the question. A
+/// server that compares meanings has a nearest page for any question.
+const FOUND_BY_QUESTION: &str = "also found by searching for the question itself; \
+     a page here may be about something else:";
 const SESSIONS_LIMIT: usize = 20;
 const BRIEFING_RECENT_PAGES: usize = 10;
 /// `recent` lists this many pages and this many sessions, each title cut so
@@ -4899,6 +4903,14 @@ fn engine_wordings(question: &str, previous: &str) -> Vec<String> {
     texts
 }
 
+/// [`engine_wordings`] that have a word: none for an image sent without text,
+/// whose nearest pages in meaning would be about nothing.
+fn question_wordings(question: &str, previous: &str) -> Vec<String> {
+    let mut wordings = engine_wordings(question, previous);
+    wordings.retain(|text| text.chars().any(char::is_alphanumeric));
+    wordings
+}
+
 /// `wording` without its common words, unless it has no other or uses the
 /// operators of the search. Every other word stays as written.
 fn without_common_words(wording: &str) -> String {
@@ -8199,18 +8211,20 @@ async fn tool_search(
                 && about_the_question(state, ctx, &wordings, None, &found.hits).await;
             if !widen && (proxy || answers && !guessed) {
                 let lines = hit_lines(state, ctx, &found.hits, sources).await;
-                let titles = if (1..FEW_RESULTS).contains(&lines.len()) {
-                    other_titles(state, ctx, ids, &found.hits, sources).await
-                } else {
-                    String::new()
-                };
                 // A proxy call keeps the result as it was. The words of the
                 // question may still find a page the model's wordings missed:
                 // apart, so the ten above keep their order and their places.
-                let extra = if proxy {
-                    String::new()
+                let (extra, added) = if proxy {
+                    Default::default()
                 } else {
                     question_only(state, ctx, ids, &found.hits, sources).await
+                };
+                let titles = if (1..FEW_RESULTS).contains(&lines.len()) {
+                    // The titles are of pages not shown yet, in either part.
+                    let shown = [found.hits, added].concat();
+                    other_titles(state, ctx, ids, &shown, sources).await
+                } else {
+                    String::new()
                 };
                 return (
                     format!("{} results for {shown} in {name}", lines.len()),
@@ -8291,18 +8305,19 @@ async fn tool_search(
 /// search's order. Apart, under their own line, so the results above keep
 /// their order and their places. Once per project per turn; a failed search
 /// leaves the result as it was. `hit_lines` keeps the grant of the turn, so a
-/// page the person may not read is neither shown nor counted.
+/// page the person may not read is neither shown nor counted. Gives the text and
+/// the pages it is about.
 async fn question_only(
     state: &WebState,
     ctx: &TurnContext,
     ids: (WorkspaceId, ProjectId),
     shown: &[ai_memory_store::PageHit],
     sources: &mut SourceRegistry,
-) -> String {
-    if !sources.question_searched.insert(ids.1) {
-        return String::new();
+) -> (String, Vec<ai_memory_store::PageHit>) {
+    let wordings = question_wordings(&ctx.question, &ctx.previous_question);
+    if wordings.is_empty() || !sources.question_searched.insert(ids.1) {
+        return Default::default();
     }
-    let wordings = engine_wordings(&ctx.question, &ctx.previous_question);
     let wordings: Vec<&str> = wordings.iter().map(String::as_str).collect();
     let embedded = crate::recall::embed(state, &wordings).await;
     let found = match crate::recall::search_wordings(
@@ -8318,7 +8333,7 @@ async fn question_only(
         Ok(found) => found,
         Err(e) => {
             tracing::warn!(error = %e, "assistant question-only search failed");
-            return String::new();
+            return Default::default();
         }
     };
     extra_from_question(state, ctx, found.hits, shown, sources).await
@@ -8334,7 +8349,7 @@ async fn extra_from_question(
     found: Vec<ai_memory_store::PageHit>,
     shown: &[ai_memory_store::PageHit],
     sources: &mut SourceRegistry,
-) -> String {
+) -> (String, Vec<ai_memory_store::PageHit>) {
     let mut kept: Vec<ai_memory_store::PageHit> = Vec::with_capacity(ADDED_RESULTS);
     for hit in found {
         if kept.len() == ADDED_RESULTS {
@@ -8345,10 +8360,11 @@ async fn extra_from_question(
         }
     }
     let lines = hit_lines(state, ctx, &kept, sources).await;
-    match lines.as_slice() {
+    let text = match lines.as_slice() {
         [] => String::new(),
-        lines => format!("\n\nfrom the words of the question:\n{}", lines.join("\n")),
-    }
+        lines => format!("\n\n{FOUND_BY_QUESTION}\n{}", lines.join("\n")),
+    };
+    (text, kept)
 }
 
 /// The pages of every project the person may read that the words of the
@@ -8363,11 +8379,11 @@ async fn question_everywhere(
     shown: &[ai_memory_store::PageHit],
     sources: &mut SourceRegistry,
 ) -> String {
-    if ctx.caller == ScopeCaller::ProxyUser || sources.question_everywhere {
+    let wordings = question_wordings(&ctx.question, &ctx.previous_question);
+    if wordings.is_empty() || ctx.caller == ScopeCaller::ProxyUser || sources.question_everywhere {
         return String::new();
     }
     sources.question_everywhere = true;
-    let wordings = engine_wordings(&ctx.question, &ctx.previous_question);
     let wordings: Vec<&str> = wordings.iter().map(String::as_str).collect();
     let embedded = crate::recall::embed(state, &wordings).await;
     let found = match crate::recall::search_everywhere(
@@ -8386,7 +8402,9 @@ async fn question_everywhere(
             return String::new();
         }
     };
-    extra_from_question(state, ctx, found, shown, sources).await
+    extra_from_question(state, ctx, found, shown, sources)
+        .await
+        .0
 }
 
 /// The titles of other pages of a project whose search found few: the page with
@@ -13586,6 +13604,18 @@ mod tests {
         assert_eq!(given, []);
     }
 
+    #[test]
+    fn a_question_without_words_is_not_looked_for() {
+        for question in ["", "???", " \n"] {
+            assert_eq!(question_wordings(question, ""), [""; 0], "{question:?}");
+        }
+        assert_eq!(
+            question_wordings("???", "Qual versão do caderno?"),
+            ["versão caderno"]
+        );
+        assert!(!question_wordings("Qual versão do caderno?", "").is_empty());
+    }
+
     /// A proxy caller gets no part from the words of the question over
     /// every project: the search is refused before it, and the helper
     /// keeps the result as it was even if it is called.
@@ -13634,7 +13664,7 @@ mod tests {
         open_ctx.question = question;
         let extra =
             question_everywhere(&state, &open_ctx, &[], &mut SourceRegistry::default()).await;
-        assert!(extra.contains("from the words of the question:"), "{extra}");
+        assert!(extra.contains(FOUND_BY_QUESTION), "{extra}");
         assert!(extra.contains("status/hoje.md"), "{extra}");
     }
 }

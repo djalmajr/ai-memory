@@ -9875,7 +9875,7 @@ async fn one_search_takes_several_wordings() {
             // Not the part from the words of the question, nor the titles
             // that come after few results.
             let found = block
-                .split("from the words of the question")
+                .split("also found by searching for the question itself")
                 .next()
                 .unwrap()
                 .split("by title only")
@@ -14112,6 +14112,10 @@ async fn a_search_in_vain_is_tried_with_the_words_of_the_person() {
     let (events, _) = question_turn(&h2, alice, None, messages, script).await;
     let steps = summaries(&events);
     assert_eq!(searches(&steps), 2, "{steps:?}");
+    assert_eq!(
+        steps[1], "0 results for \"comprou wombat\", \"Quem comprou o wombat\"",
+        "{steps:?}"
+    );
     // The control: a search that found something stands alone.
     let script = vec![
         tool("search", json!({"query": "bilhete"})),
@@ -14940,7 +14944,7 @@ async fn seed_old_and_current(h: &Harness, current: bool) {
 /// The ten of today and, apart, those from the words of the question: the
 /// `default/scratch | path` of each, in order.
 fn main_and_extra(block: &str) -> (Vec<String>, Option<Vec<String>>) {
-    let (main, extra) = match block.split_once("\n\nfrom the words of the question:\n") {
+    let (main, extra) = match block.split_once("\n\nalso found by searching for the question itself; a page here may be about something else:\n") {
         Some((main, extra)) => (main, Some(extra)),
         None => (block, None),
     };
@@ -14949,6 +14953,65 @@ fn main_and_extra(block: &str) -> (Vec<String>, Option<Vec<String>>) {
 
 fn model_wordings_args() -> Value {
     serde_json::from_str(MODEL_WORDINGS).unwrap()
+}
+
+/// A search that found few also lists other titles. They are of pages shown in
+/// neither part: a page added by the question is not listed as another one, nor
+/// takes the place of a title.
+#[tokio::test]
+async fn the_titles_beside_few_results_leave_out_the_pages_of_the_question() {
+    let h = harness(vec![], true).await;
+    for i in 0..2 {
+        let body = "A forja abre cedo.";
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("notes/forja-{i}.md"),
+            body,
+        )
+        .await;
+    }
+    for i in 0..12 {
+        let body = "Outro assunto qualquer.";
+        seed_page(
+            &h.wiki,
+            h.ws,
+            h.scratch,
+            &format!("notes/resto-{i:02}.md"),
+            body,
+        )
+        .await;
+    }
+    // The last written: the first of the titles, if they were not left out.
+    for i in 0..5 {
+        let body = "O plantio das orquídeas é em maio.";
+        let path = format!("notes/orquidea-{i}.md");
+        seed_page(&h.wiki, h.ws, h.scratch, &path, body).await;
+    }
+    let script = vec![
+        tool("search", json!({"query": "forja"})),
+        answer("", vec!["none.md"]),
+    ];
+    let (_, fake) = question_turn(
+        &h,
+        Asker::Session(&h.alice),
+        Some("scratch"),
+        vec![asked(
+            "Quando a forja cuida do plantio das orquídeas?",
+            vec![],
+        )],
+        script,
+    )
+    .await;
+    let block = fake.sent_tool_blocks().remove(0);
+    let (before, titles) = block
+        .split_once("other pages of this project, by title only")
+        .expect("the titles come beside few results");
+    assert_eq!(before.matches("notes/forja-").count(), 2, "{block}");
+    assert_eq!(before.matches("notes/orquidea-").count(), 5, "{block}");
+    assert_eq!(titles.matches("notes/orquidea-").count(), 0, "{block}");
+    assert_eq!(titles.matches(".md").count(), 10, "{block}");
 }
 
 /// The words of the question find the page the wordings of the model missed,
@@ -15036,7 +15099,7 @@ async fn a_page_already_among_the_ten_is_not_repeated_from_the_question() {
     let block = fake.sent_tool_blocks().remove(0);
     assert_eq!(block.matches("status/hoje.md").count(), 1, "{block}");
     assert!(
-        !block.contains("from the words of the question:"),
+        !block.contains("also found by searching for the question itself"),
         "{block}"
     );
     assert!(
@@ -15118,9 +15181,12 @@ async fn the_question_is_looked_up_once_per_project_per_turn() {
     let last = |n: usize| requests[n].messages.last().unwrap().content.clone();
     let first = last(1);
     let second = last(2);
-    assert!(first.contains("from the words of the question:"), "{first}");
     assert!(
-        !second.contains("from the words of the question:"),
+        first.contains("also found by searching for the question itself"),
+        "{first}"
+    );
+    assert!(
+        !second.contains("also found by searching for the question itself"),
         "{second}"
     );
     let (main, _) = main_and_extra(&second);
@@ -15193,7 +15259,7 @@ async fn a_proxy_search_does_not_add_pages_from_the_question() {
     .await;
     let block = fake.sent_tool_blocks().remove(0);
     assert!(
-        !block.contains("from the words of the question:"),
+        !block.contains("also found by searching for the question itself"),
         "{block}"
     );
     assert!(!block.contains("status/hoje.md"), "{block}");
@@ -15317,7 +15383,7 @@ async fn a_search_over_every_project_does_not_repeat_or_pass_five() {
     let block = fake.sent_tool_blocks().remove(0);
     assert_eq!(block.matches("status/hoje.md").count(), 1, "{block}");
     assert!(
-        !block.contains("from the words of the question:"),
+        !block.contains("also found by searching for the question itself"),
         "{block}"
     );
     // The page drafts already has, `notes/draft.md`, also has "version".
@@ -15396,9 +15462,12 @@ async fn a_search_over_every_project_looks_up_the_question_once() {
     let last = |n: usize| requests[n].messages.last().unwrap().content.clone();
     let first = last(1);
     let second = last(2);
-    assert!(first.contains("from the words of the question:"), "{first}");
     assert!(
-        !second.contains("from the words of the question:"),
+        first.contains("also found by searching for the question itself"),
+        "{first}"
+    );
+    assert!(
+        !second.contains("also found by searching for the question itself"),
         "{second}"
     );
     let (main, _) = main_and_extra(&second);
@@ -15452,6 +15521,58 @@ async fn an_unreadable_project_adds_nothing_from_the_question() {
     assert_eq!(with_secret, without);
 }
 
+/// Pages the person may not read are left out before the limit of the search:
+/// however many they are, they take no place from the page that answers.
+#[tokio::test]
+async fn many_unreadable_pages_take_no_place_from_the_pages_of_the_question() {
+    let run = async |with_secret: bool| {
+        let h = harness(vec![], true).await;
+        seed_everywhere_old_and_current(&h, true).await;
+        if with_secret {
+            let secret = h
+                .store
+                .writer
+                .get_or_create_project(h.ws, "secret", None)
+                .await
+                .unwrap();
+            // More than any limit of the search, and closer to the question.
+            for i in 0..80 {
+                let body = "Que versão está no ar em notas.lumiar.dev? Versão no ar: 9.9.";
+                seed_page(
+                    &h.wiki,
+                    h.ws,
+                    secret,
+                    &format!("status/oculta-{i}.md"),
+                    body,
+                )
+                .await;
+            }
+        }
+        let script = vec![
+            tool("search", everywhere_args()),
+            answer("", vec!["none.md"]),
+        ];
+        let (events, fake) = question_turn(
+            &h,
+            Asker::Session(&h.alice),
+            Some("scratch"),
+            vec![asked(QUESTION_ONLY, vec![])],
+            script,
+        )
+        .await;
+        (fake.sent_tool_blocks().remove(0), summaries(&events))
+    };
+    let (with_secret, without) = (run(true).await, run(false).await);
+    assert!(!with_secret.0.contains("oculta"), "{}", with_secret.0);
+    let (_, extra) = main_and_extra(&with_secret.0);
+    let extra = extra.expect("the page of the question comes");
+    assert!(
+        extra.iter().any(|page| page.contains("status/hoje.md")),
+        "{extra:?}"
+    );
+    assert_eq!(with_secret, without);
+}
+
 /// A proxy search over every project keeps the refusal of the base: no part
 /// from the words of the question.
 #[tokio::test]
@@ -15476,7 +15597,7 @@ async fn a_proxy_search_over_every_project_is_refused_as_before() {
         "{block}"
     );
     assert!(
-        !block.contains("from the words of the question:"),
+        !block.contains("also found by searching for the question itself"),
         "{block}"
     );
     assert!(!block.contains("status/hoje.md"), "{block}");
