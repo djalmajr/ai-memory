@@ -1228,9 +1228,10 @@ projeto é buscado sozinho desde o início quando é o aberto, quando a pessoa o
 quando um resultado do turno o mostrou ou quando a chamada traz o id dele.
 
 Sem projeto aberto, a busca que passa um projeto pelo nome mantém todos os resultados
-dele, até dez e na mesma ordem, e mostra à parte até cinco páginas dos outros projetos
-que a pessoa pode ler, também quando o projeto tem uma resposta. Uma menção, um id, um
-projeto já buscado no turno e o proxy confiável mantêm essa busca só no projeto.
+dele, até dez e na mesma ordem, também quando o projeto tem uma resposta. As páginas dos
+outros projetos que a pessoa pode ler vêm à parte: ficam com os lugares que aquele
+projeto não ocupa, e com pelo menos cinco. Uma menção, um id, um projeto já buscado no
+turno e o proxy confiável mantêm essa busca só no projeto.
 
 A busca em todos os projetos procura cada texto como foi escrito, e esses resultados
 vêm primeiro. Quando um texto tem palavras comuns, como "como" ou "que", o servidor
