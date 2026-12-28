@@ -349,6 +349,10 @@ version in [`docs/changelog/`](docs/changelog/):
   job. (#18)
 
 ### Fixed
+- Fixed the web assistant answering that it found nothing when no project was open and
+  the model searched only the project it had picked. That project keeps all of its
+  results, and up to five pages of the other projects the person may read come beside
+  them. (#96)
 - Fixed the web assistant answering that it did not find what the memory has, or
   giving only a part of it. A turn that has nothing yet now begins with a tool
   call, so the model no longer says that it is going to search and ends without

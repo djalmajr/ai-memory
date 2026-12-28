@@ -8114,6 +8114,18 @@ async fn tool_search(
     let embedded = crate::recall::embed(state, &wordings).await;
     let given = args.project.as_deref();
     let given = given.filter(|name| !name.trim().is_empty());
+    // Without an open project, a project chosen by the model must not hide
+    // readable answers elsewhere. An explicit scope, a proxy and an "@" keep
+    // the old path.
+    let widen = ctx.scope.is_none()
+        && given.is_some_and(|name| name.parse::<ProjectId>().is_err())
+        && ctx.caller != ScopeCaller::ProxyUser
+        && !ctx.mentions.any;
+    let widen = widen
+        && match &target {
+            LookTarget::Project { ids, .. } => !sources.searched.contains(&ids.1),
+            _ => true,
+        };
     let guessed = match (&target, given) {
         (LookTarget::Project { ids, .. }, Some(given)) => {
             is_a_guess(state, ctx, given, *ids, sources).await
@@ -8178,7 +8190,7 @@ async fn tool_search(
                 && !found.hits.is_empty()
                 && !proxy
                 && about_the_question(state, ctx, &wordings, None, &found.hits).await;
-            if proxy || answers && !guessed {
+            if !widen && (proxy || answers && !guessed) {
                 let lines = hit_lines(state, ctx, &found.hits, sources).await;
                 let titles = if (1..FEW_RESULTS).contains(&lines.len()) {
                     other_titles(state, ctx, ids, &found.hits, sources).await

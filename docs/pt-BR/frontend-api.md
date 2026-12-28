@@ -1227,6 +1227,11 @@ vai para o outro. A mesma chamada repetida cobre só aquele projeto, com os dez.
 projeto é buscado sozinho desde o início quando é o aberto, quando a pessoa o mencionou,
 quando um resultado do turno o mostrou ou quando a chamada traz o id dele.
 
+Sem projeto aberto, a busca que passa um projeto pelo nome mantém todos os resultados
+dele, até dez e na mesma ordem, e mostra à parte até cinco páginas dos outros projetos
+que a pessoa pode ler, também quando o projeto tem uma resposta. Uma menção, um id, um
+projeto já buscado no turno e o proxy confiável mantêm essa busca só no projeto.
+
 A busca em todos os projetos procura cada texto como foi escrito, e esses resultados
 vêm primeiro. Quando um texto tem palavras comuns, como "como" ou "que", o servidor
 também busca sem elas e acrescenta até cinco páginas que a primeira busca não mostrou.
