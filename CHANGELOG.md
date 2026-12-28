@@ -367,6 +367,13 @@ version in [`docs/changelog/`](docs/changelog/):
   still never reads across projects. A search of one project by its name gives all the
   results to that one, so no page of the open project is out of reach when the question
   names another. (#93)
+- Fixed the web assistant taking a piece of an address, a path, a file name or an
+  e-mail for a project the question names, which left less room for the results of the
+  open project. When the server searches on behalf of the model, a name such as
+  `my-app` or an address is also looked for whole. (#95)
+- Fixed the web assistant answering that it found nothing when the model took the name
+  of a project from inside an address and searched only there. The other projects the
+  person may read are now searched too. (#95)
 - Fixed the web assistant leaving out of its search results the pages of a project
   whose name another project also answers to.
 - Fixed the web assistant answering `error` instead of `not_found` for a name shared
