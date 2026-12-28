@@ -52,6 +52,11 @@ pub fn render_document(
 
     let parser = Parser::new_ext(&body, options());
     let mut with_headings = HeadingIdAssigner::new(parser);
+    // A footnote can precede the heading it collides with. Keep streaming
+    // pages without footnotes, including large transcripts.
+    if body.contains("[^") {
+        with_headings.queue = with_headings.collect_with_footnotes().into();
+    }
     let mut events = with_headings.by_ref().peekable();
     // Let the renderer reserve the title's ID before hiding its body events.
     let title_id = if hide_title
@@ -96,7 +101,7 @@ pub(crate) fn render_reference_document(
 ) -> Rendered {
     let mut headings = HeadingIdAssigner::new(Parser::new_ext(body, options()));
     // A guide's table of contents can link to headings before they are rendered.
-    let events = headings.by_ref().collect::<Vec<_>>();
+    let events = headings.collect_with_footnotes();
     let events = events.into_iter().map(|event| {
         sanitize_event_with_links(event, |url| {
             let destination = match reference_heading_id(&url, &headings.outline) {
@@ -193,7 +198,7 @@ fn scope_relative_link<'a>(
         || trimmed.starts_with('#')
         || trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || trimmed.contains(':')
+        || colon_before_suffix(trimmed)
     {
         return dest;
     }
@@ -311,13 +316,7 @@ fn rewrite_wikilinks_in_text(seg: &str, workspace: &str, project: &str, out: &mu
         out.push_str(&rest[..open]);
         let raw = &after[..close];
         match wikilink_href_label(raw, workspace, project) {
-            Some((href, label)) => {
-                out.push('[');
-                out.push_str(&escape_link_label(&label));
-                out.push_str("](");
-                out.push_str(&href);
-                out.push(')');
-            }
+            Some((href, label)) => ai_memory_wiki::push_wikilink(out, &label, &href),
             None => {
                 out.push_str("[[");
                 out.push_str(raw);
@@ -328,34 +327,17 @@ fn rewrite_wikilinks_in_text(seg: &str, workspace: &str, project: &str, out: &mu
     }
 }
 
-/// Escape the characters that would prematurely close a markdown link label.
-///
-/// The wikilink rewriter emits `[<label>](<href>)`. Brackets and the
-/// backslash need to escape, but so do parentheses — `]` plus an
-/// unbalanced `(` inside the label lets the next `)` end the link
-/// markup early. Without this, `[[a|x](y]]` rendered as
-/// `[x](y](href)` and pulldown-cmark closed the link at the first `)`.
-fn escape_link_label(label: &str) -> String {
-    label
-        .replace('\\', r"\\")
-        .replace('[', r"\[")
-        .replace(']', r"\]")
-        .replace('(', r"\(")
-        .replace(')', r"\)")
-}
-
 /// Resolve a `[[…]]` target (inner text, no brackets) into a relative page
 /// href + display label. Returns `None` for empty/external/malformed targets
 /// (callers then keep the literal `[[…]]`).
 ///
 /// A `|` inside `raw` separates target from label at the FIRST pipe —
 /// `[[a|b|c]]` → target `a`, label `b|c`. Targets are paths and must
-/// not contain pipes; labels are display text and may.
+/// not contain pipes; labels are display text and may. The pipe can be
+/// escaped (`[[a\|b]]`), as a table cell requires.
 fn wikilink_href_label(raw: &str, workspace: &str, project: &str) -> Option<(String, String)> {
-    let (target, label) = match raw.split_once('|') {
-        Some((t, l)) => (t.trim(), Some(l.trim())),
-        None => (raw.trim(), None),
-    };
+    let (target, label) = ai_memory_wiki::split_wikilink_label(raw);
+    let (target, label) = (target.trim(), label.map(str::trim));
     if target.is_empty() {
         return None;
     }
@@ -508,6 +490,62 @@ impl<'a, I: Iterator<Item = Event<'a>>> HeadingIdAssigner<'a, I> {
             queue: VecDeque::new(),
             outline: Vec::new(),
         }
+    }
+
+    fn collect_with_footnotes(&mut self) -> Vec<Event<'a>> {
+        let mut events = self.by_ref().collect::<Vec<_>>();
+        // pulldown-cmark uses the label for both the definition ID and the
+        // reference href. Reserve all headings and original labels first so
+        // renaming a note cannot take another note's target.
+        let mut labels = Vec::new();
+        for event in &events {
+            if let Event::Start(Tag::FootnoteDefinition(name)) = event
+                && !labels.contains(name)
+            {
+                labels.push(name.clone());
+            }
+        }
+        if labels.is_empty() {
+            return events;
+        }
+        let colliding = labels
+            .iter()
+            .filter(|name| !self.slugger.seen.insert(name.to_string()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let renamed: HashMap<_, _> = colliding
+            .into_iter()
+            .map(|name| {
+                let id = self.slugger.deduplicate(&name);
+                (name, CowStr::from(id))
+            })
+            .collect();
+        // pulldown-cmark matches a reference to its definition ignoring case
+        // but keeps the reference's own spelling, so `[^Note]` would link to
+        // `#Note` while the definition is `note`.
+        let mut folded = HashMap::new();
+        for name in &labels {
+            let id = renamed.get(name).unwrap_or(name);
+            folded
+                .entry(name.to_lowercase())
+                .or_insert_with(|| id.clone());
+        }
+        for event in &mut events {
+            let id = match event {
+                Event::Start(Tag::FootnoteDefinition(name)) => renamed.get(name),
+                Event::FootnoteReference(name) if labels.contains(name) => renamed.get(name),
+                Event::FootnoteReference(name) => folded.get(&name.to_lowercase()),
+                _ => None,
+            };
+            if let (
+                Some(id),
+                Event::Start(Tag::FootnoteDefinition(name)) | Event::FootnoteReference(name),
+            ) = (id.cloned(), event)
+            {
+                *name = id;
+            }
+        }
+        events
     }
 }
 
@@ -697,6 +735,13 @@ fn sanitize_event_with_links<'a>(
     }
 }
 
+/// Whether a `:` that could end a scheme precedes the `#anchor` / `?query` of
+/// `url`. One inside the suffix (`foo.md#step:1`) is ordinary text.
+pub(crate) fn colon_before_suffix(url: &str) -> bool {
+    url.find([':', '#', '?'])
+        .is_some_and(|at| url[at..].starts_with(':'))
+}
+
 fn safe_url(url: CowStr<'_>) -> CowStr<'_> {
     let trimmed = url.trim_start();
     let lower = trimmed.to_ascii_lowercase();
@@ -705,7 +750,7 @@ fn safe_url(url: CowStr<'_>) -> CowStr<'_> {
         || lower.starts_with("mailto:")
         || lower.starts_with('/')
         || lower.starts_with('#')
-        || !lower.contains(':')
+        || !colon_before_suffix(&lower)
     {
         url
     } else {
@@ -1212,6 +1257,22 @@ mod tests {
     }
 
     #[test]
+    fn wikilink_after_exclamation_mark_is_a_page_link() {
+        let html = render(
+            "![[notes/b|Setup]] ![map](map.png) ![[map.png]]",
+            "default",
+            "scratch",
+        );
+        assert!(
+            html.contains(r#"!<a href="w/default/scratch/p/notes/b.md">Setup</a>"#),
+            "{html}"
+        );
+        assert_eq!(html.matches("<img ").count(), 1, "{html}");
+        assert!(html.contains(r#"src="map.png""#), "{html}");
+        assert!(html.contains("![[map.png]]"), "{html}");
+    }
+
+    #[test]
     fn wikilink_resolves_against_current_project() {
         let html = render("see [[notes/foo]] here", "default", "scratch");
         assert!(
@@ -1292,6 +1353,84 @@ mod tests {
         assert!(
             !html.contains("[["),
             "both wikilinks render as links: {html}"
+        );
+    }
+
+    #[test]
+    fn a_colon_after_the_path_does_not_disable_a_page_link() {
+        let html = render(
+            "[[notes/foo#Step 1: build|wiki]] [md](notes/foo.md#step:1) \
+             [query](notes/foo.md?at=10:30) [ns](concepts/#a:b)",
+            "default",
+            "scratch",
+        );
+        for link in [
+            r#"href="w/default/scratch/p/notes/foo.md#Step%201:%20build">wiki</a>"#,
+            r#"href="w/default/scratch/p/notes/foo.md#step:1">md</a>"#,
+            r#"href="w/default/scratch/p/notes/foo.md?at=10:30">query</a>"#,
+            r#"href="w/default/scratch/p/concepts#a:b">ns</a>"#,
+        ] {
+            assert!(html.contains(link), "{link} missing: {html}");
+        }
+
+        // A scheme always comes before the fragment and the query.
+        let html = render(
+            "[a](javascript:alert#1) [b](JavaScript:alert?x) [c](data:text/html#x) [d](x:y/z)",
+            "default",
+            "scratch",
+        );
+        assert_eq!(html.matches(r##"href="#""##).count(), 4, "{html}");
+    }
+
+    #[test]
+    fn a_colon_in_the_suffix_unlocks_no_scheme_or_foreign_scope() {
+        // Every probe answers yes, so only the confinement checks refuse.
+        let page = PagePath::new("concepts/a.md").unwrap();
+        let refused = [
+            "[up](../../guide#a:b)",
+            "[enc](%2e%2e/%2e%2e/guide?at=10:30)",
+            "[abs](/guide#a:b)",
+            "[net](//host/guide#a:b)",
+            "[colon](<other%3Aguide#a:b>)",
+            "[sep](<notes%5Cguide#a:b>)",
+            "[js](javascript:alert(1)#a:b)",
+            "[vb](VBScript:x?y:z)",
+            "[tab](java&#9;script:alert(1)#x)",
+            "[ref](javascript&#58;alert(1)#x)",
+            "[data](data:text/html,x#a:b)",
+            "![img](javascript:x#a:b)",
+        ];
+        for body in refused {
+            let html =
+                render_document(body, None, "default", "scratch", &page, &|_| true, None).html;
+            assert!(!html.contains("w/default/scratch/p/"), "{body}: {html}");
+            assert!(!html.contains("guide.md"), "{body}: {html}");
+            assert!(
+                !html.to_ascii_lowercase().contains("script:"),
+                "{body}: {html}"
+            );
+            assert!(!html.contains("data:"), "{body}: {html}");
+        }
+
+        // Control: a `#` or `?` before the first colon means no scheme, so
+        // the target is a page in this project, never a raw URL.
+        let html = render_document(
+            "[a](java#script:alert) [b](guide?x=javascript:alert)",
+            None,
+            "default",
+            "scratch",
+            &page,
+            &|_| true,
+            None,
+        )
+        .html;
+        assert!(
+            html.contains(r##"href="w/default/scratch/p/java.md#script:alert""##),
+            "{html}"
+        );
+        assert!(
+            html.contains(r#"href="w/default/scratch/p/guide.md?x=javascript:alert""#),
+            "{html}"
         );
     }
 
@@ -1566,6 +1705,23 @@ mod tests {
         assert!(html.contains("b|c"), "label keeps later pipes: {html}");
     }
 
+    /// Obsidian writes the label separator as `\|` inside a table, where a
+    /// bare `|` would end the cell.
+    #[test]
+    fn wikilink_with_an_escaped_pipe_links_from_a_table_cell() {
+        let html = render(
+            "| Topic | Page |\n| --- | --- |\n| WAL | [[decisions/wal\\|WAL mode]] |\n",
+            "default",
+            "scratch",
+        );
+        assert!(
+            html.contains(
+                r#"<td><a href="w/default/scratch/p/decisions/wal.md">WAL mode</a></td>"#
+            ),
+            "{html}"
+        );
+    }
+
     /// External schemes inside `[[…]]` all stay literal — the wikilink
     /// rewriter and `safe_url` agree on what is "external", so the
     /// authoritative list is exercised end-to-end.
@@ -1798,6 +1954,81 @@ mod tests {
             html.contains(r#"<h2 id="context-2">Context</h2>"#),
             "{html}"
         );
+    }
+
+    #[test]
+    fn footnote_ids_leave_heading_and_other_footnote_targets_intact() {
+        let notes =
+            "Text[^note][^note-1][^note][^note-2].\n\n[^note]: A\n\n[^note-1]: B\n\n[^note-2]: C";
+        let headings = "## Note\n\n## Note";
+        for body in [
+            format!("{headings}\n\n{notes}"),
+            format!("{notes}\n\n{headings}"),
+        ] {
+            let html = render(&body, "default", "scratch");
+            for id in ["note", "note-1"] {
+                assert!(
+                    html.contains(&format!(r#"<h2 id="{id}">Note</h2>"#)),
+                    "{html}"
+                );
+            }
+            for (id, count) in [("note-3", 2), ("note-1-1", 1), ("note-2", 1)] {
+                assert!(
+                    html.contains(&format!(r#"class="footnote-definition" id="{id}""#)),
+                    "{html}"
+                );
+                assert_eq!(
+                    html.matches(&format!(r##"href="#{id}""##)).count(),
+                    count,
+                    "{html}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn footnote_reference_spelled_in_another_case_reaches_its_definition() {
+        for (body, id) in [
+            ("Text[^Note].\n\n[^note]: A", "note"),
+            ("## Note\n\nText[^NOTE].\n\n[^note]: A", "note-1"),
+        ] {
+            let html = render(body, "default", "scratch");
+            assert!(
+                html.contains(&format!(r##"<a href="#{id}">1</a>"##)),
+                "{html}"
+            );
+            assert!(
+                html.contains(&format!(
+                    r#"class="footnote-definition" id="{id}"><sup class="footnote-definition-label">1</sup>"#
+                )),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn footnote_ids_respect_the_page_title_and_guide_headings() {
+        let body = "# Intro\n\nSee text[^intro].\n\n[^intro]: Detail";
+        let page = render_document(
+            body,
+            Some("Intro"),
+            "default",
+            "scratch",
+            &PagePath::new("index.md").unwrap(),
+            &|_| false,
+            None,
+        );
+        assert_eq!(page.title_id.as_deref(), Some("intro"));
+        let guide = render_reference_document(body, str::to_owned);
+        for rendered in [page, guide] {
+            assert_eq!(rendered.outline[0].id, "intro");
+            assert!(rendered.html.contains(r##"href="#intro-1""##));
+            assert!(
+                rendered
+                    .html
+                    .contains(r#"class="footnote-definition" id="intro-1""#)
+            );
+        }
     }
 
     #[test]

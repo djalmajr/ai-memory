@@ -4163,25 +4163,28 @@ async fn api_proxy_pending_counts_match_what_the_mailbox_shows() {
         (h.scratch, declared),
     ] {
         writer
-            .insert_message(ai_memory_core::NewAgentMessage {
-                from_workspace_id: h.ws,
-                from_project_id: from,
-                from_agent: AgentKind::Other,
-                from_session_id: None,
-                from_owner_user: None,
-                to_workspace_id: h.ws,
-                to_project_id: to,
-                to_agent: None,
-                to_session: None,
-                to_environment: None,
-                subject: None,
-                body: "waiting".into(),
-                nature: ai_memory_core::MessageNature::Unknown,
-                evidence: None,
-                intent: None,
-                expires_at: None,
-                broadcast: false,
-            })
+            .insert_message(ai_memory_core::Sanitized::new(
+                ai_memory_core::NewAgentMessage {
+                    from_workspace_id: h.ws,
+                    from_project_id: from,
+                    from_agent: AgentKind::Other,
+                    from_session_id: None,
+                    from_owner_user: None,
+                    to_workspace_id: h.ws,
+                    to_project_id: to,
+                    to_agent: None,
+                    to_session: None,
+                    to_environment: None,
+                    subject: None,
+                    body: "waiting".into(),
+                    nature: ai_memory_core::MessageNature::Unknown,
+                    evidence: None,
+                    intent: None,
+                    expires_at: None,
+                    broadcast: false,
+                },
+                &ai_memory_core::Sanitizer::builtin(),
+            ))
             .await
             .unwrap();
     }
@@ -4498,6 +4501,7 @@ pub(super) async fn stage_pending(
         .store
         .writer
         .stage_auto_improve_run(StageAutoImproveRun {
+            sanitizer: ai_memory_core::Sanitizer::builtin(),
             workspace_id: h.ws,
             project_id: project,
             session_id: None,
@@ -5491,7 +5495,10 @@ async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
     };
     h.store
         .writer
-        .insert_message(private_message)
+        .insert_message(ai_memory_core::Sanitized::new(
+            private_message,
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
         .await
         .unwrap();
     let private_profile_message = ai_memory_core::NewAgentMessage {
@@ -5515,7 +5522,10 @@ async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
     };
     h.store
         .writer
-        .insert_message(private_profile_message)
+        .insert_message(ai_memory_core::Sanitized::new(
+            private_profile_message,
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
         .await
         .unwrap();
     let public_message = ai_memory_core::NewAgentMessage {
@@ -5537,7 +5547,14 @@ async fn web_proxy_html_global_listings_and_links_hide_private_profiles() {
         expires_at: None,
         broadcast: false,
     };
-    h.store.writer.insert_message(public_message).await.unwrap();
+    h.store
+        .writer
+        .insert_message(ai_memory_core::Sanitized::new(
+            public_message,
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
+        .await
+        .unwrap();
 
     for uri in [
         "/web",
@@ -5771,25 +5788,28 @@ async fn insert_html_message(
 ) -> ai_memory_core::MessageId {
     h.store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
-            from_workspace_id: h.ws,
-            from_project_id: from,
-            from_agent: AgentKind::Other,
-            from_session_id: None,
-            from_owner_user: None,
-            to_workspace_id: h.ws,
-            to_project_id: to,
-            to_agent: None,
-            subject: Some(subject.to_owned()),
-            body: format!("body for {subject}"),
-            nature: ai_memory_core::MessageNature::Unknown,
-            evidence: None,
-            to_session: None,
-            to_environment: None,
-            intent: None,
-            expires_at: None,
-            broadcast: false,
-        })
+        .insert_message(ai_memory_core::Sanitized::new(
+            ai_memory_core::NewAgentMessage {
+                from_workspace_id: h.ws,
+                from_project_id: from,
+                from_agent: AgentKind::Other,
+                from_session_id: None,
+                from_owner_user: None,
+                to_workspace_id: h.ws,
+                to_project_id: to,
+                to_agent: None,
+                subject: Some(subject.to_owned()),
+                body: format!("body for {subject}"),
+                nature: ai_memory_core::MessageNature::Unknown,
+                evidence: None,
+                to_session: None,
+                to_environment: None,
+                intent: None,
+                expires_at: None,
+                broadcast: false,
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
         .await
         .unwrap()
 }

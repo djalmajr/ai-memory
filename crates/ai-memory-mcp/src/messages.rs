@@ -9,7 +9,7 @@
 //! with a grant, and root carries none.
 
 use ai_memory_core::{ActorContext, AgentKind, AuthLevel, AuthorizedViewer, MessageId};
-use ai_memory_core::{OwnerFilter, ProjectId, SessionId, WorkspaceId};
+use ai_memory_core::{OwnerFilter, ProjectId, Sanitized, SessionId, WorkspaceId};
 use ai_memory_store::{
     ProjectAccess, ReaderPool, ResolvedScope, ScopeCaller, StoreError, WriterHandle,
     authorize_scope_for_caller, lookup_existing_scope,
@@ -76,8 +76,10 @@ fn caller_from_auth(level: Option<AuthLevel>, viewer: Viewer) -> ScopeCaller {
     ScopeCaller::from_auth(level, viewer.map(|Extension(viewer)| viewer))
 }
 
-/// Look up an existing scope and check the caller's grant on it. A write is
-/// decided on the writer's connection so it cannot race a grant change.
+/// Look up an existing scope and check the caller's grant on it, failing fast.
+/// This check alone cannot hold for the write that follows, which is a later
+/// writer command; that write goes through [`WriterHandle::for_caller`], which
+/// re-checks the grant as it runs.
 async fn authorized_scope(
     state: &MessageState,
     workspace: &str,
@@ -133,12 +135,11 @@ fn admission_refused(operation: &str, error: impl std::fmt::Display) -> Reply {
 }
 
 /// An `InvalidState` is the full-inbox rejection: a caller error, not a fault.
+/// A `Forbidden` is a grant revoked mid-request: the refusal, not a fault.
 fn store_err(error: StoreError) -> Reply {
     match error {
+        StoreError::Forbidden(reason) => (StatusCode::FORBIDDEN, Json(json!({ "error": reason }))),
         StoreError::InvalidState(msg) => (StatusCode::CONFLICT, Json(json!({ "error": msg }))),
-        StoreError::PageWriteForbidden { message, .. } => {
-            scope_err(ai_memory_store::ScopeResolutionError::Forbidden(message))
-        }
         other => internal_err(other.to_string()),
     }
 }
@@ -415,7 +416,7 @@ pub(crate) async fn send(
     )
     .await?;
 
-    let sanitizer = ai_memory_core::Sanitizer::builtin();
+    let sanitizer = state.wiki.sanitizer();
     let body = cap_message_chars(&sanitizer.scrub(&req.body), MESSAGE_BODY_MAX_CHARS);
     let subject = req
         .subject
@@ -513,7 +514,14 @@ pub(crate) async fn send(
     let (queued_to_agent, queued_to_session) = (message.to_agent, message.to_session);
     let id = state
         .writer
-        .insert_message_with_authority(message, caller.write_authority())
+        .for_caller(
+            caller,
+            &[
+                (from_ws, from_proj, ProjectAccess::Read),
+                (to_ws, to_proj, ProjectAccess::Write),
+            ],
+        )
+        .insert_message(Sanitized::new(message, sanitizer))
         .await
         .map_err(store_err)?;
     if let Some(mut ctx) = admission {
@@ -617,11 +625,10 @@ pub(crate) async fn pop(
         claiming_environment,
         claiming_user,
     };
-    match state
+    let writer = state
         .writer
-        .pop_message_with_authority(claim, specific_id, caller.write_authority())
-        .await
-    {
+        .for_caller(caller, &[(ws, proj, ProjectAccess::Write)]);
+    match writer.pop_message(claim, specific_id).await {
         Ok(Some(message)) => {
             if let Some(ctx) = admission.as_ref() {
                 state.wiki.notify_operation_observers(ctx);
@@ -683,7 +690,8 @@ pub(crate) async fn cancel(
         .map_err(|e| admission_refused("cancel", e))?;
     let cancelled = state
         .writer
-        .cancel_messages_with_authority(ws, proj, specific_id, caller.write_authority())
+        .for_caller(caller, &[(ws, proj, ProjectAccess::Write)])
+        .cancel_messages(ws, proj, specific_id)
         .await
         .map_err(store_err)?;
     if cancelled > 0
@@ -692,4 +700,18 @@ pub(crate) async fn cancel(
         state.wiki.notify_operation_observers(ctx);
     }
     Ok((StatusCode::OK, Json(json!({ "cancelled": cancelled }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grant_revoked_mid_request_answers_forbidden() {
+        let (status, Json(body)) = store_err(StoreError::Forbidden("grant revoked"));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body, json!({ "error": "grant revoked" }));
+        let (status, _) = store_err(StoreError::MalformedRecord("row".into()));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }

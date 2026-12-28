@@ -204,6 +204,7 @@ impl TranscriptCapture {
     /// ([`EventCapture::AssistantCase`]). A result without an id is the answer of the
     /// call just before it in the same native record; without one there, any call of
     /// the turn, and it is withheld when that could be the case's.
+    #[cfg(test)]
     pub(crate) fn decide(&self, events: &[NewWorkstreamEvent]) -> Vec<EventCapture> {
         let mut state = self.session_state();
         self.decide_stateful(&mut state, events)

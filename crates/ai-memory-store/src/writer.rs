@@ -12,9 +12,10 @@ use std::thread::{self, JoinHandle};
 
 use ai_memory_core::{
     AgentKind, AgentMessage, ApiCredentialId, Handoff, HandoffAcceptance, HandoffId, IdentityKey,
-    ManagedRunId, MessageClaim, MessageId, NewAgentMessage, NewHandoff, NewObservation, NewPage,
-    NewSession, NewSessionUsage, NewUser, ObservationId, OwnerFilter, PageId, PagePath, ProjectId,
-    Sanitized, SessionDisplayName, SessionId, UserId, UserRole, WorkspaceId,
+    ManagedRunId, MessageClaim, MessageEdit, MessageId, NewAgentMessage, NewHandoff,
+    NewObservation, NewPage, NewSession, NewSessionUsage, NewUser, ObservationId, OwnerFilter,
+    PageId, PagePath, ProjectId, Sanitized, SessionDisplayName, SessionId, UserId, UserRole,
+    WorkspaceId,
 };
 use rusqlite::Connection;
 use tokio::sync::{mpsc, oneshot};
@@ -227,7 +228,6 @@ pub(crate) enum WriteCmd {
     },
     UpsertPage {
         page: NewPage,
-        authority: crate::project_authz::WriteAuthority,
         cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<PageId>>,
     },
@@ -250,7 +250,6 @@ pub(crate) enum WriteCmd {
     UpsertPageIf {
         page: NewPage,
         precondition: ops::PagePrecondition,
-        authority: crate::project_authz::WriteAuthority,
         cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<ops::ConditionalUpsert>>,
     },
@@ -262,12 +261,10 @@ pub(crate) enum WriteCmd {
     },
     UpsertPageBatch {
         pages: Vec<NewPage>,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<Vec<PageId>>>,
     },
     UpsertPageBatchIf {
         pages: Vec<(NewPage, ops::PagePrecondition)>,
-        authority: crate::project_authz::WriteAuthority,
         cap_to_prior_lineage: bool,
         reply: oneshot::Sender<StoreResult<ops::ConditionalBatchUpsert>>,
     },
@@ -278,7 +275,6 @@ pub(crate) enum WriteCmd {
         /// Authenticated operator recorded in the `audit_log` row (NULL when
         /// single-user / unauthenticated).
         author_id: Option<ai_memory_core::UserId>,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     DeletePageIfLatest {
@@ -287,7 +283,6 @@ pub(crate) enum WriteCmd {
         path: PagePath,
         expected_latest_id: PageId,
         author_id: Option<ai_memory_core::UserId>,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     BeginSession {
@@ -451,8 +446,6 @@ pub(crate) enum WriteCmd {
     InsertManualHandoff {
         handoff: NewHandoff,
         scope_inferred: bool,
-        authority: crate::project_authz::WriteAuthority,
-        create_refusal: bool,
         reply: oneshot::Sender<StoreResult<HandoffId>>,
     },
     CheckpointSessionHandoff {
@@ -461,7 +454,6 @@ pub(crate) enum WriteCmd {
     },
     AcceptHandoff {
         acceptance: HandoffAcceptance,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     /// Expire every open handoff in one scope (#513). See
@@ -487,14 +479,11 @@ pub(crate) enum WriteCmd {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         owner_filter: OwnerFilter,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     /// Send a cross-project message into a recipient project's inbox (V64).
     InsertMessage {
         message: NewAgentMessage,
-        authority: crate::project_authz::WriteAuthority,
-        check_source: bool,
         capacity: u64,
         reply: oneshot::Sender<StoreResult<MessageId>>,
     },
@@ -502,7 +491,6 @@ pub(crate) enum WriteCmd {
     PopMessage {
         claim: MessageClaim,
         specific_id: Option<MessageId>,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<Option<AgentMessage>>>,
     },
     /// Take a pending message out of the queue so its sender can edit it.
@@ -510,7 +498,6 @@ pub(crate) enum WriteCmd {
         to_workspace_id: WorkspaceId,
         to_project_id: ProjectId,
         message_id: MessageId,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<Option<AgentMessage>>>,
     },
     /// Return an `editing` message to the queue, with new text or unchanged.
@@ -519,7 +506,6 @@ pub(crate) enum WriteCmd {
         to_project_id: ProjectId,
         message_id: MessageId,
         replacement: Option<(Option<String>, String)>,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     /// Retract still-pending outbox messages a project has sent.
@@ -527,7 +513,6 @@ pub(crate) enum WriteCmd {
         from_workspace_id: WorkspaceId,
         from_project_id: ProjectId,
         specific_id: Option<MessageId>,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<u64>>,
     },
     /// Delete (or preview) claimed and cancelled messages finished before a cutoff.
@@ -1033,11 +1018,11 @@ pub(crate) enum WriteCmd {
         reply: oneshot::Sender<StoreResult<bool>>,
     },
     StageAutoImproveRun {
-        input: StageAutoImproveRun,
+        input: crate::auto_improve::ScrubbedStageAutoImproveRun,
         reply: oneshot::Sender<StoreResult<StagedAutoImproveRun>>,
     },
     StageAutoImproveRunForOwner {
-        input: StageAutoImproveRun,
+        input: crate::auto_improve::ScrubbedStageAutoImproveRun,
         owner: Option<IdentityKey>,
         reply: oneshot::Sender<StoreResult<StagedAutoImproveRunReport>>,
     },
@@ -1051,7 +1036,6 @@ pub(crate) enum WriteCmd {
     },
     ApproveAutoImproveProposal {
         input: ApproveAutoImproveProposal,
-        authority: crate::project_authz::WriteAuthority,
         reply: oneshot::Sender<StoreResult<ApproveAutoImproveProposalResult>>,
     },
     EnsureAutoImproveSchedulerState {
@@ -1188,6 +1172,16 @@ pub(crate) enum WriteCmd {
         need: crate::ProjectAccess,
         reply: oneshot::Sender<StoreResult<Result<(), ai_memory_core::AuthzError>>>,
     },
+    /// A command sent through a [`WriterHandle::for_caller`] handle: run
+    /// `cmd` only if `gate` still admits the caller.
+    Gated {
+        gate: Arc<WriteGate>,
+        cmd: Box<WriteCmd>,
+    },
+    /// Does nothing; sent gated by [`WriterHandle::recheck_access`].
+    Recheck {
+        reply: oneshot::Sender<StoreResult<()>>,
+    },
     Shutdown,
 }
 
@@ -1199,6 +1193,57 @@ pub struct WriterHandle {
     /// `[messaging] inbox_capacity` (#3011). Set once at startup through
     /// [`Self::set_inbox_capacity`]; handles cloned afterwards inherit it.
     inbox_capacity: u64,
+    /// The request authority every command from this handle is re-checked
+    /// against on the writer thread; `None` for the server's own handle. See
+    /// [`Self::for_caller`].
+    gate: Option<Arc<WriteGate>>,
+}
+
+/// A caller's project authority, carried onto the writer thread with each
+/// command a request sends.
+///
+/// The up-front check a request makes and the write it then sends are two
+/// writer commands, and a grant change is a writer command too, so one can
+/// land between them. The writer re-resolves these checks on its own
+/// connection immediately before running each gated command. It is the only
+/// connection that writes, so nothing changes between that re-check and the
+/// command's first change.
+pub(crate) struct WriteGate {
+    principal: crate::ProjectPrincipal,
+    checks: Vec<(WorkspaceId, ProjectId, crate::ProjectAccess)>,
+    /// Why the writer refused a command from this gate. Sticky: once access is
+    /// gone, every later command of the same request is refused without
+    /// reaching the writer.
+    refused: std::sync::OnceLock<&'static str>,
+}
+
+impl WriteGate {
+    /// Re-resolve every check on the writer's connection. A failure to read
+    /// the grant tables refuses, as a missing grant does.
+    fn admits(&self, conn: &Connection) -> Result<(), &'static str> {
+        for &(workspace_id, project_id, need) in &self.checks {
+            let decision = crate::project_authz::resolve_project_authz(
+                conn,
+                workspace_id,
+                project_id,
+                &self.principal,
+                true,
+            )
+            .map(|ctx| ctx.authorize(need));
+            match decision {
+                Ok(Ok(())) => {}
+                Ok(Err(
+                    ai_memory_core::AuthzError::Forbidden(reason)
+                    | ai_memory_core::AuthzError::AuthenticationRequired(reason),
+                )) => return Err(reason),
+                Err(error) => {
+                    tracing::warn!(%error, "could not re-check project access for a write");
+                    return Err(crate::RESTRICTED_PROJECT_FORBIDDEN);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct WriterInner {
@@ -1236,7 +1281,54 @@ impl WriterHandle {
             }),
             resummary: ResummaryPolicy::default(),
             inbox_capacity: crate::ops::MAX_PENDING_INBOX_MESSAGES,
+            gate: None,
         }
+    }
+
+    /// A handle whose every command is re-checked, on the writer thread and
+    /// immediately before it runs, against `caller`'s access to each
+    /// `(workspace, project, need)` in `checks`.
+    ///
+    /// Request paths take one after their up-front scope check and send that
+    /// request's writes through it, so a grant revoked while the request was
+    /// in flight refuses the write with [`StoreError::Forbidden`] instead of
+    /// letting it land; a refused claim returns no content, because the
+    /// command that would read it never runs. An unrestricted caller (root,
+    /// or a deployment that does not tell operators apart) gets a plain clone:
+    /// its writes carry the server's own authority, which grants never
+    /// narrow.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: crate::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, crate::ProjectAccess)],
+    ) -> Self {
+        let Some(principal) = caller.project_principal() else {
+            return self.clone();
+        };
+        Self {
+            gate: Some(Arc::new(WriteGate {
+                principal,
+                checks: checks.to_vec(),
+                refused: std::sync::OnceLock::new(),
+            })),
+            ..self.clone()
+        }
+    }
+
+    /// Fail with [`StoreError::Forbidden`] if this handle's caller has lost
+    /// the access it was created for; `Ok` at once for an ungated handle.
+    ///
+    /// # Errors
+    /// [`StoreError::Forbidden`] when access is gone; [`StoreError::WriterClosed`]
+    /// if the actor has shut down.
+    pub async fn recheck_access(&self) -> StoreResult<()> {
+        if self.gate.is_none() {
+            return Ok(());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::Recheck { reply: tx }).await?;
+        self.recv(rx).await?
     }
 
     /// Set the minimum interval between two LLM summaries of a long session.
@@ -1291,7 +1383,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// The per-project authorization choke point (#708), evaluated on the
@@ -1326,7 +1418,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Resolve a project by `(workspace_id, name)`, creating it atomically
@@ -1349,7 +1441,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// [`Self::get_or_create_project`] on behalf of `creator`, who is recorded
@@ -1376,7 +1468,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Set the access mode newly created projects start in — the server's
@@ -1389,7 +1481,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::SetNewProjectMode { mode, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Set one project's access mode, returning the mode it had, or `None` when
@@ -1427,7 +1519,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Persist a project's `[profile]` flags (forwarded from its marker at
@@ -1448,7 +1540,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Persist a project's `[retrieval]` criteria (forwarded from its marker at
@@ -1470,7 +1562,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Persist a project's `[recall] extra_scopes` list (forwarded from its
@@ -1492,7 +1584,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record one project's profile candidates and advance its harvest marks
@@ -1518,7 +1610,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record the profile entries the harvester wrote into a profile scope,
@@ -1541,7 +1633,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Forget every profile harvest mark (`ai-memory profile rebuild`).
@@ -1553,7 +1645,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ClearProfileHarvestMarks { reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Resolve the project a repository identity routes to, creating it when
@@ -1611,7 +1703,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Resolve repository identity for capture and allow transactional
@@ -1662,7 +1754,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     pub(crate) async fn resolve_project_name_for_write(
@@ -1717,7 +1809,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Assert that a project still belongs to the supplied workspace.
@@ -1738,7 +1830,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Insert a workspace with an **explicit id** (idempotent). Used by
@@ -1759,7 +1851,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Insert a project with an **explicit id** under `workspace_id`
@@ -1785,7 +1877,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Whether the scope was purged by `purge_project` / `delete_workspace` and
@@ -1805,7 +1897,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Whether the whole workspace was deleted and tombstoned.
@@ -1827,7 +1919,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::OptimizePlannerStats { reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Session ids tombstoned by `purge_session` in this scope. The wiki
@@ -1850,7 +1942,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Durably record one completed bootstrap chunk's output, keyed by a
@@ -1875,7 +1967,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Load every recorded chunk for `fingerprint`, ordered by chunk index.
@@ -1893,7 +1985,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete every recorded chunk for `fingerprint`. Call once a bootstrap
@@ -1908,7 +2000,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Durably record one validated map-reduce consolidation stage, keyed by
@@ -1934,7 +2026,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Load every recorded map-reduce stage for one session's scope,
@@ -1957,7 +2049,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete every recorded map-reduce stage for one session's scope. Call
@@ -1980,7 +2072,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete one session scope's map-reduce stages outside `keep` and refresh
@@ -2008,7 +2100,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Begin a session (idempotent on the supplied id).
@@ -2019,7 +2111,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::BeginSession { session, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Mark a session ended, optionally linking its summary page, and persist
@@ -2039,7 +2131,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record native response usage and refresh its session total atomically.
@@ -2055,7 +2147,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record a session's reported cumulative token usage (token-cost
@@ -2070,7 +2162,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertSessionUsage { usage, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically end a session and insert its automatic handoff.
@@ -2081,17 +2173,17 @@ impl WriterHandle {
         &self,
         session_id: SessionId,
         summary_page_id: Option<PageId>,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
     ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndSessionWithHandoff {
             session_id,
             summary_page_id,
-            handoff,
+            handoff: handoff.into_inner(),
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically end a lifecycle-only session and reopen the handoff claimed
@@ -2109,7 +2201,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// End a batch of idle sessions the server-side tick selected
@@ -2133,7 +2225,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Test-only: [`Self::end_idle_sessions`] with a `pre_stamp` hook that
@@ -2157,7 +2249,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete hollow project rows (no data of any kind) older than
@@ -2173,7 +2265,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Close every session, in every scope, open with no activity since
@@ -2192,7 +2284,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Append an observation row.
@@ -2214,7 +2306,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Claim a keyed hook event and append its observation atomically.
@@ -2238,7 +2330,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically validate/admit a hook session and insert its observation.
@@ -2340,7 +2432,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Guarded hook end.
@@ -2361,7 +2453,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Guarded hook end plus automatic handoff; `None` when the session still
@@ -2374,19 +2466,19 @@ impl WriterHandle {
         &self,
         admitted: AdmittedSession,
         summary_page_id: Option<PageId>,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
         occurred_at: Option<i64>,
     ) -> StoreResult<Option<HandoffId>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::EndAdmittedSessionWithHandoff {
             admitted,
             summary_page_id,
-            handoff,
+            handoff: handoff.into_inner(),
             occurred_at,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Guarded hook lifecycle-only end.
@@ -2405,7 +2497,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Mark a keyed hook event complete after all downstream effects finish.
@@ -2424,7 +2516,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Mark a keyed hook event complete if its observation claim exists.
@@ -2442,7 +2534,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Persist one opt-in SessionEnd consolidation job for the current
@@ -2462,7 +2554,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Persist one checkpoint job (PreCompact / PostCompaction) for the
@@ -2484,7 +2576,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically claim the session consolidation job (SessionEnd or
@@ -2501,7 +2593,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Mark a claimed SessionEnd consolidation job complete.
@@ -2516,7 +2608,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record a failed SessionEnd consolidation attempt. Returns `true` when
@@ -2535,7 +2627,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Return an in-flight SessionEnd consolidation job to the durable queue.
@@ -2546,7 +2638,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReleaseSessionConsolidation { job, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Defer a claimed SessionEnd consolidation job without charging another
@@ -2566,7 +2658,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Reconcile a session's durable consolidation job row to `completed` after
@@ -2591,7 +2683,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Passively requeue up to `limit` transport-unreachable consolidation jobs
@@ -2610,18 +2702,21 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Insert a new handoff in `open` state.
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
-    pub async fn insert_handoff(&self, handoff: NewHandoff) -> StoreResult<HandoffId> {
+    pub async fn insert_handoff(&self, handoff: Sanitized<NewHandoff>) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::InsertHandoff { handoff, reply: tx })
-            .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.send(WriteCmd::InsertHandoff {
+            handoff: handoff.into_inner(),
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
     }
 
     /// Insert an explicit `memory_handoff_begin` handoff in `open` state. See
@@ -2632,48 +2727,17 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn insert_manual_handoff(
         &self,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
         scope_inferred: bool,
-    ) -> StoreResult<HandoffId> {
-        self.insert_manual_handoff_with_authority(handoff, scope_inferred, None)
-            .await
-    }
-
-    /// Insert an explicit handoff with the caller authority checked in the transaction.
-    ///
-    /// # Errors
-    /// As [`Self::insert_manual_handoff`], plus the write refusal.
-    pub async fn insert_manual_handoff_with_authority(
-        &self,
-        handoff: NewHandoff,
-        scope_inferred: bool,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<HandoffId> {
-        self.insert_manual_handoff_with_refusal(handoff, scope_inferred, authority, true)
-            .await
-    }
-
-    /// Insert a handoff using the refusal shape selected by its preflight branch.
-    ///
-    /// # Errors
-    /// As [`Self::insert_manual_handoff_with_authority`].
-    pub async fn insert_manual_handoff_with_refusal(
-        &self,
-        handoff: NewHandoff,
-        scope_inferred: bool,
-        authority: crate::project_authz::WriteAuthority,
-        create_refusal: bool,
     ) -> StoreResult<HandoffId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::InsertManualHandoff {
-            handoff,
+            handoff: handoff.into_inner(),
             scope_inferred,
-            authority,
-            create_refusal,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Publish a live session's turn-checkpoint baton; `None` when the session
@@ -2684,12 +2748,15 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn checkpoint_session_handoff(
         &self,
-        handoff: NewHandoff,
+        handoff: Sanitized<NewHandoff>,
     ) -> StoreResult<Option<HandoffId>> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::CheckpointSessionHandoff { handoff, reply: tx })
-            .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.send(WriteCmd::CheckpointSessionHandoff {
+            handoff: handoff.into_inner(),
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
     }
 
     /// Mark a handoff accepted by the given agent / session.
@@ -2703,23 +2770,13 @@ impl WriterHandle {
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
     pub async fn accept_handoff(&self, acceptance: HandoffAcceptance) -> StoreResult<bool> {
-        self.accept_handoff_with_authority(acceptance, None).await
-    }
-
-    /// Accept a handoff with the caller authority checked in the transaction.
-    pub async fn accept_handoff_with_authority(
-        &self,
-        acceptance: HandoffAcceptance,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AcceptHandoff {
             acceptance,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Expire every open handoff in one scope, optionally only those older
@@ -2750,7 +2807,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record that an embed attempt on `page_id` did not produce an
@@ -2776,7 +2833,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Mark an open handoff expired so it will no longer be consumed.
@@ -2794,30 +2851,16 @@ impl WriterHandle {
         project_id: ProjectId,
         owner_filter: OwnerFilter,
     ) -> StoreResult<bool> {
-        self.cancel_handoff_with_authority(handoff_id, workspace_id, project_id, owner_filter, None)
-            .await
-    }
-
-    /// Cancel a handoff with the caller authority checked in the transaction.
-    pub async fn cancel_handoff_with_authority(
-        &self,
-        handoff_id: HandoffId,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        owner_filter: OwnerFilter,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::CancelHandoff {
             handoff_id,
             workspace_id,
             project_id,
             owner_filter,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Send a cross-project message into a recipient project's inbox (V64).
@@ -2827,44 +2870,18 @@ impl WriterHandle {
     ///
     /// # Errors
     /// Returns [`StoreError::WriterClosed`] or propagates SQL errors.
-    pub async fn insert_message(&self, message: NewAgentMessage) -> StoreResult<MessageId> {
-        self.insert_message_with_authority(message, None).await
-    }
-
-    /// Send a message with the caller authority checked in the transaction.
-    pub async fn insert_message_with_authority(
+    pub async fn insert_message(
         &self,
-        message: NewAgentMessage,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<MessageId> {
-        self.insert_message_inner(message, authority, false).await
-    }
-
-    /// Send with both sender and recipient write scopes checked in one transaction.
-    pub async fn insert_message_with_source_and_recipient_authority(
-        &self,
-        message: NewAgentMessage,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<MessageId> {
-        self.insert_message_inner(message, authority, true).await
-    }
-
-    async fn insert_message_inner(
-        &self,
-        message: NewAgentMessage,
-        authority: crate::project_authz::WriteAuthority,
-        check_source: bool,
+        message: Sanitized<NewAgentMessage>,
     ) -> StoreResult<MessageId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::InsertMessage {
-            message,
-            authority,
-            check_source,
+            message: message.into_inner(),
             capacity: self.inbox_capacity,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Pop (claim exactly once) a message from a recipient project's inbox.
@@ -2880,26 +2897,14 @@ impl WriterHandle {
         claim: MessageClaim,
         specific_id: Option<MessageId>,
     ) -> StoreResult<Option<AgentMessage>> {
-        self.pop_message_with_authority(claim, specific_id, None)
-            .await
-    }
-
-    /// Pop a message with the caller authority checked in the transaction.
-    pub async fn pop_message_with_authority(
-        &self,
-        claim: MessageClaim,
-        specific_id: Option<MessageId>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<Option<AgentMessage>> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::PopMessage {
             claim,
             specific_id,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Take a pending message out of its recipient's queue so it can be
@@ -2914,8 +2919,17 @@ impl WriterHandle {
         to_project_id: ProjectId,
         message_id: MessageId,
     ) -> StoreResult<Option<AgentMessage>> {
-        self.begin_message_edit_with_authority(to_workspace_id, to_project_id, message_id, None)
-            .await
+        #[cfg(any(test, debug_assertions))]
+        self.pause_message_edit_race().await;
+        let (tx, rx) = oneshot::channel();
+        self.send(WriteCmd::BeginMessageEdit {
+            to_workspace_id,
+            to_project_id,
+            message_id,
+            reply: tx,
+        })
+        .await?;
+        self.recv(rx).await?
     }
 
     /// Install a test-only pause before message-edit writer commands.
@@ -2949,28 +2963,6 @@ impl WriterHandle {
         }
     }
 
-    /// Take a pending message out for editing with transaction-time authority.
-    pub async fn begin_message_edit_with_authority(
-        &self,
-        to_workspace_id: WorkspaceId,
-        to_project_id: ProjectId,
-        message_id: MessageId,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<Option<AgentMessage>> {
-        #[cfg(any(test, debug_assertions))]
-        self.pause_message_edit_race().await;
-        let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::BeginMessageEdit {
-            to_workspace_id,
-            to_project_id,
-            message_id,
-            authority,
-            reply: tx,
-        })
-        .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
-    }
-
     /// Return an `editing` message to the queue. With `replacement` the
     /// subject and body are replaced; without it the message returns
     /// unchanged. Returns `false` when the message is not in `editing` in that
@@ -2983,26 +2975,7 @@ impl WriterHandle {
         to_workspace_id: WorkspaceId,
         to_project_id: ProjectId,
         message_id: MessageId,
-        replacement: Option<(Option<String>, String)>,
-    ) -> StoreResult<bool> {
-        self.finish_message_edit_with_authority(
-            to_workspace_id,
-            to_project_id,
-            message_id,
-            replacement,
-            None,
-        )
-        .await
-    }
-
-    /// Return a held message with transaction-time authority.
-    pub async fn finish_message_edit_with_authority(
-        &self,
-        to_workspace_id: WorkspaceId,
-        to_project_id: ProjectId,
-        message_id: MessageId,
-        replacement: Option<(Option<String>, String)>,
-        authority: crate::project_authz::WriteAuthority,
+        replacement: Option<Sanitized<MessageEdit>>,
     ) -> StoreResult<bool> {
         #[cfg(any(test, debug_assertions))]
         self.pause_message_edit_race().await;
@@ -3011,12 +2984,14 @@ impl WriterHandle {
             to_workspace_id,
             to_project_id,
             message_id,
-            replacement,
-            authority,
+            replacement: replacement.map(|edit| {
+                let edit = edit.into_inner();
+                (edit.subject, edit.body)
+            }),
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Retract still-pending outbox messages a project has sent. With
@@ -3031,28 +3006,15 @@ impl WriterHandle {
         from_project_id: ProjectId,
         specific_id: Option<MessageId>,
     ) -> StoreResult<u64> {
-        self.cancel_messages_with_authority(from_workspace_id, from_project_id, specific_id, None)
-            .await
-    }
-
-    /// Cancel messages with the caller authority checked in the transaction.
-    pub async fn cancel_messages_with_authority(
-        &self,
-        from_workspace_id: WorkspaceId,
-        from_project_id: ProjectId,
-        specific_id: Option<MessageId>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<u64> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::CancelMessages {
             from_workspace_id,
             from_project_id,
             specific_id,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete claimed and cancelled messages that finished before
@@ -3075,7 +3037,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete the pending mail in a project's inbox that expired at or before
@@ -3100,7 +3062,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Store (or replace) the embedding for one page (M9).
@@ -3125,7 +3087,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Store or replace a batch of embeddings in one SQLite transaction.
@@ -3139,7 +3101,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Store or replace a batch of L0 abstract embeddings
@@ -3157,7 +3119,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Remove a page's L0 abstract embedding row (`page_abstract_embeddings`),
@@ -3171,7 +3133,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::DeleteAbstractEmbedding { page_id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Remove stale body and abstract vectors in scope, including superseded pages.
@@ -3198,7 +3160,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Bump access counters for a set of pages (M8 reinforcement term).
@@ -3226,7 +3188,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Fold buffered per-client MCP tool-call counts into their
@@ -3244,7 +3206,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::BumpClientActivity { entries, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record one explicit feedback signal for a page and update its
@@ -3276,7 +3238,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record one implicit (query → page) association and return the
@@ -3304,7 +3266,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record one opt-in per-session retrieval call and its returned hits,
@@ -3325,7 +3287,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Drop one implicit (query → page) association, returning whether a row
@@ -3349,7 +3311,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Tombstone the expected latest page identified by the forget sweep.
@@ -3372,7 +3334,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Tombstone the expected latest page whose file the watcher's reconcile
@@ -3396,7 +3358,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Permanently delete one eligible decay tombstone and its ancestry chain.
@@ -3426,7 +3388,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete one bounded batch of old token call tools for closed sessions.
@@ -3449,7 +3411,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete one bounded batch of a project's map-reduce checkpoints older
@@ -3474,7 +3436,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete one bounded batch of raw observations whose session was already
@@ -3503,7 +3465,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// NULL out catch-all project `repo_path` rows so existing installs
@@ -3517,7 +3479,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::HealCatchAllRepoPaths { home, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete a project's rows in one atomic transaction. Logical unless
@@ -3560,7 +3522,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Purge the source of a copy-purge move whose pages already sit in
@@ -3590,7 +3552,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete one session by id, with everything derived from it, inside a
@@ -3684,7 +3646,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete a workspace and, via the `workspace_id` cascade, every project /
@@ -3715,7 +3677,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Truncate the WAL, close the writer's connection and stop the actor,
@@ -3743,7 +3705,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ReplaceWikiFileFingerprints { rows, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically apply incremental upserts and deletes to persisted wiki file
@@ -3763,7 +3725,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// `PRAGMA journal_size_limit` as the writer's connection reports it.
@@ -3771,7 +3733,7 @@ impl WriterHandle {
     pub(crate) async fn journal_size_limit(&self) -> StoreResult<i64> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::JournalSizeLimit { reply: tx }).await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Reclaim free pages on demand, deleting nothing.
@@ -3786,7 +3748,7 @@ impl WriterHandle {
     pub async fn compact(&self) -> StoreResult<crate::ops::CompactSummary> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::Compact { reply: tx }).await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete the superseded ledger page versions the pre-#660 indexer left
@@ -3809,7 +3771,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Rename a workspace (column-only; the on-disk dir is UUID-keyed).
@@ -3829,7 +3791,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Re-stamp a project's `workspace_id` to `to_workspace` across every
@@ -3876,7 +3838,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically merge one project id into another in the same workspace.
@@ -3925,7 +3887,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Re-stamp one session, its observations, the handoffs it produced, its
@@ -3965,7 +3927,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Validate and, when `commit`, apply a batch of session-time
@@ -3998,7 +3960,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Rename a project within its workspace (column-only; no file moves).
@@ -4024,7 +3986,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     pub(crate) async fn change_distinct_projects(
@@ -4039,7 +4001,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Move the repository identity of the empty project `from` onto `into`
@@ -4066,7 +4028,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Conform every latest page row to OKF in place (docs/okf.md);
@@ -4079,7 +4041,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::OkfMigrateLatestPages { reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Instantaneous write-queue depth as `(queued, capacity)`. A queue
@@ -4111,7 +4073,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Repair, in place, the OKF `stale_after` that older builds copied
@@ -4125,7 +4087,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::RepairDateOnlyStaleAfter { reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Bring every latest page's stored link rows up to link-scanner
@@ -4178,7 +4140,7 @@ impl WriterHandle {
                 reply: tx,
             })
             .await?;
-            let done = rx.await.map_err(|_| StoreError::WriterClosed)??;
+            let done = self.recv(rx).await??;
             summary.batches += 1;
             summary.scanned += done.scanned;
             summary.changed += done.changed;
@@ -4196,7 +4158,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::MarkLinkIndexVersion { version, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)??;
+        self.recv(rx).await??;
         summary.recorded = true;
         Ok(summary)
     }
@@ -4210,7 +4172,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::OkfNonconformantCount { reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record a wiki-structure migration as successfully applied.
@@ -4230,7 +4192,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Retro-fit sessions and their observations to per-cwd projects and
@@ -4253,7 +4215,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Upsert a batch of pages atomically (one SQL transaction).
@@ -4262,23 +4224,10 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] if the actor has shut down,
     /// or propagates the SQL error from [`ops::upsert_pages_batch`].
     pub async fn upsert_pages_batch(&self, pages: Vec<NewPage>) -> StoreResult<Vec<PageId>> {
-        self.upsert_pages_batch_with_authority(pages, None).await
-    }
-
-    /// Upsert a batch with an explicit authority checked in its transaction.
-    pub async fn upsert_pages_batch_with_authority(
-        &self,
-        pages: Vec<NewPage>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<Vec<PageId>> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::UpsertPageBatch {
-            pages,
-            authority,
-            reply: tx,
-        })
-        .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.send(WriteCmd::UpsertPageBatch { pages, reply: tx })
+            .await?;
+        self.recv(rx).await?
     }
 
     /// Atomically upsert a batch only when every latest-version precondition
@@ -4287,24 +4236,14 @@ impl WriterHandle {
         &self,
         pages: Vec<(NewPage, ops::PagePrecondition)>,
     ) -> StoreResult<ops::ConditionalBatchUpsert> {
-        self.upsert_pages_batch_if_with_authority(pages, None).await
-    }
-
-    /// Conditional batch upsert with an explicit transaction authority.
-    pub async fn upsert_pages_batch_if_with_authority(
-        &self,
-        pages: Vec<(NewPage, ops::PagePrecondition)>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<ops::ConditionalBatchUpsert> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPageBatchIf {
             pages,
             cap_to_prior_lineage: false,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// [`Self::upsert_pages_batch_if`], capping each entry's explicit
@@ -4318,28 +4257,14 @@ impl WriterHandle {
         &self,
         pages: Vec<(NewPage, ops::PagePrecondition)>,
     ) -> StoreResult<ops::ConditionalBatchUpsert> {
-        self.upsert_pages_batch_if_non_escalating_with_authority(pages, None)
-            .await
-    }
-
-    /// [`Self::upsert_pages_batch_if_non_escalating`] with an explicit authority checked in its transaction.
-    ///
-    /// # Errors
-    /// As [`Self::upsert_pages_batch_if_non_escalating`], plus the write refusal.
-    pub async fn upsert_pages_batch_if_non_escalating_with_authority(
-        &self,
-        pages: Vec<(NewPage, ops::PagePrecondition)>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<ops::ConditionalBatchUpsert> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPageBatchIf {
             pages,
             cap_to_prior_lineage: true,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Upsert a page (creating it or superseding the existing latest
@@ -4349,24 +4274,14 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
     /// propagates the SQL error from [`ops::upsert_page`].
     pub async fn upsert_page(&self, page: NewPage) -> StoreResult<PageId> {
-        self.upsert_page_with_authority(page, None).await
-    }
-
-    /// Upsert a page with an explicit authority checked in its transaction.
-    pub async fn upsert_page_with_authority(
-        &self,
-        page: NewPage,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<PageId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPage {
             page,
             cap_to_prior_lineage: false,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// [`Self::upsert_page`], capping any explicit `page.trust_class` against
@@ -4377,28 +4292,14 @@ impl WriterHandle {
     /// Returns [`StoreError::WriterClosed`] if the actor has shut down, or
     /// propagates the SQL error from [`ops::upsert_page_non_escalating`].
     pub async fn upsert_page_non_escalating(&self, page: NewPage) -> StoreResult<PageId> {
-        self.upsert_page_non_escalating_with_authority(page, None)
-            .await
-    }
-
-    /// [`Self::upsert_page_non_escalating`] with an explicit authority checked in its transaction.
-    ///
-    /// # Errors
-    /// As [`Self::upsert_page_non_escalating`], plus the write refusal.
-    pub async fn upsert_page_non_escalating_with_authority(
-        &self,
-        page: NewPage,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<PageId> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPage {
             page,
             cap_to_prior_lineage: true,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// [`Self::upsert_page`] for an operation that rewrites a page its caller
@@ -4419,7 +4320,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Reindex a disk page, checking session-purge tombstones in the write
@@ -4433,7 +4334,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPageFromDisk { page, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Restore a disk page from a git checkpoint, resolving its bounded
@@ -4455,7 +4356,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// [`Self::upsert_page`] only when `precondition` holds for the latest
@@ -4469,27 +4370,15 @@ impl WriterHandle {
         page: NewPage,
         precondition: ops::PagePrecondition,
     ) -> StoreResult<ops::ConditionalUpsert> {
-        self.upsert_page_if_with_authority(page, precondition, None)
-            .await
-    }
-
-    /// Conditional page upsert with an explicit transaction authority.
-    pub async fn upsert_page_if_with_authority(
-        &self,
-        page: NewPage,
-        precondition: ops::PagePrecondition,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<ops::ConditionalUpsert> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPageIf {
             page,
             precondition,
             cap_to_prior_lineage: false,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// [`Self::upsert_page_if`], capping any explicit `page.trust_class`
@@ -4502,30 +4391,15 @@ impl WriterHandle {
         page: NewPage,
         precondition: ops::PagePrecondition,
     ) -> StoreResult<ops::ConditionalUpsert> {
-        self.upsert_page_if_non_escalating_with_authority(page, precondition, None)
-            .await
-    }
-
-    /// [`Self::upsert_page_if_non_escalating`] with an explicit authority checked in its transaction.
-    ///
-    /// # Errors
-    /// As [`Self::upsert_page_if_non_escalating`], plus the write refusal.
-    pub async fn upsert_page_if_non_escalating_with_authority(
-        &self,
-        page: NewPage,
-        precondition: ops::PagePrecondition,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<ops::ConditionalUpsert> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::UpsertPageIf {
             page,
             precondition,
             cap_to_prior_lineage: true,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically write or attach the selected summary and stamp its ended
@@ -4545,7 +4419,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete every version of a page (by path) from the index. The wiki file
@@ -4565,30 +4439,16 @@ impl WriterHandle {
         path: PagePath,
         author_id: Option<ai_memory_core::UserId>,
     ) -> StoreResult<bool> {
-        self.delete_page_with_authority(workspace_id, project_id, path, author_id, None)
-            .await
-    }
-
-    /// Delete a page with an explicit authority checked in its transaction.
-    pub async fn delete_page_with_authority(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        path: PagePath,
-        author_id: Option<ai_memory_core::UserId>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::DeletePage {
             workspace_id,
             project_id,
             path,
             author_id,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Delete every version of `path` only if `expected_latest_id` is still
@@ -4606,27 +4466,6 @@ impl WriterHandle {
         expected_latest_id: PageId,
         author_id: Option<ai_memory_core::UserId>,
     ) -> StoreResult<bool> {
-        self.delete_page_if_latest_with_authority(
-            workspace_id,
-            project_id,
-            path,
-            expected_latest_id,
-            author_id,
-            None,
-        )
-        .await
-    }
-
-    /// Conditional delete with an explicit transaction authority.
-    pub async fn delete_page_if_latest_with_authority(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        path: PagePath,
-        expected_latest_id: PageId,
-        author_id: Option<ai_memory_core::UserId>,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<bool> {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::DeletePageIfLatest {
             workspace_id,
@@ -4634,11 +4473,10 @@ impl WriterHandle {
             path,
             expected_latest_id,
             author_id,
-            authority,
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// One-shot root bootstrap. `password_hash` is already Argon2id PHC.
@@ -4661,7 +4499,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Break-glass root reset. Does not touch API credentials.
@@ -4684,7 +4522,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Grant `user_id` `role` on `repository_id` (#708).
@@ -4710,7 +4548,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Revoke whatever `user_id` actively holds on `repository_id`.
@@ -4734,7 +4572,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Grant `user_id` `level` on every project of `workspace_id`, present
@@ -4758,7 +4596,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Revoke the workspace grant `user_id` holds on `workspace_id`. Project
@@ -4782,7 +4620,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Insert a human identity. `new_user` MUST already have been validated.
@@ -4806,7 +4644,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Admin password reset. Revokes web sessions.
@@ -4827,7 +4665,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Enable or disable human login. Disable revokes sessions.
@@ -4842,7 +4680,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Remove a disabled human identity and its owned credentials, sessions
@@ -4862,7 +4700,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Patch name/email/role. `Some(None)` clears an optional field.
@@ -4885,7 +4723,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Change password for the current session and rotate its cookies.
@@ -4912,7 +4750,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Recheck PHC, role, disabled state, and must-change state, then insert
@@ -4940,7 +4778,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Logout: revoke one session by secret hash.
@@ -4957,7 +4795,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Touch `web_sessions.last_used_at` at most once per minute.
@@ -4976,7 +4814,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Insert a native API credential. `id` is caller-chosen.
@@ -5034,7 +4872,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Rotate a native API credential hash and un-revoke it.
@@ -5055,7 +4893,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Change a native API credential's label without changing its secret.
@@ -5074,7 +4912,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Revoke a native API credential. Idempotent.
@@ -5085,7 +4923,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::RevokeApiCredential { id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Touch `api_credentials.last_used_at`.
@@ -5096,7 +4934,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::TouchApiCredential { id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record the Argon2id verifier for the configured native-key pepper.
@@ -5110,7 +4948,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Update `last_seen_at = now()` for the user. Called fire-and-forget
@@ -5125,7 +4963,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::TouchUserLastSeen { user_id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Stage one auto-improvement run and all proposals in one SQL transaction.
@@ -5133,10 +4971,11 @@ impl WriterHandle {
         &self,
         input: StageAutoImproveRun,
     ) -> StoreResult<StagedAutoImproveRun> {
+        let input = input.scrub();
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::StageAutoImproveRun { input, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Stage an auto-improvement run in an optional typed operator bucket,
@@ -5146,6 +4985,7 @@ impl WriterHandle {
         input: StageAutoImproveRun,
         owner: Option<IdentityKey>,
     ) -> StoreResult<StagedAutoImproveRunReport> {
+        let input = input.scrub();
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::StageAutoImproveRunForOwner {
             input,
@@ -5153,7 +4993,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Reject a pending auto-improvement proposal and append an event.
@@ -5164,7 +5004,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::RejectAutoImproveProposal { input, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Mark a pending auto-improvement proposal failed and append an event.
@@ -5175,7 +5015,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::FailAutoImproveProposal { input, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Approve a pending auto-improvement proposal in a DB-only transaction.
@@ -5183,24 +5023,10 @@ impl WriterHandle {
         &self,
         input: ApproveAutoImproveProposal,
     ) -> StoreResult<ApproveAutoImproveProposalResult> {
-        self.approve_auto_improve_proposal_with_authority(input, None)
-            .await
-    }
-
-    /// Approve a proposal with the caller authority checked in the transaction.
-    pub async fn approve_auto_improve_proposal_with_authority(
-        &self,
-        input: ApproveAutoImproveProposal,
-        authority: crate::project_authz::WriteAuthority,
-    ) -> StoreResult<ApproveAutoImproveProposalResult> {
         let (tx, rx) = oneshot::channel();
-        self.send(WriteCmd::ApproveAutoImproveProposal {
-            input,
-            authority,
-            reply: tx,
-        })
-        .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.send(WriteCmd::ApproveAutoImproveProposal { input, reply: tx })
+            .await?;
+        self.recv(rx).await?
     }
 
     /// Initialise background auto-improvement scheduler state without resetting
@@ -5217,7 +5043,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically claim a completed session for scheduled auto-improvement
@@ -5239,7 +5065,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record a failed scheduled review, releasing the session's claim for
@@ -5264,7 +5090,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Record a terminal scheduled review failure and park its claim so the
@@ -5288,7 +5114,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Park any in-flight auto-improve scheduler claims left behind by a prior
@@ -5306,7 +5132,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::ParkInterruptedAutoImproveClaims { now, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Persist a global maintenance job's successful completion time.
@@ -5317,7 +5143,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::RecordMaintenanceJobSuccess { job, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Select a workstream and open its single active managed-run lease.
@@ -5385,7 +5211,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Extend a managed-run lease. Returns false for missing/stale runs.
@@ -5393,7 +5219,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::HeartbeatManagedRun { run_id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Renew the lease of the active run a hook-attached (directly launched)
@@ -5421,7 +5247,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Inspect and renew a hook-attached session's managed run (#2113).
@@ -5432,7 +5258,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::PollAttachedSession { input, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Release any still-active hook-attached managed run on `SessionEnd` (#2113).
@@ -5454,7 +5280,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Release a managed-run lease after a handled launcher failure.
@@ -5462,7 +5288,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::CancelManagedRun { run_id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Expire active managed-run leases matching an exact `lease_owner` in one
@@ -5485,7 +5311,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Attach the harness-native session observed by a managed SessionStart.
@@ -5503,7 +5329,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Link an exact run or safely recover a stale Codex daemon run id.
@@ -5518,7 +5344,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Relink an ID-selected Claude Code or Codex run after an authorized
@@ -5540,7 +5366,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Link the native session a later hook event of a managed run reported,
@@ -5552,7 +5378,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::LinkManagedRunSessionInScope { input, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Acknowledge successful SessionStart delivery for a managed run.
@@ -5560,7 +5386,7 @@ impl WriterHandle {
         let (tx, rx) = oneshot::channel();
         self.send(WriteCmd::AcceptManagedRunContext { run_id, reply: tx })
             .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Atomically claim the handoff and managed ledger selected for one
@@ -5589,7 +5415,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Index an immutable transcript segment and release the run lease.
@@ -5626,7 +5452,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Retitle one checkout-local workstream, leaving its selection and
@@ -5652,7 +5478,7 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     /// Migrate any legacy remote-seeded workstreams onto the canonical
@@ -5680,10 +5506,22 @@ impl WriterHandle {
             reply: tx,
         })
         .await?;
-        rx.await.map_err(|_| StoreError::WriterClosed)?
+        self.recv(rx).await?
     }
 
     async fn send(&self, cmd: WriteCmd) -> StoreResult<()> {
+        let cmd = match &self.gate {
+            None => cmd,
+            Some(gate) => {
+                if let Some(reason) = gate.refused.get() {
+                    return Err(StoreError::Forbidden(reason));
+                }
+                WriteCmd::Gated {
+                    gate: Arc::clone(gate),
+                    cmd: Box::new(cmd),
+                }
+            }
+        };
         self.inner
             .tx
             .as_ref()
@@ -5691,6 +5529,18 @@ impl WriterHandle {
             .send(cmd)
             .await
             .map_err(|_| StoreError::WriterClosed)
+    }
+
+    /// Await a command's reply. A gated command the writer refused is dropped
+    /// unanswered, so its closed reply reads as that refusal rather than as a
+    /// closed writer.
+    async fn recv<T>(&self, rx: oneshot::Receiver<T>) -> StoreResult<T> {
+        rx.await.map_err(
+            |_| match self.gate.as_ref().and_then(|gate| gate.refused.get()) {
+                Some(reason) => StoreError::Forbidden(reason),
+                None => StoreError::WriterClosed,
+            },
+        )
     }
 }
 
@@ -5739,12 +5589,27 @@ fn worker_loop(
     // forget to apply it.
     let mut new_project_mode = crate::AccessMode::Open;
     while let Some(cmd) = rx.blocking_recv() {
+        let cmd = match cmd {
+            WriteCmd::Gated { gate, cmd } => match gate.admits(&conn) {
+                Ok(()) => *cmd,
+                Err(reason) => {
+                    // Record the refusal before the reply is dropped with
+                    // `cmd`: the caller reads it once its reply closes.
+                    let _ = gate.refused.set(reason);
+                    continue;
+                }
+            },
+            cmd => cmd,
+        };
         // Passed to every page-changing operation, which re-resolves the
         // bare Markdown links its page changes affect before it commits
         // (#2954). Read per command: the wiki installs the extractor after
         // the writer starts.
         let relink = crate::relink::Relinker::from_slot(link_extractor);
         match cmd {
+            // Unwrapped above; only `send` builds one and it never nests them.
+            WriteCmd::Gated { .. } => {}
+            WriteCmd::Recheck { reply } => send_or_warn(reply, Ok(()), "recheck_access"),
             WriteCmd::SetNewProjectMode { mode, reply } => {
                 new_project_mode = mode;
                 send_or_warn(reply, Ok(()), "set_new_project_mode");
@@ -6091,18 +5956,9 @@ fn worker_loop(
             WriteCmd::UpsertPage {
                 page,
                 cap_to_prior_lineage,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_some() {
-                    ops::upsert_page_with_authority(
-                        &mut conn,
-                        &page,
-                        cap_to_prior_lineage,
-                        &authority,
-                        relink,
-                    )
-                } else if cap_to_prior_lineage {
+                let result = if cap_to_prior_lineage {
                     ops::upsert_page_non_escalating(&mut conn, &page, relink)
                 } else {
                     ops::upsert_page(&mut conn, &page, relink)
@@ -6138,19 +5994,9 @@ fn worker_loop(
                 page,
                 precondition,
                 cap_to_prior_lineage,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_some() {
-                    ops::upsert_page_if_with_authority(
-                        &mut conn,
-                        &page,
-                        precondition,
-                        cap_to_prior_lineage,
-                        &authority,
-                        relink,
-                    )
-                } else if cap_to_prior_lineage {
+                let result = if cap_to_prior_lineage {
                     ops::upsert_page_if_non_escalating(&mut conn, &page, precondition, relink)
                 } else {
                     ops::upsert_page_if(&mut conn, &page, precondition, relink)
@@ -6171,29 +6017,16 @@ fn worker_loop(
                 project_id,
                 path,
                 author_id,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::delete_page(
-                        &mut conn,
-                        workspace_id,
-                        project_id,
-                        &path,
-                        author_id,
-                        relink,
-                    )
-                } else {
-                    ops::delete_page_with_authority(
-                        &mut conn,
-                        workspace_id,
-                        project_id,
-                        &path,
-                        author_id,
-                        &authority,
-                        relink,
-                    )
-                };
+                let result = ops::delete_page(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    &path,
+                    author_id,
+                    relink,
+                );
                 send_or_warn(reply, result, "delete_page");
             }
             WriteCmd::DeletePageIfLatest {
@@ -6202,60 +6035,29 @@ fn worker_loop(
                 path,
                 expected_latest_id,
                 author_id,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::delete_page_if_latest(
-                        &mut conn,
-                        workspace_id,
-                        project_id,
-                        &path,
-                        expected_latest_id,
-                        author_id,
-                        relink,
-                    )
-                } else {
-                    ops::delete_page_if_latest_with_authority(
-                        &mut conn,
-                        workspace_id,
-                        project_id,
-                        &path,
-                        expected_latest_id,
-                        author_id,
-                        &authority,
-                        relink,
-                    )
-                };
+                let result = ops::delete_page_if_latest(
+                    &mut conn,
+                    workspace_id,
+                    project_id,
+                    &path,
+                    expected_latest_id,
+                    author_id,
+                    relink,
+                );
                 send_or_warn(reply, result, "delete_page_if_latest");
             }
-            WriteCmd::UpsertPageBatch {
-                pages,
-                authority,
-                reply,
-            } => {
-                let result = if authority.is_none() {
-                    ops::upsert_pages_batch(&mut conn, &pages, relink)
-                } else {
-                    ops::upsert_pages_batch_with_authority(&mut conn, &pages, &authority, relink)
-                };
+            WriteCmd::UpsertPageBatch { pages, reply } => {
+                let result = ops::upsert_pages_batch(&mut conn, &pages, relink);
                 send_or_warn(reply, result, "upsert_pages_batch");
             }
             WriteCmd::UpsertPageBatchIf {
                 pages,
                 cap_to_prior_lineage,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_some() {
-                    ops::upsert_pages_batch_if_with_authority(
-                        &mut conn,
-                        &pages,
-                        cap_to_prior_lineage,
-                        &authority,
-                        relink,
-                    )
-                } else if cap_to_prior_lineage {
+                let result = if cap_to_prior_lineage {
                     ops::upsert_pages_batch_if_non_escalating(&mut conn, &pages, relink)
                 } else {
                     ops::upsert_pages_batch_if(&mut conn, &pages, relink)
@@ -6541,37 +6343,17 @@ fn worker_loop(
             WriteCmd::InsertManualHandoff {
                 handoff,
                 scope_inferred,
-                authority,
-                create_refusal,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::insert_manual_handoff(&mut conn, &handoff, scope_inferred)
-                } else {
-                    ops::insert_manual_handoff_with_refusal(
-                        &mut conn,
-                        &handoff,
-                        scope_inferred,
-                        &authority,
-                        create_refusal,
-                    )
-                };
+                let result = ops::insert_manual_handoff(&mut conn, &handoff, scope_inferred);
                 send_or_warn(reply, result, "insert_manual_handoff");
             }
             WriteCmd::CheckpointSessionHandoff { handoff, reply } => {
                 let result = ops::checkpoint_session_handoff(&mut conn, &handoff);
                 send_or_warn(reply, result, "checkpoint_session_handoff");
             }
-            WriteCmd::AcceptHandoff {
-                acceptance,
-                authority,
-                reply,
-            } => {
-                let result = if authority.is_none() {
-                    ops::accept_handoff(&mut conn, &acceptance)
-                } else {
-                    ops::accept_handoff_with_authority(&mut conn, &acceptance, &authority)
-                };
+            WriteCmd::AcceptHandoff { acceptance, reply } => {
+                let result = ops::accept_handoff(&mut conn, &acceptance);
                 send_or_warn(reply, result, "accept_handoff");
             }
             WriteCmd::ExpireOpenHandoffs {
@@ -6606,80 +6388,45 @@ fn worker_loop(
                 workspace_id,
                 project_id,
                 owner_filter,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::cancel_handoff(
-                        &mut conn,
-                        &handoff_id,
-                        &workspace_id,
-                        &project_id,
-                        &owner_filter,
-                    )
-                } else {
-                    ops::cancel_handoff_with_authority(
-                        &mut conn,
-                        &handoff_id,
-                        &workspace_id,
-                        &project_id,
-                        &owner_filter,
-                        &authority,
-                    )
-                };
+                let result = ops::cancel_handoff(
+                    &mut conn,
+                    &handoff_id,
+                    &workspace_id,
+                    &project_id,
+                    &owner_filter,
+                );
                 send_or_warn(reply, result, "cancel_handoff");
             }
             WriteCmd::InsertMessage {
                 message,
-                authority,
-                check_source,
                 capacity,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::insert_message_with_capacity(&mut conn, &message, capacity)
-                } else {
-                    ops::insert_message_with_authority(
-                        &mut conn,
-                        &message,
-                        capacity,
-                        &authority,
-                        check_source,
-                    )
-                };
+                let result = ops::insert_message_with_capacity(&mut conn, &message, capacity);
                 send_or_warn(reply, result, "insert_message");
             }
             WriteCmd::PopMessage {
                 claim,
                 specific_id,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::pop_message(&mut conn, &claim, specific_id)
-                } else {
-                    ops::pop_message_with_authority(&mut conn, &claim, specific_id, &authority)
-                };
+                let result = ops::pop_message(&mut conn, &claim, specific_id);
                 send_or_warn(reply, result, "pop_message");
             }
             WriteCmd::BeginMessageEdit {
                 to_workspace_id,
                 to_project_id,
                 message_id,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::begin_message_edit(&mut conn, &to_workspace_id, &to_project_id, message_id)
-                } else {
-                    ops::begin_message_edit_with_authority(
-                        &mut conn,
-                        &to_workspace_id,
-                        &to_project_id,
-                        message_id,
-                        &authority,
-                    )
-                };
+                let result = ops::begin_message_edit(
+                    &mut conn,
+                    &to_workspace_id,
+                    &to_project_id,
+                    message_id,
+                );
                 send_or_warn(reply, result, "begin_message_edit");
             }
             WriteCmd::FinishMessageEdit {
@@ -6687,56 +6434,31 @@ fn worker_loop(
                 to_project_id,
                 message_id,
                 replacement,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::finish_message_edit(
-                        &mut conn,
-                        &to_workspace_id,
-                        &to_project_id,
-                        message_id,
-                        replacement
-                            .as_ref()
-                            .map(|(subject, body)| (subject.as_deref(), body.as_str())),
-                    )
-                } else {
-                    ops::finish_message_edit_with_authority(
-                        &mut conn,
-                        &to_workspace_id,
-                        &to_project_id,
-                        message_id,
-                        replacement
-                            .as_ref()
-                            .map(|(subject, body)| (subject.as_deref(), body.as_str())),
-                        &authority,
-                    )
-                };
+                let result = ops::finish_message_edit(
+                    &mut conn,
+                    &to_workspace_id,
+                    &to_project_id,
+                    message_id,
+                    replacement
+                        .as_ref()
+                        .map(|(subject, body)| (subject.as_deref(), body.as_str())),
+                );
                 send_or_warn(reply, result, "finish_message_edit");
             }
             WriteCmd::CancelMessages {
                 from_workspace_id,
                 from_project_id,
                 specific_id,
-                authority,
                 reply,
             } => {
-                let result = if authority.is_none() {
-                    ops::cancel_messages(
-                        &mut conn,
-                        &from_workspace_id,
-                        &from_project_id,
-                        specific_id,
-                    )
-                } else {
-                    ops::cancel_messages_with_authority(
-                        &mut conn,
-                        &from_workspace_id,
-                        &from_project_id,
-                        specific_id,
-                        &authority,
-                    )
-                };
+                let result = ops::cancel_messages(
+                    &mut conn,
+                    &from_workspace_id,
+                    &from_project_id,
+                    specific_id,
+                );
                 send_or_warn(reply, result, "cancel_messages");
             }
             WriteCmd::PurgeFinishedMessages {
@@ -7600,18 +7322,8 @@ fn worker_loop(
                 let result = crate::auto_improve::fail_proposal(&mut conn, &input);
                 send_or_warn(reply, result, "fail_auto_improve_proposal");
             }
-            WriteCmd::ApproveAutoImproveProposal {
-                input,
-                authority,
-                reply,
-            } => {
-                let result = if authority.is_none() {
-                    crate::auto_improve::approve_proposal(&mut conn, &input, relink)
-                } else {
-                    crate::auto_improve::approve_proposal_with_authority(
-                        &mut conn, &input, &authority, relink,
-                    )
-                };
+            WriteCmd::ApproveAutoImproveProposal { input, reply } => {
+                let result = crate::auto_improve::approve_proposal(&mut conn, &input, relink);
                 send_or_warn(reply, result, "approve_auto_improve_proposal");
             }
             WriteCmd::EnsureAutoImproveSchedulerState {

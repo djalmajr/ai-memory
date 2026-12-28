@@ -124,6 +124,16 @@ pub fn decide(
     server: ServerSide<'_>,
     policy: Policy,
 ) -> Action {
+    decide_with_legacy_export(disk, base, server, policy, false)
+}
+
+fn decide_with_legacy_export(
+    disk: Option<&[u8]>,
+    base: Option<&PageState>,
+    server: ServerSide<'_>,
+    policy: Policy,
+    base_is_old_export: bool,
+) -> Action {
     let disk_hash = disk.map(state::sha256_hex);
     let disk_is_base = matches!((&disk_hash, base), (Some(disk), Some(base)) if *disk == base.hash);
     let prefer = policy.prefer;
@@ -160,9 +170,9 @@ pub fn decide(
                     // bytes. Only a matching version proves no server edit.
                     same_version == Some(true)
                 } else {
-                    // The same version id also proves it when an upgrade
-                    // changed how the page renders.
-                    base.hash == server_hash || same_version == Some(true)
+                    // The id comes from the index, which can lag a wiki edit.
+                    // Allow a rendering change only for a known old export.
+                    base.hash == server_hash || (base_is_old_export && same_version == Some(true))
                 }
             });
             match disk_hash {
@@ -199,18 +209,19 @@ pub fn keys_an_import_would_clear(frontmatter: &Value) -> Vec<String> {
         .filter(|key| !RECREATED_KEYS.contains(&key.as_str()))
         .cloned()
         .collect();
-    // PageMeta::from_server exports only strings. A full write would
-    // silently discard the rest, even on a body-only edit.
-    for key in ["tags", "title", "type"] {
+    // The API's pinned flag is always boolean, even when a reindexed
+    // file has a different value in its frontmatter. A full write would
+    // drop that value just as it would drop a non-string title or tag.
+    for key in ["pinned", "tags", "title", "type"] {
         let Some(value) = map.get(key).filter(|value| !value.is_null()) else {
             continue;
         };
-        let exported = if key == "tags" {
-            value
+        let exported = match key {
+            "pinned" => value.is_boolean(),
+            "tags" => value
                 .as_array()
-                .is_some_and(|items| items.iter().all(Value::is_string))
-        } else {
-            value.is_string()
+                .is_some_and(|items| items.iter().all(Value::is_string)),
+            _ => value.is_string(),
         };
         if !exported {
             keys.push(key.to_owned());
@@ -557,17 +568,23 @@ async fn build_plan(
             (None, true) => ServerSide::NotModified,
             (None, false) => ServerSide::Absent,
         };
+        let old_export = current
+            .as_ref()
+            .filter(|_| matching_base.is_none())
+            .and_then(sync::derived_title_export);
+        let base_is_old_export = base
+            .zip(old_export.as_ref())
+            .is_some_and(|(base, old)| state::sha256_hex(old.as_bytes()) == base.hash);
         let fresh_old_export = base.is_none()
-            && match (current.as_ref().and_then(sync::derived_title_export), &disk) {
-                (Some(old), Some(disk)) => old.as_bytes() == disk.as_slice(),
-                _ => false,
-            };
+            && old_export
+                .as_ref()
+                .is_some_and(|old| disk.as_deref() == Some(old.as_bytes()));
         let action = if fresh_old_export {
             // Without a base an earlier build's export would be a conflict;
             // it holds nothing the server lacks, so rewrite it.
             Action::Export { create: false }
         } else {
-            decide(disk.as_deref(), base, server, policy)
+            decide_with_legacy_export(disk.as_deref(), base, server, policy, base_is_old_export)
         };
         match action {
             Action::Unchanged => {
@@ -604,7 +621,14 @@ async fn build_plan(
                     // still needs the page's metadata keys and version id.
                     current = Some(full_page(api, run_args, &path).await?);
                 }
-                plan_import(&mut plan, path, create, disk, base, current.as_ref());
+                plan_import(
+                    &mut plan,
+                    path,
+                    create,
+                    disk,
+                    base_is_old_export,
+                    current.as_ref(),
+                );
             }
             Action::Conflict if stateless_check && base.is_none() => plan.differs.push(path),
             Action::Conflict => {
@@ -630,7 +654,9 @@ async fn build_plan(
                     Some(page) => page,
                     None => full_page(api, run_args, &path).await?,
                 };
-                if page.pinned && args.prefer != Some(Prefer::Repo) {
+                if (page.pinned || file_pin(&page) == Some(true))
+                    && args.prefer != Some(Prefer::Repo)
+                {
                     plan.refused.push(Refusal {
                         path,
                         reason: "deleted in the repository, but the server page is pinned; \
@@ -684,12 +710,18 @@ async fn full_page(api: &ApiClient, args: &RunArgs, path: &str) -> Result<ApiPag
         .with_context(|| format!("server returned 304 for {path} without an ETag"))
 }
 
+// The API reads frontmatter from the wiki file. Its top-level pinned flag
+// comes from the index, which can lag behind a file edit.
+fn file_pin(page: &ApiPage) -> Option<bool> {
+    page.frontmatter.get("pinned").and_then(Value::as_bool)
+}
+
 fn plan_import(
     plan: &mut Plan,
     path: String,
     create: bool,
     disk: Vec<u8>,
-    base: Option<&PageState>,
+    base_is_old_export: bool,
     current: Option<&ApiPage>,
 ) {
     let (mut meta, body) = match page_file::parse(&disk) {
@@ -703,8 +735,28 @@ fn plan_import(
         }
     };
     if let Some(page) = current {
-        let lost = keys_an_import_would_clear(&page.frontmatter);
+        if !page.frontmatter.is_null() && !page.frontmatter.is_object() {
+            plan.refused.push(Refusal {
+                path,
+                reason: "cannot import: a full write would replace the server page's scalar or \
+                         list frontmatter; edit it through ai-memory instead"
+                    .to_string(),
+            });
+            return;
+        }
+        let mut lost = keys_an_import_would_clear(&page.frontmatter);
+        // Compare the server's own values. A pin or tier edited in Git
+        // can still differ from a consistent server export.
+        if file_pin(page).is_some_and(|pinned| pinned != page.pinned) {
+            lost.push("pinned".to_owned());
+        }
+        if let Some(tier) = page.frontmatter.get("tier")
+            && tier.as_str() != Some(page.tier.as_str())
+        {
+            lost.push("tier".to_owned());
+        }
         if !lost.is_empty() {
+            lost.sort();
             plan.refused.push(Refusal {
                 path,
                 reason: format!(
@@ -733,10 +785,6 @@ fn plan_import(
         // as `title:`. Sending it back would pin the title. Only a base that
         // is that export proves the line was not typed in Git: a person who
         // adds `title:` sets an explicit title, even one equal to the heading.
-        let base_is_old_export = base.is_some_and(|base| {
-            sync::derived_title_export(page)
-                .is_some_and(|old| state::sha256_hex(old.as_bytes()) == base.hash)
-        });
         if base_is_old_export
             && page.frontmatter.get("title").is_none()
             && meta.title.as_deref() == Some(&page.title)
@@ -1415,21 +1463,21 @@ mod tests {
     }
 
     /// A newer build can render an unchanged page differently, such as
-    /// dropping a derived `title:`. The unchanged version id still proves
-    /// the server untouched, so a repository edit imports; control: a new
-    /// version id with different bytes is still a conflict.
+    /// dropping a derived `title:`. Only an exact match against the old
+    /// rendering and an unchanged version id permit the import.
     #[test]
-    fn an_unchanged_version_id_is_not_a_server_edit_when_the_rendering_changed() {
+    fn a_known_old_export_can_change_rendering_without_a_conflict() {
         let old = b"---\ntitle: \"DB\"\n---\n# DB\n".as_slice();
         let rerendered = b"---\n---\n# DB\n".as_slice();
         let repo = b"---\ntitle: \"DB\"\n---\n# Database\n".as_slice();
         let none = Policy::default();
         assert_eq!(
-            decide(
+            decide_with_legacy_export(
                 Some(repo),
                 Some(&base(old)),
                 ServerSide::Rendered(rerendered, Some("v1")),
-                none
+                none,
+                true,
             ),
             Action::Import { create: false }
         );
@@ -1443,13 +1491,47 @@ mod tests {
             Action::Export { create: false }
         );
         assert_eq!(
-            decide(
+            decide_with_legacy_export(
                 Some(repo),
                 Some(&base(old)),
                 ServerSide::Rendered(rerendered, Some("v2")),
-                none
+                none,
+                true,
             ),
             Action::Conflict
+        );
+    }
+
+    /// The index can report the old version id after the wiki file changed.
+    /// Without a known old export, different bytes under that id are a
+    /// server edit: neither a repository edit nor a repository delete may
+    /// replace it. Control: the bytes the last sync saw still import.
+    #[test]
+    fn an_unchanged_version_id_does_not_hide_a_wiki_edit() {
+        let synced = b"---\n---\n# DB\nUse Postgres.\n".as_slice();
+        let wiki_edit = b"---\n---\n# DB\nUse SQLite.\n".as_slice();
+        let repo = b"---\n---\n# DB\nUse MySQL.\n".as_slice();
+        let deletes = Policy {
+            propagate_deletes: true,
+            ..Policy::default()
+        };
+        let lagging = ServerSide::Rendered(wiki_edit, Some("v1"));
+        assert_eq!(
+            decide(Some(repo), Some(&base(synced)), lagging, deletes),
+            Action::Conflict
+        );
+        assert_eq!(
+            decide(None, Some(&base(synced)), lagging, deletes),
+            Action::Conflict
+        );
+        let unchanged = ServerSide::Rendered(synced, Some("v1"));
+        assert_eq!(
+            decide(Some(repo), Some(&base(synced)), unchanged, deletes),
+            Action::Import { create: false }
+        );
+        assert_eq!(
+            decide(None, Some(&base(synced)), unchanged, deletes),
+            Action::DeleteOnServer
         );
     }
 
@@ -1622,6 +1704,14 @@ mod tests {
             vec!["title", "type"]
         );
         assert!(keys_an_import_would_clear(&json!({"type": null, "title": null})).is_empty());
+        for pinned in [json!(1), json!("true")] {
+            assert_eq!(
+                keys_an_import_would_clear(&json!({"pinned": pinned})),
+                vec!["pinned"]
+            );
+        }
+        assert!(keys_an_import_would_clear(&json!({"pinned": false})).is_empty());
+        assert!(keys_an_import_would_clear(&json!({"pinned": null})).is_empty());
         assert!(keys_an_import_would_clear(&json!(null)).is_empty());
     }
 }

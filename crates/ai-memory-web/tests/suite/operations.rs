@@ -1052,6 +1052,32 @@ async fn operations_browser_messages_use_the_configured_sanitizer_and_admission(
         .unwrap();
     assert!(!mail[0].body.contains("PRIVATE_MARKER"));
     assert!(!mail[0].subject.as_ref().unwrap().contains("PRIVATE_MARKER"));
+    let app = router(store.reader.clone(), wiki.clone());
+    let id = mail[0].id.to_string();
+    let scope = json!({"workspace": "team", "project": "app"});
+    let mut saved = scope.clone();
+    saved["subject"] = json!("PRIVATE_MARKER");
+    saved["body"] = json!("Edited PRIVATE_MARKER safely");
+    for (action, payload) in [("edit", scope), ("save", saved)] {
+        let response = app
+            .clone()
+            .oneshot(
+                edit(&id, action)
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{action}");
+    }
+    let mail = store
+        .reader
+        .list_messages(ws, project, MessageBox::Inbox, 50)
+        .await
+        .unwrap();
+    assert!(mail[0].body.starts_with("Edited "));
+    assert!(!mail[0].body.contains("PRIVATE_MARKER"));
+    assert!(!mail[0].subject.as_ref().unwrap().contains("PRIVATE_MARKER"));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/deny", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
@@ -1978,7 +2004,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .unwrap();
     let id = store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: source,
             from_agent: AgentKind::Other,
@@ -1996,7 +2022,7 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap()
         .to_string();
@@ -2025,11 +2051,17 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         );
     }
     for action in ["edit", "save", "release"] {
+        let response = app.clone().oneshot(as_user(action)).await.unwrap();
         assert_eq!(
-            app.clone().oneshot(as_user(action)).await.unwrap().status(),
+            response.status(),
             StatusCode::FORBIDDEN,
             "{action}: mailbox write access cannot rewrite a sender with only read access"
         );
+        let body = text(response).await;
+        // The up-front scope check refuses it; the writer's re-check is only
+        // the backstop. Every backstop answer (edit/release and save word it
+        // differently) says "Check project access"; no up-front refusal does.
+        assert!(!body.contains("Check project access"), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
@@ -2046,11 +2078,17 @@ async fn operations_edit_needs_write_access_to_the_sender_project_too() {
         .await
         .unwrap();
     for action in ["edit", "save", "release"] {
+        let response = app.clone().oneshot(as_user(action)).await.unwrap();
         assert_eq!(
-            app.clone().oneshot(as_user(action)).await.unwrap().status(),
+            response.status(),
             StatusCode::FORBIDDEN,
             "{action}: sender write access cannot rewrite a read-only mailbox"
         );
+        let body = text(response).await;
+        // The up-front scope check refuses it; the writer's re-check is only
+        // the backstop. Every backstop answer (edit/release and save word it
+        // differently) says "Check project access"; no up-front refusal does.
+        assert!(!body.contains("Check project access"), "{action}: {body}");
     }
     assert_eq!(
         store.reader.pending_message_count(ws, dest).await.unwrap(),
@@ -2371,7 +2409,7 @@ async fn seed_web_message_between(
 ) -> ai_memory_core::MessageId {
     let id = store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: from_project,
             from_agent: AgentKind::Other,
@@ -2389,7 +2427,7 @@ async fn seed_web_message_between(
             intent: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
     if editing {
@@ -2446,7 +2484,7 @@ async fn web_send_rechecks_revoked_grant_without_creating() {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
-    let body = text(response).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         store
             .reader
@@ -2457,7 +2495,6 @@ async fn web_send_rechecks_revoked_grant_without_creating() {
     );
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
-    assert_eq!(text(control).await, body);
     store
         .writer
         .grant_memory(user, recipient, GrantLevel::Write, None)
@@ -2486,7 +2523,6 @@ async fn web_send_rechecks_revoked_source_grant_with_distinct_projects() {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
-    let body = text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         store
@@ -2498,7 +2534,6 @@ async fn web_send_rechecks_revoked_source_grant_with_distinct_projects() {
     );
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
-    assert_eq!(text(control).await, body);
     store
         .writer
         .grant_memory(user, project, GrantLevel::Write, None)
@@ -2527,7 +2562,6 @@ async fn web_send_rechecks_both_revoked_scopes_with_source_refusal() {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
-    let body = text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         store
@@ -2539,7 +2573,6 @@ async fn web_send_rechecks_both_revoked_scopes_with_source_refusal() {
     );
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
-    assert_eq!(text(control).await, body);
     store
         .writer
         .grant_memory(user, project, GrantLevel::Write, None)
@@ -2577,7 +2610,6 @@ async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
-    let body = text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(
         store
@@ -2589,7 +2621,6 @@ async fn web_begin_edit_rechecks_revoked_grant_without_holding() {
     );
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
-    assert_eq!(text(control).await, body);
     store
         .writer
         .grant_memory(user, recipient, GrantLevel::Write, None)
@@ -2625,7 +2656,6 @@ async fn web_save_edit_rechecks_revoked_grant_without_editing() {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
-    let body = text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let held = store
         .reader
@@ -2637,7 +2667,6 @@ async fn web_save_edit_rechecks_revoked_grant_without_editing() {
     assert_eq!(held.body, "original body");
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
-    assert_eq!(text(control).await, body);
     store
         .writer
         .grant_memory(user, recipient, GrantLevel::Write, None)
@@ -2670,7 +2699,6 @@ async fn web_release_edit_rechecks_revoked_grant_without_releasing() {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     let status = response.status();
-    let body = text(response).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let held = store
         .reader
@@ -2681,7 +2709,6 @@ async fn web_release_edit_rechecks_revoked_grant_without_releasing() {
     assert_eq!(held.state, ai_memory_core::MessageState::Editing);
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), status);
-    assert_eq!(text(control).await, body);
     store
         .writer
         .grant_memory(user, recipient, GrantLevel::Write, None)
@@ -2721,7 +2748,6 @@ async fn assert_web_edit_rechecks_revoked_source(action: &str) {
     let (response, _) = tokio::join!(app.clone().oneshot(request()), race);
     let response = response.unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN, "{action}");
-    let body = text(response).await;
     let held = store
         .reader
         .message_in_mailbox(ws, recipient, id)
@@ -2737,7 +2763,6 @@ async fn assert_web_edit_rechecks_revoked_source(action: &str) {
     assert_eq!(held.body, "original body", "{action}");
     let control = app.clone().oneshot(request()).await.unwrap();
     assert_eq!(control.status(), StatusCode::FORBIDDEN, "{action}");
-    assert_eq!(text(control).await, body, "{action}");
     store
         .writer
         .grant_memory(user, source, GrantLevel::Write, None)
@@ -2854,7 +2879,7 @@ type Coordinate = (ai_memory_core::WorkspaceId, ai_memory_core::ProjectId);
 async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String {
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: from.0,
             from_project_id: from.1,
             from_agent: AgentKind::Other,
@@ -2872,7 +2897,7 @@ async fn insert_mail(store: &Store, from: Coordinate, to: Coordinate) -> String 
             intent: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap()
         .to_string()
@@ -3157,4 +3182,9 @@ async fn operations_inbox_and_outbox_tabs_keep_their_default_state_until_filtere
     assert!(all_html.contains("Claimed mailbox item"));
     assert!(tab_href(&all_html, "Received").ends_with("&state="));
     assert!(tab_href(&all_html, "Sent").ends_with("&state="));
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

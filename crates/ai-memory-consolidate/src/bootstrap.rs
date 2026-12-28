@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ai_memory_core::{PagePath, ProjectId, Tier, WorkspaceId};
+use ai_memory_core::{PagePath, ProjectId, Sanitizer, Tier, WorkspaceId};
 use ai_memory_llm::{
     ChatMessage, ChatRequest, LlmError, LlmOperationId, LlmProvider, LlmSubject, LlmWorkload, Role,
     complete_structured_with_operation_id,
@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 
-use crate::path_sanitize::slugify_page_path;
+use crate::path_sanitize::{redact_credential_segments, slugify_page_path};
 
 /// Rough characters-per-token estimate used for budget enforcement.
 /// 4 is the standard heuristic for English prose (cl100k, gpt-4
@@ -528,7 +528,7 @@ impl Bootstrap {
                     break;
                 }
                 let pages: Vec<BootstrapPage> = match serde_json::from_str(&record.pages_json) {
-                    Ok(pages) => pages,
+                    Ok(pages) => redact_bootstrap_page_paths(pages, self.wiki.sanitizer()),
                     Err(e) => {
                         warn!(
                             chunk = record.chunk_index,
@@ -593,6 +593,11 @@ impl Bootstrap {
                 BOOTSTRAP_CHUNK_RETRY_DELAY,
             )
             .await?;
+            // Durable progress is a store write of model text, so it passes the
+            // same privacy strip the page write applies (GHSA-6fpm-xh8x-r46x).
+            // Scrub the fields, not the serialized JSON, so the record stays
+            // parseable for a resumed run.
+            let batch = scrub_bootstrap_batch(batch, self.wiki.sanitizer());
 
             let pages_json = serde_json::to_string(&batch.pages).unwrap_or_else(|_| "[]".into());
             self.writer
@@ -623,7 +628,18 @@ impl Bootstrap {
             // `PagePath::new`, so it would enter the batch and only fail
             // later at `ensure_portable` inside `apply_batch` — which is
             // atomic and would then lose every other page in the run (#847).
-            let cleaned = slugify_page_path(&page.path);
+            // The credential rename already ran on the model's path when the
+            // chunk was scrubbed; run it again on the slug, before
+            // `PagePath::new` and `ensure_portable`, whose errors repeat it.
+            let Some(cleaned) = redact_credential_segments(
+                &slugify_page_path(&page.path),
+                &page.title,
+                &page.body_markdown,
+                self.wiki.sanitizer(),
+            ) else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                continue;
+            };
             let path = match PagePath::new(&cleaned) {
                 Ok(p) => p,
                 Err(e) => {
@@ -1033,7 +1049,7 @@ pub enum ProjectNameStrategy {
 /// the project record use it; CLI callers ignore it.
 ///
 /// `None` is returned only for degenerate paths that cannot be
-/// reduced to a non-empty basename (e.g. `/`, `""`).
+/// reduced to a non-empty basename (e.g. `/`, `C:\`, `""`).
 #[must_use]
 pub fn derive_project_name(
     cwd: &Path,
@@ -1056,6 +1072,13 @@ pub fn derive_project_name(
 fn basename_with_alt_separators(path: &Path) -> Option<String> {
     let s = path.to_str()?;
     let name = s.rsplit(['/', '\\']).find(|seg| !seg.is_empty())?;
+    // `C:\` is a drive root: like `/`, it has no basename.
+    if let [drive, b':'] = name.as_bytes()
+        && drive.is_ascii_alphabetic()
+        && s.starts_with(name)
+    {
+        return None;
+    }
     Some(name.to_string())
 }
 
@@ -1213,12 +1236,31 @@ fn git_command() -> std::process::Command {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new("git");
     command.creation_flags(CREATE_NO_WINDOW);
+    pin_repository_programs_off(&mut command);
     command
 }
 
 #[cfg(all(test, not(windows)))]
 fn git_command() -> std::process::Command {
-    std::process::Command::new("git")
+    let mut command = std::process::Command::new("git");
+    pin_repository_programs_off(&mut command);
+    command
+}
+
+/// The fallback reads a repository the operator pointed bootstrap at, whose
+/// own config may name programs: `log.showSignature` runs `gpg.program` on
+/// `git log`, and the monitor and hooks are pinned off with them so a later
+/// command cannot pick one up either.
+#[cfg(any(windows, test))]
+fn pin_repository_programs_off(command: &mut std::process::Command) {
+    command.args([
+        "-c",
+        "log.showSignature=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=",
+    ]);
 }
 
 /// Parse a `git log --since=<x>` value into a unix epoch. Supports
@@ -1684,6 +1726,46 @@ fn parse_decision_serial(path: &str) -> Option<u32> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// Scrub every free-text field of a chunk's output. The path keeps the
+/// model's wording, since the page write keys on it and slugifies it later,
+/// but a segment that carries a credential is renamed
+/// ([`redact_bootstrap_page_paths`]).
+fn scrub_bootstrap_batch(mut batch: BootstrapBatch, sanitizer: &Sanitizer) -> BootstrapBatch {
+    for page in &mut batch.pages {
+        page.title = sanitizer.scrub(&page.title);
+        page.body_markdown = sanitizer.scrub(&page.body_markdown);
+        for tag in &mut page.tags {
+            *tag = sanitizer.scrub(tag);
+        }
+    }
+    batch.pages = redact_bootstrap_page_paths(batch.pages, sanitizer);
+    batch.rationale = sanitizer.scrub(&batch.rationale);
+    batch
+}
+
+/// Rename the path segments that carry a credential before a page is
+/// recorded as durable progress, keyed, logged or written, and drop a page
+/// whose path carries one across segments. A progress row recorded before
+/// this rename existed passes through here again on resume.
+fn redact_bootstrap_page_paths(
+    pages: Vec<BootstrapPage>,
+    sanitizer: &Sanitizer,
+) -> Vec<BootstrapPage> {
+    pages
+        .into_iter()
+        .filter_map(|mut page| {
+            let Some(path) =
+                redact_credential_segments(&page.path, &page.title, &page.body_markdown, sanitizer)
+            else {
+                warn!("skipping bootstrap page whose path carries a credential");
+                return None;
+            };
+            page.path = path;
+            Some(page)
+        })
+        .collect()
 }
 
 fn insert_bootstrap_page(
@@ -2216,6 +2298,76 @@ mod tests {
         assert_eq!(collect(populated.path()).unwrap().len(), 2);
     }
 
+    /// A repository that asks `git log` to verify signatures must not get its
+    /// `gpg.program` run by the fallback. The control `git log` at the end
+    /// proves the fixture arms the program.
+    #[cfg(unix)]
+    #[test]
+    fn git_cli_fallback_runs_no_program_the_repository_config_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir(&repo).unwrap();
+        make_repo(&repo).expect("git setup");
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let head = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+        let tree = String::from_utf8(git(&["rev-parse", "HEAD^{tree}"]).stdout).unwrap();
+        let signed = format!(
+            "tree {}\nparent {}\nauthor A <a@example.invalid> 1700000000 +0000\n\
+             committer A <a@example.invalid> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n AAAA\n -----END PGP SIGNATURE-----\n\n\
+             feat: a signed commit with a body long enough to be collected\n",
+            tree.trim(),
+            head.trim()
+        );
+        let object = repo.join("signed-commit");
+        fs::write(&object, signed).unwrap();
+        let written = git(&["hash-object", "-t", "commit", "-w", "signed-commit"]);
+        assert!(written.status.success());
+        let id = String::from_utf8(written.stdout).unwrap();
+        fs::remove_file(&object).unwrap();
+        assert!(git(&["update-ref", "HEAD", id.trim()]).status.success());
+
+        let canary = tmp.path().join("ran");
+        let program = tmp.path().join("gpg.sh");
+        fs::write(
+            &program,
+            format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", canary.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            git(&["config", "gpg.program", &program.display().to_string()])
+                .status
+                .success()
+        );
+        assert!(
+            git(&["config", "log.showSignature", "true"])
+                .status
+                .success()
+        );
+
+        let sources =
+            collect_git_commits_fallback(&repo, None, git2::Error::from_str("forced fallback"))
+                .unwrap();
+        assert_eq!(sources.len(), 3);
+        assert!(
+            !canary.exists(),
+            "the fallback ran the repository's gpg.program"
+        );
+
+        assert!(git(&["log", "-1"]).status.success());
+        assert!(canary.exists(), "the fixture no longer arms git log");
+    }
+
     #[test]
     fn readme_and_docs_collected() {
         let tmp = TempDir::new().unwrap();
@@ -2561,6 +2713,11 @@ mod tests {
     fn derive_project_name_rejects_degenerate_paths() {
         assert!(derive_project_name(Path::new("/"), ProjectNameStrategy::Basename).is_none());
         assert!(derive_project_name(Path::new(""), ProjectNameStrategy::Basename).is_none());
+        // A Windows drive root is a root too, also on a Linux server.
+        for root in [r"C:\", "d:/", "C:"] {
+            let name = derive_project_name(Path::new(root), ProjectNameStrategy::Basename);
+            assert!(name.is_none(), "{root}: {name:?}");
+        }
     }
 
     /// `MainRepoRoot` strategy walks up to the main repo and uses its
@@ -3046,6 +3203,312 @@ mod tests {
         );
     }
 
+    /// Durable progress keys and stores the model's page path, so a segment
+    /// carrying a credential is renamed before the chunk is recorded, not
+    /// only at the page write (#3279).
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_renames_a_credential_path() {
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [{
+                    "path": format!("concepts/{key}.md"),
+                    "title": "leaky",
+                    "body_markdown": "body",
+                    "tags": [],
+                }],
+                "rationale": "r",
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources)
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(bootstrap_fingerprint(ws, proj, chunk_budget, &planned))
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].pages_json.contains(key),
+            "{}",
+            recorded[0].pages_json
+        );
+        let pages: Vec<BootstrapPage> = serde_json::from_str(&recorded[0].pages_json).unwrap();
+        assert!(
+            pages[0].path.starts_with("concepts/redacted-"),
+            "{}",
+            pages[0].path
+        );
+    }
+
+    /// Issue #3304 item 4: a JSON-escaped credential in a raw bootstrap page
+    /// path must be renamed before the chunk progress row is stored in SQLite.
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_renames_a_json_escaped_credential_path() {
+        let tail = "FAKEfake0123456789FAKEfake0123456789FAKEf";
+        let escaped_path = format!(r"concepts/a\u0069m_{tail}.md");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [
+                    {
+                        "path": escaped_path,
+                        "title": "escaped leaky",
+                        "body_markdown": "body",
+                        "tags": [],
+                    },
+                    {
+                        "path": "concepts/clean-guide.md",
+                        "title": "clean guide",
+                        "body_markdown": "clean body",
+                        "tags": [],
+                    },
+                ],
+                "rationale": "r",
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources)
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(bootstrap_fingerprint(ws, proj, chunk_budget, &planned))
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(
+            !recorded[0].pages_json.contains(tail),
+            "escaped key leaked into stored progress row: {}",
+            recorded[0].pages_json
+        );
+        let pages: Vec<BootstrapPage> = serde_json::from_str(&recorded[0].pages_json).unwrap();
+        assert!(
+            pages[0].path.starts_with("concepts/redacted-"),
+            "{}",
+            pages[0].path
+        );
+        assert_eq!(pages[1].path, "concepts/clean-guide.md");
+    }
+
+    /// Two pages with one title but different credential paths are two
+    /// pages: the renamed names come from title and body, so neither is
+    /// merged away, and the same output lands on the same names again.
+    #[tokio::test]
+    async fn same_titled_credential_paths_keep_both_pages() {
+        let first_key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let second_key = concat!("aim_", "FAKEfake9876543210FAKEfake9876543210FAKEf");
+        let response = serde_json::json!({
+            "pages": [
+                {
+                    "path": format!("concepts/{first_key}.md"),
+                    "title": "Same title",
+                    "body_markdown": "first body",
+                    "tags": [],
+                },
+                {
+                    "path": format!("concepts/{second_key}.md"),
+                    "title": "Same title",
+                    "body_markdown": "second body",
+                    "tags": [],
+                },
+            ],
+            "rationale": "r",
+        });
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let tmp = tempfile::tempdir().unwrap();
+            let llm = Arc::new(SequencedLlm {
+                calls: AtomicUsize::new(0),
+                responses: vec![response.clone()],
+                fail_at: None,
+            });
+            let (_store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+            let sources = vec![BootstrapSource {
+                kind: SourceKind::Readme,
+                label: "readme".into(),
+                text: "hello".into(),
+            }];
+            let outcome = bootstrap
+                .process_sources(&resume_test_config(ws, proj, false), sources)
+                .await
+                .unwrap();
+            let mut renamed: Vec<String> = outcome
+                .pages_written
+                .into_iter()
+                .filter(|p| p.starts_with("concepts/redacted-"))
+                .collect();
+            renamed.sort();
+            assert_eq!(renamed.len(), 2, "{renamed:?}");
+            let mut bodies: Vec<String> = renamed
+                .iter()
+                .map(|p| {
+                    bootstrap
+                        .wiki
+                        .read_page(ws, proj, &PagePath::new(p.as_str()).unwrap())
+                        .unwrap()
+                        .body
+                })
+                .collect();
+            bodies.sort();
+            assert!(bodies[0].contains("first body") && bodies[1].contains("second body"));
+            runs.push(renamed);
+        }
+        assert_eq!(runs[0], runs[1], "the same output lands on the same names");
+    }
+
+    /// A progress row recorded before the rename existed holds the raw path;
+    /// resuming from it renames the path before it is keyed or written.
+    #[tokio::test]
+    async fn resumed_legacy_progress_row_renames_a_credential_path() {
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![page_response("concepts/b.md", "chunk1")],
+            fail_at: None,
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm.clone()).await;
+        let legacy = serde_json::json!([{
+            "path": format!("concepts/{key}.md"),
+            "title": "leaky",
+            "body_markdown": "legacy body",
+            "tags": [],
+        }]);
+        store
+            .writer
+            .record_bootstrap_chunk(
+                bootstrap_fingerprint(ws, proj, chunk_budget, &planned),
+                0,
+                legacy.to_string(),
+                "r".into(),
+            )
+            .await
+            .unwrap();
+        let outcome = bootstrap
+            .process_sources(&resume_test_config(ws, proj, true), sources)
+            .await
+            .expect("resume completes");
+        assert_eq!(llm.calls.load(Ordering::SeqCst), 1, "chunk 0 was resumed");
+        assert!(
+            outcome.pages_written.iter().all(|p| !p.contains(key)),
+            "{:?}",
+            outcome.pages_written
+        );
+        assert!(
+            outcome
+                .pages_written
+                .iter()
+                .any(|p| p.starts_with("concepts/redacted-")),
+            "{:?}",
+            outcome.pages_written
+        );
+    }
+
+    /// GHSA-6fpm-xh8x-r46x: a completed chunk's `pages_json` and `rationale`
+    /// pass the wiki's sanitizer before they are recorded, so durable
+    /// progress never holds a credential the page write would redact. The
+    /// recorded JSON must still parse, ordinary text (quotes included) must
+    /// survive, and a resumed run must still write the seeded page.
+    #[tokio::test]
+    async fn recorded_bootstrap_chunk_is_scrubbed_and_still_resumes() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let control = r#"keep "quoted" text, a \ backslash and {braces}"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let sources = two_chunk_sources();
+        let chunk_budget = effective_chunk_budget(800, 100_000);
+        let planned = plan_bootstrap_chunks(sources.clone(), chunk_budget);
+        assert_eq!(planned.len(), 2, "fixture must produce exactly two chunks");
+
+        let first_llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![serde_json::json!({
+                "pages": [{
+                    "path": "concepts/leaky.md",
+                    "title": format!("title {secret}"),
+                    "body_markdown": format!("token {secret}\n\n{control}"),
+                    "tags": [format!("tag-{secret}"), "ordinary-tag"],
+                }],
+                "rationale": format!("rationale {secret} / {control}"),
+            })],
+            fail_at: Some(1),
+        });
+        let (store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), first_llm).await;
+        bootstrap
+            .process_sources(&resume_test_config(ws, proj, false), sources.clone())
+            .await
+            .expect_err("chunk 1 fails so chunk 0 stays recorded");
+
+        let fingerprint = bootstrap_fingerprint(ws, proj, chunk_budget, &planned);
+        let recorded = store
+            .writer
+            .load_bootstrap_progress(fingerprint)
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1);
+        let record = &recorded[0];
+        for stored in [&record.pages_json, &record.rationale] {
+            assert!(
+                !stored.contains(secret),
+                "recorded chunk leaks a credential: {stored}"
+            );
+            assert!(
+                stored.contains("[REDACTED:"),
+                "expected a redaction: {stored}"
+            );
+        }
+        assert!(
+            record.rationale.contains(control),
+            "control text must survive"
+        );
+        let pages: Vec<BootstrapPage> =
+            serde_json::from_str(&record.pages_json).expect("recorded pages_json stays valid");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].path, "concepts/leaky.md");
+        assert!(pages[0].body_markdown.contains(control));
+        assert!(pages[0].tags.contains(&"ordinary-tag".to_string()));
+
+        let second_llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![page_response("concepts/b.md", "chunk1")],
+            fail_at: None,
+        });
+        let resumed = Bootstrap {
+            reader: store.reader.clone(),
+            wiki: bootstrap.wiki.clone(),
+            llm: second_llm.clone(),
+            writer: store.writer.clone(),
+        };
+        let outcome = resumed
+            .process_sources(&resume_test_config(ws, proj, true), sources)
+            .await
+            .expect("resume completes from the scrubbed record");
+        assert_eq!(second_llm.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            outcome
+                .pages_written
+                .contains(&"concepts/leaky.md".to_string())
+        );
+    }
+
     // ----------------------------------------------------------------
     // Windows-illegal path sanitization (#847)
     // ----------------------------------------------------------------
@@ -3120,6 +3583,71 @@ mod tests {
         let path = PagePath::new(sanitized.as_str()).unwrap();
         path.ensure_portable()
             .expect("the sanitized path must pass the portability guard");
+    }
+
+    /// A model path carrying a credential would be refused by `apply_batch`
+    /// and take every other page of the run with it, on every retry. The
+    /// carrying segment is renamed instead; the sibling page survives and no
+    /// written path or file name holds the key.
+    #[tokio::test]
+    async fn credential_path_is_renamed_not_aborted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let sources = vec![BootstrapSource {
+            kind: SourceKind::Readme,
+            label: "readme".into(),
+            text: "hello".into(),
+        }];
+        let response = serde_json::json!({
+            "pages": [
+                {
+                    "path": format!("concepts/{key}.md"),
+                    "title": "leaky",
+                    "body_markdown": "body for leaky",
+                    "tags": [],
+                },
+                {
+                    "path": "concepts/good.md",
+                    "title": "good",
+                    "body_markdown": "body for good",
+                    "tags": [],
+                },
+            ],
+            "rationale": "one credential path, one good",
+        });
+        let llm = Arc::new(SequencedLlm {
+            calls: AtomicUsize::new(0),
+            responses: vec![response],
+            fail_at: None,
+        });
+        let (_store, bootstrap, ws, proj) = bootstrap_fixture(tmp.path(), llm).await;
+
+        let cfg = resume_test_config(ws, proj, false);
+        let outcome = bootstrap
+            .process_sources(&cfg, sources)
+            .await
+            .expect("a credential path must not abort the run");
+
+        assert!(
+            outcome
+                .pages_written
+                .contains(&"concepts/good.md".to_string()),
+            "{:?}",
+            outcome.pages_written
+        );
+        let renamed = outcome
+            .pages_written
+            .iter()
+            .find(|p| p.starts_with("concepts/redacted-"))
+            .expect("the leaky page is written under a renamed path");
+        let renamed = PagePath::new(renamed.as_str()).unwrap();
+        let stored = bootstrap.wiki.read_page(ws, proj, &renamed).unwrap();
+        assert!(stored.body.contains("body for leaky"));
+        assert!(
+            outcome.pages_written.iter().all(|p| !p.contains(key)),
+            "{:?}",
+            outcome.pages_written
+        );
     }
 
     /// #1218 on the bootstrap apply path: model output that invents a

@@ -349,12 +349,17 @@ async fn page_handler(
         return error_json(StatusCode::NOT_FOUND, "page not found");
     };
     let mut frontmatter = page.frontmatter.clone();
-    if page.explicit_title && frontmatter.get("title").is_none() {
-        frontmatter["title"] = json!(page.title);
-    }
-    frontmatter["tier"] = json!(page.tier);
-    if page.pinned {
-        frontmatter["pinned"] = json!(true);
+    // A reindexed file may have a sequence or scalar for the entire YAML block.
+    if frontmatter.is_object() {
+        if page.explicit_title && frontmatter.get("title").is_none() {
+            frontmatter["title"] = json!(page.title);
+        }
+        if frontmatter.get("tier").is_none() {
+            frontmatter["tier"] = json!(page.tier);
+        }
+        if page.pinned && frontmatter.get("pinned").is_none() {
+            frontmatter["pinned"] = json!(true);
+        }
     }
     let mut document = json!({
         "id": page.id,
@@ -1438,13 +1443,15 @@ async fn sync_imports_body_edits_without_losing_an_exported_multiline_title() {
 async fn sync_imports_a_repo_edit_with_its_metadata() {
     let mut page = decision();
     page.frontmatter["type"] = json!("Decision");
+    page.tier = "working".to_string();
     let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
     let (_tmp, dest) = temp_dest();
     sync(addr, &dest).await.expect("first sync");
     let base = state::load(&dest).unwrap().pages["decisions/db.md"].clone();
 
-    let edited =
-        "---\ntitle: \"DB\"\ntags: [\"db\", \"ops\"]\npinned: true\n---\n# DB\nUse Postgres 17.\n";
+    // A tier typed in Git may differ from the one the server exported.
+    let edited = "---\ntitle: \"DB\"\ntags: [\"db\", \"ops\"]\npinned: true\n\
+                  tier: \"episodic\"\n---\n# DB\nUse Postgres 17.\n";
     fs::write(dest.join("decisions/db.md"), edited).unwrap();
     // Dry-run first: nothing reaches the server.
     bidi::run(&sync_args(addr, &dest, None), SyncMode::DryRun)
@@ -1466,6 +1473,7 @@ async fn sync_imports_a_repo_edit_with_its_metadata() {
     );
     let page = fixture.page("decisions/db.md").unwrap();
     assert_eq!(page.body, "# DB\nUse Postgres 17.\n");
+    assert_eq!(page.tier, "episodic");
     assert!(
         page.pinned,
         "the write re-sent pinned, so the replace kept it"
@@ -1591,6 +1599,116 @@ async fn sync_creates_new_repo_pages_only_with_frontmatter() {
 }
 
 #[tokio::test]
+async fn sync_protects_wiki_edits_before_the_index_gets_a_new_version_id() {
+    for delete in [false, true] {
+        let mut page = decision();
+        page.pinned = false;
+        page.explicit_title = false;
+        let path = page.path.clone();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        sync(addr, &dest).await.expect("first sync");
+        let base = state::load(&dest).unwrap();
+        let file = dest.join(&path);
+        if delete {
+            fs::remove_file(&file).unwrap();
+        } else {
+            let edited = fs::read_to_string(&file)
+                .unwrap()
+                .replace("Postgres", "MySQL");
+            fs::write(&file, edited).unwrap();
+        }
+        // The API reads the body from the wiki file and the id from the index.
+        // A file edit can be visible before the watcher updates the index.
+        fixture.pages.lock().unwrap()[0].body = "# DB\nUse SQLite.\n".into();
+        let args = deleting_args(addr, &dest, None);
+        let check = bidi::run(&args, SyncMode::Check).await.unwrap();
+        assert_eq!(check.status(), CheckStatus::Blocked, "delete={delete}");
+        bidi::run(&args, SyncMode::Apply)
+            .await
+            .expect_err("conflict");
+        assert!(fixture.mcp_calls.lock().unwrap().is_empty());
+        assert_eq!(state::load(&dest).unwrap(), base);
+
+        bidi::run(
+            &deleting_args(addr, &dest, Some(Prefer::Server)),
+            SyncMode::Apply,
+        )
+        .await
+        .expect("prefer server");
+        assert!(fs::read_to_string(&file).unwrap().contains("Use SQLite."));
+    }
+}
+
+/// Both edits survive the conflict an index-lagged wiki edit raises: the
+/// repository file and the server page are untouched, nothing is written
+/// twice, and a later `--prefer repo` replaces the page once, conditionally
+/// on the version it saw, leaving one page at the path.
+#[tokio::test]
+async fn a_conflict_from_a_lagging_index_loses_and_duplicates_no_edit() {
+    for delete in [false, true] {
+        let mut page = decision();
+        page.pinned = false;
+        page.explicit_title = false;
+        let path = page.path.clone();
+        let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
+        let (_tmp, dest) = temp_dest();
+        sync(addr, &dest).await.expect("first sync");
+        let file = dest.join(&path);
+        let repo_edit = fs::read_to_string(&file)
+            .unwrap()
+            .replace("Postgres", "MySQL");
+        if delete {
+            fs::remove_file(&file).unwrap();
+        } else {
+            fs::write(&file, &repo_edit).unwrap();
+        }
+        fixture.pages.lock().unwrap()[0].body = "# DB\nUse SQLite.\n".into();
+        let lagging_id = fixture.page(&path).unwrap().id;
+
+        for _ in 0..2 {
+            bidi::run(&deleting_args(addr, &dest, None), SyncMode::Apply)
+                .await
+                .expect_err("conflict");
+        }
+        if delete {
+            assert!(!file.exists(), "a conflict must not restore the file");
+        } else {
+            assert_eq!(fs::read_to_string(&file).unwrap(), repo_edit);
+        }
+        let pages = fixture.pages.lock().unwrap().clone();
+        assert_eq!(pages.len(), 1, "delete={delete}");
+        assert_eq!(pages[0].body, "# DB\nUse SQLite.\n");
+        assert_eq!(pages[0].id, lagging_id);
+        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 0);
+
+        bidi::run(
+            &deleting_args(addr, &dest, Some(Prefer::Repo)),
+            SyncMode::Apply,
+        )
+        .await
+        .expect("prefer repo");
+        let calls = fixture.mcp_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "delete={delete}");
+        assert_eq!(
+            calls[0]["arguments"]["expected_page_id"],
+            lagging_id.as_str()
+        );
+        if delete {
+            assert_eq!(fixture.mcp_deletes.load(Ordering::SeqCst), 1);
+            assert!(fixture.page(&path).is_none());
+        } else {
+            assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 1);
+            let pages = fixture.pages.lock().unwrap().clone();
+            assert_eq!(pages.len(), 1);
+            assert!(pages[0].body.contains("Use MySQL."), "{}", pages[0].body);
+            assert!(!pages[0].body.contains("Use SQLite."));
+        }
+    }
+}
+
+#[tokio::test]
 async fn sync_conflicts_until_a_side_is_preferred() {
     let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
     let (_tmp, dest) = temp_dest();
@@ -1671,11 +1789,24 @@ async fn sync_refuses_to_drop_server_tags_on_a_body_only_edit() {
 }
 
 #[tokio::test]
-async fn sync_refuses_to_drop_a_non_string_type_or_title_on_a_body_only_edit() {
-    for (key, value) in [("type", json!(["Decision", "ADR"])), ("title", json!(2026))] {
+async fn sync_refuses_to_drop_unrepresentable_frontmatter_on_a_body_only_edit() {
+    for frontmatter in [
+        json!({"type": ["Decision", "ADR"]}),
+        json!({"title": 2026}),
+        json!({"pinned": "yes"}),
+        json!({"pinned": true}),  // The index still reports false.
+        json!({"pinned": false}), // The index still reports true.
+        json!({"tier": 1}),
+        json!({"tier": null}),
+        json!({"tier": ["working"]}),
+        json!({"tier": "nonsense"}),
+        json!({"tier": "working"}), // The index still reports semantic.
+        json!(["decision", "review"]),
+        json!("reference-only"),
+    ] {
         let mut page = decision();
-        page.frontmatter[key] = value.clone();
-        page.pinned = false;
+        page.frontmatter = frontmatter.clone();
+        page.pinned = frontmatter.get("pinned") == Some(&json!(false));
         let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
         let (_tmp, dest) = temp_dest();
         let args = sync_args(addr, &dest, None);
@@ -1688,13 +1819,17 @@ async fn sync_refuses_to_drop_a_non_string_type_or_title_on_a_body_only_edit() {
         fs::write(&path, &edit).unwrap();
 
         let check = bidi::run(&args, SyncMode::Check).await.unwrap();
-        assert_eq!(check.status(), CheckStatus::Blocked, "{key}: {value}");
+        assert_eq!(check.status(), CheckStatus::Blocked, "{frontmatter}");
         let err = sync(addr, &dest).await.expect_err("would lose the value");
-        assert!(err.to_string().contains("refused"), "{key}: {err}");
-        assert_eq!(fixture.mcp_writes.load(Ordering::SeqCst), 0, "{key}");
+        assert!(err.to_string().contains("refused"), "{frontmatter}: {err}");
         assert_eq!(
-            fixture.page("decisions/db.md").unwrap().frontmatter[key],
-            value
+            fixture.mcp_writes.load(Ordering::SeqCst),
+            0,
+            "{frontmatter}"
+        );
+        assert_eq!(
+            fixture.page("decisions/db.md").unwrap().frontmatter,
+            frontmatter
         );
         assert_eq!(fs::read_to_string(path).unwrap(), edit);
     }
@@ -2424,8 +2559,16 @@ async fn sync_treats_server_only_metadata_edits_as_delete_conflicts() {
 
 #[tokio::test]
 async fn sync_never_deletes_a_pinned_page_without_prefer_repo() {
-    // decision() is pinned on the server.
-    let (addr, fixture) = serve(Fixture::with_pages(vec![decision()])).await;
+    let mut file_only = decision();
+    file_only.pinned = false;
+    file_only.frontmatter["pinned"] = json!(true);
+    for page in [decision(), file_only] {
+        check_pinned_delete(page).await;
+    }
+}
+
+async fn check_pinned_delete(page: FixturePage) {
+    let (addr, fixture) = serve(Fixture::with_pages(vec![page])).await;
     let (_tmp, dest) = temp_dest();
     sync(addr, &dest).await.expect("first sync");
     fs::remove_file(dest.join("decisions/db.md")).unwrap();

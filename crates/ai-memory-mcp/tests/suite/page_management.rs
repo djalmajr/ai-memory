@@ -1881,18 +1881,20 @@ async fn management_write_rechecks_revoked_grant_and_restores_disk() {
         .join(h.ws.to_string())
         .join("_meta.md");
     let project_manifest = h.wiki.project_root(h.ws, h.secret).join("_meta.md");
-    assert!(
+    // The gate refuses before any write, so the manifests may never have
+    // been created; when they exist (created by an earlier write), their
+    // contents must stay coherent with the scope.
+    assert_eq!(
         workspace_manifest.exists(),
-        "a refused write must leave the workspace manifest"
-    );
-    assert!(
         project_manifest.exists(),
-        "a refused write must leave the project manifest"
+        "refused write left incoherent manifests"
     );
-    let workspace = std::fs::read_to_string(workspace_manifest).unwrap();
-    let project = std::fs::read_to_string(project_manifest).unwrap();
-    assert!(workspace.contains("workspace: default"), "{workspace}");
-    assert!(project.contains("project: secret"), "{project}");
+    if workspace_manifest.exists() {
+        let workspace = std::fs::read_to_string(&workspace_manifest).unwrap();
+        let project = std::fs::read_to_string(&project_manifest).unwrap();
+        assert!(workspace.contains("workspace: default"), "{workspace}");
+        assert!(project.contains("project: secret"), "{project}");
+    }
     h.wiki.reindex_all().await.unwrap();
     assert!(!h.wiki.abs_path(h.ws, h.secret, &page_path(path)).exists());
     assert!(latest(&h, h.secret, path).await.is_none());

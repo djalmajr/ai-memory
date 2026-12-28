@@ -192,25 +192,28 @@ async fn message(h: &Harness, to: ProjectId, at_us: i64) {
     let sent = h
         .store
         .writer
-        .insert_message(NewAgentMessage {
-            from_workspace_id: h.ws,
-            from_project_id: h.scratch,
-            from_agent: AgentKind::Codex,
-            from_session_id: None,
-            from_owner_user: None,
-            to_workspace_id: h.ws,
-            to_project_id: to,
-            to_agent: None,
-            to_session: None,
-            to_environment: None,
-            subject: None,
-            body: "are you there?".into(),
-            nature: Default::default(),
-            evidence: None,
-            intent: None,
-            expires_at: None,
-            broadcast: false,
-        })
+        .insert_message(ai_memory_core::Sanitized::new(
+            NewAgentMessage {
+                from_workspace_id: h.ws,
+                from_project_id: h.scratch,
+                from_agent: AgentKind::Codex,
+                from_session_id: None,
+                from_owner_user: None,
+                to_workspace_id: h.ws,
+                to_project_id: to,
+                to_agent: None,
+                to_session: None,
+                to_environment: None,
+                subject: None,
+                body: "are you there?".into(),
+                nature: Default::default(),
+                evidence: None,
+                intent: None,
+                expires_at: None,
+                broadcast: false,
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
         .await
         .unwrap();
     let id = sent.to_string();
@@ -226,19 +229,22 @@ async fn handoff(h: &Harness, project: ProjectId, owner: Option<&str>, at_us: i6
     let id = h
         .store
         .writer
-        .insert_handoff(NewHandoff {
-            workspace_id: h.ws,
-            project_id: project,
-            from_session_id: None,
-            from_agent: AgentKind::ClaudeCode,
-            to_agent: None,
-            cwd: None,
-            summary: "half done".into(),
-            open_questions: vec![],
-            next_steps: vec![],
-            files_touched: vec![],
-            owner_user: owner.map(str::to_owned),
-        })
+        .insert_handoff(ai_memory_core::Sanitized::new(
+            NewHandoff {
+                workspace_id: h.ws,
+                project_id: project,
+                from_session_id: None,
+                from_agent: AgentKind::ClaudeCode,
+                to_agent: None,
+                cwd: None,
+                summary: "half done".into(),
+                open_questions: vec![],
+                next_steps: vec![],
+                files_touched: vec![],
+                owner_user: owner.map(str::to_owned),
+            },
+            &ai_memory_core::Sanitizer::builtin(),
+        ))
         .await
         .unwrap();
     sql(

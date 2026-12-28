@@ -378,12 +378,13 @@ async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
         .get_or_create_project(ws, "scratch", None)
         .await
         .unwrap();
-    // A body that tries to close the holding element and open a script.
+    // The heading owns the page-markdown anchor. The source must keep the
+    // leading newline and a literal closing tag without closing its holder.
     wiki.write_page(wiki_req(
         ws,
         proj,
         "notes/share.md",
-        "# Share\n\n- **bold** item\n\n</textarea><script>alert(1)</script>",
+        "\n# Page Markdown\n\n- **bold** item\n\n</div><script>alert(1)</script>",
     ))
     .await
     .unwrap();
@@ -400,21 +401,85 @@ async fn page_view_embeds_its_markdown_source_for_copy_and_download() {
         .unwrap();
     let text = std::str::from_utf8(&body).unwrap();
 
+    assert_eq!(text.matches(r#"id="page-markdown""#).count(), 1);
+    assert!(text.contains(r#"id="page-markdown">Page Markdown</h1>"#));
     let start = text
-        .find(r#"<textarea id="page-markdown""#)
+        .find("<div data-page-markdown hidden>")
         .expect("source holder");
-    let holder = &text[start..start + text[start..].find("</textarea>").unwrap()];
-    // The source, not the rendered HTML, with its leading H1 kept.
-    assert!(holder.contains("# Share"), "{holder}");
+    let holder = &text[start..start + text[start..].find("</div>").unwrap()];
+    assert!(holder.contains("\n# Page Markdown"), "{holder}");
     assert!(holder.contains("- **bold** item"), "{holder}");
-    // The first `</textarea>` after the holder opens is the template's own,
-    // so the body's copy and its script tag arrived escaped.
     assert!(!holder.contains("<script>"), "{holder}");
-    assert!(holder.contains("&lt;script&gt;alert(1)"), "{holder}");
+    assert!(
+        holder.contains("&lt;/div&gt;&lt;script&gt;alert(1)"),
+        "{holder}"
+    );
     assert!(text.contains("data-copy-markdown"), "copy action");
     assert!(
         text.contains(r#"data-download-markdown data-filename="notes/share.md""#),
         "download action names the file"
+    );
+}
+
+#[tokio::test]
+async fn page_view_markdown_source_keeps_carriage_returns_as_references() {
+    let (_tmp, store, wiki) = setup().await;
+    let ws = store
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let proj = store
+        .writer
+        .get_or_create_project(ws, "scratch", None)
+        .await
+        .unwrap();
+    // HTML parsing turns a raw CR into LF, so only a character reference
+    // survives into textContent. Each segment between CRs stays escaped.
+    wiki.write_page(wiki_req(
+        ws,
+        proj,
+        "notes/crlf.md",
+        "# Line Endings\r\n\r\nliteral &#13; <b>x</b>\r\nlf line\n",
+    ))
+    .await
+    .unwrap();
+    wiki.write_page(wiki_req(ws, proj, "notes/lf.md", "# Plain\n\nbody\n"))
+        .await
+        .unwrap();
+
+    let holder = |text: &str| {
+        let start = text
+            .find("<div data-page-markdown hidden>")
+            .expect("source holder");
+        text[start..start + text[start..].find("</div>").unwrap()].to_owned()
+    };
+    let app = router(store.reader.clone(), wiki.clone());
+    let mut holders = Vec::new();
+    for path in ["notes/crlf.md", "notes/lf.md"] {
+        let req = Request::builder()
+            .uri(format!("/w/default/scratch/p/{path}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        holders.push(holder(std::str::from_utf8(&body).unwrap()));
+    }
+
+    let crlf = &holders[0];
+    assert!(!crlf.contains('\r'), "{crlf:?}");
+    assert!(
+        crlf.contains(
+            "# Line Endings&#13;\n&#13;\nliteral &amp;#13; &lt;b&gt;x&lt;/b&gt;&#13;\nlf line\n"
+        ),
+        "{crlf:?}"
+    );
+    assert_eq!(
+        holders[1], "<div data-page-markdown hidden># Plain\n\nbody\n",
+        "an LF page is served unchanged"
     );
 }
 
@@ -2876,7 +2941,7 @@ async fn api_workspace_overview_includes_open_handoff() {
 
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -2888,7 +2953,7 @@ async fn api_workspace_overview_includes_open_handoff() {
             next_steps: vec!["next_step_marker".into()],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -2947,7 +3012,7 @@ async fn api_project_overview_aggregates_handoff_briefing_health() {
 
     store
         .writer
-        .insert_handoff(NewHandoff {
+        .insert_handoff(sanitized(NewHandoff {
             workspace_id: ws,
             project_id: proj,
             from_session_id: None,
@@ -2959,7 +3024,7 @@ async fn api_project_overview_aggregates_handoff_briefing_health() {
             next_steps: vec![],
             files_touched: vec![],
             owner_user: None,
-        })
+        }))
         .await
         .unwrap();
 
@@ -3092,7 +3157,7 @@ async fn api_handoff_listing_serves_an_oidc_proxy_caller_their_own_rows() {
     ] {
         store
             .writer
-            .insert_handoff(handoff_for(ws, proj, summary, owner.as_ref()))
+            .insert_handoff(sanitized(handoff_for(ws, proj, summary, owner.as_ref())))
             .await
             .unwrap();
     }
@@ -3162,7 +3227,7 @@ async fn api_handoff_all_owners_is_root_only_and_returns_every_owner() {
     ] {
         store
             .writer
-            .insert_handoff(handoff_for(ws, proj, summary, owner.as_ref()))
+            .insert_handoff(sanitized(handoff_for(ws, proj, summary, owner.as_ref())))
             .await
             .unwrap();
     }
@@ -3242,12 +3307,12 @@ async fn api_workspace_overview_card_agrees_with_pending_count_for_owner() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(
+        .insert_handoff(sanitized(handoff_for(
             ws,
             proj,
             "owned_handoff_marker",
             Some(&user_key("alice")),
-        ))
+        )))
         .await
         .unwrap();
 
@@ -3290,12 +3355,12 @@ async fn api_workspace_overview_hides_owned_handoff_from_unnamed_caller() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(
+        .insert_handoff(sanitized(handoff_for(
             ws,
             proj,
             "owned_handoff_marker",
             Some(&user_key("alice")),
-        ))
+        )))
         .await
         .unwrap();
 
@@ -3331,7 +3396,12 @@ async fn api_handoff_listing_serves_body_when_auth_is_off() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(ws, proj, "shared_handoff_marker", None))
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
         .await
         .unwrap();
 
@@ -3384,7 +3454,12 @@ async fn api_handoff_listing_withholds_body_from_unnamed_nonroot_caller() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(ws, proj, "shared_handoff_marker", None))
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
         .await
         .unwrap();
 
@@ -3442,7 +3517,12 @@ async fn api_handoff_listing_serves_body_to_root_without_root_username() {
         .unwrap();
     store
         .writer
-        .insert_handoff(handoff_for(ws, proj, "shared_handoff_marker", None))
+        .insert_handoff(sanitized(handoff_for(
+            ws,
+            proj,
+            "shared_handoff_marker",
+            None,
+        )))
         .await
         .unwrap();
 
@@ -3510,7 +3590,11 @@ async fn api_handoff_listing_serves_body_to_named_caller() {
         handoff_for(ws, proj, "bob_handoff_marker", Some(&user_key("bob"))),
         handoff_for(ws, proj, "shared_handoff_marker", None),
     ] {
-        store.writer.insert_handoff(handoff).await.unwrap();
+        store
+            .writer
+            .insert_handoff(sanitized(handoff))
+            .await
+            .unwrap();
     }
 
     let app = api_router(store.reader.clone(), wiki.clone());
@@ -3586,7 +3670,11 @@ async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synth
 
     let mut with_sessions = handoff_for(ws, proj, "with_sessions", Some(&user_key("alice")));
     with_sessions.from_session_id = Some(author_session);
-    let hid_with = store.writer.insert_handoff(with_sessions).await.unwrap();
+    let hid_with = store
+        .writer
+        .insert_handoff(sanitized(with_sessions))
+        .await
+        .unwrap();
     assert!(
         store
             .writer
@@ -3606,12 +3694,12 @@ async fn api_handoff_listing_exposes_from_and_accepted_session_ids_without_synth
 
     let hid_null = store
         .writer
-        .insert_handoff(handoff_for(
+        .insert_handoff(sanitized(handoff_for(
             ws,
             proj,
             "null_sessions",
             Some(&user_key("alice")),
-        ))
+        )))
         .await
         .unwrap();
     assert!(
@@ -6834,7 +6922,7 @@ async fn send_mail(
 ) {
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: from.0,
             from_project_id: from.1,
             from_agent: AgentKind::Other,
@@ -6852,7 +6940,7 @@ async fn send_mail(
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
 }
@@ -6914,7 +7002,7 @@ async fn web_inbox_marks_broadcast_mail() {
     assert!(!body.contains(note), "{body}");
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -6932,7 +7020,7 @@ async fn web_inbox_marks_broadcast_mail() {
             evidence: None,
             expires_at: None,
             broadcast: true,
-        })
+        }))
         .await
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
@@ -6966,7 +7054,7 @@ async fn web_inbox_shows_the_senders_declared_intent() {
     assert!(!body.contains("Sender intent:"), "{body}");
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -6984,7 +7072,7 @@ async fn web_inbox_shows_the_senders_declared_intent() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
@@ -7022,7 +7110,7 @@ async fn web_inbox_names_the_addressed_environment() {
     assert!(!body.contains("Only environment"), "{body}");
     store
         .writer
-        .insert_message(ai_memory_core::NewAgentMessage {
+        .insert_message(sanitized(ai_memory_core::NewAgentMessage {
             from_workspace_id: ws,
             from_project_id: sender,
             from_agent: AgentKind::Other,
@@ -7040,7 +7128,7 @@ async fn web_inbox_names_the_addressed_environment() {
             evidence: None,
             expires_at: None,
             broadcast: false,
-        })
+        }))
         .await
         .unwrap();
     let (_, body) = get_text(&web, "/inbox?workspace=default&project=recipient", None).await;
@@ -8858,4 +8946,658 @@ async fn ptbr_pages_translate_mailbox_fallbacks_and_contradiction_labels() {
 
     let (_, english) = get_in(&web, "/w/default/recipient/p/a.md", "en").await;
     assert!(english.contains("This page contradicts"));
+}
+
+/// Extract the opening tag of an HTML element identified by `id="..."`.
+fn html_open_tag<'a>(html: &'a str, id: &str) -> &'a str {
+    let needle = format!(r#"id="{id}""#);
+    let pos = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing element {needle}"));
+    let start = html[..pos].rfind('<').unwrap();
+    let end = pos + html[pos..].find('>').unwrap() + 1;
+    &html[start..end]
+}
+
+/// Extract the full `<select ...>...</select>` element identified by `id="..."`.
+fn html_select_block<'a>(html: &'a str, id: &str) -> &'a str {
+    let needle = format!(r#"id="{id}""#);
+    let pos = html
+        .find(&needle)
+        .unwrap_or_else(|| panic!("missing select {needle}"));
+    let start = html[..pos].rfind("<select").unwrap();
+    let end = pos
+        + html[pos..]
+            .find("</select>")
+            .expect("closing </select> tag")
+        + "</select>".len();
+    &html[start..end]
+}
+
+/// Whether `html` contains an `href="..."` matching `expected` (handling both
+/// raw `&` and HTML-escaped `&amp;`).
+fn has_href(html: &str, expected: &str) -> bool {
+    let escaped = expected.replace('&', "&amp;");
+    html.contains(&format!(r#"href="{expected}""#))
+        || html.contains(&format!(r#"href="{escaped}""#))
+}
+
+/// `/inbox?workspace=<ws>&project=<alias>` must resolve the alias to the
+/// stored project name in both directions (canonical alias -> stored basename,
+/// and legacy alias -> promoted stored name), preserve read immutability,
+/// keep unambiguous links when the stored short name is itself ambiguous with
+/// another project, and enforce restricted-project grants.
+#[tokio::test]
+async fn web_inbox_resolves_project_alias_to_stored_name() {
+    use ai_memory_core::repository_identity::{IdentitySource, IdentityStyle, RepositoryIdentity};
+    use ai_memory_core::{NewSession, NewUser, SessionId, UserRole};
+    use ai_memory_store::{AccessMode, GrantLevel, ScopeCaller};
+
+    // ── Direction A: stored basename `api`, queried via canonical alias `acme-api` ──
+    let (_tmp, store, wiki, ws, project) = search_alias_fixture().await;
+    let sender = store
+        .writer
+        .get_or_create_project(ws, "sender", None)
+        .await
+        .unwrap();
+    store
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::new(),
+            workspace_id: ws,
+            project_id: project,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    for index in 0..52 {
+        send_mail(
+            &store,
+            (ws, sender),
+            (ws, project),
+            &format!("Queued item {index}"),
+            "body",
+        )
+        .await;
+    }
+    send_mail(&store, (ws, sender), (ws, project), "Held item", "body").await;
+    let held_id = store
+        .reader
+        .list_messages(ws, project, ai_memory_core::MessageBox::Inbox, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some("Held item"))
+        .expect("seeded held message")
+        .id;
+    wiki.begin_agent_message_edit(ws, project, held_id)
+        .await
+        .unwrap()
+        .expect("begin edit on queued message");
+    send_mail(
+        &store,
+        (ws, project),
+        (ws, sender),
+        "Sent from alias",
+        "outbox body",
+    )
+    .await;
+
+    let projects_before = store
+        .reader
+        .list_projects_with_stats(ScopeCaller::Unrestricted)
+        .await
+        .unwrap()
+        .len();
+    let stored_before = store
+        .reader
+        .project_name_by_id(ws, project)
+        .await
+        .unwrap()
+        .expect("stored project name");
+    assert_eq!(stored_before, "api");
+
+    let web = router(store.reader.clone(), wiki.clone());
+
+    let (status, alias_body) =
+        get_text(&web, "/inbox?workspace=default&project=acme-api", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alias_body.contains("Queued item 51"), "{alias_body}");
+    assert!(
+        !alias_body.contains("acme-api"),
+        "unambiguous stored name should replace raw alias in links/labels: {alias_body}"
+    );
+    assert!(
+        has_href(&alias_body, "w/default/api"),
+        "project link must point to stored name"
+    );
+    assert!(
+        has_href(
+            &alias_body,
+            "inbox?workspace=default&project=api&box=inbox&offset=0"
+        ) && has_href(
+            &alias_body,
+            "inbox?workspace=default&project=api&box=outbox&offset=0"
+        ),
+        "inbox/outbox tab links must use stored name"
+    );
+    assert!(
+        has_href(
+            &alias_body,
+            "inbox?workspace=default&project=api&box=inbox&offset=0&state=editing"
+        ),
+        "editing banner link must use stored name"
+    );
+    assert!(
+        has_href(
+            &alias_body,
+            "inbox?workspace=default&project=api&box=inbox&offset=50"
+        ),
+        "next-page link must use stored name"
+    );
+    assert!(
+        alias_body.contains(r#"<input type="hidden" name="project" value="api">"#),
+        "state filter form must carry stored name"
+    );
+    let project_picker = html_select_block(&alias_body, "mail-project");
+    assert!(
+        project_picker.contains(r#"data-workspace="default" data-project="api" selected"#),
+        "scope selector must mark canonical project selected: {project_picker}"
+    );
+    let agent_select_open = html_open_tag(&alias_body, "message-to");
+    assert!(
+        !agent_select_open.contains("disabled"),
+        "can_send must enable #message-to: {agent_select_open}"
+    );
+    let agent_select = html_select_block(&alias_body, "message-to");
+    assert!(
+        agent_select
+            .contains(r#"data-workspace="default" data-project="api" data-agent="claude-code""#),
+        "registered agent option must be rendered in #message-to: {agent_select}"
+    );
+    let send_pos = alias_body.find("send-button").expect("send button present");
+    let send_tag_start = alias_body[..send_pos].rfind('<').unwrap();
+    let send_tag_end = send_pos + alias_body[send_pos..].find('>').unwrap() + 1;
+    assert!(
+        !alias_body[send_tag_start..send_tag_end].contains("disabled"),
+        "can_send must enable submit button: {}",
+        &alias_body[send_tag_start..send_tag_end]
+    );
+
+    // `?agent=claude-code` pre-selects the registered agent on the alias URL.
+    let (status, agent_body) = get_text(
+        &web,
+        "/inbox?workspace=default&project=acme-api&agent=claude-code",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let agent_select = html_select_block(&agent_body, "message-to");
+    assert!(
+        agent_select.contains(
+            r#"data-workspace="default" data-project="api" data-agent="claude-code" selected"#
+        ),
+        "?agent= must select the matching agent on alias URL: {agent_select}"
+    );
+
+    // `&state=pending&offset=50` keeps canonical project name and explicit state
+    // in outbox tab and previous-page links.
+    let (status, state_body) = get_text(
+        &web,
+        "/inbox?workspace=default&project=acme-api&state=pending&offset=50",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        has_href(
+            &state_body,
+            "inbox?workspace=default&project=api&box=outbox&offset=0&state=pending"
+        ),
+        "outbox tab must keep explicit state with canonical project"
+    );
+    assert!(
+        has_href(
+            &state_body,
+            "inbox?workspace=default&project=api&box=inbox&offset=0&state=pending"
+        ),
+        "previous pagination link must keep explicit state with canonical project"
+    );
+
+    // Direct outbox view via alias URL renders sent mail and canonical links.
+    let (status, outbox_body) = get_text(
+        &web,
+        "/inbox?workspace=default&project=acme-api&box=outbox",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        outbox_body.contains("Sent from alias"),
+        "outbox must list mail sent by the aliased project: {outbox_body}"
+    );
+    assert!(
+        has_href(
+            &outbox_body,
+            "inbox?workspace=default&project=api&box=inbox&offset=0"
+        ) && !outbox_body.contains("acme-api"),
+        "outbox view must canonicalize links"
+    );
+
+    // Read immutability: alias GETs never rename the project or create a twin.
+    assert_eq!(
+        store
+            .reader
+            .project_name_by_id(ws, project)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("api")
+    );
+    assert_eq!(
+        store
+            .reader
+            .list_projects_with_stats(ScopeCaller::Unrestricted)
+            .await
+            .unwrap()
+            .len(),
+        projects_before
+    );
+
+    // Adversarial authorization control: restricted-project grants still hold.
+    store
+        .writer
+        .set_access_mode(project, AccessMode::Restricted)
+        .await
+        .unwrap();
+    let reader = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "inbox-reader".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let outsider = store
+        .writer
+        .create_human_user(
+            NewUser {
+                username: "inbox-outsider".into(),
+                name: None,
+                email: None,
+            },
+            UserRole::User,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .writer
+        .grant_memory(reader, project, GrantLevel::Read, None)
+        .await
+        .unwrap();
+
+    let (status, body) = get_text(
+        &web,
+        "/inbox?workspace=default&project=acme-api",
+        Some(outsider),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(!body.contains("Queued item"), "{body}");
+
+    let (status, body) = get_text(
+        &web,
+        "/inbox?workspace=default&project=acme-api",
+        Some(reader),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("Queued item 51"), "{body}");
+    assert!(has_href(&body, "w/default/api"));
+
+    // ── Direction B: promoted stored `acme-api`, queried via legacy alias `api` ──
+    let (tmp_b, store_b, wiki_b) = setup().await;
+    let ws_b = store_b
+        .writer
+        .get_or_create_workspace("default")
+        .await
+        .unwrap();
+    let sender_b = store_b
+        .writer
+        .get_or_create_project(ws_b, "sender", None)
+        .await
+        .unwrap();
+    let promoted = store_b
+        .writer
+        .get_or_create_project(ws_b, "acme-api", None)
+        .await
+        .unwrap();
+    rusqlite::Connection::open(tmp_b.path().join("db").join(ai_memory_store::DB_FILENAME))
+        .unwrap()
+        .execute(
+            "UPDATE projects SET legacy_name = 'api' WHERE id = ?1",
+            [promoted.as_bytes().to_vec()],
+        )
+        .unwrap();
+    store_b
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::new(),
+            workspace_id: ws_b,
+            project_id: promoted,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    send_mail(
+        &store_b,
+        (ws_b, sender_b),
+        (ws_b, promoted),
+        "Queued legacy mail",
+        "body",
+    )
+    .await;
+    let web_b = router(store_b.reader.clone(), wiki_b.clone());
+
+    let (status, legacy_body) =
+        get_text(&web_b, "/inbox?workspace=default&project=api", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(legacy_body.contains("Queued legacy mail"), "{legacy_body}");
+    assert!(has_href(&legacy_body, "w/default/acme-api"));
+    assert!(has_href(
+        &legacy_body,
+        "inbox?workspace=default&project=acme-api&box=outbox&offset=0"
+    ));
+    let picker_b = html_select_block(&legacy_body, "mail-project");
+    assert!(
+        picker_b.contains(r#"data-workspace="default" data-project="acme-api" selected"#),
+        "legacy alias must select promoted stored name: {picker_b}"
+    );
+    let agent_select_b = html_select_block(&legacy_body, "message-to");
+    assert!(
+        agent_select_b.contains(
+            r#"data-workspace="default" data-project="acme-api" data-agent="claude-code""#
+        ),
+        "legacy alias must populate registered agents under promoted stored name: {agent_select_b}"
+    );
+    assert_eq!(
+        store_b
+            .reader
+            .project_name_by_id(ws_b, promoted)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("acme-api")
+    );
+
+    // ── Unique canonical alias when the stored short name is ambiguous ──
+    let (_tmp_c, store_c, wiki_c, ws_c, acme_c) = search_alias_fixture().await;
+    let sender_c = store_c
+        .writer
+        .get_or_create_project(ws_c, "sender", None)
+        .await
+        .unwrap();
+    let (other_c, _) = store_c
+        .writer
+        .resolve_project_by_identity(
+            ws_c,
+            RepositoryIdentity {
+                identity: "github.com/other/api".into(),
+                source: IdentitySource::GitRemote,
+            },
+            IdentityStyle::Path,
+            "other-api",
+            Some("/work/other-api".into()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(acme_c, other_c);
+    // Give `other-api` data so `api` stays genuinely ambiguous.
+    send_mail(
+        &store_c,
+        (ws_c, sender_c),
+        (ws_c, other_c),
+        "Other project mail",
+        "body",
+    )
+    .await;
+    store_c
+        .writer
+        .begin_session(NewSession {
+            occurred_at: None,
+            id: SessionId::new(),
+            workspace_id: ws_c,
+            project_id: acme_c,
+            agent_kind: AgentKind::ClaudeCode,
+            cwd: None,
+            actor_user: None,
+            origin: None,
+            lineage: None,
+        })
+        .await
+        .unwrap();
+    for index in 0..52 {
+        send_mail(
+            &store_c,
+            (ws_c, sender_c),
+            (ws_c, acme_c),
+            &format!("Acme queued {index}"),
+            "body",
+        )
+        .await;
+    }
+    send_mail(
+        &store_c,
+        (ws_c, sender_c),
+        (ws_c, acme_c),
+        "Acme held",
+        "body",
+    )
+    .await;
+    let held_c = store_c
+        .reader
+        .list_messages(ws_c, acme_c, ai_memory_core::MessageBox::Inbox, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|m| m.subject.as_deref() == Some("Acme held"))
+        .expect("acme held message")
+        .id;
+    wiki_c
+        .begin_agent_message_edit(ws_c, acme_c, held_c)
+        .await
+        .unwrap()
+        .expect("begin edit on acme held message");
+    send_mail(
+        &store_c,
+        (ws_c, acme_c),
+        (ws_c, sender_c),
+        "Acme outbox mail",
+        "body",
+    )
+    .await;
+
+    let web_c = router(store_c.reader.clone(), wiki_c.clone());
+
+    // Control: querying by the short stored name `api` hits the ambiguity warning.
+    let (status, ambig_body) = get_text(&web_c, "/inbox?workspace=default&project=api", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        ambig_body.contains("Mailbox unavailable") && ambig_body.contains("is ambiguous"),
+        "control: short name `api` must be ambiguous: {ambig_body}"
+    );
+
+    // Querying by the unique alias `acme-api` opens the mailbox cleanly,
+    // selects the resolved stored project (`default / api`), keeps unambiguous
+    // `acme-api` in every generated navigation link AND in the picker/composer/
+    // edit `data-project` payloads so browser sends and edits succeed.
+    let (status, body_c) =
+        get_text(&web_c, "/inbox?workspace=default&project=acme-api", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body_c.contains("Mailbox unavailable"), "{body_c}");
+    assert!(body_c.contains("Acme queued 51"), "{body_c}");
+    for select_id in ["mail-project", "message-from", "message-to-project"] {
+        let block = html_select_block(&body_c, select_id);
+        assert!(
+            block.contains(
+                r#"data-workspace="default" data-project="acme-api" selected>default / api"#
+            ),
+            "#{select_id} must carry unambiguous routing alias `acme-api` while displaying `default / api`: {block}"
+        );
+    }
+    assert!(
+        !html_open_tag(&body_c, "message-to").contains("disabled")
+            && html_select_block(&body_c, "message-to").contains(
+                r#"data-workspace="default" data-project="acme-api" data-agent="claude-code""#
+            ),
+        "composer recipient list must carry unambiguous routing alias `acme-api`"
+    );
+    let agent_template_pos = body_c
+        .find(r#"<template id="message-agent-options">"#)
+        .expect("composer agent template present");
+    let agent_template_end = agent_template_pos
+        + body_c[agent_template_pos..]
+            .find("</template>")
+            .expect("closing </template>");
+    assert!(
+        body_c[agent_template_pos..agent_template_end].contains(
+            r#"data-workspace="default" data-project="acme-api" data-agent="claude-code""#
+        ),
+        "composer agent template must match #message-to-project's `data-project`"
+    );
+    assert!(has_href(&body_c, "w/default/acme-api"));
+    assert!(has_href(
+        &body_c,
+        "inbox?workspace=default&project=acme-api&box=inbox&offset=0&state=pending"
+    ));
+    assert!(has_href(
+        &body_c,
+        "inbox?workspace=default&project=acme-api&box=outbox&offset=0"
+    ));
+    assert!(has_href(
+        &body_c,
+        "inbox?workspace=default&project=acme-api&box=inbox&offset=50"
+    ));
+    assert!(has_href(
+        &body_c,
+        "inbox?workspace=default&project=acme-api&box=inbox&offset=0&state=editing"
+    ));
+    assert!(body_c.contains(r#"<input type="hidden" name="project" value="acme-api">"#));
+
+    // Actually follow the generated links and confirm none trips ambiguity.
+    for (uri, expected) in [
+        (
+            "/inbox?workspace=default&project=acme-api&box=outbox&offset=0",
+            "Acme outbox mail",
+        ),
+        (
+            "/inbox?workspace=default&project=acme-api&box=inbox&offset=50",
+            "Acme queued 0",
+        ),
+        (
+            "/inbox?workspace=default&project=acme-api&box=inbox&offset=0&state=editing",
+            "Acme held",
+        ),
+        ("/w/default/acme-api", "Alias note"),
+    ] {
+        let (status, followed) = get_text(&web_c, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {followed}");
+        assert!(
+            !followed.contains("Mailbox unavailable"),
+            "{uri} hit ambiguity warning: {followed}"
+        );
+        assert!(
+            followed.contains(expected),
+            "{uri} missing expected content `{expected}`"
+        );
+    }
+
+    // Actually submit the composer POST and a message-edit POST using the
+    // unambiguous `acme-api` payload rendered in the DOM; both must succeed.
+    let compose_resp = web_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-ai-memory-ui", "1")
+                .body(Body::from(
+                    serde_json::json!({
+                        "from_workspace": "default",
+                        "from_project": "acme-api",
+                        "to_workspace": "default",
+                        "to_project": "acme-api",
+                        "to_agent": "claude-code",
+                        "subject": "Composed via alias",
+                        "body": "unambiguous composer send",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(compose_resp.status(), StatusCode::CREATED);
+    let compose_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(compose_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let composed_id = compose_json["message_id"].as_str().expect("message_id");
+
+    let edit_resp = web_c
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/messages/{composed_id}/edit"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-ai-memory-ui", "1")
+                .body(Body::from(
+                    serde_json::json!({
+                        "workspace": "default",
+                        "project": "acme-api",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_resp.status(), StatusCode::OK);
+    let edit_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(edit_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(edit_json["state"], "editing");
+    assert_eq!(edit_json["subject"], "Composed via alias");
+}
+
+/// Seal a handoff or message as the writer requires, with the built-in rules.
+fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+    ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
 }

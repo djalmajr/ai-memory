@@ -504,7 +504,7 @@ pub(crate) fn refresh_late_reply(
                AND generation = ?5 AND state IN ('running', 'completed') \
                AND NOT EXISTS (SELECT 1 FROM session_consolidation_jobs newer \
                    WHERE newer.session_id = ?1 AND newer.generation > job.generation) \
-               AND NOT EXISTS (SELECT 1 FROM observations \
+               AND NOT EXISTS (SELECT 1 FROM observations INDEXED BY idx_observations_session \
                    WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
                      AND kind = 'stop' AND id <> ?6 AND body = ?7 \
                      AND rowid > COALESCE((SELECT MAX(rowid) FROM observations \
@@ -1219,6 +1219,46 @@ mod tests {
             .await
             .unwrap();
         (tmp, store, ws, proj, session)
+    }
+
+    /// The duplicate-reply probe runs on hook ingest. Left to the planner it
+    /// walks the project index from the session's last prompt or tool call,
+    /// which is every newer row of the project when the reply comes late.
+    #[tokio::test]
+    async fn late_reply_probe_names_the_session_index() {
+        let (_tmp, store, workspace_id, project_id, session_id) = ended_session().await;
+        let mut conn = Connection::open(store.db_path()).unwrap();
+        conn.execute_batch("DROP INDEX idx_observations_session;")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let reply = NewObservation {
+            occurred_at: None,
+            session_id,
+            workspace_id,
+            project_id,
+            kind: ObservationKind::Stop,
+            extension: None,
+            source_event: None,
+            title: "stop".into(),
+            body: "late answer".into(),
+            importance: 5,
+            file_path: None,
+            trust_class: None,
+        };
+        let error = refresh_late_reply(
+            &tx,
+            &reply,
+            ObservationId::new(),
+            1,
+            ResummaryPolicy::default(),
+            0,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("no such index: idx_observations_session"),
+            "{error}"
+        );
     }
 
     /// Resume, capture one more observation, end and queue again.

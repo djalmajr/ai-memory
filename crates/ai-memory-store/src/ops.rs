@@ -207,7 +207,7 @@ pub fn upsert_page(
     page: &NewPage,
     relink: crate::relink::Relinker,
 ) -> StoreResult<PageId> {
-    upsert_page_with_authority(conn, page, false, &None, relink)
+    upsert_page_with_lineage_mode(conn, page, false, relink)
 }
 
 /// [`upsert_page`], capping any explicit `page.trust_class` against the path's
@@ -218,21 +218,17 @@ pub fn upsert_page_non_escalating(
     page: &NewPage,
     relink: crate::relink::Relinker,
 ) -> StoreResult<PageId> {
-    upsert_page_with_authority(conn, page, true, &None, relink)
+    upsert_page_with_lineage_mode(conn, page, true, relink)
 }
 
-/// Upsert a page with the authority that must be re-evaluated in this
-/// transaction. The check happens before the first page mutation.
-pub(crate) fn upsert_page_with_authority(
+fn upsert_page_with_lineage_mode(
     conn: &mut Connection,
     page: &NewPage,
     cap_to_prior_lineage: bool,
-    authority: &crate::project_authz::WriteAuthority,
     relink: crate::relink::Relinker,
 ) -> StoreResult<PageId> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(&tx, page.workspace_id, page.project_id, authority)?;
     let result_id = upsert_page_in_tx(&tx, page, now, cap_to_prior_lineage)?;
     crate::relink::settle(&tx, relink)?;
     tx.commit()?;
@@ -420,7 +416,7 @@ pub fn upsert_page_if(
     precondition: PagePrecondition,
     relink: crate::relink::Relinker,
 ) -> StoreResult<ConditionalUpsert> {
-    upsert_page_if_with_authority(conn, page, precondition, false, &None, relink)
+    upsert_page_if_with_lineage_mode(conn, page, precondition, false, relink)
 }
 
 /// [`upsert_page_if`], capping any explicit `page.trust_class` against the
@@ -431,22 +427,18 @@ pub fn upsert_page_if_non_escalating(
     precondition: PagePrecondition,
     relink: crate::relink::Relinker,
 ) -> StoreResult<ConditionalUpsert> {
-    upsert_page_if_with_authority(conn, page, precondition, true, &None, relink)
+    upsert_page_if_with_lineage_mode(conn, page, precondition, true, relink)
 }
 
-/// Conditional page upsert with the final authority check in the same
-/// transaction as the precondition and mutation.
-pub(crate) fn upsert_page_if_with_authority(
+fn upsert_page_if_with_lineage_mode(
     conn: &mut Connection,
     page: &NewPage,
     precondition: PagePrecondition,
     cap_to_prior_lineage: bool,
-    authority: &crate::project_authz::WriteAuthority,
     relink: crate::relink::Relinker,
 ) -> StoreResult<ConditionalUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(&tx, page.workspace_id, page.project_id, authority)?;
     let current = latest_page_id_in_tx(&tx, page)?;
     let holds = match precondition {
         PagePrecondition::Absent => current.is_none(),
@@ -573,7 +565,7 @@ pub fn upsert_pages_batch_if(
     pages: &[(NewPage, PagePrecondition)],
     relink: crate::relink::Relinker,
 ) -> StoreResult<ConditionalBatchUpsert> {
-    upsert_pages_batch_if_with_authority(conn, pages, false, &None, relink)
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, false, relink)
 }
 
 /// [`upsert_pages_batch_if`], capping each entry's explicit `trust_class`
@@ -583,28 +575,17 @@ pub fn upsert_pages_batch_if_non_escalating(
     pages: &[(NewPage, PagePrecondition)],
     relink: crate::relink::Relinker,
 ) -> StoreResult<ConditionalBatchUpsert> {
-    upsert_pages_batch_if_with_authority(conn, pages, true, &None, relink)
+    upsert_pages_batch_if_with_lineage_mode(conn, pages, true, relink)
 }
 
-/// Conditional batch upsert with every page authorized before any page is
-/// changed. A denied item therefore rolls back the whole batch.
-pub(crate) fn upsert_pages_batch_if_with_authority(
+fn upsert_pages_batch_if_with_lineage_mode(
     conn: &mut Connection,
     pages: &[(NewPage, PagePrecondition)],
     cap_to_prior_lineage: bool,
-    authority: &crate::project_authz::WriteAuthority,
     relink: crate::relink::Relinker,
 ) -> StoreResult<ConditionalBatchUpsert> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    for page in pages.iter().map(|(page, _)| page) {
-        crate::project_authz::authorize_page_write(
-            &tx,
-            page.workspace_id,
-            page.project_id,
-            authority,
-        )?;
-    }
     for (index, (page, precondition)) in pages.iter().enumerate() {
         let current = latest_page_id_in_tx(&tx, page)?;
         let holds = match precondition {
@@ -1750,26 +1731,8 @@ pub fn upsert_pages_batch(
     pages: &[NewPage],
     relink: crate::relink::Relinker,
 ) -> StoreResult<Vec<PageId>> {
-    upsert_pages_batch_with_authority(conn, pages, &None, relink)
-}
-
-/// Batch page upsert with the final authority check before the first write.
-pub(crate) fn upsert_pages_batch_with_authority(
-    conn: &mut Connection,
-    pages: &[NewPage],
-    authority: &crate::project_authz::WriteAuthority,
-    relink: crate::relink::Relinker,
-) -> StoreResult<Vec<PageId>> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    for page in pages {
-        crate::project_authz::authorize_page_write(
-            &tx,
-            page.workspace_id,
-            page.project_id,
-            authority,
-        )?;
-    }
     let mut out = Vec::with_capacity(pages.len());
     for page in pages {
         let id = upsert_page_in_tx(&tx, page, now, false)?;
@@ -3335,7 +3298,8 @@ fn insert_page_sources_in_tx(
             tx.execute(
                 "INSERT OR IGNORE INTO page_sources \
                      (workspace_id, project_id, page_id, observation_id, created_at) \
-                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 FROM observations o \
+                 SELECT o.workspace_id, o.project_id, ?1, o.id, ?2 \
+                 FROM observations o INDEXED BY idx_observations_session \
                  WHERE o.session_id = ?3 AND o.workspace_id = ?4 AND o.project_id = ?5",
                 params![
                     page_id.as_bytes(),
@@ -6258,27 +6222,6 @@ pub fn delete_page(
     author_id: Option<ai_memory_core::UserId>,
     relink: crate::relink::Relinker,
 ) -> StoreResult<bool> {
-    delete_page_with_authority(
-        conn,
-        workspace_id,
-        project_id,
-        path,
-        author_id,
-        &None,
-        relink,
-    )
-}
-
-/// Delete a page after re-evaluating its write authority in the transaction.
-pub(crate) fn delete_page_with_authority(
-    conn: &mut Connection,
-    workspace_id: WorkspaceId,
-    project_id: ProjectId,
-    path: &PagePath,
-    author_id: Option<ai_memory_core::UserId>,
-    authority: &crate::project_authz::WriteAuthority,
-    relink: crate::relink::Relinker,
-) -> StoreResult<bool> {
     delete_page_inner(
         conn,
         workspace_id,
@@ -6286,7 +6229,6 @@ pub(crate) fn delete_page_with_authority(
         path,
         None,
         author_id,
-        authority,
         relink,
     )
 }
@@ -6303,30 +6245,6 @@ pub fn delete_page_if_latest(
     author_id: Option<ai_memory_core::UserId>,
     relink: crate::relink::Relinker,
 ) -> StoreResult<bool> {
-    delete_page_if_latest_with_authority(
-        conn,
-        workspace_id,
-        project_id,
-        path,
-        expected_latest_id,
-        author_id,
-        &None,
-        relink,
-    )
-}
-
-/// Conditional delete with the final authority check in its transaction.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn delete_page_if_latest_with_authority(
-    conn: &mut Connection,
-    workspace_id: WorkspaceId,
-    project_id: ProjectId,
-    path: &PagePath,
-    expected_latest_id: PageId,
-    author_id: Option<ai_memory_core::UserId>,
-    authority: &crate::project_authz::WriteAuthority,
-    relink: crate::relink::Relinker,
-) -> StoreResult<bool> {
     delete_page_inner(
         conn,
         workspace_id,
@@ -6334,7 +6252,6 @@ pub(crate) fn delete_page_if_latest_with_authority(
         path,
         Some(expected_latest_id),
         author_id,
-        authority,
         relink,
     )
 }
@@ -6347,11 +6264,9 @@ fn delete_page_inner(
     path: &PagePath,
     expected_latest_id: Option<PageId>,
     author_id: Option<ai_memory_core::UserId>,
-    authority: &crate::project_authz::WriteAuthority,
     relink: crate::relink::Relinker,
 ) -> StoreResult<bool> {
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(&tx, workspace_id, project_id, authority)?;
     // Capture the latest page id BEFORE the delete so the audit row can point
     // at it. None when the page is absent (delete is an idempotent no-op).
     let page_id: Option<[u8; 16]> = tx
@@ -6809,26 +6724,7 @@ pub fn insert_manual_handoff(
     h: &NewHandoff,
     scope_inferred: bool,
 ) -> StoreResult<HandoffId> {
-    insert_manual_handoff_with_refusal(conn, h, scope_inferred, &None, true)
-}
-
-/// [`insert_manual_handoff`] with the write authority checked in the same
-/// transaction; `create_refusal` picks the refusal wording.
-pub(crate) fn insert_manual_handoff_with_refusal(
-    conn: &mut Connection,
-    h: &NewHandoff,
-    scope_inferred: bool,
-    authority: &crate::project_authz::WriteAuthority,
-    create_refusal: bool,
-) -> StoreResult<HandoffId> {
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_handoff_begin_write(
-        &tx,
-        h.workspace_id,
-        h.project_id,
-        authority,
-        create_refusal,
-    )?;
     let id = insert_handoff_row(&tx, h, true, Some(scope_inferred))?;
     if let Some(session_id) = h.from_session_id.as_ref() {
         let expired = tx.execute(
@@ -7200,21 +7096,7 @@ fn insert_handoff_row(
 /// claimed handoff came from; it bounds the post-claim sweep of stale automatic
 /// handoffs.
 pub fn accept_handoff(conn: &mut Connection, acceptance: &HandoffAcceptance) -> StoreResult<bool> {
-    accept_handoff_with_authority(conn, acceptance, &None)
-}
-
-pub(crate) fn accept_handoff_with_authority(
-    conn: &mut Connection,
-    acceptance: &HandoffAcceptance,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<bool> {
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(
-        &tx,
-        acceptance.workspace_id,
-        acceptance.project_id,
-        authority,
-    )?;
     let claimed = accept_handoff_in_transaction(&tx, acceptance, None)?;
     tx.commit()?;
     Ok(claimed)
@@ -7654,27 +7536,8 @@ pub fn cancel_handoff(
     project_id: &ProjectId,
     owner_filter: &OwnerFilter,
 ) -> StoreResult<bool> {
-    cancel_handoff_with_authority(
-        conn,
-        handoff_id,
-        workspace_id,
-        project_id,
-        owner_filter,
-        &None,
-    )
-}
-
-pub(crate) fn cancel_handoff_with_authority(
-    conn: &mut Connection,
-    handoff_id: &HandoffId,
-    workspace_id: &WorkspaceId,
-    project_id: &ProjectId,
-    owner_filter: &OwnerFilter,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(&tx, *workspace_id, *project_id, authority)?;
     // Same reasoning as the accept path: the owner predicate lives in the
     // UPDATE so cancelling somebody else's baton is a 0-row no-op instead of a
     // read-then-write race.
@@ -7933,20 +7796,6 @@ pub fn insert_message_with_capacity(
     m: &NewAgentMessage,
     capacity: u64,
 ) -> StoreResult<MessageId> {
-    insert_message_with_authority(conn, m, capacity, &None, false)
-}
-
-/// [`insert_message_with_capacity`] with the recipient's write scope checked
-/// in the same transaction. `check_source` checks the sender's too: browser
-/// composition authorizes both coordinates, while the MCP and HTTP send
-/// preflights intentionally keep their recipient-only transaction check.
-pub(crate) fn insert_message_with_authority(
-    conn: &mut Connection,
-    m: &NewAgentMessage,
-    capacity: u64,
-    authority: &crate::project_authz::WriteAuthority,
-    check_source: bool,
-) -> StoreResult<MessageId> {
     validate_identity_storage_key(m.from_owner_user.as_deref(), "message sender")?;
     if m.nature == ai_memory_core::MessageNature::Measured
         && m.evidence
@@ -7972,15 +7821,6 @@ pub(crate) fn insert_message_with_authority(
         ));
     }
     let tx = conn.transaction()?;
-    if check_source {
-        crate::project_authz::authorize_page_write(
-            &tx,
-            m.from_workspace_id,
-            m.from_project_id,
-            authority,
-        )?;
-    }
-    crate::project_authz::authorize_page_write(&tx, m.to_workspace_id, m.to_project_id, authority)?;
     // Backpressure: bound the recipient's pending depth. A message held for
     // editing counts too, because saving or discarding the edit always returns
     // it to `pending`. Claim paths and notice counts keep selecting `pending`
@@ -8058,22 +7898,7 @@ pub fn pop_message(
     claim: &MessageClaim,
     specific_id: Option<MessageId>,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
-    pop_message_with_authority(conn, claim, specific_id, &None)
-}
-
-pub(crate) fn pop_message_with_authority(
-    conn: &mut Connection,
-    claim: &MessageClaim,
-    specific_id: Option<MessageId>,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(
-        &tx,
-        claim.workspace_id,
-        claim.project_id,
-        authority,
-    )?;
     let popped = pop_message_in_transaction(&tx, claim, specific_id)?;
     tx.commit()?;
     Ok(popped)
@@ -8261,24 +8086,8 @@ pub fn cancel_messages(
     from_project_id: &ProjectId,
     specific_id: Option<MessageId>,
 ) -> StoreResult<u64> {
-    cancel_messages_with_authority(conn, from_workspace_id, from_project_id, specific_id, &None)
-}
-
-pub(crate) fn cancel_messages_with_authority(
-    conn: &mut Connection,
-    from_workspace_id: &WorkspaceId,
-    from_project_id: &ProjectId,
-    specific_id: Option<MessageId>,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<u64> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(
-        &tx,
-        *from_workspace_id,
-        *from_project_id,
-        authority,
-    )?;
     let changed = match specific_id {
         Some(id) => tx.execute(
             &format!(
@@ -8531,64 +8340,8 @@ pub fn begin_message_edit(
     to_project_id: &ProjectId,
     id: MessageId,
 ) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
-    begin_message_edit_with_authority(conn, to_workspace_id, to_project_id, id, &None)
-}
-
-/// Recheck the sender scope of the row being edited inside the same transaction.
-/// The state predicate keeps foreign, collected and already-released rows on
-/// their existing no-op path instead of turning them into authorization errors.
-fn authorize_message_edit_origin(
-    tx: &Transaction<'_>,
-    to_workspace_id: &WorkspaceId,
-    to_project_id: &ProjectId,
-    id: MessageId,
-    state: &str,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<()> {
-    let origin: Option<(Vec<u8>, Vec<u8>)> = tx
-        .query_row(
-            "SELECT from_workspace_id, from_project_id FROM agent_messages \
-             WHERE id = ?1 AND to_workspace_id = ?2 AND to_project_id = ?3 AND state = ?4",
-            params![
-                id.as_bytes(),
-                to_workspace_id.as_bytes(),
-                to_project_id.as_bytes(),
-                state
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    if let Some((from_workspace, from_project)) = origin {
-        let from_workspace_id = WorkspaceId::from_slice(&from_workspace)?;
-        let from_project_id = ProjectId::from_slice(&from_project)?;
-        crate::project_authz::authorize_page_write(
-            tx,
-            from_workspace_id,
-            from_project_id,
-            authority,
-        )?;
-    }
-    Ok(())
-}
-
-pub(crate) fn begin_message_edit_with_authority(
-    conn: &mut Connection,
-    to_workspace_id: &WorkspaceId,
-    to_project_id: &ProjectId,
-    id: MessageId,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<Option<ai_memory_core::AgentMessage>> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;
-    authorize_message_edit_origin(
-        &tx,
-        to_workspace_id,
-        to_project_id,
-        id,
-        "pending",
-        authority,
-    )?;
     let changed = tx.execute(
         &format!(
             "UPDATE agent_messages SET state = 'editing' \
@@ -8638,28 +8391,8 @@ pub fn finish_message_edit(
     id: MessageId,
     replacement: Option<(Option<&str>, &str)>,
 ) -> StoreResult<bool> {
-    finish_message_edit_with_authority(conn, to_workspace_id, to_project_id, id, replacement, &None)
-}
-
-pub(crate) fn finish_message_edit_with_authority(
-    conn: &mut Connection,
-    to_workspace_id: &WorkspaceId,
-    to_project_id: &ProjectId,
-    id: MessageId,
-    replacement: Option<(Option<&str>, &str)>,
-    authority: &crate::project_authz::WriteAuthority,
-) -> StoreResult<bool> {
     let now = Timestamp::now().as_microsecond();
     let tx = conn.transaction()?;
-    crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;
-    authorize_message_edit_origin(
-        &tx,
-        to_workspace_id,
-        to_project_id,
-        id,
-        "editing",
-        authority,
-    )?;
     let changed = match replacement {
         Some((subject, body)) => tx.execute(
             "UPDATE agent_messages \
@@ -10075,7 +9808,7 @@ pub(crate) fn purge_session_with_owner(
         // decides what to delete — via `SELECT`, never a `DELETE` rolled
         // back. Nothing was written, so rolling back here is free.
         let observations_deleted: u64 = tx.query_row(
-            "SELECT COUNT(*) FROM observations \
+            "SELECT COUNT(*) FROM observations INDEXED BY idx_observations_session \
               WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             rusqlite::params![&sid[..], &wid[..], &pid[..]],
             |row| row.get(0),
@@ -10136,7 +9869,7 @@ pub(crate) fn purge_session_with_owner(
     // makes the text unsearchable, and the tokens stay in the FTS5 segments
     // either way until a `rebuild`. See the scope note on this function.
     let observations_deleted = tx.execute(
-        "DELETE FROM observations \
+        "DELETE FROM observations INDEXED BY idx_observations_session \
           WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
         rusqlite::params![&sid[..], &wid[..], &pid[..]],
     )? as u64;

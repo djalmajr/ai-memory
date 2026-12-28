@@ -81,7 +81,9 @@ of being consumed by its creator's next model call.
 If an agent creates a handoff by mistake, cancel it immediately with
 `memory_handoff_cancel` and the `handoff_id` returned by
 `memory_handoff_begin`. Cancelling marks the handoff expired, so the next
-session-start hook will not consume stale context.
+session-start hook will not consume stale context. If another caller accepts or
+expires the handoff first, the cancel returns `cancelled: false` and the
+current `state` (`accepted` or `expired`).
 
 ### Offering instead of claiming at session start
 
@@ -317,7 +319,7 @@ at the managed ai-memory Agent Skills that carry detailed tool routing.
 | "Remember this permanently" / "add an annotation" | `memory_write_page` | Writes durable wiki knowledge; not a single-use handoff. |
 | "Append this action to the Log section" / "replace only Open issues" | `memory_read_page`, then `memory_patch_page` | Patches an existing Markdown page without re-emitting its full body or frontmatter. Pass the required `page_id`; section replacement also passes the section's returned `sha256`. The batch writes all edits or none. A page read with `scope: "global"` is patched with `scope: "global"` too. Add `pinned: true` or `false` to pin or unpin it; with `pinned`, `edits` may be empty. |
 | "Pin this page" / "unpin that decision" | `memory_read_page`, then `memory_patch_page` with `pinned` | Pins or unpins an existing page with `pinned: true` or `false` and an empty `edits` list. The body and every other frontmatter key stay as they are, and the required `page_id` makes a concurrent change win. An `_slots/` page is always pinned, so `pinned: false` on one is refused. |
-| "Remember this until Friday" / "expire this after the migration" | `memory_write_page` with `expires_at` | Writes a time-bounded page. Use RFC3339 or `YYYY-MM-DD` (end of day UTC); normal retrieval hides it after expiry and the next forget sweep deletes it; a `memory_read_page` by exact path still returns it, marked `expired: true`. TTL outranks `pinned`. |
+| "Remember this until Friday" / "expire this after the migration" | `memory_write_page` with `expires_at` | Writes a time-bounded page. Use RFC3339 with an explicit offset or `YYYY-MM-DD` (end of day UTC). Only the tool's `expires_at` argument (and a batch entry's) rejects a time without an offset; an `expires_at` already in a page's frontmatter, whether in the submitted body, a hand edit, the watcher's reindex or the OKF `stale_after` it derives, still reads such a time as the end of that day in UTC, so existing pages keep their deadlines. Normal retrieval hides it after expiry and the next forget sweep deletes it. A `memory_read_page` by exact path still returns it, marked `expired: true`. TTL outranks `pinned`. |
 | "Search expired notes for X" | `memory_query` with `include_expired: true` | Opts an explicit project, sibling-scope, or global search into expired historical pages; ordinary searches exclude them. |
 | "Search only Rust release runbooks" | `memory_query` with `path_prefix: "procedures/"`, `tag: "rust"`, and optionally `kind` / `tier` | Narrows every page retrieval stream before ranking. Filters also constrain global, time-travel, profile, and `pin_first` results. A filtered miss has no raw-observation fallback because observations have no page metadata. |
 | "Why did this page rank here?" | `memory_query` with `explain: true` | Adds bounded per-stream ranks, matched entities, scores, RRF contributions, graph provenance, authority factors, and `trust_weight` to project/scopes hits, plus a top-level `timings` object with each stream's wall time in milliseconds (`fts_ms`, `entity_ms`, `vector_ms`, `graph_ms`, `observation_ms`, `rerank_ms`; streams that did not run are left out) and `rerank_candidates`, how many hits were selected for the reranker. A global query reports only its distinct FTS stream and `fts_ms`. |
@@ -382,6 +384,10 @@ ai-memory search "wal mode" --workspace acme --project api
 ai-memory search "wal mode" --global                  # every project
 ai-memory search "wal mode" --global --json -n 20
 ```
+
+Use `title:NEAR(alpha beta, 0)` to match adjacent words in either order in
+page titles. Spaces around the colon are optional. For example,
+`body : NEAR(alpha beta, 0)` applies the same test to page bodies.
 
 Without a flag the scope comes from the current directory, the same way as
 every other client command (see [marker-file.md](marker-file.md)).
@@ -658,10 +664,15 @@ overlapping; submit those edits separately.
 
 Use `target: "end_of_page"` with no anchor to append at EOF. `add_section`
 requires an ATX level 2-6 heading such as `## Decisions` and rejects a heading
-that already exists after whitespace/case normalization. Edits that land at the
-same place keep where they resolved in the page you read, whatever their order
-in `edits`: an append to the last section stays in that section, an
-`end_of_page` append follows it, and new sections come last. So
+that already exists after whitespace/case normalization. If an unclosed code
+fence or HTML comment would hide the new heading, or an append or replacement
+would hide a heading that follows it, the whole patch fails with
+`invalid_patch`. An `end_of_page` append in the same batch can close the block
+before the heading is added.
+
+Edits that land at the same place keep where they resolved in the page you
+read, whatever their order in `edits`. An append to the last section stays in
+that section, an `end_of_page` append follows it, and new sections come last. So
 `end_of_page` is the end of the page you read, before any section the same
 batch adds; text meant to follow a new heading goes in that `add_section`'s
 `content`. A new heading gets a blank line before and after it. Every boundary
@@ -671,12 +682,16 @@ section body preserves the blank-line padding around it for both LF and CRLF
 pages. The replacement also removes sections nested in it, so another
 edit to one of those is an overlapping target. `replace_section` refuses the
 level 1 title with `title_section`, because the title's section is the whole
-page; use `memory_write_page` to change text under the title. Duplicate
-headings, stale page
-or section tokens, overlapping targets, failed admission, or a concurrent
-writer reject the whole batch. Existing frontmatter is preserved; the final
-body still passes through the normal sanitizer, admission, attribution,
-versioning, index and git-checkpoint path.
+page. Use `memory_write_page` to change text under the title.
+
+The tool checks the combined edits for duplicate headings, including those
+in `content`. For example, when appending to `## Log`, send only the new
+entry. Repeating `## Log` would make the next edit ambiguous. An unrelated
+duplicate already on the page can stay. A new duplicate, stale page or
+section token, overlapping targets, failed admission, or a concurrent writer
+rejects the whole batch. Existing frontmatter is preserved. The final body
+still passes through the normal sanitizer, admission, attribution, versioning,
+index and git-checkpoint path.
 
 ## Install the routing snippet and Agent Skills
 
@@ -957,6 +972,9 @@ namespace listing leave out a page whose `expires_at` TTL has passed, as search
 does; its own URL still opens it. The search on a project page ranks with
 the same hybrid ranker as `memory_query` for that project, and its "Explain
 ranking" box shows each hit's stream ranks, RRF contributions, authority and rerank score, plus the per-stream timings.
+When a footnote label matches a heading's anchor, the heading keeps its
+anchor and the numbered footnote links jump to the definition.
+
 Root also gets `/web/workstreams`: a bounded, attention-first overview of
 managed workstreams across projects. It derives `active`, `interrupted`,
 `completed`, and `empty` only from run leases, exit state, and imported
@@ -971,8 +989,10 @@ first, with the author where the write was attributed, and a unified diff
 between any two of them (by default the latest against the version it
 replaced). A version another write replaced stays listed; an expired one does
 not, and a page whose TTL has passed has no history. Next to that link,
-**Copy markdown** and **Download .md** hand over the page's markdown source,
-for sharing a page with someone who has no access to the server. Copy needs
+**Copy markdown** and **Download .md** share the Markdown body, including
+leading blank lines and the original heading, even when the page shows that
+heading only once as its title. They omit the YAML frontmatter. The download
+keeps the body's original line endings, including mixed LF and CRLF. Copy needs
 HTTPS or a loopback address, where browsers allow clipboard access. The project page
 lists recent sessions, and each opens a timeline
 (`/web/w/<ws>/<proj>/s/<session-id>`) that pages through the session's
@@ -1191,6 +1211,14 @@ native clients as well as the server to collect these fields. Old rows with no
 source metadata stay unknown. The
 [feature guide](features.md#token-accounting-and-investigation) explains
 timestamp fallbacks, filtered totals and capture prerequisites.
+
+If a dashboard link specifies fractional seconds in `calls_from` or
+`calls_until`, the corresponding field shows UTC text such as
+`2026-10-01T12:00:00.123456Z`. Keep the `Z` when editing a fractional time.
+Whole-second times use the browser's date and time picker. The dashboard
+and usage API include calls at `calls_from` and exclude calls at `calls_until`.
+Calls are stored to the microsecond, so a valid range between two consecutive
+microseconds can return no calls.
 
 Open a project under `/web` and select the Token usage tab. Updated native Claude Code and
 Codex hooks send measured response usage on `post-tool-use`, `stop`,

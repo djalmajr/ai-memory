@@ -260,6 +260,11 @@ DOCX carriage returns and formatted PPTX breaks. Both ordinary and
 positional DOCX tabs become tab characters. Paired XML start/end tags and
 self-closing tags produce the same separators.
 Paragraph tab-stop definitions are formatting and do not insert text.
+In DOCX and PPTX tables, a blank cell keeps its tab separator before
+the next value, including when the cell itself is self-closing or the
+cell contains an empty paragraph. This also applies to the first row
+when a document or slide starts with a table. Paragraphs and line breaks
+within cells containing text are preserved.
 PPTX speaker notes omit automatically generated slide numbers.
 When a DOCX or PPTX file stores several versions of a text box in
 `mc:AlternateContent`, the importer keeps the first version with text.
@@ -277,6 +282,14 @@ Cells without an explicit address occupy the next column, starting at A in
 each row.
 An explicit empty row separates filled rows whether its XML tag is paired or
 self-closing.
+A boolean cell reads as `TRUE` or `FALSE`, as the spreadsheet shows it.
+A date or time cell reads as `2026-12-25`, `2026-12-25 14:30:00` or `14:30:00`,
+whatever date format the sheet uses. Date-only cells keep the calendar day
+even when a hidden time would round up to midnight; only a value within half a
+millisecond of midnight counts as the next day. Cells that display the
+time still round to the nearest second. Durations count past 24 hours. Dates before
+March 1900 stay the numbers the file stores, because spreadsheet applications
+disagree about them.
 A shared-string cell with no value stays blank in its column. A nonempty
 index must still point to an entry in the shared-string table.
 The importer accepts the Open XML SDK's unnumbered `xl/worksheets/sheet.xml`
@@ -293,9 +306,13 @@ VTT/SRT files accept LF, CRLF, or CR line endings and any number of blank lines
 between cues. WebVTT skips comments, styles, and regions. When the next line
 contains cue timings, even `NOTE`, `STYLE`, and `REGION` are cue identifiers
 and the importer keeps the spoken text.
+For WebVTT ruby annotations, the importer keeps the base text and skips
+the pronunciation in `<rt>` so words remain searchable.
 WebVTT character references such as `&amp;` and `&#233;` are
 decoded once before sanitization. Escaped tags remain literal text, and SRT
 character references retain their original spelling.
+SRT position and style blocks that start with `{\`, such as `{\an8}` and
+`{\i1}`, are dropped; other text in braces stays in the transcript.
 
 ## Safety contract
 
