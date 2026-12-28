@@ -1243,6 +1243,12 @@ The same call sent again covers only that project, with all ten. The project is
 searched alone from the start when it is the open one, when the person mentioned it,
 when a result of the turn showed it, or when the call gives its id.
 
+Without an open project, a search that passes a project by its name keeps all of its
+results, up to ten and in the same order, also when the project has an answer. The pages
+of the other projects the person may read come apart: they have the places that project
+does not fill, and at least five. A mention, an id, a project already searched in the
+turn and a trusted-proxy caller keep that search in the project alone.
+
 A search of every project looks for each wording as it was written, and those results
 come first. When a wording has common words, such as "how" or "the", the server also
 searches without them and adds up to five pages that the first search did not show.
