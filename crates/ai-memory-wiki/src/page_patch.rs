@@ -116,6 +116,7 @@ pub enum PatchError {
     /// An `add_section` anchor is not a single level 2-6 heading.
     InvalidNewHeading,
     #[error("patch would hide a heading inside an unclosed code fence or HTML comment")]
+    /// An edit would put a heading inside a fence or a comment that never closes.
     HiddenHeading,
     #[error("heading already exists: {0}")]
     /// An `add_section` anchor already names a section.
