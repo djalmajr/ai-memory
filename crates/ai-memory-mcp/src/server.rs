@@ -38095,17 +38095,13 @@ mod tests {
                 "the refused approval must leave no installed file"
             );
             let notes_dir = _wiki.project_root(ws, proj).join("notes");
-            let leftover = match std::fs::read_dir(&notes_dir) {
-                Ok(entries) => entries,
-                Err(_) => return,
-            }
-            .into_iter()
-            .filter_map(|entry| entry.ok())
-            .any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.starts_with(".ai-memory-tmp.") || name.starts_with(".ai-memory-delete.")
-            });
+            // A refusal before any write leaves no directory at all, which is clean too.
+            let leftover = notes_dir.exists()
+                && std::fs::read_dir(&notes_dir).unwrap().any(|entry| {
+                    let name = entry.unwrap().file_name();
+                    let name = name.to_string_lossy();
+                    name.starts_with(".ai-memory-tmp.") || name.starts_with(".ai-memory-delete.")
+                });
             assert!(!leftover, "the refused approval left a temporary file");
             assert_refused_scope_manifests_are_coherent(&_wiki, &_tmp, ws, proj).await;
             let control = server
