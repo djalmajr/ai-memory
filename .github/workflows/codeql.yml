@@ -9,9 +9,9 @@ name: CodeQL
 #
 # Swift needs a macOS runner, which a fork may wait for until the job is
 # cancelled. Set the repository variable CODEQL_SWIFT_PATHS_ONLY to `true` to
-# analyze Swift only in the pull requests that change the macOS companion. The
-# pushes to main and the weekly run always analyze it, and so does the
-# `full-ci` label. Without the variable every pull request does. A pull request
+# analyze Swift only in the pull requests and the pushes to main that change the
+# macOS companion. The weekly run and a manual one always analyze it, and so
+# does the `full-ci` label. Without the variable every run does. A pull request
 # analyzed without Swift leaves GitHub's own `CodeQL` check neutral instead of
 # green when there is no new alert, because main has a Swift analysis to compare
 # with and the pull request has none. A new high-severity alert still fails it.
@@ -37,22 +37,32 @@ jobs:
     name: detect Swift changes
     runs-on: ubuntu-latest
     permissions:
-      # `dorny/paths-filter` lists the changed files through the GitHub API.
+      # `dorny/paths-filter` lists the files of a pull request through the GitHub
+      # API, and the files of a push with Git.
+      contents: read
       pull-requests: read
     outputs:
       # Swift is left out only when the filter answered that nothing of it
-      # changed: a filter that failed has no answer, and Swift runs. It also runs
-      # when the pull request has more files than the API lists (3000).
+      # changed: a filter that failed or did not run has no answer, and Swift
+      # runs. It also runs when the pull request has more files than the API lists
+      # (3000); a push has no such count, and an empty one passes the comparison.
       skip: >-
-        ${{ github.event_name == 'pull_request' &&
-        steps.filter.outputs.swift == 'false' &&
+        ${{ steps.filter.outputs.swift == 'false' &&
         github.event.pull_request.changed_files < 3000 &&
         !contains(github.event.pull_request.labels.*.name, 'full-ci') &&
         '[{"language":"swift"}]' || '[]' }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'push' && vars.CODEQL_SWIFT_PATHS_ONLY == 'true'
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      # On a push it compares with the commit that main had before the push.
       - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
-        if: github.event_name == 'pull_request' && vars.CODEQL_SWIFT_PATHS_ONLY == 'true'
+        if: >-
+          (github.event_name == 'pull_request' || github.event_name == 'push') &&
+          vars.CODEQL_SWIFT_PATHS_ONLY == 'true'
         continue-on-error: true
         with:
           filters: |

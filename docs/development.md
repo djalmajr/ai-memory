@@ -293,9 +293,10 @@ Root `--workspace` commands cover none of these.
   query; a session id or username printed there goes through the log-barrier
   helpers in `.github/codeql/extensions`. Run the filter's own tests with
   `python3 -I -m unittest discover -s .github/codeql`. With the repository
-  variable `CODEQL_SWIFT_PATHS_ONLY` set to `true`, a pull request analyzes
-  Swift only when it changes `companions/ai-memory-macos/` or has the `full-ci`
-  label; without it, every pull request does. Without Swift, GitHub's own
+  variable `CODEQL_SWIFT_PATHS_ONLY` set to `true`, a pull request or a push to
+  `main` analyzes Swift only when it changes `companions/ai-memory-macos/`, or
+  when the pull request has the `full-ci` label; the weekly run always does.
+  Without the variable, every run does. Without Swift, GitHub's own
   `CodeQL` check is neutral instead of green when it finds no new alert; a new
   high-severity alert still fails it.
 - **Windows runs in its own workflow** (`.github/workflows/windows.yml`):
