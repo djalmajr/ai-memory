@@ -580,8 +580,11 @@ mod slow {
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut cursor);
-            let options =
-                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            // Compressed like the published zip: the debug executable alone is
+            // about as large as the upgrade download limit.
+            let options = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated)
+                .compression_level(Some(1));
             zip.start_file("ai-memory.exe", options).expect("start exe");
             zip.write_all(binary).expect("write exe");
             zip.add_directory("hooks/", options).expect("hooks dir");

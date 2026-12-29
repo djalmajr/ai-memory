@@ -182,7 +182,8 @@ jobs:
       - uses: Swatinem/rust-cache@df37377b3192c40600c03a34012e0a8131f55926 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo test --workspace --all-targets
+      # One run reports every failing test binary, not only the first.
+      - run: cargo test --workspace --all-targets --no-fail-fast
       - name: install.ps1 against local releases
         run: pwsh -NoProfile -File tests/install_ps1.ps1 -Binary target/debug/ai-memory.exe
       - name: Check the external lifecycle relay
