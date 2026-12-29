@@ -85,7 +85,10 @@ another profile can carry an `.ai-memory.toml` in its own Hermes home.
 Builds installed from the source tree before the first PyPI release named the
 project after the folder, in workspace `default`. In most cases there is nothing
 to do: the first new session makes the server rename that project in place, with
-its history.
+its history. For a Git remote in the same workspace, the plugin suggests a
+merge into the repository's name only when the server lists two distinct
+projects. If the server is still processing the first capture, the plugin
+checks again at the next session start.
 
 When it cannot, because a marker names another project or workspace, or both
 names already exist, the plugin logs a warning at session start with the
@@ -113,9 +116,11 @@ The provider captures each turn's user prompt and the session lifecycle, the
 same shape ai-memory records for a natively hooked session. Assistant text is
 reconstructed by the server's consolidation from the captured prompts rather
 than sent as its own event. When Hermes switches sessions, queued prompts
-keep their original session ID. Recall surfaces consolidated memory, so a
-just-captured turn becomes searchable after the next consolidation pass, not
-instantly.
+keep their original session ID. The new session records the same working
+directory even when `AI_MEMORY_PROJECT` sets the project explicitly.
+
+Recall surfaces consolidated memory. A new turn becomes searchable after the
+next consolidation pass.
 
 ## Prior art
 

@@ -14,13 +14,17 @@
 //! ## What we redact
 //!
 //! Built-in patterns cover bearer tokens, vendor-prefixed API keys
-//! (Anthropic / OpenAI / OpenRouter sk-…, Stripe sk_live_/rk_live_…,
+//! (Anthropic / OpenAI / OpenRouter sk-…, Stripe sk_/rk_ live and test keys,
 //! all GitHub token prefixes ghp_/gho_/ghu_/ghs_/ghr_ and fine-grained
 //! github_pat_…, GitLab glpat-/gldt-/glrt-… tokens, npm npm_… and PyPI
 //! pypi-… tokens, Google AIza… and AQ.Ab… plus OAuth refresh tokens 1//…, Meta /
 //! Facebook Graph EAA…, Telegram bot tokens, GoHighLevel pit-…, Slack
-//! xoxb/xoxp…, AWS AKIA/ASIA…), ai-memory's own aim_/amk_/ams_ credentials,
-//! PEM-bracketed private keys, URL-embedded credentials (`postgres://user:pass@host`),
+//! xoxb/xoxp…, AWS AKIA/ASIA…), PEM-bracketed private
+//! keys, URL-embedded credentials (`postgres://user:pass@host`,
+//! `redis://:pass@host`), Hugging Face, SendGrid, Vault, DigitalOcean,
+//! Databricks, Shopify and Atlassian tokens, Google ya29.…/GOCSPX-…,
+//! webhook signing secrets and Slack/Discord webhook URLs, age identities,
+//! presigned-URL signatures, `curl -u user:pass`, `--password VALUE`,
 //! dotless base64 JSON tokens (Cloudflare tunnel tokens), Rails' and
 //! Phoenix's `secret_key_base`, and anything
 //! matching the generic `*_(KEY|KEY_ID|TOKEN|SECRET|PASSWORD|CREDENTIAL|
@@ -60,15 +64,19 @@
 //! is such a string: it is caught under a `token` key (a hook spool entry)
 //! or behind `Bearer`, not printed alone (`cat` of its token file).
 //!
+//! Passwords are caught under a password-like key. A password in prose
+//! ("the db password is …") has no shape to match, and an unquoted,
+//! all-letter `passphrase` or value after `--password` reads like prose too.
+//!
 //! Look-alike characters (full-width `ｓｋ－…`, other confusables) are not
 //! folded: matching does not apply NFKC normalization.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use regex::Regex;
 use tracing::debug;
 
-use crate::NewObservation;
+use crate::{MessageEdit, NewAgentMessage, NewHandoff, NewObservation};
 
 /// Universal durable-body ceiling for lifecycle observations. Event adapters
 /// may impose smaller limits, but no sanitized observation can cross the store
@@ -80,21 +88,6 @@ pub const OBSERVATION_BODY_MAX_BYTES: usize = 16 * 1024;
 /// does not leave `[31m` behind as text.
 const ESCAPE_SEQUENCES: &str =
     r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]";
-
-/// The characters [`is_stripped_control`] and [`is_hidden_text_char`] remove,
-/// as a regex class.
-const STRIPPED_CHARS: &str = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x{9f}\x{202a}-\x{202e}\x{2066}-\x{2069}\x{2061}-\x{2064}\x{feff}\x{e0000}-\x{e007f}]";
-
-/// A native key prefix right after a word character and something
-/// `strip_control` removes. Removing that alone would glue the key to the word
-/// (`title` + ESC `[32m` + `aim_...` becomes `titleaim_...`), and the native
-/// rule's word boundary could no longer see it, so the key would be stored
-/// whole. The match becomes `$1 $2` first, which keeps the boundary. The prefix
-/// is enough: the key's body can hold a removed character too, so it may not be
-/// whole yet. Any other text around a removed character stays joined as before.
-fn native_key_after_stripped() -> String {
-    format!(r"([0-9A-Za-z_])(?:{ESCAPE_SEQUENCES}|{STRIPPED_CHARS})+((?:aim|amk|ams)_)")
-}
 
 /// C0 and C1 controls except tab, newline and carriage return, DEL, and the
 /// bidi overrides that let stored text render as something else.
@@ -236,6 +229,24 @@ impl Shadow {
             _ => from,
         };
         (from, to)
+    }
+
+    /// Map sorted control-strip boundary offsets in `text` onto their
+    /// corresponding UTF-8 char boundaries in `self.text`. Every byte of a
+    /// multi-byte character shares one `origin` value, so `partition_point`
+    /// always lands on a valid char boundary.
+    fn map_boundaries(&self, boundaries: &[usize]) -> Vec<usize> {
+        if boundaries.is_empty() {
+            return Vec::new();
+        }
+        let mut mapped = Vec::with_capacity(boundaries.len());
+        for &b in boundaries {
+            let sb = self.origin.partition_point(|&orig| orig < b);
+            if sb > 0 && sb < self.text.len() && mapped.last() != Some(&sb) {
+                mapped.push(sb);
+            }
+        }
+        mapped
     }
 }
 
@@ -457,7 +468,16 @@ fn whole_escapes(text: &str, (mut start, mut end): (usize, usize)) -> (usize, us
 /// `text` with each labeled span replaced by `[REDACTED:<label>]`. Overlapping
 /// spans (`next.start < cur.end`) are merged into one, keeping the label of
 /// the span with the lowest `pattern_index` in the merged group.
-fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static str)>) -> String {
+///
+/// Any tracked control-strip `boundaries` outside redacted spans are remapped
+/// to their new byte offsets in the returned string; positions inside or right
+/// against a `[REDACTED:…]` marker are dropped because `[` and `]` already act
+/// as non-word boundaries.
+fn redact_labeled_spans(
+    text: &str,
+    spans: Vec<(usize, usize, usize, &'static str)>,
+    boundaries: &mut Vec<usize>,
+) -> String {
     let mut spans: Vec<_> = spans
         .into_iter()
         .map(|(start, end, pattern_index, label)| {
@@ -467,6 +487,12 @@ fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static st
         .collect();
     spans.sort_unstable_by_key(|&(start, end, pattern_index, _)| (start, end, pattern_index));
     let mut out = String::with_capacity(text.len());
+    let mut next_boundaries = if boundaries.is_empty() {
+        Vec::new()
+    } else {
+        Vec::with_capacity(boundaries.len())
+    };
+    let mut b_idx = 0;
     let mut copied = 0;
     let mut spans = spans.into_iter().peekable();
     while let Some((start, mut end, mut best_idx, mut label)) = spans.next() {
@@ -482,23 +508,273 @@ fn redact_labeled_spans(text: &str, spans: Vec<(usize, usize, usize, &'static st
             spans.next();
         }
         debug!(label, "sanitize: redacted match");
+        while b_idx < boundaries.len() && boundaries[b_idx] < start {
+            let b = boundaries[b_idx];
+            if b > copied {
+                next_boundaries.push(out.len() + (b - copied));
+            }
+            b_idx += 1;
+        }
+        while b_idx < boundaries.len() && boundaries[b_idx] <= end {
+            b_idx += 1;
+        }
         out.push_str(&text[copied..start]);
         out.push_str("[REDACTED:");
         out.push_str(label);
         out.push(']');
         copied = end;
     }
+    while b_idx < boundaries.len() {
+        let b = boundaries[b_idx];
+        if b > copied && b < text.len() {
+            next_boundaries.push(out.len() + (b - copied));
+        }
+        b_idx += 1;
+    }
     out.push_str(&text[copied..]);
+    if !boundaries.is_empty() {
+        *boundaries = next_boundaries;
+    }
     out
+}
+
+/// Whether `c` could glue with an adjacent token character and suppress a
+/// `\b`, `[^A-Za-z]` or `[^A-Za-z0-9_-]` rule anchor once a stripped control
+/// character between them is removed.
+fn is_boundary_gluing_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(c, '_' | '-')
+        || (!c.is_ascii() && !c.is_whitespace() && !is_default_ignorable(c))
+}
+
+/// Whether removing a character at `pos` in `text` glued two boundary-sensitive
+/// characters together: word/token characters on both sides, a quote before a
+/// token character (which can hide a quoted `password` closing delimiter), or
+/// a JSON escape (`\uXXXX`) after a token character.
+fn glues_boundary(text: &str, pos: usize) -> bool {
+    let Some(prev) = text[..pos].chars().next_back() else {
+        return false;
+    };
+    let Some(next) = text[pos..].chars().next() else {
+        return false;
+    };
+    (is_boundary_gluing_char(prev) || matches!(prev, '"' | '\''))
+        && (is_boundary_gluing_char(next) || next == '\\')
+}
+
+/// Byte offset immediately after the character starting at `at`, or `s.len()`.
+fn next_char_boundary(s: &str, at: usize) -> usize {
+    s[at..]
+        .chars()
+        .next()
+        .map_or(s.len(), |c| at + c.len_utf8())
+}
+
+/// Byte offset of the character immediately preceding `at`, or `0`.
+fn prev_char_boundary(s: &str, at: usize) -> usize {
+    s[..at].chars().next_back().map_or(0, |c| at - c.len_utf8())
+}
+
+/// How a stripped control character or ANSI escape can break a pattern's
+/// anchors, guiding O(N) boundary-slice matching without injecting synthetic
+/// characters into the text.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundaryMode {
+    /// Unanchored or punctuation-anchored: stripping cannot block matching.
+    None,
+    /// Left-anchored rule with a literal/fixed prefix (`sk-`, `hf_`, `SG.`,
+    /// `hvs.`, `dapi`, `curl`, `--password`, bare `token`, `secret_key_base`,
+    /// or operator `extra_patterns`).
+    LeftAnchored,
+    /// Case-insensitive `\b[A-Za-z0-9_-]*…` rule (`auth_header`) that only
+    /// loses `\b` when a non-ASCII word character sits right before the ASCII
+    /// identifier run.
+    AsciiRunStart,
+    /// Case-insensitive `\b[A-Z][A-Z0-9_]*_…` rule (generic `env_secret`) that
+    /// loses `\b` whenever a digit, `_` or non-ASCII word character sits
+    /// directly before the key name.
+    AlphaEnvKey,
+    /// Case-sensitive `\b[A-Z][A-Z0-9_]*_…` or `\bSECRET` rule (`*_KEY_ID`,
+    /// `*_PASS`/`*_PWD`, `SECRET`) that loses `\b` after a glued prefix word.
+    UppercaseEnvKey,
+    /// Bounded token with both leading and trailing `\b` (`aws_key`,
+    /// `telegram_token`).
+    WordBounded,
+    /// Quoted `password` rule whose closing delimiter check can be broken by a
+    /// word glued immediately after the closing quote.
+    RightQuoteDelimited,
+    /// Truncated `private_key` block whose right boundary expects line end or
+    /// punctuation.
+    RightLineEnd,
+}
+
+fn classify_boundary_mode(raw_pattern: &str, label: &str, is_custom: bool) -> BoundaryMode {
+    if is_custom {
+        return BoundaryMode::LeftAnchored;
+    }
+    match label {
+        "private_key" if raw_pattern.contains("(?P<secret>") => BoundaryMode::RightLineEnd,
+        "aws_key" | "telegram_token" => BoundaryMode::WordBounded,
+        "api_key" | "stripe_key" | "huggingface_token" | "sendgrid_key" | "vault_token"
+        | "databricks_token" | "cli_password" => BoundaryMode::LeftAnchored,
+        "password" if raw_pattern.ends_with("|$)") => BoundaryMode::RightQuoteDelimited,
+        "auth_header" if raw_pattern.contains("(?P<secret>token") => BoundaryMode::LeftAnchored,
+        "auth_header" => BoundaryMode::AsciiRunStart,
+        "env_secret" if raw_pattern.starts_with(r"(?i)\bsecret_key_base") => {
+            BoundaryMode::LeftAnchored
+        }
+        "env_secret" if raw_pattern.starts_with(r"(?i)\b[A-Z]") => BoundaryMode::AlphaEnvKey,
+        "env_secret" if raw_pattern.starts_with(r"\b") => BoundaryMode::UppercaseEnvKey,
+        _ => BoundaryMode::None,
+    }
+}
+
+/// Whether `slice` starts with the key/value delimiter accepted by `env_secret`
+/// and `auth_header` rules (optional quote/backslash, whitespace, `=>`, `=` or
+/// `:`).
+fn starts_with_key_delimiter(slice: &str) -> bool {
+    let bytes = slice.as_bytes();
+    let mut i = 0;
+    while matches!(bytes.get(i), Some(b'\\')) {
+        i += 1;
+    }
+    if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+        i += 1;
+    }
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    matches!(bytes.get(i), Some(b'=' | b':'))
+}
+
+enum SliceMatch {
+    None,
+    Matched {
+        start: usize,
+        end: usize,
+        whole_end: usize,
+    },
+    Exempt {
+        whole_end: usize,
+    },
+}
+
+/// If `slice` begins with `6..=10` ASCII digits followed immediately by `:`,
+/// return the byte offset of `:`. Rejects non-Telegram digit runs in O(1).
+fn telegram_colon_offset(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut digits = 0;
+    while digits < 10 && bytes.get(digits).is_some_and(u8::is_ascii_digit) {
+        digits += 1;
+    }
+    ((6..=10).contains(&digits) && bytes.get(digits) == Some(&b':')).then_some(digits)
+}
+
+/// End of the current shell command starting at `from`, matching the command
+/// separators (`\r`, `\n`, `;`, `|`, `&&`, `&` before whitespace) of the
+/// `curl -u` rule.
+fn curl_command_end(view: &str, from: usize) -> usize {
+    let bytes = view.as_bytes();
+    let mut i = from;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | b'\n' | b';' | b'|' => return i,
+            b'&' if bytes
+                .get(i + 1)
+                .is_none_or(|&next| next == b'&' || next.is_ascii_whitespace()) =>
+            {
+                return i;
+            }
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// Whether `view[..end]` ends with a single-line base64 body candidate
+/// (`\n` or `\\n`, optional horizontal whitespace, 16+ base64 chars, optional
+/// horizontal whitespace), matching the truncated `private_key` rule's body
+/// line requirement without rescanning non-PEM lines.
+fn ends_with_pem_body_line(view: &str, end: usize) -> bool {
+    let bytes = view.as_bytes();
+    let mut i = end;
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    let b64_end = i;
+    while i > 0
+        && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'+' | b'/' | b'='))
+    {
+        i -= 1;
+    }
+    if b64_end - i < 16 {
+        return false;
+    }
+    while i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    (i > 0 && bytes[i - 1] == b'\n') || (i >= 2 && &bytes[i - 2..i] == b"\\n")
+}
+
+/// Find the bounded slice start on the current line for a closing quote at
+/// `b - 1`: walks back to the preceding `quote` on the same line and includes
+/// up to 48 bytes before it for the `password`/`passphrase` key and separator.
+/// Guarantees O(N) total work even with thousands of quotes on one line.
+fn quoted_password_window_start(view: &str, line_start: usize, b: usize, quote: u8) -> usize {
+    const KEY_WINDOW: usize = 48;
+    let bytes = view.as_bytes();
+    let mut i = b.saturating_sub(1);
+    while i > line_start {
+        i -= 1;
+        if bytes[i] == quote {
+            return view.floor_char_boundary(i.saturating_sub(KEY_WINDOW).max(line_start));
+        }
+    }
+    line_start
 }
 
 /// Exclusive end index of Tier 1 (private key blocks) in [`BUILTIN_PATTERNS`].
 const PRIVATE_KEY_TIER_END: usize = 2;
 
 /// Exclusive end index of Tier 2 (credential/token rules: `bearer_token`
-/// through `url_credentials`, stopping before `auth_header`) in
+/// through `url_credentials`, stopping before the first `password` rule) in
 /// [`BUILTIN_PATTERNS`].
-const CREDENTIAL_TIER_END: usize = 25;
+const CREDENTIAL_TIER_END: usize = 42;
+
+/// The label of the rules that match a credential's filesystem location
+/// rather than a secret; [`Sanitizer::path_carries_credential`] skips them.
+const CREDENTIAL_PATH_LABEL: &str = "credential_path";
+
+/// The label of ai-memory's own key rule (`aim_`/`ams_`/`amk_`), the only
+/// unanchored rule that requires a token boundary in page paths so ordinary
+/// snake_case names such as `claim_handoff_…` or `teams_should_…` stay
+/// admitted.
+const AI_MEMORY_KEY_LABEL: &str = "ai_memory_key";
+
+/// Maximum byte overlap a lowercase word-slug match in Tier 2 can share with
+/// the prefix + left anchor of a following real credential (e.g. `ghp` before
+/// `_`, `-hvs` before `.`, `whsec` before `_`, `bedrock` before `-`). Strictly
+/// smaller than the shortest Tier-2 token match (15 bytes) so rewinding by at
+/// most this window guarantees linear progress.
+const SLUG_OVERLAP_BACKTRACK: usize = 12;
+
+/// Tier 2 rules whose match is a value someone chose (a password, a URL that
+/// embeds one) rather than an issued token, so lowercase words are no sign of
+/// a name there.
+const CHOSEN_SECRET_LABELS: &[&str] = &[
+    "cli_password",
+    "url_credentials",
+    "url_signature",
+    "webhook_url",
+];
+
+/// Whether `matched` is only lowercase ASCII letters, `-`, `_` and `.`: a word
+/// slug, not an issued token, which carries digits or capitals.
+fn is_word_slug(matched: &str) -> bool {
+    matched
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || matches!(c, '-' | '_' | '.'))
+}
 
 /// The value half of the `env_secret` rules.
 ///
@@ -523,6 +799,59 @@ macro_rules! env_secret_value {
             r#"|\S+)"#
         )
     };
+}
+
+/// Whether the `value` group of a password rule holds no password: a boolean or
+/// null, a variable or placeholder, a type, an environment lookup, or the
+/// directory under a `pwd` key. `key` is the match up to the value.
+///
+/// The `regex` crate has no lookahead, so the rules match and this rejects.
+fn is_placeholder_value(key: &str, raw: &str) -> bool {
+    let value = raw
+        .trim_start_matches(['\\', '"', '\''])
+        .trim_end_matches(['\\', '"', '\'', ',', ';']);
+    const WORDS: [&str; 11] = [
+        "true",
+        "false",
+        "yes",
+        "no",
+        "null",
+        "none",
+        "nil",
+        "str",
+        "string",
+        "secretstring",
+        "securestring",
+    ];
+    const PREFIXES: [&str; 5] = ["Option<", "&str", "process.env", "os.environ", "os.getenv"];
+    if value.is_empty()
+        || value.starts_with(['$', '<', '{', '[', '%'])
+        || value.chars().all(|c| matches!(c, '*' | '.' | '…'))
+        || WORDS.iter().any(|word| value.eq_ignore_ascii_case(word))
+        || PREFIXES.iter().any(|prefix| value.starts_with(prefix))
+    {
+        return true;
+    }
+    let is_path = value.starts_with(['/', '~', '.'])
+        || matches!(value.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    (is_path && key.to_ascii_lowercase().contains("pwd")) || is_pass_call(key, raw)
+}
+
+/// Whether an unquoted `*_PASS`/`*_PWD` value is a function call
+/// (`SHADOW_PASS = createPass(gl)`, `FIRST_PASS = auto()`): code, not a
+/// credential. Scoped to that rule's key, so a password rule elsewhere still
+/// redacts a value with parentheses.
+fn is_pass_call(key: &str, raw: &str) -> bool {
+    let key = key.trim_end_matches([' ', '\t', '=', '>', ':', '"', '\'', '\\']);
+    let value = raw.trim_end_matches([',', ';']);
+    (key.ends_with("_PASS") || key.ends_with("_PWD"))
+        && value.ends_with(')')
+        && value.split_once('(').is_some_and(|(callee, _)| {
+            callee.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && callee
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':'))
+        })
 }
 
 /// Compile-time list of redaction patterns. Order is intentional:
@@ -552,35 +881,6 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     ),
     // Bearer-style tokens.
     (r#"(?i)bearer\s+[A-Za-z0-9._\-+/=]{16,}"#, "bearer_token"),
-    // ai-memory's own credentials: `aim_` API keys and `ams_` web sessions
-    // are these prefixes plus 43 base64url characters; external `amk_` keys
-    // come from mcp-auth, so their length is not known here. The floor is the
-    // 22 base64url characters of a 128-bit secret. It sits above snake_case
-    // names that happen to start with a prefix (`ams_session_token_hash`),
-    // and the leading word boundary rejects `claim_…` — ASCII, so a
-    // non-ASCII word character glued to the key (`éaim_…`) is not mistaken
-    // for one. Like every credential-tier rule, its spans are collected over
-    // the same text as the others' and merged before any of them rewrites it,
-    // so a key body holding a `sk-…` fragment is redacted whole.
-    //
-    // The pipeline compact-serializes a structured tool response before this
-    // pass runs: a real control character survives as the literal escape text
-    // of the serializer, and that text is not a word boundary — the escaped
-    // letters are word characters — so the boundary alone cannot see the key.
-    // `strip_control` only removes REAL control characters, so the serialized
-    // spellings are matched here, outside the `secret` group, so the
-    // redaction keeps them: the one-letter escapes the serializers use (\b
-    // \t \n \f \r), the numeric spellings of a control character
-    // (\uXXXX, \xNN), the ANSI escape that follows a serialized ESC — the
-    // CSI parameters, intermediates and final byte — and the
-    // percent-encoded forms. A `\u0041`-style escape of a word character
-    // also breaks the key; that is accepted cost, like the `C:\temp\naim_…`
-    // false positive. No trailing boundary: base64url can end in `-`, which
-    // would otherwise be left behind.
-    (
-        r"(?:(?:\\(?:[nrtbf]|u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2})(?:\[[0-9;?]*[ -/]*[@-~])?|%[0-9A-Fa-f]{2})|(?-u:\b))(?P<secret>(?:aim|amk|ams)_[A-Za-z0-9_\-]{22,})",
-        "ai_memory_key",
-    ),
     // Vendor-prefixed API keys. A letter right before the prefix means it
     // ends a word (`task-…`, `disk-…`), so that is the one place a match may
     // not start; only the `secret` group is redacted. A plain `\b` would also
@@ -648,9 +948,7 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // onto the prefix, where a `\b` or non-letter anchor would then miss the
     // key. The distinctive prefix plus a 40-character base64url tail makes a
     // false positive on real text negligible — unlike the AWS rule below,
-    // whose `AKIA`/`ASIA` prefix is ordinary uppercase text. The unanchored
-    // rule is what catches the key a word is glued onto, where the anchored
-    // rule above cannot see it.
+    // whose `AKIA`/`ASIA` prefix is ordinary uppercase text.
     (r"(?:aim|ams|amk)_[A-Za-z0-9_-]{40,}", "ai_memory_key"),
     // AWS access-key IDs: long-lived (AKIA) and STS temporary (ASIA).
     //
@@ -665,11 +963,10 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     //
     // The left anchor also accepts a percent-encoded byte (`?key=%20AKIA…`),
     // like the `sk-`/Stripe rules, so a key glued to an escape survives the
-    // strip. A letter removed from directly before the prefix (a stripped
-    // control character between two words) is still not matched: redacting
-    // `AKIA` mid-word is the irreversible uppercase-text destruction the floor
-    // above guards against, so that one case is left to the own-prefix rule's
-    // distinctive tail, which `AKIA` lacks.
+    // strip. When a stripped control character or ANSI escape sat before or
+    // after `AKIA`, boundary-slice matching preserves that separation while an
+    // ordinary adjacent letter (`FOOAKIA…`) stays unmatched so uppercase text
+    // is never destroyed.
     (
         r"(?:\b|%[0-9A-Fa-f]{2})(?P<secret>(?:AKIA|ASIA)[0-9A-Z]{16})\b",
         "aws_key",
@@ -730,6 +1027,107 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // credential from a short encoded fragment; config that long is pasted as
     // JSON, not base64.
     (r"eyJ[A-Za-z0-9_\-+/]{40,}={0,2}", "base64_json_token"),
+    // Hugging Face user access tokens.
+    // <https://huggingface.co/docs/hub/security-tokens>
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hf_[A-Za-z0-9]{30,})",
+        "huggingface_token",
+    ),
+    // Webhook signing secrets, `whsec_` and base64: Stripe's, and the Standard
+    // Webhooks form other vendors use.
+    // <https://github.com/standard-webhooks/standard-webhooks/blob/main/spec/standard-webhooks.md>
+    (r"whsec_[A-Za-z0-9+/=]{24,}", "webhook_secret"),
+    // Stripe test-mode keys. The tail takes no `_`, unlike the live rule's:
+    // `sk_test_…` is also how a test helper is named.
+    // <https://docs.stripe.com/keys>
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>(?:sk|rk)_test_[A-Za-z0-9]{16,})",
+        "stripe_key",
+    ),
+    // SendGrid API keys: `SG.`, a 22-character id and a 43-character secret.
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>SG\.[A-Za-z0-9_\-]{16,}\.[A-Za-z0-9_\-]{32,})",
+        "sendgrid_key",
+    ),
+    // HashiCorp Vault service, batch and recovery tokens.
+    // <https://developer.hashicorp.com/vault/docs/concepts/tokens#token-prefixes>
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>hv[sbr]\.[A-Za-z0-9_\-]{24,})",
+        "vault_token",
+    ),
+    // DigitalOcean personal, OAuth and refresh tokens.
+    (r"do[opr]_v1_[a-f0-9]{64}", "digitalocean_token"),
+    // Databricks personal access tokens.
+    (
+        r"(?:^|[^A-Za-z]|%[0-9A-Fa-f]{2})(?P<secret>dapi[a-f0-9]{32}(?:-[0-9]+)?)",
+        "databricks_token",
+    ),
+    // Google OAuth access tokens (service accounts get the dotted `ya29.c.…`
+    // form) and OAuth client secrets.
+    (
+        r"ya29\.(?:[A-Za-z0-9]{1,4}\.)*[A-Za-z0-9_\-]{20,}(?:\.+[A-Za-z0-9_\-]+)*",
+        "google_oauth",
+    ),
+    (r"GOCSPX-[A-Za-z0-9_\-]{20,}", "google_oauth"),
+    // Shopify admin, custom-app, private-app, shared-secret and user tokens.
+    (r"shp(?:at|ca|pa|ss|ua)_[0-9a-fA-F]{32}", "shopify_token"),
+    // Atlassian account API tokens.
+    (r"ATATT3[A-Za-z0-9_=\-]{20,}", "atlassian_token"),
+    // age identities, a Bech32 private key.
+    // <https://github.com/C2SP/C2SP/blob/main/age.md>
+    (r"AGE-SECRET-KEY-1[0-9A-Z]{40,}", "age_key"),
+    // Webhook URLs, where whoever has the URL can post.
+    // <https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks>
+    // <https://docs.discord.com/developers/resources/webhook>
+    (
+        r"(?:https?://)?hooks\.slack(?:-gov)?\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/_\-]{20,}",
+        "webhook_url",
+    ),
+    (
+        r"(?:https?://)?(?:[a-z]+\.)?discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/[0-9]{17,20}/[A-Za-z0-9_\-]{40,}",
+        "webhook_url",
+    ),
+    // The signature of a presigned URL: Azure SAS, S3, Google Cloud Storage and
+    // CloudFront. Only the value goes, so the resource and expiry stay readable.
+    // <https://learn.microsoft.com/en-us/rest/api/storageservices/create-service-sas>
+    (
+        r"(?i)[?&;](?:sig|signature|x-(?:amz|goog)-signature)=(?P<secret>[A-Za-z0-9%+/=_~\-]{24,})",
+        "url_signature",
+    ),
+    // A password with no user name (`redis://:pass@host`): the rule at the end
+    // of this tier needs a user. The password takes no `/`, so
+    // `http://:3000/@vite/…` survives, and a leading `$`, `<`, `{` or `[` is a
+    // variable, a placeholder or a marker.
+    (
+        r#"[a-zA-Z][a-zA-Z0-9+\-.]*://:[^@\s/"'\\<>`${\[][^@\s/"'\\<>`]*@[^\s"'\\<>`]+"#,
+        "url_credentials",
+    ),
+    // `curl -u user:password`, up to the end of that command: `|`, `;`, `&&`
+    // and a lone `&` before whitespace (the background operator) start another
+    // one, whose `-u` (`sudo -u`, `docker run -u`) is not a login,
+    // and so does a line end, also the `\n` escape of a JSON-encoded command.
+    // A password that starts with `$`, `<`, `{` or `[` is a variable, a placeholder
+    // or an earlier marker, as in the next rule.
+    (
+        concat!(
+            r"\bcurl(?:\.exe)?\b(?:&[^\s|;&\\]|[^\r\n|;&\\]|\\[^nr\r\n]|\\\r?\n)*?\s(?:-[A-Za-z]*u[ \t]*|--user(?:=|[ \t]+))(?P<secret>",
+            r#""[^":\\<\[\r\n]*:(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*""#,
+            r"|'[^':<\[\r\n]*:[^'\r\n$<{\[][^'\r\n]*'",
+            r#"|[^\s"'\\:<\[|;&]*:(?:"(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'|(?:[^\s"'\\|;&<>()`${\[/]|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*))"#,
+        ),
+        "cli_password",
+    ),
+    // `--password VALUE` and `--db-password VALUE`. An unquoted value needs a
+    // digit or a symbol, which separates it from prose that names the flag
+    // ("pass --password instead"); an all-letter one is therefore missed.
+    (
+        concat!(
+            r#"(?:^|[\s"'`(\[])--(?:[a-z0-9]+-)*password(?:=|[ \t]+)(?P<secret>"#,
+            r#""(?:[^"\\\r\n$<{\[]|\\[^\r\n])(?:[^"\\\r\n]|\\.)*"|'[^'\r\n$<{\[][^'\r\n]*'"#,
+            r#"|(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*(?:[0-9!@#%^*+=~]|\\[^\sA-Za-z0-9"'\\])|\\[^\sA-Za-z0-9"'\\])(?:[^\s"'\\|;&<>()`]|\\[^\sA-Za-z0-9"'\\])*)"#,
+        ),
+        "cli_password",
+    ),
     // URL-embedded credentials: scheme://user:pass@host.
     (
         r"[a-zA-Z][a-zA-Z0-9+\-.]*://[^:/\s]+:[^@\s]+@[^\s]+",
@@ -813,6 +1211,24 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
     // keeps its form; unquoted values stay on token68 so `(optional)` or
     // `<token>` prose survives, and serve as the fallback for truncated
     // quotes.
+    // Passwords the rule below misses: under its 8-character floor, or with a
+    // space. It runs first, so a phrase is not left half redacted by the
+    // unquoted branch there. Only the value goes. A phrase never runs past an
+    // escaped quote: inside an encoded JSON string that is where the value
+    // ends, and the fields after it are not the password.
+    (
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*\\*"(?P<secret>(?P<value>[^\s"\\\[\]{}$<%][^\s"\\]{0,6}|[^\s"\\\[\]{}$<%](?:[^"\\\r\n]|\\[^"\r\n])*?[ \t](?:[^"\\\r\n]|\\[^"\r\n])*?))\\*"(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        "password",
+    ),
+    (
+        r#"(?i)(?:password|passwd|passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*'(?P<secret>(?P<value>[^\s'\\\[\]{}$<%][^\s'\\]{0,6}|[^\s'\\\[\]{}$<%][^'\\\r\n]*?[ \t][^'\\\r\n]*?))'(?:[ \t\r\n,;:)}\]&|\\.]|$)"#,
+        "password",
+    ),
+    // The password of a connection string, `…;Pwd=…;`, up to the next `;`.
+    (
+        r#"(?i);[ \t]*(?:pwd|password)=(?P<secret>(?P<value>[^\s;"'\\][^;"'\\\r\n]*))"#,
+        "password",
+    ),
     (
         r#"(?i)\b(?P<secret>[A-Za-z0-9_-]*(?:authentication|authorization|credentials?|password|passwd|apikey|accountkey|authtoken|[a-z0-9]*(?:api|auth|access|secret|security|private|session|refresh|client|consumer|subscription|app|bearer)-?(?:key|token|secret))(?:\\*"|')?\s*(?:=>|[=:])\s*\\*"(?:(?:basic|bearer|digest|token|apikey)\s+)?(?:[^\s"\\\[\]{}]+(?-i:\[REDACTED:[a-z_]+\])(?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|(?-i:\[REDACTED:[a-z_]+\])+[^\s"\\\[\]{}](?:[^\s"\\\[\]{}]|(?-i:\[REDACTED:[a-z_]+\]))*|[^\s"\\\[\]{}]{8,}))\\*""#,
         "auth_header",
@@ -882,6 +1298,31 @@ const BUILTIN_PATTERNS: &[(&str, &str)] = &[
         ),
         "env_secret",
     ),
+    // A bare `SECRET`, which the generic rule's `*_` prefix misses, and
+    // `*_PASS`/`*_PWD`, whose required prefix keeps the shell's `PWD` and a
+    // test runner's `PASS:`. Uppercase only, and `:` only after a quoted key:
+    // `SECRET: …` also labels prose, and `RENDER_PASS: u32` a constant's type.
+    // The value floor is the client scrub's, which keeps `NETKIT_PASS = 0,`;
+    // a value that starts with `$`, `<`, `{` or `[` is a variable or a
+    // placeholder, and a value other than an earlier marker is checked by
+    // [`is_placeholder_value`], which also keeps an unquoted function call
+    // (`SHADOW_PASS = createPass(gl)`) for this rule's keys.
+    // A closing quote stays, as it does after the rules above.
+    (
+        concat!(
+            r#"\b(?:SECRET|[A-Z][A-Z0-9_]*_(?:PASS|PWD))(?:(?:\\*"|')?[ \t]*(?:=>|=)|(?:\\*"|')[ \t]*:)[ \t]*(?:(?P<value>"#,
+            r#"\\*"[^"\\\r\n$<{\[](?:[^"\\\r\n]|\\[^\r\n]){5,}"#,
+            r"|'[^'\r\n$<{\[][^'\r\n]{5,}",
+            r#"|[^\s"'\\$<{\[=>,;][^\s"'\\]{5,})|(?:\[REDACTED:[a-z_]+\])+[^\s"'\\,;}\])]+)"#,
+        ),
+        "env_secret",
+    ),
+    // An unquoted `passphrase` or `pwd`. The value needs a digit or a symbol,
+    // which separates it from prose, code references and type names.
+    (
+        r#"(?i)(?:passphrase|pwd)(?:\\*"|')?[ \t]*(?:=>|[=:])[ \t]*(?P<secret>(?P<value>(?:[0-9!@^]|[A-Za-z_][A-Za-z_.,:/?-]*[0-9!@#%^*+=~])[^\s"'\\|;&<>()`]*))"#,
+        "password",
+    ),
     // Rails' and Phoenix's `secret_key_base`, which the keys of their signed
     // and encrypted cookies derive from. `_BASE` is outside every suffix
     // above, and besides the `SECRET_KEY_BASE` environment variable the name
@@ -936,7 +1377,14 @@ struct SanitizerInner {
     patterns: Vec<Pattern>,
     allowlist: Vec<String>,
     escapes: Regex,
-    native_key_after_stripped: Regex,
+    /// Token-boundary variant of the `ai_memory_key` rule, built on the first
+    /// page-path check ([`Sanitizer::path_carries_credential`]) so a sanitizer
+    /// that never checks a path never compiles it.
+    ai_memory_key_path_pattern: Arc<OnceLock<Option<Regex>>>,
+    /// Start-anchored (`\A(?:…)`) variants of left-anchored patterns, built
+    /// lazily on the first input that actually drops a gluing control char so
+    /// clean inputs never compile them.
+    anchored_patterns: Arc<OnceLock<Vec<Option<Regex>>>>,
 }
 
 #[derive(Clone)]
@@ -944,8 +1392,10 @@ struct Pattern {
     re: Regex,
     label: &'static str,
     /// A built-in rule whose match must include context that is not itself
-    /// secret (a line end) redacts only its `secret` capture group.
-    secret_group: bool,
+    /// secret (a line end) redacts only its `secret` capture group. A `value`
+    /// group is checked by [`is_placeholder_value`].
+    captures: bool,
+    boundary_mode: BoundaryMode,
 }
 
 /// The one label the allowlist never exempts: no project codename belongs
@@ -1107,18 +1557,23 @@ impl Sanitizer {
         let mut patterns = Vec::with_capacity(BUILTIN_PATTERNS.len() + cfg.extra_patterns.len());
         for (p, label) in BUILTIN_PATTERNS {
             let re = Regex::new(p)?;
-            let secret_group = re.capture_names().any(|name| name == Some("secret"));
+            let captures = re
+                .capture_names()
+                .any(|name| matches!(name, Some("secret" | "value")));
+            let boundary_mode = classify_boundary_mode(p, label, false);
             patterns.push(Pattern {
                 re,
                 label,
-                secret_group,
+                captures,
+                boundary_mode,
             });
         }
         for p in &cfg.extra_patterns {
             patterns.push(Pattern {
                 re: Regex::new(p)?,
                 label: "custom",
-                secret_group: false,
+                captures: false,
+                boundary_mode: classify_boundary_mode(p, "custom", true),
             });
         }
         Ok(Self {
@@ -1135,7 +1590,8 @@ impl Sanitizer {
                     .filter(|entry| !entry.trim().is_empty())
                     .collect(),
                 escapes: Regex::new(ESCAPE_SEQUENCES)?,
-                native_key_after_stripped: Regex::new(&native_key_after_stripped())?,
+                ai_memory_key_path_pattern: Arc::default(),
+                anchored_patterns: Arc::default(),
             }),
         })
     }
@@ -1179,7 +1635,8 @@ impl Sanitizer {
                 patterns: self.inner.patterns.clone(),
                 allowlist,
                 escapes: self.inner.escapes.clone(),
-                native_key_after_stripped: self.inner.native_key_after_stripped.clone(),
+                ai_memory_key_path_pattern: Arc::clone(&self.inner.ai_memory_key_path_pattern),
+                anchored_patterns: Arc::clone(&self.inner.anchored_patterns),
             }),
         }
     }
@@ -1267,20 +1724,31 @@ impl Sanitizer {
     #[must_use]
     pub fn scrub(&self, input: &str) -> String {
         // Before the redaction passes: an escape inside a secret would
-        // otherwise split it out of reach of every pattern below.
-        let mut out = self.strip_control(input);
+        // otherwise split it out of reach of every pattern below, while
+        // `boundaries` preserves removed-character separation between a word
+        // and a following or preceding anchored key.
+        let (mut out, mut boundaries) = self.strip_control_with_boundaries(input);
         let mut shadows = Shadows::of(&out);
 
         // Tier 1 — Private keys: run first while their base64 body lines are
         // intact for the credential rules below to leave alone.
-        for pattern in &self.inner.patterns[..PRIVATE_KEY_TIER_END] {
-            self.apply_sequential_pattern(&mut out, &mut shadows, pattern);
+        for (pattern_index, pattern) in self.inner.patterns[..PRIVATE_KEY_TIER_END]
+            .iter()
+            .enumerate()
+        {
+            self.apply_sequential_pattern(
+                &mut out,
+                &mut boundaries,
+                &mut shadows,
+                pattern_index,
+                pattern,
+            );
         }
 
         // Tier 2 — Credential/token rules (`bearer_token` through
-        // `url_credentials`, stopping before `auth_header`): collect all spans
-        // across the tier against the same snapshot and merge overlapping
-        // matches before rewriting once. Rewriting sequentially would inject
+        // `url_credentials`, stopping before the first `password` rule):
+        // collect all spans across the tier against the same snapshot and
+        // merge overlapping matches before rewriting once. Rewriting sequentially would inject
         // `[` into a surrounding credential when an inner rule matches first
         // (e.g. `sk-…` inside `aim_…`, or `aim_…` inside `Bearer aim_…<tail>`),
         // breaking the outer rule and leaving prefix/suffix fragments in clear.
@@ -1292,7 +1760,14 @@ impl Sanitizer {
                 .enumerate()
             {
                 let pattern_index = PRIVATE_KEY_TIER_END + offset;
-                let spans = self.pattern_spans(&out, shadows.as_ref(), &mut json_lines, pattern);
+                let spans = self.pattern_spans(
+                    &out,
+                    &boundaries,
+                    shadows.as_ref(),
+                    &mut json_lines,
+                    pattern_index,
+                    pattern,
+                );
                 tier2_spans.extend(
                     spans
                         .into_iter()
@@ -1301,17 +1776,28 @@ impl Sanitizer {
             }
         }
         if !tier2_spans.is_empty() {
-            out = redact_labeled_spans(&out, tier2_spans);
+            out = redact_labeled_spans(&out, tier2_spans, &mut boundaries);
             // Dropped first, so two views of a large result never coexist.
             drop(shadows.take());
             shadows = Shadows::of(&out);
         }
 
-        // Tier 3 — Structured key/header/env/path rules (`auth_header` onward)
-        // and Tier 4 — Operator `extra_patterns`: run sequentially on the
-        // Tier-2 output so `auth_header` does not re-eat `[REDACTED:…]`.
-        for pattern in &self.inner.patterns[CREDENTIAL_TIER_END..] {
-            self.apply_sequential_pattern(&mut out, &mut shadows, pattern);
+        // Tier 3 — Structured password/key/header/env/path rules (the first
+        // `password` rule onward) and Tier 4 — Operator `extra_patterns`: run
+        // sequentially on the Tier-2 output so a key rule such as
+        // `auth_header` does not re-eat `[REDACTED:…]`.
+        for (offset, pattern) in self.inner.patterns[CREDENTIAL_TIER_END..]
+            .iter()
+            .enumerate()
+        {
+            let pattern_index = CREDENTIAL_TIER_END + offset;
+            self.apply_sequential_pattern(
+                &mut out,
+                &mut boundaries,
+                &mut shadows,
+                pattern_index,
+                pattern,
+            );
         }
 
         out
@@ -1320,11 +1806,20 @@ impl Sanitizer {
     fn apply_sequential_pattern(
         &self,
         out: &mut String,
+        boundaries: &mut Vec<usize>,
         shadows: &mut Option<Shadows>,
+        pattern_index: usize,
         pattern: &Pattern,
     ) {
         let mut json_lines = JsonLines::new(out);
-        let spans = self.pattern_spans(out, shadows.as_ref(), &mut json_lines, pattern);
+        let spans = self.pattern_spans(
+            out,
+            boundaries,
+            shadows.as_ref(),
+            &mut json_lines,
+            pattern_index,
+            pattern,
+        );
         if spans.is_empty() {
             return;
         }
@@ -1334,6 +1829,7 @@ impl Sanitizer {
                 .into_iter()
                 .map(|(start, end)| (start, end, 0, pattern.label))
                 .collect(),
+            boundaries,
         );
         // Dropped first, so two views of a large result never coexist.
         drop(shadows.take());
@@ -1341,21 +1837,36 @@ impl Sanitizer {
     }
 
     /// Collect all non-allowlisted spans of `text` matched by `pattern`,
-    /// combining the transport-decoded view(s) with the plain-text pass while
+    /// combining the transport-decoded views with the plain-text pass (and
+    /// control-strip boundary slices when `boundaries` is non-empty) while
     /// preserving JSON value boundaries on JSON lines.
     fn pattern_spans(
         &self,
         text: &str,
+        boundaries: &[usize],
         shadows: Option<&Shadows>,
         json_lines: &mut JsonLines<'_>,
+        pattern_index: usize,
         pattern: &Pattern,
     ) -> Vec<(usize, usize)> {
-        let mut spans = self.spans(text, shadows.map(|s| &s.fused), pattern);
+        let mut spans = self.spans(
+            text,
+            boundaries,
+            shadows.map(|s| &s.fused),
+            pattern_index,
+            pattern,
+        );
         if let Some(shadows) = shadows {
             if let Some(decoded_only) = shadows.decoded_only.as_ref() {
-                spans.extend(self.spans(text, Some(decoded_only), pattern));
+                spans.extend(self.spans(
+                    text,
+                    boundaries,
+                    Some(decoded_only),
+                    pattern_index,
+                    pattern,
+                ));
             }
-            let plain = self.spans(text, None, pattern);
+            let plain = self.spans(text, boundaries, None, pattern_index, pattern);
             if !plain.is_empty() {
                 let view = SortedSpans::new(&spans);
                 let kept: Vec<_> = plain
@@ -1380,6 +1891,83 @@ impl Sanitizer {
         spans
     }
 
+    /// Scrub a JSON document: every string value and every object key, keeping
+    /// its shape and non-string values so it still parses as the same
+    /// structure.
+    ///
+    /// Several patterns recognise a secret only from its key and value
+    /// together (`"password": "…"`), which a value scrubbed on its own never
+    /// shows them. So each object entry with a string value is also scrubbed
+    /// as its one-pair serialisation; when that redacts something more, the
+    /// value is taken from the redacted pair. Keys that scrub to the same
+    /// string are suffixed `#2`, `#3`, … so no value is dropped.
+    #[must_use]
+    pub fn scrub_json(&self, value: serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match value {
+            Value::String(text) => Value::String(self.scrub(&text)),
+            Value::Array(items) => Value::Array(
+                items
+                    .into_iter()
+                    .map(|item| self.scrub_json(item))
+                    .collect(),
+            ),
+            Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (key, item) in map {
+                    let key = self.scrub(&key);
+                    let item = match item {
+                        Value::String(text) => {
+                            Value::String(self.scrub_json_entry_value(&key, &text))
+                        }
+                        other => self.scrub_json(other),
+                    };
+                    let mut unique = key.clone();
+                    let mut n = 1;
+                    while out.contains_key(&unique) {
+                        n += 1;
+                        unique = format!("{key}#{n}");
+                    }
+                    out.insert(unique, item);
+                }
+                Value::Object(out)
+            }
+            other => other,
+        }
+    }
+
+    /// The stored form of one object entry's string value: scrubbed alone,
+    /// then redacted further when the `{key: value}` pair reveals more. `key`
+    /// is already scrubbed, so a secret in the key itself cannot count against
+    /// the value.
+    fn scrub_json_entry_value(&self, key: &str, text: &str) -> String {
+        let scrubbed = self.scrub(text);
+        // An empty value holds no secret, but its pair can still match.
+        if scrubbed.is_empty() {
+            return scrubbed;
+        }
+        let pair = serde_json::json!({ key: &scrubbed }).to_string();
+        let scrubbed_pair = self.scrub(&pair);
+        if scrubbed_pair == pair {
+            return scrubbed;
+        }
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&scrubbed_pair)
+            && let Some(serde_json::Value::String(value)) = map.get(key)
+        {
+            return value.clone();
+        }
+        // Markers already in the key come first and do not describe the value.
+        scrubbed_pair
+            .match_indices("[REDACTED:")
+            .nth(key.matches("[REDACTED:").count())
+            .and_then(|(start, _)| {
+                let rest = &scrubbed_pair[start..];
+                rest.find(']').map(|end| rest[..=end].to_owned())
+            })
+            .unwrap_or_else(|| "[REDACTED:custom]".to_owned())
+    }
+
     /// Whether `path` may be stored as a file index key: a valid key
     /// ([`crate::valid_file_path_key`]) that scrubbing leaves unchanged.
     /// Checked with a leading `/` because the credential-directory patterns
@@ -1391,28 +1979,826 @@ impl Sanitizer {
         crate::valid_file_path_key(path) && self.scrub(&rooted) == rooted
     }
 
+    /// Whether a wiki page path carries a credential, so a new page must not
+    /// be created at it: a path cannot be redacted the way a body can, and it
+    /// reaches rows, file names and git (#3279).
+    ///
+    /// The rules are the ones [`Self::scrub`] runs, `extra_patterns` and the
+    /// allowlist included, but a page path is a name rather than text, so a
+    /// few narrow rules apply:
+    /// - The `ai_memory_key` rule (`aim_`/`ams_`/`amk_`) must match at a token
+    ///   boundary: the start of the path or after a character that is not an
+    ///   ASCII letter or digit. It is left-unanchored for text, which in a
+    ///   snake_case name matches `claim_handoff_…` or `teams_should_…`
+    ///   mid-word. The boundary is part of the searched pattern, so a real key
+    ///   later in the same word (`teams_aim_…`) is still found. Every other
+    ///   rule keeps its own anchor, so keys glued after a letter or digit
+    ///   (`v2ghp_…`, `xAIza…`) are refused just as text scrub redacts them.
+    /// - A token-prefix match (`sk-`, `ghp_`, `aim_`, …) made only of
+    ///   lowercase letters, `-`, `_` and `.` is a word slug such as
+    ///   `sk-learn-pipeline-tuning`. Issued keys mix in digits or capitals; the
+    ///   rules that match a chosen password or a URL are not exempted. When a
+    ///   slug-exempt match is skipped, scanning rewinds by a bounded overlap
+    ///   window so a greedy slug cannot swallow the prefix of a following real
+    ///   key (`ghp_aaaa…ghp_0123…`, `hvs.aaaa…-hvs.0123…`).
+    /// - The `credential_path` rules are skipped. They mark where credentials
+    ///   live on a filesystem (`/.ssh`, `/.aws`), which a page path such as
+    ///   `ops/.aws-setup.md` names without carrying any secret.
+    ///
+    /// The path is checked across its raw, JSON-escape-decoded, control-stripped
+    /// and invisible-free views, so a key hidden behind JSON escapes, split by
+    /// an invisible or stripped character, or placed after a removed character
+    /// is still caught.
+    #[must_use]
+    pub fn path_carries_credential(&self, path: &str) -> bool {
+        let raw_shadows = Shadows::of(path);
+        // A JSON escape such as `\u0000` or `\u001b[31m` decodes to a control
+        // character only after `Shadows::of`; strip that decoded view too so
+        // escaped controls cannot split a key in a raw bootstrap path.
+        let decoded_stripped = raw_shadows
+            .as_ref()
+            .filter(|s| {
+                s.fused
+                    .text
+                    .char_indices()
+                    .any(|(offset, c)| is_stripped_control(c) || is_hidden_text_char(offset, c))
+            })
+            .map(|s| self.strip_control_with_boundaries(&s.fused.text));
+        let (stripped, stripped_boundaries) = self.strip_control_with_boundaries(path);
+        let stripped_shadows = (stripped != path).then(|| Shadows::of(&stripped)).flatten();
+        let stripped_fused_bounds = stripped_shadows
+            .as_ref()
+            .map(|s| s.fused.map_boundaries(&stripped_boundaries))
+            .unwrap_or_default();
+        let stripped_dec_bounds = stripped_shadows
+            .as_ref()
+            .and_then(|s| s.decoded_only.as_ref())
+            .map(|s| s.map_boundaries(&stripped_boundaries))
+            .unwrap_or_default();
+
+        // The invisible-free view without JSON decoding: decoding can glue a
+        // key to the decoded character before it (`\u0041sk-…`), which this
+        // view leaves as a non-letter.
+        let invisible_free: String = stripped
+            .chars()
+            .filter(|c| !is_default_ignorable(*c))
+            .collect();
+        let candidates: [Option<(&str, &[usize])>; 8] = [
+            Some((path, &[])),
+            Some((invisible_free.as_str(), &[])),
+            raw_shadows
+                .as_ref()
+                .map(|s| (s.fused.text.as_str(), &[][..])),
+            raw_shadows
+                .as_ref()
+                .and_then(|s| s.decoded_only.as_ref())
+                .map(|s| (s.text.as_str(), &[][..])),
+            decoded_stripped
+                .as_ref()
+                .map(|(text, bounds)| (text.as_str(), bounds.as_slice())),
+            Some((stripped.as_str(), stripped_boundaries.as_slice())),
+            stripped_shadows
+                .as_ref()
+                .map(|s| (s.fused.text.as_str(), stripped_fused_bounds.as_slice())),
+            stripped_shadows
+                .as_ref()
+                .and_then(|s| s.decoded_only.as_ref())
+                .map(|s| (s.text.as_str(), stripped_dec_bounds.as_slice())),
+        ];
+        let mut views: Vec<(&str, &[usize])> = Vec::with_capacity(candidates.len());
+        for (text, bounds) in candidates.into_iter().flatten() {
+            if let Some((_, existing_bounds)) = views.iter_mut().find(|(v, _)| *v == text) {
+                if existing_bounds.is_empty() && !bounds.is_empty() {
+                    *existing_bounds = bounds;
+                }
+            } else {
+                views.push((text, bounds));
+            }
+        }
+        let own_key_path_re = self
+            .inner
+            .ai_memory_key_path_pattern
+            .get_or_init(|| {
+                self.inner
+                    .patterns
+                    .iter()
+                    .find(|pattern| pattern.label == AI_MEMORY_KEY_LABEL)
+                    .and_then(|pattern| {
+                        Regex::new(&format!(
+                            "(?:^|[^A-Za-z0-9])(?P<path_match>(?:{}))",
+                            pattern.re.as_str()
+                        ))
+                        .ok()
+                    })
+            })
+            .as_ref();
+        self.inner
+            .patterns
+            .iter()
+            .enumerate()
+            .filter(|(_, pattern)| pattern.label != CREDENTIAL_PATH_LABEL)
+            .any(|(index, pattern)| {
+                let path_re = (pattern.label == AI_MEMORY_KEY_LABEL)
+                    .then_some(own_key_path_re)
+                    .flatten();
+                let slug_exempt = (PRIVATE_KEY_TIER_END..CREDENTIAL_TIER_END).contains(&index)
+                    && !CHOSEN_SECRET_LABELS.contains(&pattern.label);
+                views.iter().any(|&(view, bounds)| {
+                    self.pattern_matches_path_view(
+                        view,
+                        bounds,
+                        index,
+                        pattern,
+                        path_re,
+                        slug_exempt,
+                    )
+                })
+            })
+    }
+
+    /// Whether `pattern` (or its token-boundary `path_re` variant) finds a
+    /// non-exempt credential anywhere in `view`, honoring stripped control
+    /// `boundaries` when present.
+    fn pattern_matches_path_view(
+        &self,
+        view: &str,
+        boundaries: &[usize],
+        pattern_index: usize,
+        pattern: &Pattern,
+        path_re: Option<&Regex>,
+        slug_exempt: bool,
+    ) -> bool {
+        let re = path_re.unwrap_or(&pattern.re);
+        let use_captures = path_re.is_some() || pattern.captures;
+        let mut pos = 0;
+        while pos < view.len() {
+            let (whole, matched) = if use_captures {
+                let Some(caps) = re.captures_at(view, pos) else {
+                    break;
+                };
+                let Some(whole) = caps.get(0) else {
+                    break;
+                };
+                if path_re.is_none()
+                    && let Some(value) = caps.name("value")
+                    && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                {
+                    pos = whole.end().max(next_char_boundary(view, whole.start()));
+                    continue;
+                }
+                let matched = if path_re.is_some() {
+                    caps.name("path_match").unwrap_or(whole)
+                } else {
+                    caps.name("secret").unwrap_or(whole)
+                };
+                (whole, matched)
+            } else {
+                let Some(m) = re.find_at(view, pos) else {
+                    break;
+                };
+                (m, m)
+            };
+            let text = matched.as_str();
+            let exempt =
+                self.allowlisted(pattern.label, text) || (slug_exempt && is_word_slug(text));
+            if !exempt {
+                return true;
+            }
+            let min_next = next_char_boundary(view, whole.start());
+            pos = if slug_exempt {
+                view.floor_char_boundary(matched.end().saturating_sub(SLUG_OVERLAP_BACKTRACK))
+                    .max(min_next)
+            } else {
+                whole.end().max(min_next)
+            };
+        }
+        if boundaries.is_empty() {
+            return false;
+        }
+        if let Some(path_re) = path_re {
+            return boundaries.iter().any(|&b| {
+                (view[b..].starts_with("aim_")
+                    || view[b..].starts_with("ams_")
+                    || view[b..].starts_with("amk_"))
+                    && path_re
+                        .captures(&view[b..])
+                        .filter(|caps| caps.get(0).is_some_and(|w| w.start() == 0))
+                        .and_then(|caps| caps.name("path_match"))
+                        .is_some_and(|m| {
+                            let text = m.as_str();
+                            !(self.allowlisted(pattern.label, text)
+                                || (slug_exempt && is_word_slug(text)))
+                        })
+            });
+        }
+        self.boundary_view_spans(view, boundaries, pattern_index, pattern)
+            .into_iter()
+            .any(|(start, end)| !(slug_exempt && is_word_slug(&view[start..end])))
+    }
+
+    /// Lazily compile start-anchored (`\A(?:…)`) variants of patterns that can
+    /// start at a stripped control boundary.
+    fn anchored_pattern(&self, pattern_index: usize) -> Option<&Regex> {
+        let anchored = self.inner.anchored_patterns.get_or_init(|| {
+            self.inner
+                .patterns
+                .iter()
+                .map(|pattern| {
+                    matches!(
+                        pattern.boundary_mode,
+                        BoundaryMode::LeftAnchored
+                            | BoundaryMode::AsciiRunStart
+                            | BoundaryMode::AlphaEnvKey
+                            | BoundaryMode::UppercaseEnvKey
+                            | BoundaryMode::WordBounded
+                    )
+                    .then(|| Regex::new(&format!(r"\A(?:{})", pattern.re.as_str())).ok())
+                    .flatten()
+                })
+                .collect()
+        });
+        anchored.get(pattern_index).and_then(Option::as_ref)
+    }
+
+    /// Run `re` on `slice`, distinguishing no match from an allowlisted or
+    /// placeholder match so boundary callers can advance past exempt spans
+    /// without quadratic rescanning.
+    fn match_slice(&self, slice: &str, re: &Regex, pattern: &Pattern) -> SliceMatch {
+        let (whole_end, matched) = if pattern.captures {
+            let Some(caps) = re.captures(slice) else {
+                return SliceMatch::None;
+            };
+            let Some(whole) = caps.get(0) else {
+                return SliceMatch::None;
+            };
+            if let Some(value) = caps.name("value")
+                && is_placeholder_value(&slice[whole.start()..value.start()], value.as_str())
+            {
+                return SliceMatch::Exempt {
+                    whole_end: whole.end(),
+                };
+            }
+            (whole.end(), caps.name("secret").unwrap_or(whole))
+        } else {
+            let Some(m) = re.find(slice) else {
+                return SliceMatch::None;
+            };
+            (m.end(), m)
+        };
+        if self.allowlisted(pattern.label, matched.as_str()) {
+            SliceMatch::Exempt { whole_end }
+        } else {
+            SliceMatch::Matched {
+                start: matched.start(),
+                end: matched.end(),
+                whole_end,
+            }
+        }
+    }
+
+    /// Matches in `view` that only become visible when stripped control
+    /// `boundaries` act as start-of-string (`^` / `\b`) or end-of-string
+    /// (`$` / `\b`) anchors. Never injects synthetic characters into `view`,
+    /// so interior stripped characters neither split a secret nor inflate value
+    /// lengths past a rule's minimum floor.
+    fn boundary_view_spans(
+        &self,
+        view: &str,
+        boundaries: &[usize],
+        pattern_index: usize,
+        pattern: &Pattern,
+    ) -> Vec<(usize, usize)> {
+        if boundaries.is_empty() || pattern.boundary_mode == BoundaryMode::None {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match pattern.boundary_mode {
+            BoundaryMode::None => {}
+            BoundaryMode::LeftAnchored => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let is_curl =
+                    pattern.label == "cli_password" && pattern.re.as_str().starts_with(r"\bcurl");
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    if is_curl {
+                        if !view[b..].starts_with("curl") {
+                            idx += 1;
+                            continue;
+                        }
+                        let cmd_end = curl_command_end(view, b);
+                        let seg = &view[b..cmd_end];
+                        let advance_to = if seg.contains(':') {
+                            match self.match_slice(seg, anchored, pattern) {
+                                SliceMatch::Matched {
+                                    start,
+                                    end,
+                                    whole_end,
+                                } => {
+                                    out.push((b + start, b + end));
+                                    b + whole_end
+                                }
+                                SliceMatch::Exempt { whole_end } => b + whole_end,
+                                SliceMatch::None => cmd_end,
+                            }
+                        } else {
+                            cmd_end
+                        };
+                        idx += 1;
+                        while idx < boundaries.len() && boundaries[idx] < advance_to {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    match self.match_slice(&view[b..], anchored, pattern) {
+                        SliceMatch::Matched {
+                            start,
+                            end,
+                            whole_end,
+                        } => {
+                            let abs_end = b + end;
+                            out.push((b + start, abs_end));
+                            // Keep boundaries inside the trailing overlap
+                            // window so a slug-exempt path match cannot skip
+                            // over a following key's boundary.
+                            let skip_before =
+                                (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                            idx += 1;
+                            while idx < boundaries.len() && boundaries[idx] < skip_before {
+                                idx += 1;
+                            }
+                        }
+                        SliceMatch::Exempt { whole_end } => {
+                            let skip_before =
+                                (b + whole_end).saturating_sub(SLUG_OVERLAP_BACKTRACK);
+                            idx += 1;
+                            while idx < boundaries.len() && boundaries[idx] < skip_before {
+                                idx += 1;
+                            }
+                        }
+                        SliceMatch::None => idx += 1,
+                    }
+                }
+            }
+            BoundaryMode::AsciiRunStart => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    // Only a non-ASCII `\w` char before an ASCII identifier run
+                    // suppresses `\b` for `(?i)\b[A-Za-z0-9_-]*…` rules; an
+                    // ASCII char either joined the run or was already `\W`.
+                    let prev_non_ascii =
+                        view[..b].chars().next_back().is_some_and(|c| !c.is_ascii());
+                    if prev_non_ascii
+                        && bytes.get(b).is_some_and(|&ch| {
+                            ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')
+                        })
+                    {
+                        let mut run_end = b;
+                        while bytes.get(run_end).is_some_and(|&ch| {
+                            ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'-')
+                        }) {
+                            run_end += 1;
+                        }
+                        if starts_with_key_delimiter(&view[run_end..]) {
+                            let advance_to = match self.match_slice(&view[b..], anchored, pattern) {
+                                SliceMatch::Matched {
+                                    start,
+                                    end,
+                                    whole_end,
+                                } => {
+                                    out.push((b + start, b + end));
+                                    b + whole_end
+                                }
+                                SliceMatch::Exempt { whole_end } => b + whole_end,
+                                SliceMatch::None => run_end,
+                            };
+                            idx += 1;
+                            while idx < boundaries.len() && boundaries[idx] < advance_to {
+                                idx += 1;
+                            }
+                            continue;
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+            BoundaryMode::AlphaEnvKey => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    if !bytes.get(b).is_some_and(u8::is_ascii_alphabetic) {
+                        idx += 1;
+                        continue;
+                    }
+                    let mut run_end = b;
+                    while bytes
+                        .get(run_end)
+                        .is_some_and(|&ch| ch.is_ascii_alphanumeric() || ch == b'_')
+                    {
+                        run_end += 1;
+                    }
+                    if !starts_with_key_delimiter(&view[run_end..]) {
+                        while idx < boundaries.len() && boundaries[idx] < run_end {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    let advance_to = match self.match_slice(&view[b..], anchored, pattern) {
+                        SliceMatch::Matched {
+                            start,
+                            end,
+                            whole_end,
+                        } => {
+                            out.push((b + start, b + end));
+                            b + whole_end
+                        }
+                        SliceMatch::Exempt { whole_end } => b + whole_end,
+                        SliceMatch::None => run_end,
+                    };
+                    idx += 1;
+                    while idx < boundaries.len() && boundaries[idx] < advance_to {
+                        idx += 1;
+                    }
+                }
+            }
+            BoundaryMode::UppercaseEnvKey => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let mut idx = 0;
+                while idx < boundaries.len() {
+                    let b = boundaries[idx];
+                    if !bytes.get(b).is_some_and(u8::is_ascii_uppercase) {
+                        idx += 1;
+                        continue;
+                    }
+                    let mut run_end = b;
+                    while bytes.get(run_end).is_some_and(|&ch| {
+                        ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == b'_'
+                    }) {
+                        run_end += 1;
+                    }
+                    // Skip the entire maximal uppercase run in O(1) when it is
+                    // not followed by an assignment delimiter (`=`/`:`),
+                    // keeping adversarial `"A\x1b[0m".repeat(N)` strictly O(N).
+                    if !starts_with_key_delimiter(&view[run_end..]) {
+                        while idx < boundaries.len() && boundaries[idx] < run_end {
+                            idx += 1;
+                        }
+                        continue;
+                    }
+                    // Probe at most two positions in this run: the first
+                    // uppercase boundary `b` (covers `*_PASS`/`*_PWD`/`*_KEY_ID`
+                    // and `SECRET` starting here) and `run_end - 6` when the
+                    // run ends with `SECRET` (`FOO\x1b[31mSECRET=…`).
+                    let mut candidates = [Some(b), None];
+                    if view[b..run_end].ends_with("SECRET") {
+                        let secret_start = run_end - "SECRET".len();
+                        if secret_start > b && boundaries.binary_search(&secret_start).is_ok() {
+                            candidates[1] = Some(secret_start);
+                        }
+                    }
+                    let mut matched_end = None;
+                    for start in candidates.into_iter().flatten() {
+                        match self.match_slice(&view[start..], anchored, pattern) {
+                            SliceMatch::Matched {
+                                start: s,
+                                end: e,
+                                whole_end,
+                            } => {
+                                out.push((start + s, start + e));
+                                matched_end = Some(start + whole_end);
+                                break;
+                            }
+                            SliceMatch::Exempt { whole_end } => {
+                                matched_end = Some(start + whole_end);
+                                break;
+                            }
+                            SliceMatch::None => {}
+                        }
+                    }
+                    let advance_to = matched_end.unwrap_or(run_end);
+                    idx += 1;
+                    while idx < boundaries.len() && boundaries[idx] < advance_to {
+                        idx += 1;
+                    }
+                }
+            }
+            BoundaryMode::WordBounded => {
+                let Some(anchored) = self.anchored_pattern(pattern_index) else {
+                    return out;
+                };
+                let bytes = view.as_bytes();
+                let is_aws = pattern.label == "aws_key";
+                let mut tg_non_ascii_from = 0;
+                for &b in boundaries {
+                    // 1. Token starting at boundary `b` (with optional trailing
+                    //    boundary at the exact fixed-length end).
+                    if is_aws {
+                        if view[b..].starts_with("AKIA") || view[b..].starts_with("ASIA") {
+                            match self.match_slice(&view[b..], anchored, pattern) {
+                                SliceMatch::Matched { start, end, .. } => {
+                                    out.push((b + start, b + end));
+                                }
+                                SliceMatch::None => {
+                                    let end = b + 20;
+                                    if end <= view.len()
+                                        && view.is_char_boundary(end)
+                                        && boundaries.binary_search(&end).is_ok()
+                                        && let SliceMatch::Matched { start, end, .. } =
+                                            self.match_slice(&view[b..end], anchored, pattern)
+                                    {
+                                        out.push((b + start, b + end));
+                                    }
+                                }
+                                SliceMatch::Exempt { .. } => {}
+                            }
+                        }
+                    } else if let Some(colon_rel) = telegram_colon_offset(&view[b..]) {
+                        match self.match_slice(&view[b..], anchored, pattern) {
+                            SliceMatch::Matched { start, end, .. } => {
+                                out.push((b + start, b + end));
+                            }
+                            SliceMatch::None => {
+                                // Fixed-length branch is strictly 34 or 35
+                                // token chars after `:` (at most 2 offsets).
+                                for tail_len in [35usize, 34] {
+                                    let end = b + colon_rel + 1 + tail_len;
+                                    if end <= view.len()
+                                        && view.is_char_boundary(end)
+                                        && boundaries.binary_search(&end).is_ok()
+                                        && let SliceMatch::Matched { start, end, .. } =
+                                            self.match_slice(&view[b..end], anchored, pattern)
+                                    {
+                                        out.push((b + start, b + end));
+                                        break;
+                                    }
+                                }
+                            }
+                            SliceMatch::Exempt { .. } => {}
+                        }
+                    }
+                    // 2. Token ending at trailing boundary `b` (started at a
+                    //    normal `\b` or `%XX` before `b`). Keep one preceding
+                    //    char inside the slice so an unseparated word char
+                    //    still blocks `\b`.
+                    if is_aws {
+                        if b >= 20 && view.is_char_boundary(b - 20) {
+                            let key_start = b - 20;
+                            if view[key_start..b].starts_with("AKIA")
+                                || view[key_start..b].starts_with("ASIA")
+                            {
+                                let prefix_start =
+                                    if key_start >= 3 && view.as_bytes()[key_start - 3] == b'%' {
+                                        prev_char_boundary(view, key_start - 3)
+                                    } else {
+                                        prev_char_boundary(view, key_start)
+                                    };
+                                if let SliceMatch::Matched { start, end, .. } =
+                                    self.match_slice(&view[prefix_start..b], &pattern.re, pattern)
+                                    && prefix_start + end == b
+                                {
+                                    out.push((prefix_start + start, b));
+                                }
+                            }
+                        }
+                    } else {
+                        // Fixed-length Telegram branch (`34..=35` chars after
+                        // `:`) can only end at `b` when `:` sits at `b - 36` or
+                        // `b - 35` (O(1) check).
+                        let mut matched_fixed = false;
+                        for tail_len in [35usize, 34] {
+                            let Some(colon) = b.checked_sub(tail_len + 1) else {
+                                continue;
+                            };
+                            if bytes.get(colon) != Some(&b':') {
+                                continue;
+                            }
+                            let mut digit_start = colon;
+                            while digit_start > 0
+                                && colon - digit_start < 10
+                                && bytes[digit_start - 1].is_ascii_digit()
+                            {
+                                digit_start -= 1;
+                            }
+                            if !(6..=10).contains(&(colon - digit_start)) {
+                                continue;
+                            }
+                            let slice_start = prev_char_boundary(view, digit_start);
+                            if let SliceMatch::Matched { start, end, .. } =
+                                self.match_slice(&view[slice_start..b], &pattern.re, pattern)
+                                && slice_start + end == b
+                            {
+                                out.push((slice_start + start, b));
+                                matched_fixed = true;
+                                break;
+                            }
+                        }
+                        // Open-ended `AA…` branch only loses `\b` at `b` when
+                        // a non-ASCII `\w` char follows `b` (ASCII token chars
+                        // are already consumed by the open-ended branch).
+                        if !matched_fixed
+                            && bytes.get(b).is_some_and(|ch| !ch.is_ascii())
+                            && b > tg_non_ascii_from
+                        {
+                            let mut token_start = b;
+                            while token_start > tg_non_ascii_from
+                                && (bytes[token_start - 1].is_ascii_alphanumeric()
+                                    || matches!(bytes[token_start - 1], b'_' | b'-' | b':'))
+                            {
+                                token_start -= 1;
+                            }
+                            if token_start < b && view[token_start..b].contains(':') {
+                                let slice_start = prev_char_boundary(view, token_start);
+                                if let SliceMatch::Matched { start, end, .. } =
+                                    self.match_slice(&view[slice_start..b], &pattern.re, pattern)
+                                    && slice_start + end == b
+                                {
+                                    out.push((slice_start + start, b));
+                                }
+                            }
+                            tg_non_ascii_from = b;
+                        }
+                    }
+                }
+            }
+            BoundaryMode::RightQuoteDelimited => {
+                let mut scan_from = 0;
+                // The current line's start is tracked incrementally: searching
+                // back from `scan_from` at every boundary is quadratic on a
+                // long line full of quote boundaries (`a"\x1b[0m` repeated).
+                let mut nl_cursor = 0;
+                let mut last_line_start = 0;
+                for &b in boundaries {
+                    let Some(&quote) = view.as_bytes()[..b].last() else {
+                        continue;
+                    };
+                    if !matches!(quote, b'"' | b'\'') {
+                        continue;
+                    }
+                    if b > nl_cursor {
+                        if let Some(nl) = view[nl_cursor..b].rfind('\n') {
+                            last_line_start = nl_cursor + nl + 1;
+                        }
+                        nl_cursor = b;
+                    }
+                    let line_start = last_line_start.max(scan_from);
+                    let window_start = quoted_password_window_start(view, line_start, b, quote);
+                    let mut matched_any = false;
+                    for caps in pattern.re.captures_iter(&view[window_start..b]) {
+                        let Some(whole) = caps.get(0) else {
+                            continue;
+                        };
+                        if let Some(value) = caps.name("value")
+                            && is_placeholder_value(
+                                &view[window_start + whole.start()..window_start + value.start()],
+                                value.as_str(),
+                            )
+                        {
+                            continue;
+                        }
+                        let matched = caps.name("secret").unwrap_or(whole);
+                        if !self.allowlisted(pattern.label, matched.as_str()) {
+                            out.push((
+                                window_start + matched.start(),
+                                window_start + matched.end(),
+                            ));
+                            matched_any = true;
+                        }
+                    }
+                    // Only advance `scan_from` on an actual closing-quote
+                    // match so an opening quote (`password="\x1b[31m…`) never
+                    // trims away its `password=` key before the closing quote.
+                    if matched_any {
+                        scan_from = b;
+                    }
+                }
+            }
+            BoundaryMode::RightLineEnd => {
+                if !view.contains("-----BEGIN ") {
+                    return out;
+                }
+                const HEADER: &str = "-----BEGIN ";
+                let bytes = view.as_bytes();
+                let mut scan_from = 0;
+                // The latest header is found incrementally (each byte searched
+                // once, plus a header-length overlap), and a header whose
+                // block failed to match is not retried: a later boundary only
+                // adds lines after the one that already failed, so it fails
+                // too. Re-searching and re-matching from the header at every
+                // boundary is quadratic on one long truncated block.
+                let mut header_cursor: usize = 0;
+                let mut last_header: Option<usize> = None;
+                let mut dead_header: Option<usize> = None;
+                for &b in boundaries {
+                    if b <= scan_from {
+                        continue;
+                    }
+                    // If `view[b]` is a base64 char, the line continues across
+                    // `b` without breaking `(?m:$)`; only a non-base64 char
+                    // glued to the end of a base64 line needs a boundary cut.
+                    if bytes.get(b).is_some_and(|&ch| {
+                        ch.is_ascii_alphanumeric()
+                            || matches!(ch, b'+' | b'/' | b'=' | b' ' | b'\t')
+                    }) {
+                        continue;
+                    }
+                    if !ends_with_pem_body_line(view, b) {
+                        continue;
+                    }
+                    let from =
+                        view.floor_char_boundary(header_cursor.saturating_sub(HEADER.len() - 1));
+                    if let Some(rel) = view[from..b].rfind(HEADER) {
+                        last_header = Some(from + rel);
+                    }
+                    header_cursor = b;
+                    let Some(begin) = last_header.filter(|&begin| begin >= scan_from) else {
+                        continue;
+                    };
+                    if dead_header == Some(begin) {
+                        continue;
+                    }
+                    match self.match_slice(&view[begin..b], &pattern.re, pattern) {
+                        SliceMatch::Matched { start, end, .. } => {
+                            out.push((begin + start, begin + end));
+                            scan_from = b;
+                        }
+                        SliceMatch::Exempt { .. } => scan_from = b,
+                        SliceMatch::None => dead_header = Some(begin),
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The spans of `text` one pattern matches, allowlisted matches left out:
     /// over `shadow` when there is one, each match mapped back to the span of
-    /// `text` it covers, else over `text` itself.
-    fn spans(&self, text: &str, shadow: Option<&Shadow>, pattern: &Pattern) -> Vec<(usize, usize)> {
+    /// `text` it covers, else over `text` itself. When `boundaries` is
+    /// non-empty, also includes matches unlocked by stripped control
+    /// boundaries on the same view.
+    fn spans(
+        &self,
+        text: &str,
+        boundaries: &[usize],
+        shadow: Option<&Shadow>,
+        pattern_index: usize,
+        pattern: &Pattern,
+    ) -> Vec<(usize, usize)> {
         let view = shadow.map_or(text, |shadow| shadow.text.as_str());
-        let matches: Vec<regex::Match<'_>> = if pattern.secret_group {
+        let matches: Vec<regex::Match<'_>> = if pattern.captures {
             pattern
                 .re
                 .captures_iter(view)
-                .filter_map(|caps| caps.name("secret").or_else(|| caps.get(0)))
+                .filter_map(|caps| {
+                    let whole = caps.get(0)?;
+                    if let Some(value) = caps.name("value")
+                        && is_placeholder_value(&view[whole.start()..value.start()], value.as_str())
+                    {
+                        return None;
+                    }
+                    Some(caps.name("secret").unwrap_or(whole))
+                })
                 .collect()
         } else {
             pattern.re.find_iter(view).collect()
         };
-        matches
+        let mut out: Vec<(usize, usize)> = matches
             .into_iter()
             .filter(|m| !self.allowlisted(pattern.label, m.as_str()))
             .map(|m| match shadow {
                 Some(shadow) => shadow.original_span(text, m.start(), m.end()),
                 None => (m.start(), m.end()),
             })
-            .collect()
+            .collect();
+        if !boundaries.is_empty() && pattern.boundary_mode != BoundaryMode::None {
+            let mapped: Vec<usize>;
+            let view_bounds = match shadow {
+                Some(shadow) => {
+                    mapped = shadow.map_boundaries(boundaries);
+                    mapped.as_slice()
+                }
+                None => boundaries,
+            };
+            let extra = self.boundary_view_spans(view, view_bounds, pattern_index, pattern);
+            out.extend(extra.into_iter().map(|(start, end)| match shadow {
+                Some(shadow) => shadow.original_span(text, start, end),
+                None => (start, end),
+            }));
+        }
+        out
     }
 
     /// Whether an allowlist entry exempts `matched`. Compared with invisible
@@ -1440,7 +2826,9 @@ impl Sanitizer {
     }
 
     /// Drop terminal escape sequences, the control characters that have no
-    /// place in a page, and characters that hide text.
+    /// place in a page, and characters that hide text, returning the cleaned
+    /// string and the sorted byte offsets in it where a removal glued two
+    /// boundary-sensitive characters together.
     ///
     /// Captured text is replayed to a terminal by `ai-memory read-page` and
     /// `search`, where an escape rewrites the screen or the window title, and
@@ -1448,34 +2836,58 @@ impl Sanitizer {
     /// makes the markdown file binary, which costs it `grep` and git diffs.
     /// Tag characters spell out text no reader sees; the ones that finish an
     /// emoji flag (England, Scotland, Wales) stay.
-    fn strip_control(&self, input: &str) -> String {
-        let spaced = self
-            .inner
-            .native_key_after_stripped
-            .replace_all(input, "$1 $2");
-        let stripped = self.inner.escapes.replace_all(&spaced, "");
-        if !stripped
+    fn strip_control_with_boundaries(&self, input: &str) -> (String, Vec<usize>) {
+        // Every branch of `ESCAPE_SEQUENCES` begins with `\x1b`, which is also
+        // in `is_stripped_control`, so inputs with no control or hidden chars
+        // skip both the escape regex and boundary tracking.
+        if !input
             .char_indices()
             .any(|(offset, c)| is_stripped_control(c) || is_hidden_text_char(offset, c))
         {
-            return stripped.into_owned();
+            return (input.to_owned(), Vec::new());
         }
-        let mut out = String::with_capacity(stripped.len());
+        let mut escapes = self.inner.escapes.find_iter(input).peekable();
+        let mut out = String::with_capacity(input.len());
+        let mut raw_boundaries = Vec::new();
         let mut offset = 0;
-        while let Some(c) = stripped[offset..].chars().next() {
-            let next = offset + c.len_utf8();
-            if c == '\u{1f3f4}' {
-                let tags = emoji_tag_run_len(&stripped[next..]);
-                out.push_str(&stripped[offset..next + tags]);
-                offset = next + tags;
+        let mut non_escape_offset = 0;
+        while offset < input.len() {
+            while escapes.peek().is_some_and(|m| m.end() <= offset) {
+                escapes.next();
+            }
+            if let Some(m) = escapes.peek()
+                && m.start() == offset
+            {
+                if !out.is_empty() && raw_boundaries.last() != Some(&out.len()) {
+                    raw_boundaries.push(out.len());
+                }
+                offset = m.end();
+                escapes.next();
                 continue;
             }
-            if !is_stripped_control(c) && !is_hidden_text_char(offset, c) {
+            let Some(c) = input[offset..].chars().next() else {
+                break;
+            };
+            let next = offset + c.len_utf8();
+            if c == '\u{1f3f4}' {
+                let tags = emoji_tag_run_len(&input[next..]);
+                out.push_str(&input[offset..next + tags]);
+                offset = next + tags;
+                non_escape_offset += c.len_utf8() + tags;
+                continue;
+            }
+            if is_stripped_control(c) || is_hidden_text_char(non_escape_offset, c) {
+                if !out.is_empty() && raw_boundaries.last() != Some(&out.len()) {
+                    raw_boundaries.push(out.len());
+                }
+            } else {
                 out.push(c);
             }
             offset = next;
+            non_escape_offset += c.len_utf8();
         }
-        out
+        raw_boundaries.retain(|&pos| pos > 0 && pos < out.len() && glues_boundary(&out, pos));
+        (out, raw_boundaries)
     }
 }
 
@@ -1502,10 +2914,25 @@ impl<T> Sanitized<T> {
     }
 }
 
-impl Sanitized<NewObservation> {
-    /// Apply the privacy strip to an observation's title + body, then enforce
-    /// the universal durable-body ceiling and the title display cap after
-    /// redaction.
+/// A record carrying untrusted free text, scrubbed in place by
+/// [`Sanitized::new`].
+pub trait Scrub {
+    /// Apply the privacy strip to every free-text field.
+    fn scrub(&mut self, sanitizer: &Sanitizer);
+}
+
+impl<T: Scrub> Sanitized<T> {
+    /// Apply the privacy strip to `value` and seal it.
+    #[must_use]
+    pub fn new(mut value: T, sanitizer: &Sanitizer) -> Self {
+        value.scrub(sanitizer);
+        Self(value)
+    }
+}
+
+impl Scrub for NewObservation {
+    /// Scrub title and body, then enforce the universal durable-body ceiling
+    /// and the title display cap after redaction.
     ///
     /// Scrub-then-truncate, for both fields, in that order. Truncating first
     /// (as `ai-memory-hooks::payload` used to do for `title_hint`, before
@@ -1514,15 +2941,52 @@ impl Sanitized<NewObservation> {
     /// lands in the title unredacted. Scrubbing first also means a
     /// `[REDACTED:…]` marker is already in place before the length cap runs,
     /// same as the body.
-    #[must_use]
-    pub fn new(mut obs: NewObservation, sanitizer: &Sanitizer) -> Self {
-        obs.title = truncate_for_title(&sanitizer.scrub(&obs.title));
-        obs.body =
-            truncate_utf8_bytes_head_tail(&sanitizer.scrub(&obs.body), OBSERVATION_BODY_MAX_BYTES);
-        obs.file_path = obs
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.title = truncate_for_title(&sanitizer.scrub(&self.title));
+        self.body =
+            truncate_utf8_bytes_head_tail(&sanitizer.scrub(&self.body), OBSERVATION_BODY_MAX_BYTES);
+        self.file_path = self
             .file_path
+            .take()
             .filter(|path| sanitizer.admits_file_path(path));
-        Self(obs)
+    }
+}
+
+/// `cwd` and `owner_user` are routing keys matched against later sessions,
+/// not free text, and are stored as given.
+impl Scrub for NewHandoff {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.summary = sanitizer.scrub(&self.summary);
+        for items in [
+            &mut self.open_questions,
+            &mut self.next_steps,
+            &mut self.files_touched,
+        ] {
+            for item in items {
+                *item = sanitizer.scrub(item);
+            }
+        }
+    }
+}
+
+impl Scrub for NewAgentMessage {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.body = sanitizer.scrub(&self.body);
+        for text in [&mut self.subject, &mut self.evidence]
+            .into_iter()
+            .flatten()
+        {
+            *text = sanitizer.scrub(text);
+        }
+    }
+}
+
+impl Scrub for MessageEdit {
+    fn scrub(&mut self, sanitizer: &Sanitizer) {
+        self.body = sanitizer.scrub(&self.body);
+        if let Some(subject) = &mut self.subject {
+            *subject = sanitizer.scrub(subject);
+        }
     }
 }
 
@@ -1708,7 +3172,72 @@ fn head_tail_half(max: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ObservationKind, ProjectId, SessionId, WorkspaceId};
+    use crate::{AgentKind, ObservationKind, ProjectId, SessionId, WorkspaceId};
+
+    fn canary() -> String {
+        format!("ghp_{}", "c4n4ry".repeat(6))
+    }
+
+    #[test]
+    fn sealing_a_handoff_scrubs_every_free_text_field() {
+        let token = canary();
+        let sealed = Sanitized::new(
+            NewHandoff {
+                workspace_id: WorkspaceId::new(),
+                project_id: ProjectId::new(),
+                from_session_id: None,
+                from_agent: AgentKind::Codex,
+                to_agent: None,
+                cwd: Some("/tmp/aim".into()),
+                summary: token.clone(),
+                open_questions: vec![token.clone()],
+                next_steps: vec![token.clone()],
+                files_touched: vec![token.clone()],
+                owner_user: None,
+            },
+            &s(),
+        )
+        .into_inner();
+        let text = format!(
+            "{} {:?} {:?} {:?}",
+            sealed.summary, sealed.open_questions, sealed.next_steps, sealed.files_touched
+        );
+        assert!(!text.contains(&token), "{text}");
+        assert_eq!(text.matches("[REDACTED:").count(), 4, "{text}");
+        assert_eq!(sealed.cwd, Some("/tmp/aim".into()));
+    }
+
+    #[test]
+    fn sealing_a_message_edit_scrubs_subject_and_body() {
+        let token = canary();
+        let sealed = Sanitized::new(
+            MessageEdit {
+                subject: Some(token.clone()),
+                body: token.clone(),
+            },
+            &s(),
+        )
+        .into_inner();
+        assert!(!sealed.body.contains(&token));
+        assert!(!sealed.subject.unwrap().contains(&token));
+    }
+
+    #[test]
+    fn scrubbing_capped_text_again_changes_nothing() {
+        let token = canary();
+        for input in [
+            format!("token {token} tail"),
+            format!("GITHUB_TOKEN={token}"),
+            format!("Authorization: Bearer {token}"),
+            format!("postgres://admin:hunter2@db.internal/prod {token}"),
+        ] {
+            let once = s().scrub(&input);
+            for cut in (0..=once.len()).filter(|cut| once.is_char_boundary(*cut)) {
+                let capped = format!("{}…[truncated]", &once[..cut]);
+                assert_eq!(s().scrub(&capped), capped, "cut {cut} of {once}");
+            }
+        }
+    }
 
     fn s() -> Sanitizer {
         Sanitizer::builtin()
@@ -1823,6 +3352,323 @@ mod tests {
         assert_eq!(s().scrub(keep), keep);
     }
 
+    /// A password handed to a command, in every spelling a shell accepts, with
+    /// the rest of the command kept.
+    #[test]
+    fn scrubs_passwords_on_a_command_line() {
+        for (input, expected) in [
+            (
+                "CURL -u admin:hunter2 https://x.test",
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL -uadmin:hunter2 https://x.test",
+                "CURL -u[REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL -sSu :hunter2 https://x.test",
+                "CURL -sSu [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL --user='a b:hunter 2' https://x.test",
+                "CURL --user=[REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL --user='admin:hunter 2' https://x.test",
+                "CURL --user=[REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL -u admin:'hunter 2' https://x.test",
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                r#"CURL -u "$USER:hunter2" https://x.test"#,
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                r"CURL -u admin:p\$x\!word https://x.test",
+                "CURL -u [REDACTED:cli_password] https://x.test",
+            ),
+            (
+                "CURL 'https://x.test?a=1&b=2' \\\n  -u admin:hunter2",
+                "CURL 'https://x.test?a=1&b=2' \\\n  -u [REDACTED:cli_password]",
+            ),
+            (
+                "tool --db-password hunter2 --verbose",
+                "tool --db-password [REDACTED:cli_password] --verbose",
+            ),
+            (
+                "tool --password=hunter2; ls",
+                "tool --password=[REDACTED:cli_password]; ls",
+            ),
+            (
+                r#"tool --password "correct horse" x"#,
+                "tool --password [REDACTED:cli_password] x",
+            ),
+            (
+                r#"{"command":"tool --password hunter2\nls"}"#,
+                r#"{"command":"tool --password [REDACTED:cli_password]\nls"}"#,
+            ),
+        ] {
+            // Spelled `CURL` above, so the secret scanner does not read these
+            // fakes as logins.
+            let (input, expected) = (
+                input.replace("CURL", "curl"),
+                expected.replace("CURL", "curl"),
+            );
+            let out = s().scrub(&input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+    }
+
+    /// The controls: variables, templates, other commands' flags and prose
+    /// that only names a flag.
+    #[test]
+    fn command_line_text_without_a_password_survives() {
+        for keep in [
+            "curl -u $USER:$PASS https://x.test",
+            "curl -u admin:${PASS} https://x.test",
+            "curl -u '{{user}}:{{pass}}' https://x.test",
+            "curl -u admin https://x.test:8443/a",
+            "curl --user-agent=probe:1 https://x.test",
+            "curl https://x.test/f && sudo -u app:staff ls",
+            "curl https://x.test/f; docker run -u 1000:1000 img",
+            "docker run -u 1000:1000 img",
+            "tool --password $PASS --verbose",
+            "tool --password \"$(pass show db)\" --verbose",
+            "tool --password <password>",
+            "tool --password --verbose",
+            "the --password flag, or --password-file, sets it",
+            // A JSON-encoded command: the `\n` escape ends the `curl` command
+            // as a real line end does.
+            r#"{"command":"curl -s https://x.test\ndocker run -u 1000:1000 img"}"#,
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// Bare `SECRET`, the name with no prefix that the `*_SECRET` rule needs.
+    #[test]
+    fn scrubs_a_bare_secret_variable() {
+        let value = "FAKEfake0123456789";
+        for input in [
+            format!("SECRET={value}"),
+            format!("export SECRET='{value} x'"),
+            format!("SECRET = \"{value}\""),
+            format!(r#"{{"SECRET":"{value}"}}"#),
+            format!(r#"{{"SECRET" => "{value}"}}"#),
+            format!(r#"{{"stdout":"{{\"SECRET\":\"{value}\"}}"}}"#),
+            format!("SECRET=ghp_FAKE0123456789ABCDEFGHIJ0123.{value}"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(value), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:env_secret]"), "{input} -> {out}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        // A quoted value keeps its closing quote, as the `*_SECRET` rule's
+        // does, so the JSON around it stays balanced.
+        for (input, expected) in [
+            (
+                format!(r#"{{"SECRET":"{value}","n":1}}"#),
+                r#"{"[REDACTED:env_secret]","n":1}"#,
+            ),
+            (
+                format!(r#"{{"stdout":"{{\"SECRET\":\"{value}\",\"n\":\"keep me\"}}"}}"#),
+                r#"{"stdout":"{\"[REDACTED:env_secret]\",\"n\":\"keep me\"}"}"#,
+            ),
+            (
+                format!("SECRET='{value}' next"),
+                "[REDACTED:env_secret]' next",
+            ),
+        ] {
+            assert_eq!(s().scrub(&input), expected, "{input}");
+        }
+        for keep in [
+            "SECRET=$(openssl rand -hex 32)",
+            "SECRET=${APP_VALUE}",
+            "SECRET=<your value>",
+            "SECRET=\nPORT=300000",
+            "if SECRET == other_value {",
+            "SECRET: this document is classified",
+            "SECRET=1",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// URLs that carry a credential keep the part that carries none, also when
+    /// a Go encoder wrote the `&` as `\u0026`.
+    #[test]
+    fn scrubs_signatures_and_userless_passwords_in_urls() {
+        let sig = "FAKEfake0123456789abcdefFAKE";
+        for (input, expected) in [
+            (
+                format!("https://x.test/f?X-Amz-Expires=60&X-Amz-Signature={sig}"),
+                "https://x.test/f?X-Amz-Expires=60&X-Amz-Signature=[REDACTED:url_signature]",
+            ),
+            (
+                format!("https://x.test/f?x-goog-signature={sig}&a=1"),
+                "https://x.test/f?x-goog-signature=[REDACTED:url_signature]&a=1",
+            ),
+            (
+                format!(r#"{{"url":"https://x.test/f?a=1\u0026sig={sig}"}}"#),
+                r#"{"url":"https://x.test/f?a=1\u0026sig=[REDACTED:url_signature]"}"#,
+            ),
+            (
+                r#"{"url":"redis://:hunter2@cache:6379","db":1}"#.to_string(),
+                r#"{"url":"[REDACTED:url_credentials]","db":1}"#,
+            ),
+        ] {
+            let out = s().scrub(&input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        for keep in [
+            "redis://:$REDIS_PASS@cache:6379",
+            r#"{"listen":"http://:8080","mail":"ops@x.test"}"#,
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// A prefix guarded by the left anchor stays readable inside a word, and
+    /// the token is still redacted after a digit, `_` or a percent escape.
+    #[test]
+    fn new_vendor_prefixes_respect_word_boundaries() {
+        let tail = "0123456789abcdef".repeat(4);
+        for prefix in ["hf_", "sk_test_", "rk_test_", "hvs.", "dapi"] {
+            let token = match prefix {
+                "dapi" => format!("dapi{}", &tail[..32]),
+                _ => format!("{prefix}{tail}"),
+            };
+            for before in ["", "1", "x_", "key%3D"] {
+                let out = s().scrub(&format!("{before}{token} end"));
+                assert!(
+                    out.starts_with(&format!("{before}[REDACTED:")) && out.ends_with("] end"),
+                    "{before}{prefix} -> {out}"
+                );
+            }
+            let word = format!("word{token}");
+            assert_eq!(s().scrub(&word), word);
+        }
+    }
+
+    /// Passwords the `auth_header` floor misses: short ones and phrases.
+    #[test]
+    fn scrubs_short_and_spaced_quoted_passwords() {
+        for (input, expected) in [
+            (
+                r#"{"password":"hunter2","port":1}"#,
+                r#"{"password":"[REDACTED:password]","port":1}"#,
+            ),
+            (
+                r#"{"passwd": "correct horse battery staple"}"#,
+                r#"{"passwd": "[REDACTED:password]"}"#,
+            ),
+            (
+                "{'passphrase': 'open sesame', 'n': 1}",
+                "{'passphrase': '[REDACTED:password]', 'n': 1}",
+            ),
+            (
+                r#"{"stdout":"{\"pwd\":\"ab1\"}\n"}"#,
+                r#"{"stdout":"{\"pwd\":\"[REDACTED:password]\"}\n"}"#,
+            ),
+        ] {
+            let out = s().scrub(input);
+            assert_eq!(out, expected, "{input}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        // Inside an encoded JSON string a longer password is left to
+        // `auth_header`: the phrase branch must not read past the escaped
+        // closing quote into the next fields.
+        let nested = r#"{"stdout":"{\"password\":\"FAKEfake0123\",\"note\":\"keep this text\"}"}"#;
+        let out = s().scrub(nested);
+        assert!(!out.contains("FAKEfake0123"), "{out}");
+        assert!(out.contains(r#"\"note\":\"keep this text\""#), "{out}");
+    }
+
+    /// `*_PASS`/`*_PWD`, unquoted `passphrase`/`pwd`, and connection strings.
+    #[test]
+    fn scrubs_password_assignments() {
+        let value = "FAKEfake0123";
+        for input in [
+            format!("DB_PASS={value}"),
+            format!("export SMTP_PWD='{value} x'"),
+            format!("DB_PASS => '{value}'"),
+            format!(r#"{{"DB_PASS":"{value}"}}"#),
+            format!("passphrase: {value}"),
+            format!("pwd={value}"),
+            format!("Server=db;Uid=app;Pwd={value};Encrypt=yes"),
+            format!("Server=db;Password={value}!x y;Encrypt=yes"),
+        ] {
+            let out = s().scrub(&input);
+            assert!(!out.contains(value), "{input} -> {out}");
+            assert!(out.contains("[REDACTED:"), "{input} -> {out}");
+            assert_eq!(s().scrub(&out), out, "second scrub of {input}");
+        }
+        assert_eq!(
+            s().scrub("Server=db;Pwd=ab1!;Encrypt=yes"),
+            "Server=db;Pwd=[REDACTED:password];Encrypt=yes"
+        );
+    }
+
+    /// The controls: booleans, templates, code types and references, paths.
+    #[test]
+    fn password_rules_keep_placeholders_types_and_paths() {
+        for keep in [
+            r#"{"password":""}"#,
+            r#"{"password":"true"}"#,
+            r#"{"password":"null"}"#,
+            r#"{"password":"***"}"#,
+            r#"{"password":"…"}"#,
+            r#"{'password': '...'}"#,
+            r#"{"password":"$PASS"}"#,
+            r#"{"password":"${DB}"}"#,
+            r#"{"password":"<yours>"}"#,
+            r#"{"password":"String"}"#,
+            r#"{"pwd":"/home/u"}"#,
+            r#"{"pwd":"~/a b"}"#,
+            r#"{"pwd":"C:\\a b"}"#,
+            "PWD=/home/u/project1",
+            "OLDPWD=/tmp/x1",
+            "SAVED_PWD=/srv/app",
+            "PASS: 12 tests",
+            // Constants and enum variants named `*_PASS`: a type after `:`, or
+            // a value under the floor.
+            "TEST_PASS: 12 tests",
+            "const FIRST_PASS: usize = 3;",
+            "pub const RENDER_PASS: Self = Self(18);",
+            "NETKIT_PASS = 0,",
+            "D3D12_MESSAGE_ID_DESTROY_PASS = 1011,",
+            "DB_PASS=$DB_PASS",
+            "DB_PASS=\"${DB_PASS}\"",
+            "DB_PASS=true",
+            "DB_PASS=\nPORT=3000",
+            "DB_PASS = os.environ[\"X\"]",
+            "DB_PASS: Option<String>",
+            "passphrase: String,",
+            "passphrase: self.passphrase",
+            "enter the passphrase: the one you chose",
+            "pwd: command not found",
+            "a;password=$PASS;b",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    /// The operator allowlist still wins over the new rules.
+    #[test]
+    fn allowlist_exempts_a_password_rule() {
+        let sanitizer = Sanitizer::new(&SanitizeConfig {
+            allowlist: vec!["demo1".into()],
+            ..SanitizeConfig::default()
+        })
+        .unwrap();
+        let keep = r#"{"password":"demo1"}"#;
+        assert_eq!(sanitizer.scrub(keep), keep);
+    }
+
     /// The control: the name with no value assigned stays readable, and so
     /// does `SECRET_KEY_BASE_DUMMY`, the flag Rails' generated Dockerfile sets
     /// to precompile assets without a real key, and ordinary 64-hex digests.
@@ -1874,220 +3720,6 @@ mod tests {
         let out = s().scrub("Authorization: Bearer abcdef0123456789ABCDEF0123456789");
         assert!(out.contains("[REDACTED:"));
         assert!(!out.contains("abcdef0123"));
-    }
-
-    /// A credential shaped like the real ones: the prefix plus 43 base64url
-    /// characters. Obviously fake, and built at run time so it is not a literal.
-    fn native_key(prefix: &str) -> String {
-        format!("{prefix}FAKEfake-FAKEfake_FAKEfakeFAKEfakeFAKEfake000")
-    }
-
-    #[test]
-    fn scrubs_native_keys_in_every_position() {
-        for prefix in ["aim_", "amk_", "ams_"] {
-            let key = native_key(prefix);
-            for (shape, text) in [
-                (
-                    "const TOKEN",
-                    format!("const TOKEN: string | null = \"{key}\";"),
-                ),
-                ("bare", format!("the key is {key} for now")),
-                ("json", format!("{{\"token\":\"{key}\",\"other\":1}}")),
-                ("line end", format!("first line\ntoken {key}\nlast line")),
-                ("text end", format!("token {key}")),
-                ("cli flag", format!("--auth-token {key} --next")),
-            ] {
-                let out = s().scrub(&text);
-                assert!(
-                    out.contains("[REDACTED:ai_memory_key]"),
-                    "{prefix} {shape}: {out}"
-                );
-                assert!(!out.contains("FAKEfake"), "{prefix} {shape}: {out}");
-                assert!(!out.contains(prefix), "{prefix} {shape}: {out}");
-            }
-        }
-    }
-
-    #[test]
-    fn native_key_redaction_keeps_the_surrounding_text() {
-        let key = native_key("aim_");
-        assert_eq!(
-            s().scrub(&format!("const TOKEN: string | null = \"{key}\";")),
-            "const TOKEN: string | null = \"[REDACTED:ai_memory_key]\";"
-        );
-    }
-
-    #[test]
-    fn native_key_ending_in_a_url_safe_symbol_leaves_nothing_behind() {
-        for tail in ["-", "_", "--"] {
-            let key = format!("{}{tail}", native_key("aim_"));
-            assert_eq!(
-                s().scrub(&format!("key {key} end")),
-                "key [REDACTED:ai_memory_key] end"
-            );
-        }
-    }
-
-    #[test]
-    fn native_key_split_by_an_invisible_character_is_redacted() {
-        let key = native_key("aim_");
-        let (head, tail) = key.split_at(10);
-        let out = s().scrub(&format!("key {head}\u{200b}{tail}"));
-        assert_eq!(out, "key [REDACTED:ai_memory_key]");
-    }
-
-    #[test]
-    fn bearer_rule_still_wins_for_a_native_key_in_a_header() {
-        let key = native_key("aim_");
-        assert_eq!(
-            s().scrub(&format!("Authorization: Bearer {key}")),
-            "Authorization: [REDACTED:bearer_token]"
-        );
-    }
-
-    #[test]
-    fn native_key_floor_is_twenty_two_tail_characters() {
-        let at_floor = format!("aim_{}", "x".repeat(22));
-        assert_eq!(s().scrub(&at_floor), "[REDACTED:ai_memory_key]");
-        let below_floor = format!("aim_{}", "x".repeat(21));
-        assert_eq!(s().scrub(&below_floor), below_floor);
-    }
-
-    #[test]
-    fn identifiers_and_prose_with_a_native_prefix_survive() {
-        for keep in [
-            "claim_session_consolidation_jobs",
-            "ams_session_token_hash",
-            "reclaim_session_consolidation_jobs_now",
-            "SELECT claim_session_consolidation_jobs(ams_session_token_hash)",
-            "the aim_ prefix marks a native key, amk_ an external one, ams_ a session",
-            "aim_assist and aim_low are short names",
-            "AIM_SESSION_TOKEN_HASH_COLUMN_NAME_V2",
-            "xaim_FAKEfake-FAKEfake_FAKEfakeFAKEfake",
-        ] {
-            assert_eq!(s().scrub(keep), keep);
-        }
-    }
-
-    /// The hook's compact tool-response serialization turns a line break or
-    /// tab into the two characters `\` plus the letter before the sanitizer
-    /// sees the text; the escaped letter is a word character, so the key
-    /// must be matched through the escape, which the redaction keeps.
-    #[test]
-    fn native_key_after_a_json_escaped_break_keeps_the_escape_and_redacts_the_key() {
-        let marker = "[REDACTED:ai_memory_key]";
-        for (input, expected) in [
-            (
-                format!("title\\n{}", native_key("aim_")),
-                format!("title\\n{marker}"),
-            ),
-            (
-                format!("title\\r\\n{}", native_key("aim_")),
-                format!("title\\r\\n{marker}"),
-            ),
-            (
-                format!("title\\t{}", native_key("amk_")),
-                format!("title\\t{marker}"),
-            ),
-            (format!("\\b{}", native_key("ams_")), format!("\\b{marker}")),
-            (format!("\\f{}", native_key("aim_")), format!("\\f{marker}")),
-            (
-                format!("{{\"stdout\":\"title\\n{}\"}}", native_key("aim_")),
-                format!("{{\"stdout\":\"title\\n{marker}\"}}"),
-            ),
-            (
-                format!("{{\"stdout\":\"title\\n{}\\nfim\"}}", native_key("amk_")),
-                format!("{{\"stdout\":\"title\\n{marker}\\nfim\"}}"),
-            ),
-        ] {
-            let out = s().scrub(&input);
-            assert_eq!(out, expected, "{input:?}");
-            assert_eq!(s().scrub(&out), out, "{input:?} must be a no-op twice");
-        }
-    }
-
-    /// `\\n` in source text: the rule matches the inner `\\n`, which the
-    /// redaction keeps, so the whole escape survives and only the key is
-    /// redacted.
-    #[test]
-    fn a_double_escaped_backslash_before_the_key_keeps_the_escape() {
-        let out = s().scrub(&format!("\\\\n{}", native_key("aim_")));
-        assert_eq!(out, "\\\\n[REDACTED:ai_memory_key]");
-        assert_eq!(s().scrub(&out), out);
-    }
-
-    /// The leading word boundary is ASCII: a non-ASCII word character glued
-    /// to the key is not a word boundary, so the key is redacted instead of
-    /// mistaken for an identifier.
-    #[test]
-    fn native_key_glued_to_a_unicode_word_is_redacted_like_a_bare_one() {
-        let marker = "[REDACTED:ai_memory_key]";
-        for input in [
-            format!("\u{e9}{}", native_key("aim_")),
-            format!("\u{65e5}\u{672c}{}", native_key("amk_")),
-        ] {
-            let out = s().scrub(&input);
-            assert!(
-                out.contains(marker) && !out.contains("FAKEfake"),
-                "{input:?} -> {out:?}"
-            );
-            assert_eq!(s().scrub(&out), out, "{input:?} must be a no-op twice");
-        }
-    }
-
-    #[test]
-    fn escaped_break_then_invisible_split_key_is_redacted_whole() {
-        let key = native_key("aim_");
-        let (head, tail) = key.split_at(10);
-        let out = s().scrub(&format!("title\\n{head}\u{200b}{tail}"));
-        assert_eq!(out, "title\\n[REDACTED:ai_memory_key]");
-    }
-
-    /// A native key whose base64url body contains `sk-` must be matched whole
-    /// by the native rule, which runs before the generic `sk-` suffix rule:
-    /// without that order the suffix rule eats the tail and the leading
-    /// fragment of the key stays in clear.
-    #[test]
-    fn a_native_key_with_an_sk_suffix_in_its_body_leaves_no_fragment() {
-        let marker = "[REDACTED:ai_memory_key]";
-        // `sk-` after 5, 21 and 22 body characters; the tail after it stays
-        // long enough for the `sk-` rule to want it.
-        let bodies = [
-            format!("abcde{}{}", "sk-", "Z".repeat(22)),
-            format!("a{}{}{}", "a".repeat(21), "sk-", "Z".repeat(16)),
-            format!("b{}{}{}", "b".repeat(22), "sk-", "Z".repeat(16)),
-        ];
-        for (index, body) in bodies.iter().enumerate() {
-            let key = format!("aim_{body}");
-            let out = s().scrub(&format!("token {key} end"));
-            assert_eq!(
-                out,
-                format!("token {marker} end"),
-                "case {index} (body {body:?}): {out:?}"
-            );
-            for fragment in [key.as_str(), body.as_str(), "sk-"] {
-                assert!(
-                    !out.contains(fragment),
-                    "case {index} (body {body:?}): fragment {fragment:?} in {out:?}"
-                );
-            }
-            // The router scrubs and then `Sanitized::new` scrubs again: the
-            // second pass must be a no-op, not a fresh fragment.
-            assert_eq!(s().scrub(&out), out, "second pass: {out:?}");
-        }
-    }
-
-    /// A raw colour code (real ESC + CSI) before a native key: `strip_control`
-    /// removes the sequence whole before the patterns run, and the key must
-    /// still be redacted at the boundary the removal leaves.
-    #[test]
-    fn a_raw_esc_code_before_a_native_key_is_still_redacted() {
-        let key = native_key("aim_");
-        for prefix in ["\u{1b}[32m", "\u{1b}[0m", "\u{1b}"] {
-            let out = s().scrub(&format!("{prefix}{key}"));
-            assert_eq!(out, "[REDACTED:ai_memory_key]", "{prefix:?} -> {out:?}");
-            assert_eq!(s().scrub(&out), out, "second pass: {prefix:?}");
-        }
     }
 
     #[test]
@@ -3156,24 +4788,6 @@ mod tests {
         for text in strings("unchanged") {
             assert_eq!(s().scrub(&text), text);
         }
-        // The structured tool-response cases the shared loop's `key … end`
-        // wrap cannot express: exact input, exact output, and idempotency.
-        for case in vectors["native_key_cases"].as_array().unwrap() {
-            let input = case["input"].as_str().unwrap();
-            let expected = case["output"].as_str().unwrap();
-            let out = s().scrub(input);
-            assert_eq!(out, expected, "{input:?}");
-            for credential in strings("credentials") {
-                if input.contains(credential.as_str()) {
-                    let (head, tail) = credential.split_at(credential.len() / 2);
-                    assert!(
-                        !out.contains(head) && !out.contains(tail),
-                        "{input:?} -> {out:?}"
-                    );
-                }
-            }
-            assert_eq!(s().scrub(&out), out, "{input:?} must be a no-op twice");
-        }
     }
 
     #[test]
@@ -4239,8 +5853,6 @@ mod tests {
             r#"{"password": "[redacted]"}"#,
             r#"{"apiKey": "[REDACTED:api_key]"}"#,
             r#"{"token": "[REDACTED:gitlab_token]"}"#,
-            r#"{"password": "Use 8 or more characters"}"#,
-            r#"{"password": "a!b@c#d"}"#,
             r#"{"token": "short!12"}"#,
             "credentials: (optional)",
             "Authorization: <token>",
@@ -4259,7 +5871,11 @@ mod tests {
     fn quoted_value_rules_stay_linear_on_hostile_input() {
         let sanitizer = s();
         type Shape = fn(usize) -> String;
-        let shapes: [(&str, Shape); 9] = [
+        let shapes: [(&str, Shape); 16] = [
+            ("unclosed spaced password", |n| {
+                format!("{{\"password\":\"a {}", "b ".repeat(n / 2))
+            }),
+            ("connection keys without a value", |n| ";pwd=".repeat(n / 5)),
             ("unclosed double quote", |n| {
                 format!("{{\"password\":\"{}", "a!".repeat(n / 2))
             }),
@@ -4280,6 +5896,17 @@ mod tests {
                 format!("DB_PASSWORD='a{}", "'x".repeat(n / 2))
             }),
             ("env unclosed keys", |n| "DB_PASSWORD='a!\n".repeat(n / 16)),
+            ("curl without a password", |n| "curl -u a ".repeat(n / 10)),
+            ("curl unclosed quote", |n| {
+                format!("curl -u \"a:b{}", "c ".repeat(n / 2))
+            }),
+            ("password flags without a value", |n| {
+                "--password a ".repeat(n / 13)
+            }),
+            ("password flag before a long word", |n| {
+                format!("--password {}", "a".repeat(n))
+            }),
+            ("userless URL without a host", |n| "a://:b".repeat(n / 6)),
             ("many secrets", |n| {
                 "{\"password\":\"p@ss0000w0rd!\"}".repeat(n / 28)
             }),
@@ -4449,9 +6076,10 @@ mod tests {
                 );
             }
         }
-        // AWS: the percent-encoded byte is newly covered; a boundary case still
-        // works. (A letter removed from directly before `AKIA` stays unmatched
-        // on purpose — redacting it mid-word would destroy uppercase text.)
+        // AWS: the percent-encoded byte and boundary cases still work (an
+        // ordinary adjacent letter without a stripped control character stays
+        // unmatched on purpose — redacting `AKIA` mid-word would destroy
+        // uppercase text).
         for aws in [
             "url?k=%20AKIAFAKEFAKEFAKEFAKE",
             "set AKIAFAKEFAKEFAKEFAKE here",
@@ -4464,343 +6092,6 @@ mod tests {
         }
     }
 
-    /// An own-prefix key whose body holds a vendor fragment used to lose only
-    /// the fragment when the key sat where the anchored rule could not see it
-    /// (glued onto a word, or split by a removed character): the vendor rule
-    /// redacted the fragment and the unanchored own-prefix rule, running
-    /// after it, saw a tail below its floor and let the head of the key
-    /// through. The credential tier collects every rule's spans over the
-    /// same text and redacts the overlap once, under the label of the earliest
-    /// matching rule: the own-prefix one where its anchored rule sees the key,
-    /// the fragment's where only the unanchored rule does.
-    #[test]
-    fn an_own_prefix_key_holding_a_vendor_fragment_is_redacted_whole() {
-        let s = s();
-        for prefix in ["aim_", "amk_", "ams_"] {
-            for (fragment, fragment_label) in [
-                (format!("_sk-{}", "A".repeat(20)), "api_key"),
-                (format!("_ghp_{}", "B".repeat(20)), "github_token"),
-                (format!("_sk_live_{}", "C".repeat(16)), "stripe_key"),
-            ] {
-                let head = "Z".repeat(19);
-                let key = format!("{prefix}{head}{fragment}");
-                for (shape, input) in [
-                    // Glued onto a word: the anchored rule loses its boundary.
-                    ("glued", format!("word{key}")),
-                    // A plain space: the anchored rule sees the key, the
-                    // unanchored one sees the same span.
-                    ("space", format!("word {key}")),
-                    // A colour code removed by `strip_control` glues the word
-                    // onto the key, with the helper space kept in between.
-                    ("ansi", format!("word\u{1b}[31m{key}")),
-                    // A NUL inside the prefix is removed and glues the key
-                    // onto the word.
-                    (
-                        "nul",
-                        format!(
-                            "word{first}\u{0}{rest}",
-                            first = &key[..1],
-                            rest = &key[1..]
-                        ),
-                    ),
-                ] {
-                    let out = s.scrub(&input);
-                    let expected = match shape {
-                        "space" | "ansi" => "word [REDACTED:ai_memory_key]".to_owned(),
-                        _ => format!("word[REDACTED:{fragment_label}]"),
-                    };
-                    assert_eq!(
-                        out, expected,
-                        "{shape} {prefix} {fragment:?}: {input:?} -> {out:?}"
-                    );
-                    for leaked in [prefix, &head, &fragment] {
-                        assert!(
-                            !out.contains(leaked),
-                            "{shape} {prefix}: {leaked:?} in {out:?}"
-                        );
-                    }
-                    // The router scrubs and then `Sanitized::new` scrubs again:
-                    // the second pass must be a no-op, not a fresh fragment.
-                    assert_eq!(s.scrub(&out), out, "{shape} {prefix}: {out:?}");
-                }
-            }
-        }
-        // Control: a vendor key on its own keeps its own label.
-        let vendor = format!("use sk-{} here", "D".repeat(24));
-        assert_eq!(s.scrub(&vendor), "use [REDACTED:api_key] here");
-    }
-
-    /// The other direction: a vendor key whose body holds an own-prefix
-    /// fragment. Swapping the rule order fixes the case above only by
-    /// leaking this one (`sk-QQQQQQQQ[REDACTED:ai_memory_key]`), so the tier
-    /// must redact the vendor key whole, under its own label. Head `Q`×8 and ×24, tail `Z`×40 and ×43, every vendor family
-    /// and internal prefix.
-    #[test]
-    fn a_vendor_key_holding_an_own_prefix_fragment_is_redacted_whole() {
-        let s = s();
-        let families = [
-            ("sk-", "api_key"),
-            ("sk-proj-", "api_key"),
-            ("github_pat_", "github_token"),
-            ("sk_live_", "stripe_key"),
-        ];
-        for (family, label) in families {
-            for prefix in ["aim_", "amk_", "ams_"] {
-                for head in ["Q".repeat(8), "Q".repeat(24)] {
-                    for tail in ["Z".repeat(40), "Z".repeat(43)] {
-                        let input = format!("use {family}{head}{prefix}{tail} here");
-                        let out = s.scrub(&input);
-                        assert_eq!(
-                            out,
-                            format!("use [REDACTED:{label}] here"),
-                            "family {family}: {input:?} -> {out:?}"
-                        );
-                        for leaked in [prefix, &head, &tail] {
-                            assert!(
-                                !out.contains(leaked),
-                                "family {family} {prefix}: {leaked:?} in {out:?}"
-                            );
-                        }
-                        assert_eq!(s.scrub(&out), out, "second pass: {out:?}");
-                    }
-                }
-            }
-        }
-    }
-
-    /// The union must not reach beyond the credential set: a lone credential
-    /// of every family in the set keeps its own label, and ordinary text
-    /// stays byte-identical. (`leaves_ordinary_text_untouched` holds the full
-    /// ordinary-text controls; this pins the labels the union must not
-    /// alter.)
-    #[test]
-    fn the_union_keeps_lone_credentials_on_their_own_labels() {
-        let s = s();
-        let own = format!("aim_{}", "E".repeat(43));
-        for (input, expected) in [
-            (own.as_str(), "[REDACTED:ai_memory_key]"),
-            (&format!("sk-{}", "F".repeat(24)), "[REDACTED:api_key]"),
-            (
-                &format!("sk_live_{}", "G".repeat(20)),
-                "[REDACTED:stripe_key]",
-            ),
-            (
-                &format!("ghp_{}", "H".repeat(24)),
-                "[REDACTED:github_token]",
-            ),
-            (
-                &format!("github_pat_{}", "I".repeat(24)),
-                "[REDACTED:github_token]",
-            ),
-            ("AKIAFAKEFAKEFAKEFAKE", "[REDACTED:aws_key]"),
-        ] {
-            assert_eq!(s.scrub(input), expected, "{input:?}");
-        }
-        for keep in [
-            "claim_session_consolidation_jobs",
-            "ams_session_token_hash",
-            "the AKIA meeting notes",
-            "pit-stop-strategy-analysis for the race",
-        ] {
-            assert_eq!(s.scrub(keep), keep, "{keep}");
-        }
-    }
-
-    /// Two own-prefix keys side by side are two separate redactions, and a
-    /// vendor key plus a separate own-prefix key in one line keeps both
-    /// labels: the union merges only what overlaps.
-    #[test]
-    fn the_union_leaves_disjoint_credentials_on_their_own_spans() {
-        let s = s();
-        let a = format!("aim_{}", "J".repeat(43));
-        let b = format!("amk_{}", "K".repeat(43));
-        assert_eq!(
-            s.scrub(&format!("{a} {b}")),
-            "[REDACTED:ai_memory_key] [REDACTED:ai_memory_key]"
-        );
-        let vendor = format!("sk-{}", "L".repeat(24));
-        assert_eq!(
-            s.scrub(&format!("{vendor} and {a}")),
-            "[REDACTED:api_key] and [REDACTED:ai_memory_key]"
-        );
-    }
-
-    /// The `Bearer` rule is the credential tier's first, so a native key in a
-    /// header is redacted under the bearer label.
-    #[test]
-    fn the_bearer_rule_still_wins_before_the_union_runs() {
-        let key = format!("aim_{}", "M".repeat(43));
-        assert_eq!(
-            s().scrub(&format!("Authorization: Bearer {key}")),
-            "Authorization: [REDACTED:bearer_token]"
-        );
-    }
-
-    /// The R1 probe on the server: the same overlapping credential the
-    /// client's per-segment bearer deferral used to split — an own key whose
-    /// body holds a `ghp_` fragment, inside a `Bearer …` match. The
-    /// `bearer_token` span covers the header value whole and, as the tier's
-    /// first rule, gives the merged span its label. This pins that order: it
-    /// fails if the bearer rule is removed or moved after the own-prefix one.
-    #[test]
-    fn the_bearer_rule_covers_a_vendor_fragment_inside_a_native_key_in_a_header() {
-        let fragment = format!("ghp_{}", "A".repeat(20));
-        let tail = format!("_{}A", "Z".repeat(15));
-        // The R1 input's head (`Q_`) plus heads of 1, 2, 3 and 8 characters
-        // before the fragment.
-        for prefix in ["aim_", "amk_", "ams_"] {
-            for head in ["Q_", "Q", "QQ", "QQQ", "QQQQQQQQ"] {
-                let input = format!("Authorization: Bearer {prefix}{head}{fragment}{tail}");
-                let out = s().scrub(&input);
-                assert_eq!(
-                    out, "Authorization: [REDACTED:bearer_token]",
-                    "{prefix} head {head:?}: {input:?} -> {out:?}"
-                );
-                let zwsp_run = "Z".repeat(15);
-                for leaked in [prefix, head, fragment.as_str(), zwsp_run.as_str()] {
-                    assert!(
-                        !out.contains(leaked),
-                        "{prefix} head {head:?}: {leaked:?} in {out:?}"
-                    );
-                }
-                // The router scrubs and then `Sanitized::new` scrubs again:
-                // the second pass must be a no-op, not a fresh fragment.
-                assert_eq!(s().scrub(&out), out, "second pass: {out:?}");
-            }
-        }
-        // Control: a lone own key in a header keeps the bearer label.
-        let lone = format!("ams_{}", "N".repeat(43));
-        assert_eq!(
-            s().scrub(&format!("Authorization: Bearer {lone}")),
-            "Authorization: [REDACTED:bearer_token]"
-        );
-    }
-
-    /// The two inputs the client's deferral could not protect: another
-    /// credential group redacted inside the same bearer value, and a
-    /// zero-width space that splits one value into two overlapping bearer
-    /// matches. On the server overlapping spans merge under the bearer
-    /// label, so the header value is redacted whole in both shapes; the second scrub is a no-op. The `ABCDEFGH` head is an
-    /// eight-character opaque string the server deliberately leaves alone.
-    #[test]
-    fn the_bearer_rule_covers_another_group_and_a_zwsp_split_inside_a_header() {
-        let own = format!("aim_{}A", "Z".repeat(42));
-        for (input, expected) in [
-            (
-                format!("Authorization: Bearer ghp_{}.{own}", "A".repeat(20)),
-                "Authorization: [REDACTED:bearer_token]",
-            ),
-            (
-                format!("Bearer ABCDEFGH\u{200b}Bearer {own}"),
-                "Bearer ABCDEFGH\u{200b}[REDACTED:bearer_token]",
-            ),
-        ] {
-            let out = s().scrub(&input);
-            assert_eq!(out, expected, "{input:?} -> {out:?}");
-            assert!(
-                !out.contains("aim_") && !out.contains(&own),
-                "{input:?}: a credential part survives in {out:?}"
-            );
-            // The router scrubs and then `Sanitized::new` scrubs again:
-            // the second pass must be a no-op, not a fresh fragment.
-            assert_eq!(s().scrub(&out), out, "second pass: {out:?}");
-        }
-        // Control: a lone own key in a header keeps the bearer label.
-        let lone = format!("ams_{}", "O".repeat(43));
-        assert_eq!(
-            s().scrub(&format!("Authorization: Bearer {lone}")),
-            "Authorization: [REDACTED:bearer_token]"
-        );
-    }
-
-    /// The R4 matrix on the server (BEARER_SUFFIX): a bearer value whose own
-    /// key is followed, inside the same value, by a separator and a tail the
-    /// credential span does not reach. The `bearer_token` span covers
-    /// the whole value and the merged span takes its label: no Z, Q or Y of
-    /// the synthetic key survives, and the second scrub is a no-op. The matrix mirrors the
-    /// client-side one — three own prefixes, heads of no, `QQQ.` and
-    /// `QQQQQQQQ.` characters before the separator, the four separators both
-    /// bearers accept, tails of seven and twenty-one Y characters, in plain
-    /// text, inside JSON and with a real U+200B inside the prefix.
-    #[test]
-    fn the_bearer_rule_covers_a_tail_after_the_credential_group_in_a_header() {
-        let body = format!("{}A", "Z".repeat(42));
-        for prefix in ["aim_", "amk_", "ams_"] {
-            for head in ["", "QQQ.", "QQQQQQQQ."] {
-                for sep in [".", "/", "+", "="] {
-                    for tail_len in [7, 21] {
-                        let tail = "Y".repeat(tail_len);
-                        let value = format!("{prefix}{body}{head}{sep}{tail}");
-                        let split_prefix = format!("{}\u{200b}{}", &prefix[..1], &prefix[1..]);
-                        for (context, input, expected) in [
-                            (
-                                "plain",
-                                format!("Authorization: Bearer {value}"),
-                                "Authorization: [REDACTED:bearer_token]",
-                            ),
-                            (
-                                "json",
-                                format!(
-                                    "{{\"out\": \"Authorization: Bearer {value}\", \"neighbor\": \"KEEP_NEIGHBOR\"}}"
-                                ),
-                                "{\"out\": \"Authorization: [REDACTED:bearer_token]\", \"neighbor\": \"KEEP_NEIGHBOR\"}",
-                            ),
-                            (
-                                "zwsp",
-                                format!(
-                                    "Authorization: Bearer {split_prefix}{body}{head}{sep}{tail}"
-                                ),
-                                "Authorization: [REDACTED:bearer_token]",
-                            ),
-                        ] {
-                            let out = s().scrub(&input);
-                            assert_eq!(
-                                out, expected,
-                                "{context} {prefix} head {head:?} {sep} tail {tail_len}: {input:?} -> {out:?}"
-                            );
-                            for leaked in ['Z', 'Q', 'Y'] {
-                                assert!(
-                                    !out.contains(leaked),
-                                    "{context} {prefix} head {head:?} {sep} tail {tail_len}: {leaked} survives in {out:?}"
-                                );
-                            }
-                            // The router scrubs and then `Sanitized::new`
-                            // scrubs again: the second pass must be a no-op.
-                            assert_eq!(s().scrub(&out), out, "second pass: {out:?}");
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /// A shell assignment whose single-quoted value has spaces goes whole,
-    /// whichever way its quotes are escaped, and its neighbours stay.
-    #[test]
-    fn a_single_quoted_password_with_spaces_is_redacted_whole() {
-        for value in [
-            "'duas palavras'",
-            "'duas palavras'colada",
-            r"'duas'\''s palavras'",
-            r#"'duas'"'"'s palavras'"#,
-            r#""duas palavras""#,
-        ] {
-            let out = s().scrub(&format!("USER_NAME=ana DB_PASSWORD={value} PORT=5432"));
-            // The closing quote stays, as it does for every quoted value.
-            let quote = value.chars().last().filter(|c| *c != 'a');
-            let quote = quote.map_or_else(String::new, String::from);
-            assert_eq!(
-                out,
-                format!("USER_NAME=ana [REDACTED:env_secret]{quote} PORT=5432"),
-                "{value}"
-            );
-        }
-        assert_eq!(
-            s().scrub("DB_HOST='duas palavras'"),
-            "DB_HOST='duas palavras'"
-        );
-    }
-
     /// Overlapping Tier-2 credential rules must merge their spans before
     /// rewriting so an inner match never injects `[` into a surrounding
     /// credential and leaves prefix/suffix bytes in clear (GHSA-m7mm-crc8-ffcq).
@@ -4811,7 +6102,7 @@ mod tests {
             BUILTIN_PATTERNS[CREDENTIAL_TIER_END - 1].1,
             "url_credentials"
         );
-        assert_eq!(BUILTIN_PATTERNS[CREDENTIAL_TIER_END].1, "auth_header");
+        assert_eq!(BUILTIN_PATTERNS[CREDENTIAL_TIER_END].1, "password");
 
         let s = s();
         let z19 = "Z".repeat(19);
@@ -4936,5 +6227,796 @@ mod tests {
             "token: [REDACTED:gitlab_token]"
         );
         assert_eq!(s.scrub("wordaim_short"), "wordaim_short");
+    }
+
+    #[test]
+    fn scrub_json_redacts_key_dependent_secrets_and_keeps_shape() {
+        let s = Sanitizer::builtin();
+        let input = serde_json::json!({
+            "password": "hunter2hunter2",
+            "nested": [{ "api_key": "abcdefgh12345678", "db_password": "correct-horse-battery" }],
+            "note": "hello world",
+            "count": 3,
+            "flag": true,
+            "short": { "token": "abc" },
+            "inline": "password=hunter2hunter2",
+        });
+        let out = s.scrub_json(input);
+        let text = out.to_string();
+        for secret in [
+            "hunter2hunter2",
+            "abcdefgh12345678",
+            "correct-horse-battery",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        assert!(
+            out["password"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("[REDACTED:"))
+        );
+        assert!(
+            out["nested"][0]["api_key"]
+                .as_str()
+                .is_some_and(|v| v.starts_with("[REDACTED:"))
+        );
+        // Controls: keys, ordinary text and non-string values survive.
+        assert_eq!(out["note"], "hello world");
+        assert_eq!(out["count"], 3);
+        assert_eq!(out["flag"], true);
+        assert_eq!(out["short"]["token"], "abc");
+        assert!(out["nested"][0].get("db_password").is_some());
+    }
+
+    /// The #3279 key-dependent rules reach a JSON value through its pair, and
+    /// every other entry keeps its value.
+    #[test]
+    fn scrub_json_applies_the_password_and_assignment_rules() {
+        let s = Sanitizer::builtin();
+        let out = s.scrub_json(serde_json::json!({
+            "password": "hunt3r",
+            "passphrase": "open sesame",
+            "DB_PASS": "FAKEfake0123",
+            "SECRET": "FAKEfake4567",
+            "pwd": "/home/u",
+            "note": "keep this text",
+        }));
+        for key in ["password", "passphrase", "DB_PASS", "SECRET"] {
+            assert!(
+                out[key]
+                    .as_str()
+                    .is_some_and(|v| v.starts_with("[REDACTED:")),
+                "{key}: {out}"
+            );
+        }
+        assert_eq!(out["pwd"], "/home/u");
+        assert_eq!(out["note"], "keep this text");
+    }
+
+    #[test]
+    fn scrub_json_redacts_the_rest_of_a_partly_redacted_value() {
+        let s = Sanitizer::builtin();
+        let mixed = concat!("hunter2-", "sk-FAKEfake0123456789abcdef");
+        for key in ["password", "db_password"] {
+            let out = s.scrub_json(serde_json::json!({ key: mixed }));
+            let value = out[key].as_str().unwrap();
+            assert!(!value.contains("hunter2"), "{key}: {value}");
+            assert!(value.starts_with("[REDACTED:"), "{key}: {value}");
+        }
+    }
+
+    #[test]
+    fn scrub_json_leaves_empty_values_empty() {
+        let s = Sanitizer::builtin();
+        let input = serde_json::json!({ "password": "", "db_password": "" });
+        assert_eq!(s.scrub_json(input.clone()), input);
+    }
+
+    #[test]
+    fn scrub_json_keeps_every_value_when_scrubbed_keys_collide() {
+        let s = Sanitizer::builtin();
+        let first = concat!("ghp_", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let second = concat!("ghp_", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let out = s.scrub_json(serde_json::json!({ first: "one", second: "two" }));
+        assert_eq!(
+            out,
+            serde_json::json!({
+                "[REDACTED:github_token]": "one",
+                "[REDACTED:github_token]#2": "two",
+            })
+        );
+    }
+
+    #[test]
+    fn scrub_json_scrubs_object_keys() {
+        let s = Sanitizer::builtin();
+        let key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let out = s.scrub_json(serde_json::json!({ key: "plain value" }));
+        let text = out.to_string();
+        assert!(!text.contains(key), "{text}");
+        // The key's own secret must not mark an innocent value.
+        assert!(text.contains("plain value"), "{text}");
+    }
+
+    /// Page paths (#3279): a credential in a name is refused, a name that
+    /// only resembles one is not. Each control was refused while the check
+    /// diffed `scrub` output.
+    #[test]
+    fn a_page_path_carries_a_credential_only_at_a_token_boundary() {
+        let s = Sanitizer::builtin();
+        let own_key = concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf");
+        let github = format!("ghp_{}", "c4n4ry".repeat(6));
+        let aws = concat!("AKIA", "FAKEFAKE01234567");
+        for leaky in [
+            format!("notes/{own_key}.md"),
+            format!("notes/{github}.md"),
+            format!("notes/key-{aws}.md"),
+            format!("notes/x.{own_key}.md"),
+            format!("x/MY_TOKEN={}.md", "abcdef123456"),
+            format!("{own_key}/notes.md"),
+            // A mid-word match must not hide a real key later in the word.
+            format!("notes/teams_{own_key}.md"),
+            format!("notes/claim_{own_key}.md"),
+            format!("notes/params_for_{own_key}.md"),
+            // A character the strip removes still separates the key.
+            format!("notes/x\u{202C}{own_key}.md"),
+            format!("notes/x\u{85}{own_key}.md"),
+            format!("notes/x\u{200B}{own_key}.md"),
+            // Rules with their own left anchor keep it.
+            format!("notes/key%3D{aws}.md"),
+            format!("notes/q%3D{}.md", concat!("sk-", "proj-FAKEfake01234567")),
+            format!("notes/v2{}.md", concat!("sk-", "FAKEfake0123456789ab")),
+        ] {
+            assert!(s.path_carries_credential(&leaky), "{leaky}");
+        }
+        for name in [
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/Claim_Handoff_Before_Starting_Work_In_Parallel_Sessions_Now.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+            "dotfiles/.ssh/config.md",
+            "notes/.kube/contexts.md",
+        ] {
+            assert!(!s.path_carries_credential(name), "{name}");
+        }
+        // Text keeps every rule as it was: the same names still redact there.
+        assert_ne!(
+            s.scrub("claim_handoff_before_starting_work_in_parallel_sessions"),
+            "claim_handoff_before_starting_work_in_parallel_sessions"
+        );
+        assert_ne!(s.scrub("/.ssh/config"), "/.ssh/config");
+        // The configured allowlist and extra patterns apply to paths too.
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"PROJ-[0-9]{6}".into()],
+            allowlist: vec!["c4n4ry".into()],
+        })
+        .unwrap();
+        assert!(custom.path_carries_credential("notes/PROJ-123456.md"));
+        assert!(!custom.path_carries_credential(&format!("notes/{github}.md")));
+    }
+
+    /// Issue #3304 item 1: removing a control character or ANSI escape between
+    /// a word and a key must still leave a matching boundary for anchored
+    /// rules, without reopening split-secret bypasses.
+    #[test]
+    fn stripped_control_character_acts_as_a_matching_boundary() {
+        let s = Sanitizer::builtin();
+        let sk = concat!("sk-", "FAKEfake0123456789ab");
+        let aws = concat!("AKIA", "FAKEFAKE01234567");
+        let hf = concat!("hf_", "FAKEfake0123456789abcdef012345");
+        let stripe_live = concat!("sk_live_", "FAKEfake0123456789");
+        let stripe_test = concat!("sk_test_", "FAKEfake0123456789");
+        let sendgrid = concat!(
+            "SG.",
+            "FAKEfake01234567",
+            ".",
+            "FAKEfake0123456789abcdef0123456789"
+        );
+        let vault = concat!("hvs.", "FAKEfake0123456789abcdef0123");
+        let databricks = format!("dapi{}", "01234567".repeat(4));
+        let hex32 = "0123456789abcdef0123456789abcdef";
+        let tg = concat!("123456789:", "AAFAKEfake0123456789abcdef012345678");
+
+        for (input, secret, expected) in [
+            (format!("word\u{202c}{sk}"), sk, "word[REDACTED:api_key]"),
+            (format!("word\x1b[31m{aws}"), aws, "word[REDACTED:aws_key]"),
+            (format!("{aws}\x1b[0mword"), aws, "[REDACTED:aws_key]word"),
+            (
+                "word\u{85}DB_PASS=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                "word\u{202c}SMTP_PWD=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                "word\u{0}SECRET=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                format!("word\u{202c}{hf}"),
+                hf,
+                "word[REDACTED:huggingface_token]",
+            ),
+            (
+                format!("word\u{7}{stripe_live}"),
+                stripe_live,
+                "word[REDACTED:stripe_key]",
+            ),
+            (
+                format!("word\u{7}{stripe_test}"),
+                stripe_test,
+                "word[REDACTED:stripe_key]",
+            ),
+            (
+                format!("word\u{202e}{sendgrid}"),
+                sendgrid,
+                "word[REDACTED:sendgrid_key]",
+            ),
+            (
+                format!("word\u{7}{vault}"),
+                vault,
+                "word[REDACTED:vault_token]",
+            ),
+            (
+                format!("word\u{7}{databricks}"),
+                databricks.as_str(),
+                "word[REDACTED:databricks_token]",
+            ),
+            (
+                format!("word\u{202c}token={hex32}"),
+                hex32,
+                "word[REDACTED:auth_header]",
+            ),
+            (
+                "word\u{202c}MY_KEY_ID=fake0000fake0000".into(),
+                "fake0000fake0000",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                format!("word\u{202c}{tg}\x1b[0mTAIL"),
+                tg,
+                "word[REDACTED:telegram_token]",
+            ),
+            (
+                "word\u{202c}123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11\x1b[0mword".into(),
+                "ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+                "word[REDACTED:telegram_token]word",
+            ),
+            // Stripped character before a key AND another stripped character
+            // inside the same key must neither bypass nor leak the tail.
+            (
+                concat!("word\x1b[31msk-", "\x1b[0mFAKEfake0123456789ab").into(),
+                "FAKEfake0123456789ab",
+                "word[REDACTED:api_key]",
+            ),
+            (
+                concat!("word\x1b[31msk-", "FAKEfake0123456789\x1b[0mSECRET_TAIL").into(),
+                "SECRET_TAIL",
+                "word[REDACTED:api_key]",
+            ),
+            (
+                "word\x1b[31mAKIA\x1b[0mFAKEFAKE01234567".into(),
+                "FAKEFAKE01234567",
+                "word[REDACTED:aws_key]",
+            ),
+            (
+                "word\x1b[31mAKIA\x1b[0mFAKEFAKE01234567\x1b[0mword".into(),
+                "FAKEFAKE01234567",
+                "word[REDACTED:aws_key]word",
+            ),
+            (
+                "word\x1b[31mDB_\x1b[0mPASS=hunter22".into(),
+                "hunter22",
+                "word[REDACTED:env_secret]",
+            ),
+            (
+                "word\x1b[31mtoken=0123456789abcdef\x1b[0m0123456789abcdef".into(),
+                "0123456789abcdef",
+                "word[REDACTED:auth_header]",
+            ),
+            (
+                "FOO\x1b[31mSECRET=hunter22".into(),
+                "hunter22",
+                "FOO[REDACTED:env_secret]",
+            ),
+            (
+                "中文\x1b[31mpassword=\"hunter22\"".into(),
+                "hunter22",
+                "中文[REDACTED:auth_header]\"",
+            ),
+            (
+                "中文\x1b[31mMY_KEY=hunter22".into(),
+                "hunter22",
+                "中文[REDACTED:env_secret]",
+            ),
+            (
+                "123\x1b[31mMY_KEY=hunter22".into(),
+                "hunter22",
+                "123[REDACTED:env_secret]",
+            ),
+            (
+                "2026\x1b[31mDB_SECRET=hunter22".into(),
+                "hunter22",
+                "2026[REDACTED:env_secret]",
+            ),
+            (
+                "_foo\x1b[31mMY_TOKEN=hunter22".into(),
+                "hunter22",
+                "_foo[REDACTED:env_secret]",
+            ),
+            (
+                "word\x1b[31m--password hunter22".into(),
+                "hunter22",
+                "word--password [REDACTED:cli_password]",
+            ),
+            (
+                "cmd\u{b}--password hunter22".into(),
+                "hunter22",
+                "cmd--password [REDACTED:cli_password]",
+            ),
+            (
+                "password=\"hunt3r\"\x1b[0mword".into(),
+                "hunt3r",
+                "password=\"[REDACTED:password]\"word",
+            ),
+            (
+                "password=\"\x1b[31mhunt3r\"\x1b[0mword".into(),
+                "hunt3r",
+                "password=\"[REDACTED:password]\"word",
+            ),
+            (
+                "\"password\": \"\x1b[31mhunt3r\"\x1b[0mword".into(),
+                "hunt3r",
+                "\"password\": \"[REDACTED:password]\"word",
+            ),
+            (
+                format!("word\u{202c}{tg}\x1b[0m中文"),
+                tg,
+                "word[REDACTED:telegram_token]中文",
+            ),
+            // Tier-2 rewrite shifts offsets before Tier-3 runs.
+            (
+                format!("first\x1b[31m{sk} second\x1b[31mDB_PASS=hunter22"),
+                "hunter22",
+                "first[REDACTED:api_key] second[REDACTED:env_secret]",
+            ),
+            // Stripped char before key plus surviving invisible char inside it.
+            (
+                concat!("word\x1b[31msk-", "\u{200b}FAKEfake0123456789ab").into(),
+                "FAKEfake0123456789ab",
+                "word[REDACTED:api_key]",
+            ),
+            // Non-ASCII word char before stripped boundary.
+            (format!("中文\u{202c}{aws}"), aws, "中文[REDACTED:aws_key]"),
+            // Stripped boundary paired with a JSON-escaped prefix character.
+            (
+                r#"{"out":"word\u{202c}s\u006b-FAKEfake0123456789ab"}"#
+                    .replace(r"\u{202c}", "\u{202c}"),
+                "FAKEfake0123456789ab",
+                r#"{"out":"word[REDACTED:api_key]"}"#,
+            ),
+        ] {
+            let out = s.scrub(&input);
+            assert!(!out.contains(secret), "{input:?} -> {out:?}");
+            assert_eq!(out, expected, "{input:?}");
+            assert_eq!(s.scrub(&out), out, "idempotent: {input:?}");
+        }
+
+        // Split-secret bypasses across stripped control chars remain redacted whole.
+        for (input, secret) in [
+            (
+                concat!("sk-", "\x1b[31mFAKEfake0123456789ab"),
+                "FAKEfake0123456789ab",
+            ),
+            ("AKIA\u{202c}FAKEFAKE01234567", "FAKEFAKE01234567"),
+            ("DB_\u{0}PASS=hunter22", "hunter22"),
+            (
+                concat!("ghp_", "\u{202c}FAKEfake0123456789FAKEfake01"),
+                "FAKEfake0123456789",
+            ),
+        ] {
+            let out = s.scrub(input);
+            assert!(
+                out.starts_with("[REDACTED:") && !out.contains(secret),
+                "split key must still redact whole: {input:?} -> {out:?}"
+            );
+        }
+
+        // Negative controls: ordinary words without removed chars, placeholders,
+        // function calls, env refs, trailing whitespace, and allowlist entries.
+        for (input, expected) in [
+            ("ASIAPACIFICREGION", "ASIAPACIFICREGION"),
+            ("FOOAKIAFAKEFAKE01234567", "FOOAKIAFAKEFAKE01234567"),
+            (
+                "FOOAKIAFAKEFAKE01234567\x1b[0mword",
+                "FOOAKIAFAKEFAKE01234567word",
+            ),
+            ("task-0123456789abcdef0123", "task-0123456789abcdef0123"),
+            ("disk-0123456789abcdef0123", "disk-0123456789abcdef0123"),
+            ("red \x1b[31mtext\x1b[0m", "red text"),
+            ("password=\"\x1b[31mtrue\x1b[0m\"", "password=\"true\""),
+            (
+                "password=\"f\x1b[0ma\x1b[0ml\x1b[0ms\x1b[0me\"",
+                "password=\"false\"",
+            ),
+            ("password=\"s\x1b[0mt\x1b[0mring\"", "password=\"string\""),
+            ("DB_PASS=tr\x1b[31mue", "DB_PASS=true"),
+            ("DB_PASS=12\x1b[0m345", "DB_PASS=12345"),
+            ("DB_PASS=a\x1b[0mb\x1b[0mcd", "DB_PASS=abcd"),
+            ("api-key=\"123\x1b[0m4567\"", "api-key=\"1234567\""),
+            ("FIRST_PASS = \x1b[31mauto()", "FIRST_PASS = auto()"),
+            ("DB_PASS = \x1b[31m$DB_PASS", "DB_PASS = $DB_PASS"),
+            ("DB_PASS=hunter22\x1b[0m next", "[REDACTED:env_secret] next"),
+        ] {
+            let out = s.scrub(input);
+            assert_eq!(out, expected, "{input:?}");
+        }
+
+        let allowed = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["my_safe_value".into()],
+        })
+        .unwrap();
+        assert_eq!(
+            allowed.scrub("DB_PASS=my_\x1b[31msafe_value"),
+            "DB_PASS=my_safe_value"
+        );
+
+        // Linear-time adversarial boundary inputs (thousands of stripped
+        // escapes inside repetitive runs) must complete quickly without
+        // quadratic blowup.
+        let allow_sk = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["xsk".into()],
+        })
+        .unwrap();
+        let start = std::time::Instant::now();
+        for (san, payload) in [
+            (&s, "1\x1b[0m".repeat(2000)),
+            (&s, format!("123456:{}", "a\x1b[0m".repeat(2000))),
+            (&s, "x\x1b[0mcurl ".repeat(2000)),
+            (&s, "A\x1b[0m".repeat(2000)),
+            (
+                &s,
+                format!(
+                    "See {}\n{}",
+                    concat!("-----BEGIN ", "PRIVATE KEY-----"),
+                    "!a\x1b[0m".repeat(2000)
+                ),
+            ),
+            (&s, "a\"\x1b[0m".repeat(2000)),
+            (&allow_sk, "x\x1b[0msk-".repeat(2000)),
+        ] {
+            let _ = san.scrub(&payload);
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "boundary scrub regressed to super-linear time: {:?}",
+            start.elapsed()
+        );
+    }
+
+    /// One long line full of stripped boundaries must not make the quoted
+    /// `password` or truncated `private_key` boundary pass search back to the
+    /// line start or the key header at every boundary. Before the fix both
+    /// were quadratic (about 2.5 s and 4 s per MiB in a release build). Wall
+    /// time is too noisy to bound alone, so this compares growth: sixteen times
+    /// the input may take about sixteen times as long, not 256 (measured
+    /// in a debug build: 16 to 19 after the fix, 46 to 99 before it).
+    #[test]
+    fn boundary_scrub_is_linear_on_one_long_line() {
+        let s = Sanitizer::builtin();
+        // A JSON-escaped line break, a key-body line, then a stripped escape
+        // glued to a non-base64 character: a boundary on every line.
+        let body_line = concat!(r"\nAAAAAAAAAAAAAAAAAAAA", "\x1b[0m_");
+        let shapes: [(&str, &str); 3] = [
+            ("", "a\"\x1b[0m"),
+            (concat!("-----BEGIN ", "PRIVATE KEY-----"), body_line),
+            ("-----BEGIN CERT----- ", body_line),
+        ];
+        let time = |head: &str, unit: &str, bytes: usize, runs: usize| {
+            let payload = format!("{head}{}", unit.repeat(bytes / unit.len()));
+            (0..runs)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    let _ = s.scrub(&payload);
+                    start.elapsed()
+                })
+                .min()
+                .unwrap_or_default()
+        };
+        for (head, unit) in shapes {
+            let small = time(head, unit, 32 * 1024, 3);
+            let large = time(head, unit, 512 * 1024, 1);
+            assert!(
+                large < small * 32,
+                "boundary scrub grew super-linearly for {unit:?}: {small:?} -> {large:?}"
+            );
+        }
+    }
+
+    /// Issue #3304 item 2: only the ai-memory own-key rule needs the path
+    /// token-boundary requirement; other unanchored rules refuse keys glued
+    /// after a letter or digit just like `scrub()` redacts them.
+    #[test]
+    fn path_boundary_applies_only_to_own_key_rule() {
+        let s = Sanitizer::builtin();
+        let ghp = format!("ghp_{}", "c4n4ry".repeat(6));
+        let gh_pat = format!("github_pat_{}", "FAKEfake01234567890123");
+        let aiza = concat!("AIza", "SyFAKEfake0123456789abcdef012345");
+        let npm = format!("npm_{}", "FAKEfake0123456789".repeat(2));
+        let slack = concat!("xoxb-", "1234567890-abcdef1234");
+        let google_oauth = concat!("1//", "0gFAKEfake0123456789abcdef");
+
+        for leaky in [
+            format!("notes/v2{ghp}.md"),
+            format!("notes/x{ghp}.md"),
+            format!("notes/v2{gh_pat}.md"),
+            format!("notes/x{aiza}.md"),
+            format!("notes/v2{npm}.md"),
+            format!("notes/v2{slack}.md"),
+            format!("notes/x{google_oauth}.md"),
+            "notes/v2OPENAI_API_KEY=FAKEfake0123456789.md".into(),
+        ] {
+            assert!(
+                s.path_carries_credential(&leaky),
+                "glued key must be refused like text scrub redacts it: {leaky}"
+            );
+        }
+
+        let custom = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![r"PROJ-[0-9]{6}".into()],
+            allowlist: vec![],
+        })
+        .unwrap();
+        assert!(custom.path_carries_credential("notes/v2PROJ-123456.md"));
+
+        // Negative controls: own-key mid-word snake_case names stay admitted.
+        for name in [
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/Claim_Handoff_Before_Starting_Work_In_Parallel_Sessions_Now.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+        ] {
+            assert!(!s.path_carries_credential(name), "{name}");
+        }
+    }
+
+    /// Issue #3304 item 3: a greedy lowercase word-slug exemption must not
+    /// swallow the prefix of a following real credential and hide it.
+    #[test]
+    fn greedy_word_slug_exemption_does_not_hide_a_following_key() {
+        let s = Sanitizer::builtin();
+        let ghp_real = concat!("ghp_", "01234567890123456789");
+        let npm_real = concat!("npm_", "012345678901234567890123456789012345");
+        let whsec_real = concat!("whsec_", "012345678901234567890123");
+        let hvs_real = concat!("hvs.", "012345678901234567890123");
+        for leaky in [
+            format!("notes/ghp_{}{ghp_real}.md", "a".repeat(20)),
+            format!("notes/gho_{}{ghp_real}.md", "a".repeat(20)),
+            format!("notes/npm_{}{npm_real}.md", "a".repeat(36)),
+            format!("notes/whsec_{}{whsec_real}.md", "a".repeat(24)),
+            format!("notes/hvs.{}-{hvs_real}.md", "a".repeat(24)),
+            // Two chained word slugs before a real key.
+            format!(
+                "notes/ghp_{}ghp_{}{ghp_real}.md",
+                "a".repeat(20),
+                "b".repeat(20)
+            ),
+        ] {
+            assert!(
+                s.path_carries_credential(&leaky),
+                "word-slug exemption must not hide following key: {leaky}"
+            );
+        }
+
+        // Negative controls: lowercase word slugs with no real key stay admitted.
+        for clean in [
+            format!("notes/ghp_{}.md", "a".repeat(20)),
+            format!("notes/ghp_{}ghp_{}.md", "a".repeat(20), "b".repeat(20)),
+            format!("notes/hvs.{}-hvs.{}.md", "a".repeat(24), "b".repeat(24)),
+            "notes/sk-learn-pipeline-tuning.md".into(),
+        ] {
+            assert!(!s.path_carries_credential(&clean), "{clean}");
+        }
+
+        // An allowlisted token whose match stops before a following key's
+        // prefix must not hide that unallowlisted real key.
+        let allowed = Sanitizer::new(&SanitizeConfig {
+            extra_patterns: vec![],
+            allowlist: vec!["c4n4ry".into()],
+        })
+        .unwrap();
+        assert!(
+            allowed.path_carries_credential(&format!(
+                "notes/ghp_c4n4ry{}{ghp_real}.md",
+                "a".repeat(14)
+            ))
+        );
+        assert!(
+            !allowed.path_carries_credential(&format!("notes/ghp_c4n4ry{}.md", "a".repeat(14)))
+        );
+    }
+
+    /// Issue #3304 item 4: `path_carries_credential` checks the JSON-escape
+    /// view so an escaped key in a raw bootstrap path is caught before durable
+    /// progress is stored.
+    #[test]
+    fn path_carries_credential_checks_json_escaped_paths() {
+        let s = Sanitizer::builtin();
+        let sk_fake = concat!("sk-", "FAKEfake0123456789ab");
+        let hf_real = concat!("hf_", "012345678901234567890123456789");
+        let hvs_real = concat!("hvs.", "012345678901234567890123");
+        for leaky in [
+            format!(
+                r"concepts/a\u0069m_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            r"concepts/sk\u002dFAKEfake0123456789ab.md".into(),
+            r"concepts/ghp\u005f01234567890123456789.md".into(),
+            r"concepts/DB_PASS\u003dhunter22.md".into(),
+            format!(
+                r"concepts/x\u200ba\u0069m_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            format!(
+                "concepts/a\\u0069\u{202c}m_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            // ANSI CSI sequences (ending in letter `m`) and stripped + invisible
+            // combinations must still act as boundaries in page paths.
+            "notes/word\x1b[31mAKIAFAKEFAKE01234567.md".into(),
+            format!("notes/word\x1b[31m{sk_fake}.md"),
+            "notes/word\x1b[31mDB_PASS=hunter22.md".into(),
+            format!(
+                "notes/word\x1b[31maim_{}.md",
+                "FAKEfake0123456789FAKEfake0123456789FAKEf"
+            ),
+            "notes/word\x1b[31ms\\u006b-FAKEfake0123456789ab.md".into(),
+            concat!("notes/word\u{202c}sk-", "\u{200b}FAKEfake0123456789ab.md").into(),
+            // A literal escape before a key split by an invisible character:
+            // decoding glues the key to `A`, so only the undecoded
+            // invisible-free view sees it.
+            concat!(r"notes/\u0041sk", "\u{200b}-FAKEfake0123456789ab.md").into(),
+            // JSON-escaped control characters splitting a key.
+            r"concepts/ghp_\u000001234567890123456789.md".into(),
+            r"concepts/AKIA\u001b[31mFAKEFAKE01234567.md".into(),
+            // Stripped control before a lowercase word slug AND before a
+            // following real key on the same left-anchored rule.
+            format!(
+                "notes/word\x1b[31mhf_{}\x1b[31m{hf_real}.md",
+                "a".repeat(30)
+            ),
+            format!(
+                "notes/word\x1b[31mhvs.{}\x1b[31m{hvs_real}.md",
+                "a".repeat(24)
+            ),
+        ] {
+            assert!(
+                s.path_carries_credential(&leaky),
+                "JSON-escaped credential path must be refused: {leaky}"
+            );
+        }
+
+        // Negative controls: escaped ordinary names stay admitted.
+        for clean in [
+            r"concepts/claim\u005fhandoff_before_starting_work_in_parallel_sessions.md",
+            r"notes/sk\u002dlearn-pipeline-tuning.md",
+            "notes/word\x1b[31msk-learn-pipeline-tuning.md",
+        ] {
+            assert!(!s.path_carries_credential(clean), "{clean}");
+        }
+    }
+
+    // Ported from the fork's sanitize tests: native-key cases the upstream
+    // suite does not name. They run against the upstream patterns.
+    /// A credential shaped like the real ones: the prefix plus 43 base64url
+    /// characters. Obviously fake, and built at run time so it is not a literal.
+    fn native_key(prefix: &str) -> String {
+        format!("{prefix}FAKEfake-FAKEfake_FAKEfakeFAKEfakeFAKEfake0")
+    }
+
+    #[test]
+    fn ported_scrubs_native_keys_in_every_position() {
+        for prefix in ["aim_", "amk_", "ams_"] {
+            let key = native_key(prefix);
+            for (shape, text) in [
+                (
+                    "const TOKEN",
+                    format!("const TOKEN: string | null = \"{key}\";"),
+                ),
+                ("bare", format!("the key is {key} for now")),
+                ("json", format!("{{\"token\":\"{key}\",\"other\":1}}")),
+                ("line end", format!("first line\ntoken {key}\nlast line")),
+                ("text end", format!("token {key}")),
+                ("cli flag", format!("--auth-token {key} --next")),
+            ] {
+                let out = s().scrub(&text);
+                assert!(
+                    out.contains("[REDACTED:ai_memory_key]"),
+                    "{prefix} {shape}: {out}"
+                );
+                assert!(!out.contains("FAKEfake"), "{prefix} {shape}: {out}");
+                assert!(!out.contains(prefix), "{prefix} {shape}: {out}");
+            }
+        }
+    }
+
+    #[test]
+    fn ported_native_key_redaction_keeps_the_surrounding_text() {
+        let key = native_key("aim_");
+        assert_eq!(
+            s().scrub(&format!("const TOKEN: string | null = \"{key}\";")),
+            "const TOKEN: string | null = \"[REDACTED:ai_memory_key]\";"
+        );
+    }
+
+    #[test]
+    fn ported_native_key_ending_in_a_url_safe_symbol_leaves_nothing_behind() {
+        for tail in ["-", "_", "--"] {
+            let key = format!("{}{tail}", native_key("aim_"));
+            assert_eq!(
+                s().scrub(&format!("key {key} end")),
+                "key [REDACTED:ai_memory_key] end"
+            );
+        }
+    }
+
+    #[test]
+    fn ported_native_key_split_by_an_invisible_character_is_redacted() {
+        let key = native_key("aim_");
+        let (head, tail) = key.split_at(10);
+        let out = s().scrub(&format!("key {head}\u{200b}{tail}"));
+        assert_eq!(out, "key [REDACTED:ai_memory_key]");
+    }
+
+    #[test]
+    fn ported_identifiers_and_prose_with_a_native_prefix_survive() {
+        for keep in [
+            "claim_session_consolidation_jobs",
+            "ams_session_token_hash",
+            "reclaim_session_consolidation_jobs_now",
+            "SELECT claim_session_consolidation_jobs(ams_session_token_hash)",
+            "the aim_ prefix marks a native key, amk_ an external one, ams_ a session",
+            "aim_assist and aim_low are short names",
+            "AIM_SESSION_TOKEN_HASH_COLUMN_NAME_V2",
+            "xaim_FAKEfake-FAKEfake_FAKEfakeFAKEfake",
+        ] {
+            assert_eq!(s().scrub(keep), keep);
+        }
+    }
+
+    #[test]
+    fn ported_native_key_glued_to_a_unicode_word_is_redacted() {
+        let marker = "[REDACTED:ai_memory_key]";
+        for input in [
+            format!("\u{e9}{}", native_key("aim_")),
+            format!("\u{65e5}\u{672c}{}", native_key("amk_")),
+        ] {
+            let out = s().scrub(&input);
+            assert!(
+                out.contains(marker) && !out.contains("FAKEfake"),
+                "{input:?} -> {out:?}"
+            );
+            assert_eq!(s().scrub(&out), out, "{input:?} must be a no-op twice");
+        }
+    }
+
+    #[test]
+    fn ported_raw_esc_code_before_a_native_key_is_still_redacted() {
+        let key = native_key("aim_");
+        for prefix in ["\u{1b}[32m", "\u{1b}[0m", "\u{1b}"] {
+            let out = s().scrub(&format!("{prefix}{key}"));
+            assert_eq!(out, "[REDACTED:ai_memory_key]", "{prefix:?} -> {out:?}");
+            assert_eq!(s().scrub(&out), out, "second pass: {prefix:?}");
+        }
     }
 }

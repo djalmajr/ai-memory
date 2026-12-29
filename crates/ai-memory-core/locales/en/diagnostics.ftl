@@ -77,6 +77,7 @@ diag-hook-item-was-not-durably-stored-keeping = hook item { $index } was not dur
 diag-hook-processing-failed-at-item-keeping-transcript = hook processing failed at item { $index }; keeping transcript for retry
 diag-reading-the-transcript = reading the { $value0 } transcript
 diag-native-transcript-range-no-longer-matches-its = native transcript range no longer matches its exact ordered semantic identity
+diag-native-transcript-pagination-did-not-advance-its = native transcript pagination did not advance its cursor
 diag-building-the-hook-url-for-backfill = building the hook URL for backfill
 diag-one-sanitized-hook-item-exceeds-the-recovery = one sanitized hook item exceeds the recovery request byte limit
 diag-replaying-transcript-events-through-hook-batch = replaying transcript events through /hook/batch
@@ -91,6 +92,7 @@ diag-opencode-config-path-has-no-parent-directory = OpenCode config path has no 
 diag-inspecting = inspecting { $value0 }
 diag-refusing-to-archive-bytes-exceeds-the-per = refusing to archive { $value0 }: { $value1 } bytes exceeds the per-asset limit of { $value2 }
 diag-refusing-to-archive-stored-size-exceeds-the-per = refusing to archive { $value0 }: stored size of { $size } bytes exceeds the per-asset limit of { $max_asset_bytes }
+diag-agent-backup-nonportable-name = cannot archive { $value0 }. Use UTF-8 names without backslashes.
 diag-agent-backup-would-exceed-entries-including-manifest = agent backup would exceed { $max_archive_entries } entries including manifest.json. Select fewer assets with --agents or --scope.
 diag-agent-backup-exceeds-the-restore-payload-limit = agent backup exceeds the restore payload limit. Select fewer assets with --agents or --scope.
 diag-backup-manifest-exceeds-the-byte-limit = backup manifest exceeds the { $max_manifest_bytes } byte limit. Select fewer assets with --agents or --scope.
@@ -177,7 +179,7 @@ diag-could-not-locate-for-omp = could not locate $HOME for ~/.omp
 diag-could-not-locate-for-pi-agent-extensions = could not locate $HOME for ~/.pi/agent/extensions
 diag-could-not-locate-for-kimi-code-config = could not locate $HOME for ~/.kimi-code/config.toml
 diag-could-not-locate-for-kiro = could not locate $HOME for ~/.kiro
-diag-could-not-persist-the-hook-auth-token = could not persist the hook auth token under { $value0 }; refusing to embed it in the project-local .claude/settings.local.json instead. Install with a writable host data dir (e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for the docker wrapper) or a native `ai-memory` binary, or use `--scope global`
+diag-could-not-persist-the-hook-auth-token = could not persist the hook auth token under { $value0 }; refusing to embed it in the project-local { $value1 } instead. Install with a writable host data dir (e.g. `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` for the docker wrapper) or a native `ai-memory` binary, or use `--scope global`
 diag-creating-data-dir = creating data dir { $value0 }
 diag-as-user-requires-auth-token-issue-one = --as-user '{ $user }' requires --auth-token (issue one with `ai-memory api-key add --username { $user } --label <label>`)
 diag-is-not-auto-wired-by-ai-memory = { $value0 } is not auto-wired by `ai-memory run`

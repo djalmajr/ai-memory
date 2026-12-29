@@ -35,8 +35,8 @@ CASES = [
     {
         "name": "advance-usage-before-enqueue", "file": "crates/ai-memory-cli/src/commands/hook.rs",
         "start": "        if !antigravity_turn_only {", "end": "        if let Some(prompts) = antigravity_prompts",
-        "before": "let queued = hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))",
-        "after": "let queued = { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }",
+        "before": "let queued = match hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy))",
+        "after": "let queued = match { if let Some(batch) = live_batch.take() { batch.commit(); } hook_spool::enqueue_with_config(&spool, &entry, Some(&spool_policy)) }",
         "command": ["cargo", "test", "-p", "ai-memory-cli", "--test", "suite", "native_hook_recovers_a_response_backlog_and_does_not_advance_on_spool_failure"],
     },
     {
@@ -103,26 +103,27 @@ CASES = [
     },
     {
         # The mailbox write check of `editable_message` is now backed by the
-        # transaction recheck of `begin_message_edit_with_authority`, which
-        # refuses with the same 403; a mutant of the preflight alone is
-        # equivalent at the HTTP boundary. Guard the transaction layer instead,
-        # through the race test that revokes the grant after admission.
-        "name": "edit-mail-with-read-only-mailbox", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn begin_message_edit_with_authority(", "end": "pub(crate) fn finish_message_edit_with_authority(",
-        "before": "crate::project_authz::authorize_page_write(&tx, *to_workspace_id, *to_project_id, authority)?;",
-        "after": "let _ = authority;",
+        # transaction recheck of `WriterHandle::for_caller`: `WriteGate::admits`
+        # re-resolves the recipient (and origin) grant inside the writer
+        # transaction; a mutant of the preflight alone is equivalent at the
+        # HTTP boundary. Guard the transaction layer instead, through the
+        # race test that revokes the grant after admission.
+        "name": "edit-mail-with-read-only-mailbox", "file": "crates/ai-memory-store/src/writer.rs",
+        "start": "    fn admits(&self, conn: &Connection) -> Result<(), &'static str> {", "end": "struct WriterInner {",
+        "before": "                )) => return Err(reason),",
+        "after": "                )) => { let _ = reason; }",
         "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "web_begin_edit_rechecks_revoked_grant_without_holding"],
     },
     {
-        "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "fn authorize_message_edit_origin(", "end": "pub(crate) fn begin_message_edit_with_authority(",
-        "before": "crate::project_authz::authorize_page_write(\n            tx,\n            from_workspace_id,\n            from_project_id,\n            authority,\n        )?;",
-        "after": "let _ = (authority, from_workspace_id, from_project_id);",
-        "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "web_begin_edit_rechecks_revoked_source_grant_without_holding"],
+        "name": "edit-mail-with-read-only-sender", "file": "crates/ai-memory-web/src/routes/inbox.rs",
+        "start": "async fn editable_message(", "end": "/// Take a queued message",
+        "before": "message.origin.from_project_id,\n        writer.caller,\n        ProjectAccess::Write",
+        "after": "message.origin.from_project_id,\n        writer.caller,\n        ProjectAccess::Read",
+        "command": ["cargo", "test", "-p", "ai-memory-web", "--lib", "operations_edit_needs_write_access_to_the_sender_project_too"],
     },
     {
         "name": "hold-foreign-mail-for-editing", "file": "crates/ai-memory-store/src/ops.rs",
-        "start": "pub(crate) fn begin_message_edit_with_authority(", "end": "/// Put an `editing` message",
+        "start": "pub fn begin_message_edit(", "end": "/// Put an `editing` message",
         "before": "to_workspace_id = :ws AND to_project_id = :proj",
         "after": ":ws IS NOT NULL AND :proj IS NOT NULL",
         "command": ["cargo", "test", "-p", "ai-memory-store", "--lib", "a_message_being_edited_leaves_the_queue_until_it_is_saved"],

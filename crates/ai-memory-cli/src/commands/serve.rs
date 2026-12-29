@@ -1952,6 +1952,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
         .with_auto_improve_review_config(auto_improve_review_config_from_settings(
             &config.auto_improve,
             config.consolidation.output_language.clone(),
+            sanitizer.clone(),
         ))
         .with_active_project(active_project.clone())
         .with_sanitizer(sanitizer.clone())
@@ -2297,6 +2298,7 @@ pub async fn run(config: &Config, args: ServeArgs) -> Result<()> {
                     auto_improve_review_config: auto_improve_review_config_from_settings(
                         &config.auto_improve,
                         config.consolidation.output_language.clone(),
+                        wiki.sanitizer().clone(),
                     ),
                     embedder: embedder.clone(),
                     provider_health: provider_health.clone(),
@@ -3338,6 +3340,7 @@ async fn start_maintenance_scheduler(
             review: auto_improve_review_config_from_settings(
                 &auto_improve,
                 output_language.clone(),
+                wiki.sanitizer().clone(),
             ),
             require_approval: auto_improve.require_approval,
             require_approval_prefixes: auto_improve.require_approval_prefixes.clone(),
@@ -4211,6 +4214,7 @@ async fn run_scheduled_embedding_backfill_tick_with_cancel(
 fn auto_improve_review_config_from_settings(
     settings: &AutoImproveSettings,
     output_language: Option<String>,
+    sanitizer: Sanitizer,
 ) -> AutoImproveReviewConfig {
     AutoImproveReviewConfig {
         min_observations: settings.min_observations,
@@ -4243,6 +4247,7 @@ fn auto_improve_review_config_from_settings(
             targets: settings.eval.targets.clone(),
             min_delta: settings.eval.min_delta,
         },
+        sanitizer,
         output_language,
     }
 }
@@ -8980,20 +8985,19 @@ mod tests {
             Arc::new(SuccessfulConsolidationLlm)
         };
         let (cancel, worker) = start_worker(&store, recovered_route, cooldown);
-        tokio::time::timeout(TEST_REAL_DEADLINE, async {
-            while store
-                .reader
-                .session_consolidation_queue()
-                .await
-                .unwrap()
-                .completed
-                < 4
-            {
-                completed.notified().await;
-            }
-        })
-        .await
-        .expect("real queued work should drain after recovery");
+        // The worker completes these jobs serially. Bound each wait for
+        // progress and read the durable count because Notify can coalesce signals.
+        while store
+            .reader
+            .session_consolidation_queue()
+            .await
+            .unwrap()
+            .completed
+            < 4
+        {
+            wait_for_worker_settled(&completed, "real queued work should drain after recovery")
+                .await;
+        }
         cancel.cancel();
         worker.await.unwrap();
         for (session, attempts) in [(first, 2), (second, 2), (third, 1), (fourth, 1)] {
@@ -9423,7 +9427,7 @@ mod tests {
         let both = [primary.clone(), reserve];
         assert_eq!(sessions_through_providers(&both).await, waiting);
         for calls in [&primary_calls, &reserve_calls] {
-            assert_eq!(calls.load(Ordering::SeqCst), 1, "then its circuit is open");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "once for each session");
         }
 
         // Nothing can listen on port 0, so the connection fails at once: the
@@ -9436,7 +9440,8 @@ mod tests {
         let (late, late_calls) = changing_gateway(502, 503, NO_BACKEND).await;
         let unreachable = ["http://127.0.0.1:0/v1".to_owned(), late];
         assert_eq!(sessions_through_providers(&unreachable).await, waiting);
-        assert_eq!(late_calls.load(Ordering::SeqCst), 2);
+        // Twice for the first session, and once more for the second.
+        assert_eq!(late_calls.load(Ordering::SeqCst), 3);
 
         // Alone, a provider that rejects the request ends the session at once.
         let (rejecting, _) = refusing_gateway(400, "{}").await;
@@ -9676,7 +9681,10 @@ mod tests {
         }
         assert_eq!(test_job_row(&store, session).0, "failed");
         assert_eq!(reserve_calls.load(Ordering::SeqCst), asked);
-        assert_eq!(primary_calls.load(Ordering::SeqCst), 1, "its circuit held");
+        // Each wait outlasts the primary's circuit, so an attempt that asks
+        // anyone asks the primary once: the circuit holds until the next one.
+        let probes = if asked_again { last as usize } else { 1 };
+        assert_eq!(primary_calls.load(Ordering::SeqCst), probes);
         stop_test_worker(cancel, worker).await;
     }
 

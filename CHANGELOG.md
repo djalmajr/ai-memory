@@ -512,9 +512,6 @@ version in [`docs/changelog/`](docs/changelog/):
   the exact `propose_patch_page` edit shapes, which a refused edit repeats.
   The same change proposed twice in a turn is one `proposal` event; the
   repeat goes back to the model and does not count against the ceiling of 3. (#63)
-- Fixed page-write authorization races: MCP and management write, patch, delete and batch mutations carried an explicit principal or Internal authority and re-checked `ProjectAccess::Write` in the writer transaction. A late refusal left no new database version, restored the prior file, kept the refusal shape, and left the new scope's manifests coherent and reindexable, including batch all-or-nothing behavior. Manifest creation stayed inside the mutation lock, so a concurrent project move could not leave a stale old-scope manifest. (#51)
-- Extended transaction-time write-authority rechecks to handoff begin/accept/cancel, message send/pop/cancel, and manual auto-improve approval. Browser inbox send now rechecks both source and recipient scopes; begin-edit and release-edit use only the authority-aware writer without adding admission or observer events, while save-edit retains its existing admission. Request callers retain their scoped authority, internal consolidation, hook, CLI, and scheduled writes remain `Internal`, default handoff refusals keep their preflight wording, and a late revocation leaves no rows, installed page, or temporary artifact. (#57)
-- Fixed transaction-time authorization for web message edits: begin, save and release now recheck both the recipient and the message's origin scope, and handoff refusals use the same resolved-scope branch as the preflight, including malformed slash labels. (#74)
 - Fixed projectless reads by a non-root trusted-proxy caller without an `AuthorizedViewer` on the built-in `/search` and `/api/v1` surfaces: projectless searches and global JSON listings no longer leak other operators' repositories, named scopes use caller-aware read grants, and related-page/graph results are filtered per endpoint. Root and database viewers keep their existing behavior. (#52)
 - Fixed trusted-proxy HTML routes exposing other users' private profiles and unfiltered global project listings: project routes now authorize with the full `ScopeCaller`, proxy profile refusals match missing-project responses, and global index, graph, notification and inbox results are filtered to readable projects and edges without changing the documented ordinary-project proxy access. (#54)
 - Fixed the remaining trusted-proxy HTML leaks through page knowledge and mail counts: contradiction edges and private backlinks are filtered, global recall is refused like projectless search, pending counts and project mailboxes apply sender visibility before pagination, and ambiguous project names are omitted instead of producing a 500. Root and database viewers retain their existing behavior. (#54)
@@ -597,16 +594,6 @@ version in [`docs/changelog/`](docs/changelog/):
   the trusted proxy, the author stays empty. Rows already written are not changed. (#88)
 
 ### Security
-- Added a sanitizer rule for ai-memory's own `aim_`, `amk_` and `ams_` keys
-  with a 22- to 39-character body: 3.4.4's unanchored rule redacts a key of
-  40 or more characters wherever it sits, but a key glued right after a
-  control character, an ANSI color code, a URL-encoded byte or a serialized
-  escape — where the plain word-boundary rule lost the boundary — is shorter
-  than its floor and slipped through. It is redacted as
-  `[REDACTED:ai_memory_key]`, the same label the 40-character rule uses.
-  `ai-memory-client` redacts the same keys in the external text it scrubs.
-  Text stored before this release is not rewritten, so a key already captured
-  stays in the store until it is purged. (#23)
 - Stopped `config.toml` errors from echoing values, which could hold
   `[auth].bearer_token`, on every subcommand. A syntax error keeps the file, line
   and column, and a type error keeps the key and the expected type. (#23)
@@ -621,6 +608,434 @@ version in [`docs/changelog/`](docs/changelog/):
   vendor key whose body holds one of ours, are now redacted whole, on the server
   and in the `ai-memory-client` scrubber. The label names one of the rules that
   matched. (#33)
+
+## [3.8.4] - 2026-12-27
+
+### Fixed
+
+- Fixed `memory_handoff_cancel` reporting an open handoff when another
+  caller had already accepted or expired it during the request. (#3313)
+
+- Fixed `memory_patch_page` reporting success when an unclosed code fence
+  or HTML comment hid an `add_section` heading, or when an append or
+  replacement hid the headings after it. The patch now fails without
+  changing the page. (#3314)
+
+- Fixed footnote links in the web UI jumping to a heading with the same ID.
+  The heading keeps its anchor and each reference reaches its footnote,
+  including a reference spelled in another case (`[^Note]` for `[^note]`). (#3312)
+
+- Fixed **Download .md** in the web page view converting CRLF line endings
+  to LF. The downloaded body now keeps the line endings stored in the wiki. (#3315)
+
+- Fixed `ai-memory-importer document` shifting the first row to the left
+  when a DOCX document or PPTX slide started with a table whose first
+  cells were empty. (#3311)
+
+- Stopped `ai-memory-wikisync sync` from overwriting or deleting a wiki
+  edit when the index still reports the old page ID. A concurrent edit
+  or deletion in Git now triggers a conflict. (#3317)
+
+- Fixed auto-improve eval gate output scrubbing to use the configured
+  `[sanitize]` rules (`extra_patterns` and `allowlist`) instead of only the
+  built-in patterns across manual, MCP, admin, and scheduled per-session and
+  experience runs, covering both `eval_results[].reason` and eval rejection
+  evidence. (#3305)
+
+- Tightened five sanitizer and page-path edge cases from the #3299 review.
+  Text scrubbing now treats removed control characters and terminal escapes as
+  matching boundaries for anchored rules (`sk-`, `AKIA`, `*_PASS`/`*_PWD`,
+  and similar rules) without reopening split-secret bypasses. The page-path
+  token-boundary exemption now applies only to `ai_memory_key`, so other keys
+  glued after a letter or digit are refused as text scrub redacts them.
+  Lowercase word-slug exemptions in page paths no longer swallow and hide a
+  following credential. The path check now inspects JSON-escaped views so
+  escaped keys in raw bootstrap paths are renamed before progress rows are
+  stored. Consolidation's pre-#1943 legacy rule lookup now derives its path
+  from the scrubbed title. (#3304)
+
+- Fixed three gaps where credentials could be stored. `POST /messages/send`
+  scrubbed with the built-in rules only, ignoring `[sanitize].extra_patterns`
+  and `allowlist`; it now uses the configured sanitizer. The store writer now
+  accepts handoffs and messages only after they have been scrubbed, so a caller
+  that forgets does not compile. Writing a new page whose path contains a
+  credential is now refused with a client error that does not repeat the path.
+  Ordinary names that only resemble a credential, such as
+  `claim_handoff_….md`, `sk-learn-….md` or `ops/.aws-setup.md`, are still
+  accepted, and consolidation and bootstrap rename a path segment that carries
+  one instead of failing the whole batch. A page already stored at such a path
+  can still be updated, deleted, restored and moved into another project.
+  (#3279, #3299)
+
+- Stopped `ai-memory-wikisync sync` from importing over a page when the
+  server's wiki file and index disagree about its pin. Deleting a page
+  pinned in either place now requires `--prefer repo`. (#3281)
+
+- Fixed page writes and message sends silently extending a time without a
+  UTC offset to the end of the day. New deadlines that include a time now
+  require an offset. Bare dates still expire at the end of the UTC day. Only
+  the `expires_at` argument of page writes and message sends is checked: an
+  `expires_at` in page frontmatter, including pages written before the
+  upgrade, keeps its end-of-day reading. (#3282)
+
+- Fixed missing backlinks and graph edges for Markdown links with escaped
+  punctuation, such as `[plan](notes/plan\(draft\).md)`. The next `serve`
+  start repairs existing pages' link rows once in the background. (#3284)
+
+- Fixed `memory_read_session_observations` returning the wrong session when
+  no other session had recent activity. If sessions overlapped, the default
+  read now picks the one that ended last, even if it started first. (#3319)
+
+- Fixed project and session usage filters selecting the wrong calls or
+  rejecting valid ranges when timestamps included fractions of a microsecond.
+  Dashboard links now keep that precision when you change the sort order. (#3294)
+
+- Fixed wiki searches such as `title : NEAR(alpha beta, 0)` losing the column
+  and distance constraints when spaces surrounded the colon. (#3295)
+
+- Fixed searches that missed a matching session when many observations from
+  one session filled the first results window. Search now checks up to 96
+  more matching observations for distinct sessions when it has too few. (#3274)
+
+- Fixed long search prompts returning excerpts about 1.7 times longer than
+  short ones. An excerpt for a query over 12 words now keeps the token budget
+  of a short query's excerpt, 24 tokens for a page and 16 for an observation,
+  so the context an agent receives no longer grows with question length. In
+  the 3.8.2 release benchmark, context for long questions grew about 10% with
+  no change in accuracy. (#3258)
+
+- Preserved `--project-strategy repo-root` when reinstalling or refreshing
+  DeepSeek Harness (DSH) hooks. With `AI_MEMORY_HOOKS_HOST_ROOT` set, an
+  upgrade also keeps the server URL from the generated `dsh/hooks.json`. (#3283)
+
+- Preserved `--project-strategy repo-root` when reapplying Cline hooks.
+  Each generated event script keeps its own setting until an explicit
+  `--project-strategy` changes it. (#3285)
+
+- Fixed `ai-memory-importer document` advancing a date-only XLSX cell by a
+  day when its hidden time rounded up to midnight. (#3316)
+
+- Fixed `backup-agents --agents junie --scope project` skipping the project's
+  root `AGENTS.md`. It now backs up both that file and `.junie/AGENTS.md`. (#3293)
+
+- Fixed `install-hooks --agent cline --scope project` exiting with an error
+  before previewing or writing anything. It now writes the nine Cline hook
+  files to `.cline/hooks` in the current checkout, as `--help` and the install
+  guide describe, and leaves `~/.cline/hooks` untouched. Like the Claude Code
+  project file, it warns while git does not ignore `.cline/hooks`. (#3280)
+
+- Fixed `message pop` claiming shared mail when given an empty or
+  whitespace-only `--agent`. The CLI now rejects the flag before sending a request. (#3296)
+
+- Fixed `message pop` losing a claimed message when stdout was closed. The
+  command exited with a panic after the server had claimed the message. It now
+  writes the message to stderr and exits 1 with the message id. `message send`,
+  `cancel`, `purge` and an empty `pop` finish normally when the reader closes
+  stdout, like the other reports. `api-key add`, `api-key rotate`, `user
+  add-human` and `user reset-password` exit 1 with the command that issues a new
+  secret instead of panicking, and never print the secret to stderr. (#3292)
+
+- Fixed the sanitizer storing several common credentials in clear. It now
+  redacts Hugging Face, SendGrid, Vault, DigitalOcean, Databricks, Shopify and
+  Atlassian tokens, Stripe test keys, Google `ya29.` access tokens and
+  `GOCSPX-` client secrets, `whsec_` signing secrets, age identities, Slack and
+  Discord webhook URLs, the signature of a presigned URL, URLs with a password
+  but no user (`redis://:pass@host`), `curl -u user:pass` (a later command's
+  `sudo -u` is kept), `--password VALUE`
+  and a bare `SECRET=`. The scrub in the relay and importer covers the same
+  formats. Text stored before the upgrade is not changed. (#3288, part of #3279)
+
+- Fixed passwords that the sanitizer stored in clear: a JSON or dict password
+  under 8 characters or with spaces, `*_PASS` and `*_PWD` assignments, an unquoted
+  `passphrase` or `pwd` value with a digit or symbol, and the `Pwd=` of a
+  connection string. Booleans, placeholders, code types, `pwd` paths and
+  function calls such as `SHADOW_PASS = createPass(gl)` are kept. A quoted `password` value that is ordinary text, such as a validation
+  message, is now redacted too. Text that is already stored is not changed
+  (#3290, part of #3279).
+
+- Clarified how Claude Projects loads plugins in cloud threads, that the
+  release plugin needs the ai-memory executable there, and how to check that
+  its hooks run. (#3273)
+
+- Stopped the Hermes plugin from suggesting a merge while the server was
+  renaming the same project after its Git remote. The project kept its
+  history and needed no merge. (#3318)
+
+## [3.8.3] - 2026-12-26
+
+### Fixed
+
+- Fixed token usage missing from the per-response breakdown when a capture
+  exclusion reduced a tool call to its metadata. The server dropped the token
+  counts that came with the event, and the client had already moved past them,
+  so only the session total was right. It now keeps the counts; the command,
+  arguments and output are still left out. (#3261)
+
+- Fixed `ai-memory-importer document` importing XLSX dates and times as bare
+  numbers such as `46381`. They now import as ISO dates such as `2026-12-25`,
+  so they can be read and searched. (#3262)
+
+- Fixed `PATCH /admin/users/{username}` and `ai-memory user patch` silently
+  ignoring `--name ""` and `--email ""` clears. Explicit JSON `null` values now
+  clear the stored column while omitted fields stay untouched, and non-null
+  `name` and `email` updates now apply the same trimming, lowercasing,
+  blank-to-null normalization, and email validation as user creation. (#3267)
+
+- Fixed `ai-memory-importer document` copying credentials from local file
+  names into the planned wiki `destination_path`. The file stem is now
+  sanitized before the 64-character slug cut, matching `title` and
+  `source_filename`, while ordinary file names keep the same path. `ai-memory-importer
+  omc` now redacts its page paths the same way. (#3269)
+
+- Fixed `POST /admin/api-credentials` accepting empty, whitespace-only,
+  untrimmed, and unbounded key labels (including `ai-memory api-key add
+  --label "   "` and the management console's admin key form). The endpoint
+  now trims `label` and enforces the same 1-to-128 character rule as
+  `POST /management/v1/credentials`, answering `400 Bad Request` when invalid.
+  (#3271)
+
+- Fixed `repair-backfill-timestamps` skipping a session when its transcript
+  exceeded one page of 4,096 events. The command now checks up to 16 pages
+  and submits a time range only when it reaches the end. (#3275)
+
+- Fixed `ai-memory-importer document` losing a column separator in DOCX
+  and PPTX tables when a blank cell was self-closing or contained an
+  empty paragraph. Values after the blank cell now keep their position. (#3276)
+
+### Security
+
+- `ai-memory run`, `ai-memory workstream rename` and the lifecycle hook no
+  longer run a program that a checkout's own git configuration names when they
+  record the checkout's state: they read it with libgit2 instead of `git
+  status`. The Windows git fallback of `ai-memory bootstrap` no longer runs
+  one on `git log` either (GHSA-22ff-5c5j-57wj).
+
+- On a server with restricted projects, write requests now re-check the
+  caller's project access inside the write, not only before it, so access
+  removed while a request is in flight applies to that request too. This
+  covers page, handoff and message writes (MCP, `/messages/*` and the browser
+  mailbox), consolidation, lint, auto-improvement and feedback. Open projects
+  and single-user installs behave as before. (GHSA-4574-3j4v-5v5f)
+
+- Auto-improvement proposals and review runs, and the saved progress of
+  `ai-memory bootstrap`, now pass the configured privacy filter before they
+  are stored, like page and handoff writes. A credential in a proposal's
+  title, rationale, body, evidence or patch, in a run's summary, warnings or
+  rejected suggestions, or in a bootstrap chunk's pages or rationale, is
+  redacted in the pending review, its diff, the approved page and later
+  review prompts. Structured fields are checked key by key, so a
+  `"password": "…"` entry is caught too, in page frontmatter as well.
+  Proposals, runs and bootstrap progress stored before the upgrade keep the
+  text they were stored with (GHSA-6fpm-xh8x-r46x).
+
+## [3.8.2] - 2026-12-25
+
+### Fixed
+
+- Fixed labelled wikilinks inside Markdown tables. A table cell needs the label
+  separator escaped (`[[decisions/wal\|WAL mode]]`, the form Obsidian writes),
+  and that form was read as a page name ending in a backslash. The web UI showed
+  it as literal text, the link was missing from the link graph and backlinks,
+  and `export-okf` left it unconverted. Stored pages get their link rows
+  corrected by a one-time background repair at the next `serve` start. (#3204)
+
+- Stopped `workstream-search --before-sequence` from repeating the newest
+  page when an older server ignored the cursor. The CLI now exits with an
+  error before printing events outside the requested range. (#2491, #3207)
+
+- Fixed `ai-memory-relay status` counting the same event as both pending and
+  acknowledged when a flush completed between counter reads. Each report now
+  reads all counters from one snapshot of the queue. (#3208)
+
+- Stopped `ai-memory-wikisync sync` from dropping metadata such as
+  `pinned: yes` or `tier: 1` on a body-only edit. Sync now refuses imports
+  when the server file's declared tier differs from the index, its pin is
+  neither boolean nor null, or its entire frontmatter is a list or non-null
+  scalar. These pages still export. (#3213)
+
+- Fixed `ai-memory-eval retrieval --no-embedding-cache` reusing document
+  vectors when a server override supplied a cache directory. Reports now
+  reflect the effective cache setting on each side of a comparison. (#1973, #3215)
+
+- Kept WebVTT caption words intact in document imports. The importer used
+  to insert ruby pronunciation guides between characters, so a search
+  for `東京` could miss a caption imported as `東とう京きょう`. (#3216)
+
+- Fixed OpenAI-compatible Chat Completions discarding valid answers when
+  the provider reported only part of the token usage. A missing count no
+  longer triggers a second generation in strict mode or masks a token
+  budget stop. (#3217)
+
+- Fixed **Copy markdown** and **Download .md** returning `undefined` when
+  a heading or footnote used the `page-markdown` anchor. Both actions now
+  preserve a leading blank line. (#3218)
+
+- Fixed `profile review` reporting a preference as forgotten after you removed
+  a numbered copy left by an older harvest. The harvester now keeps the
+  surviving entry up to date. Removing the last copy still sticks. (#3220)
+
+- Fixed spaced `title:` and `body:` search filters losing their column and
+  searching every column instead. Whitespace around the colon now works with
+  terms, quoted phrases and explicit operators. (#3221, #3222)
+
+- Fixed `/web/inbox?workspace=<ws>&project=<alias>` leaving a project alias
+  unresolved after scope lookup. The inbox now matches the resolved project's
+  stored name for the scope selector, composer availability and `?agent=`
+  pre-selection, and uses the unambiguous project name in tab, editing,
+  pagination, state-filter, and project links. (#3224)
+
+- Fixed the Hermes plugin losing the working directory after a session
+  switch with `AI_MEMORY_PROJECT` set. The first prompt in the new session
+  now records the directory under the configured project. (#3227)
+
+- Stopped the TypeScript SDK's `pages.update` from silently dropping metadata
+  with incompatible types. A body edit on a page with `tags: [rust, 2026]`
+  used to erase both tags. The SDK now reports the field before writing so
+  the caller can replace or clear it explicitly. (#3228)
+
+- Reduced CPU time for long search prompts on pages and observations with
+  many matches. Search now shows an excerpt around the first body match
+  for long queries and keeps all terms for FTS5 ranking. (#3225, #3229)
+
+- Fixed `memory_query` returning the pages a query excludes when `NOT` touches
+  a parenthesis, as in `alpha NOT(beta)`. `AND(` had the same problem and
+  matched pages holding only one of the terms. (#3230)
+
+- Fixed the agentmemory and claude-mem importers leaving the start of a private
+  key or a shortened token in a page title, and the document importer doing
+  the same for a spreadsheet cell longer than 4,096 characters or a sheet
+  name longer than 120. Titles, long cells and sheet names are now redacted
+  before they are shortened. (#3231)
+
+- Fixed `install-instructions`, `profile apply` and `uninstall` acting on a
+  managed block shown in a fenced code example instead of the real one. (#3232)
+
+- Fixed the Windows git fallback committing half-written pages, and failing to
+  read the history of a wiki that has no commits yet. (#3233)
+
+- Fixed the profile digest leaving entries out, or not appearing at all, when
+  every entry fit the budget but the "more entries" line did not. (#3234)
+
+- Fixed a profile entry's `applies_to` tag or path being able to close the
+  untrusted-content fence around the digest. Only the statement was escaped.
+  (#3235)
+
+- Fixed `ai-memory-wikisync` creating directories on the other side of a symlink
+  or junction before refusing a `--dest` that goes through it, including a
+  `--dest` that climbs out of a link with `..`. (#3236)
+
+- Fixed a session started at a Windows drive root being filed under a project
+  named `C:`. A drive root now has no project name, like `/`. (#3237)
+
+- Fixed agent configs saved with a UTF-8 BOM (Notepad, Windows PowerShell 5.1)
+  being treated as unreadable. `uninstall` stopped with an error, and
+  re-applying `install-hooks` turned prompt capture back on after
+  `--no-capture-prompts` and dropped the project strategy. `doctor` also
+  missed a leftover agentmemory MCP entry in such a file. (#3238)
+
+- Fixed Antigravity reply capture getting stuck after a tool output line
+  exceeded the 8 MiB transcript scan limit. With assistant capture enabled,
+  later hooks can reach the reply without repeating the prompt. (#3240)
+
+- Fixed the web UI and `export-okf` turning a page link such as
+  `![[notes/setup|Setup]]` into an image. The link now stays clickable
+  and survives reindexing the exported page. (#3242)
+
+- Stopped `memory_patch_page` from writing duplicate headings through edit
+  content. An append that repeated a section heading could leave the next
+  edit unable to address that section by name. (#3243)
+
+- Fixed the container wrappers skipping host command routing and archive
+  mounts when `--language` preceded the command. Backups to external paths
+  could appear to succeed and disappear with the helper container. Both
+  wrappers now pass `AI_MEMORY_LANGUAGE` to the helper. (#3244)
+
+- Prevented duplicate session page titles when several sessions started close
+  together with the same prompt and shared the first eight characters of their
+  IDs. If the short suffix is already in use, the title and matching heading
+  now use the full session ID. (#3245)
+
+- Kept fractional-second time filters when sorting or filtering token usage
+  in the project and session dashboards. (#3246)
+
+- Fixed the web inbox cutting off valid text after emoji when composing or
+  editing a message. Overlong pastes stay in the field for correction. (#3247)
+
+- Fixed `purge-project --confirm` leaving this client's checkout bound to
+  the deleted project ID, which prevented the next `ai-memory run` from
+  starting in that checkout. (#3214)
+
+- Fixed `move-project` losing a renamed checkout's project selection on a
+  true move. After switching the checkout to the destination workspace,
+  `run` could start a second project under the old name. (#3219)
+
+- Fixed `ai-memory backfill` importing nothing from a native transcript with
+  more than 4,096 events. Backfill now reads the transcript in pages and
+  imports it as one session. A session that reaches the per-session page,
+  event or byte cap, or the rest of the run's 50,000-event total, imports what
+  fit and says where it stopped. (#3212, #3223)
+
+- Stopped `backup-agents` from replacing a working archive when a file or
+  directory name contains a literal backslash or cannot be encoded as UTF-8.
+  Previously, `restore-agents` could reject the new archive or restore a file
+  under a different name. (#3226)
+
+- Stopped an outdated checkout link from hiding the current project in
+  `ai-memory show` and `show --json` after a marker change. With `--no-scan`,
+  the picker now skips the stale link. (#3241)
+- Fixed `ai-memory show` refusing to launch a checkout after `rename-project`
+  when its marker still named the old project. The picker now launches it by
+  the project ID saved in the checkout's binding, and refuses it with an
+  explanation while the server is unreachable. `show`, `continue` and `resume`
+  also stopped saving that binding under a name derived from the directory
+  they were started in, which broke the next launch. (#3239)
+
+- Fixed session summaries, consolidation, late assistant replies and session
+  purges reading every observation of the project to answer for one session.
+  Eleven statements filtered by session and by project, and SQLite picked the
+  project index: on a store without planner statistics, and on a large one
+  because the sampled statistics can estimate the project to be smaller than a
+  session. On a 1.7-million-observation store, delivering queued hooks read
+  about 50 MB per event and the hook spool grew faster than it drained. The
+  statements now name the session index. (#3248)
+
+- Fixed retained facts losing their edges when a cold episodic page is
+  compacted. `Vec<String>` was kept as `Vec<String`, `load_pages()` as
+  `load_pages`, `.env` as `env`, and `.github/workflows/ci.yml` or
+  `/etc/caddy/site.conf` without the leading dot or slash. Code spans are now
+  kept as written and paths keep their start. The verbatim diagnostics an LLM
+  consolidation prompt keeps from long observations are mined the same way.
+  (#3250)
+
+- Fixed `ai-memory-importer document` importing XLSX checkbox and formula
+  booleans as `1` and `0`, which read as numbers. They now import as `TRUE`
+  and `FALSE`, as the sheet shows them. (#3251)
+
+- Fixed `ai-memory-importer document` leaving SRT position and style blocks
+  such as `{\an8}` in the imported transcript. Other text in braces is kept.
+  (#3252)
+
+- Fixed web page links whose `#anchor` or `?query` contains a colon.
+  `[[notes/foo#Step 1: build]]` and `[x](foo.md#step:1)` rendered as a dead
+  `#` link, although the link index already counted them. A colon before the
+  anchor or query still marks a scheme and stays refused. (#3253)
+
+- Fixed page titles taken from an HTML comment. A page without a `title:` whose
+  body opened with a commented template (`<!--`, `# Template`, `-->`) was
+  indexed as "Template" instead of its own heading, and the duplicate-page
+  check compared new pages by that text. An existing page keeps its stored title
+  until it is next written. (#3255)
+
+- Fixed native hooks losing transcript data when the hook spool was full. The
+  spool refused the event at its 10,000-file cap but reported it as queued, so
+  the hook marked the transcript as read and its token usage (Claude Code,
+  Codex) or prompts and captured reply (Antigravity) never reached the server,
+  even after the spool drained. A refused event now leaves the transcript
+  unread and gets one direct delivery attempt of up to 200 ms, as an oversized
+  event already did. Usage and prompts then go out with a later event that
+  fits; an Antigravity reply only with a later `Stop` of the same turn. A `Stop`
+  whose prompts were refused too skips the direct attempt, so its reply is not
+  sent twice or ahead of its prompt. (#3256, #3259)
 
 ## [3.8.1] - 2026-12-23
 
@@ -10039,7 +10454,10 @@ version in [`docs/changelog/`](docs/changelog/):
   session-timeline owner rule. Another operator's observations still rank
   shared session pages.
 
-[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-memory/compare/v3.8.4...HEAD
+[3.8.4]: https://github.com/akitaonrails/ai-memory/compare/v3.8.3...v3.8.4
+[3.8.3]: https://github.com/akitaonrails/ai-memory/compare/v3.8.2...v3.8.3
+[3.8.2]: https://github.com/akitaonrails/ai-memory/compare/v3.8.1...v3.8.2
 [3.8.1]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.1
 [3.8.0]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.8.0
 [3.7.8]: https://github.com/akitaonrails/ai-memory/releases/tag/v3.7.8

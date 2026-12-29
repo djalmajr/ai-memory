@@ -96,9 +96,9 @@ pub use ids::{
 };
 pub use message::{
     AgentMessage, DEFAULT_INBOX_CAPACITY, ENVIRONMENT_LABEL_MAX_LEN, EnvironmentLabel,
-    INBOX_CAPACITY_CEILING, InboxUsage, InboxUsageWarning, MessageBox, MessageClaim, MessageIntent,
-    MessageNature, MessageOrigin, MessageState, NewAgentMessage, UNTRUSTED_MESSAGE_NOTICE,
-    parse_message_expires_at,
+    INBOX_CAPACITY_CEILING, InboxUsage, InboxUsageWarning, MessageBox, MessageClaim, MessageEdit,
+    MessageIntent, MessageNature, MessageOrigin, MessageState, NewAgentMessage,
+    UNTRUSTED_MESSAGE_NOTICE, parse_message_expires_at,
 };
 pub use observation::{
     FAILED_TOOL_OUTCOME_LINE, FILE_PATH_MAX_CHARS, NewObservation, NewSession, NewSessionUsage,
@@ -118,7 +118,7 @@ pub use routing_snippet::{
 pub use sanitize::{
     AllowTextError, ExemptionReport, MAX_ALLOW_TEXT_BYTES, MAX_ALLOW_TEXT_ENTRIES,
     MIN_ALLOW_TEXT_BYTES, MIN_ALLOW_TEXT_CHARS, OBSERVATION_BODY_MAX_BYTES, SanitizeConfig,
-    Sanitized, Sanitizer, strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
+    Sanitized, Sanitizer, Scrub, strip_atx_heading, truncate_for_title, truncate_utf8_bytes,
     truncate_utf8_bytes_head_tail, truncate_utf8_bytes_head_tail_around, validate_allow_text,
 };
 pub use slots::{
@@ -129,8 +129,8 @@ pub use trust::TrustClass;
 pub use user::{
     ApiCredential, EXTERNAL_API_KEY_PREFIX, MAX_EMAIL_LEN, MAX_HUMAN_PASSWORD_BYTES,
     MAX_USERNAME_LEN, MIN_HUMAN_PASSWORD_BYTES, NATIVE_API_KEY_PREFIX, NewUser,
-    SESSION_SECRET_PREFIX, User, UserRole, validate_email, validate_human_password,
-    validate_username,
+    SESSION_SECRET_PREFIX, User, UserRole, normalize_user_email, normalize_user_name,
+    validate_email, validate_human_password, validate_username,
 };
 pub use workstream::{
     AttachedSessionState, CancelManagedRunsByLeaseRequest, CancelManagedRunsByLeaseResponse,

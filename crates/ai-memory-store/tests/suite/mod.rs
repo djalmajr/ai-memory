@@ -54,7 +54,7 @@ mod stress_writer_throughput;
 mod trust_class;
 mod wal_bounds;
 mod workstream_provenance;
-mod write_authority;
+mod write_gate;
 mod writer_immediate;
 
 pub(crate) use retrieval_observation_stream::{observe, scope, session};

@@ -1108,6 +1108,7 @@ fn powershell_wrapper_forwards_every_supported_provider_api_key() {
         "AI_MEMORY_COPILOT_CLIENT_ID",
         "AI_MEMORY_WORKSTREAM_ID",
         "AI_MEMORY_MESSAGING__ENVIRONMENT",
+        "AI_MEMORY_LANGUAGE",
         "CLAUDE_CONFIG_DIR",
         "CODEX_HOME",
         "COPILOT_HOME",
@@ -1418,6 +1419,22 @@ fn posix_wrapper_mounts_external_archive_dirs_and_verifies_host_output() {
         "expected --to rewritten to /host-archive/snap.tar.gz; got {recorded}"
     );
     assert!(snap.metadata().unwrap().len() > 0);
+
+    // A locale before the command must not send the archive to the disposable
+    // container filesystem or bypass verification on the host.
+    let localized = ext_tmp.path().join("localized.tar.gz");
+    let (out, recorded) = run_case(
+        &[
+            "--language=es-AR",
+            "backup",
+            "--to",
+            &localized.to_string_lossy(),
+        ],
+        "write",
+    );
+    assert!(out.status.success());
+    assert!(recorded.contains("--language=es-AR\nbackup\n--to\n/host-archive/localized.tar.gz"));
+    assert!(localized.metadata().unwrap().len() > 0);
 
     let okf = ext_tmp.path().join("okf.tar.gz");
     let (out, recorded) = run_case(
@@ -5857,6 +5874,8 @@ mod slow {
             &["--config=C:\\tmp\\config.toml", "upgrade"],
             &["--data-dir", "C:\\tmp\\data", "upgrade"],
             &["--data-dir=C:\\tmp\\data", "upgrade"],
+            &["--language", "pt-BR", "upgrade"],
+            &["--language=es_AR.UTF-8", "upgrade"],
         ] {
             let docker = run_powershell_wrapper(args);
             assert!(
@@ -5870,6 +5889,9 @@ mod slow {
             &["--help", "upgrade"],
             &["--config", "--help", "upgrade"],
             &["--data-dir=", "upgrade"],
+            &["--language=", "upgrade"],
+            &["--language", "unknown", "upgrade"],
+            &["--language=en", "--language=es", "upgrade"],
             &["--CONFIG", "C:\\tmp\\config.toml", "upgrade"],
             &["--DATA-DIR=C:\\tmp\\data", "upgrade"],
             &["--config", "C:\\tmp\\config.toml", "UPGRADE"],
@@ -5932,6 +5954,8 @@ mod slow {
             ],
             // Global options precede the subcommand in real invocations too.
             &["--config", "C:\\tmp\\config.toml", "run", "codex"],
+            &["--language", "pt-BR", "show", "--json"],
+            &["--language=es-MX", "run", "codex"],
         ];
         for args in cases {
             let (code, native_log, docker_log) = run_powershell_wrapper_with_fake_native(args, &[]);

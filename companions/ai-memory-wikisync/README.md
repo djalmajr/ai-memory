@@ -195,13 +195,24 @@ Safety rules:
   `generated` and `last_modified_by` (a consolidated page's `summary` or
   `sources`, an MCP write's `kind` or `abstract`) is never overwritten by an
   import. The refusal names the keys. The same protection applies to a
-  non-null `tags` value that is not an array of strings, and to a non-null
-  `type` or `title` that is not a string. For example, a write would drop
-  the number in `tags: [db, 2026]`, or replace `type: [Decision, ADR]` and
-  `title: 2026`, even if you only edited the body. Sync also refuses an
-  import that would replace an explicit OKF `type` with the path family's
-  default, such as changing a `Terminology` page under `notes/` to `Note`.
-  These pages still export.
+  non-null `tags` value that is not an array of strings, a non-null
+  `type` or `title` that is not a string, and a non-null `pinned` value
+  that is not a boolean. For example, a write would drop `pinned: yes`
+  or the number in `tags: [db, 2026]`, or replace `type: [Decision, ADR]`
+  and `title: 2026`, even if you only edited the body. Sync also protects
+  an entire YAML block containing a list or a non-null scalar.
+  If the server file declares a `tier` or a boolean `pinned` value that
+  differs from the index, sync refuses the import until they agree.
+  After a failed reindex, a file with `tier: 1` can still have `semantic`
+  in the index. You can still change a valid tier or pin in Git.
+  Sync also refuses an import that would replace an explicit OKF `type`
+  with the path family's default, such as changing a `Terminology` page
+  under `notes/` to `Note`. These pages still export.
+- **Wiki edits can precede indexing.** After a successful export or
+  readback, sync compares the server content with the saved copy even
+  when the index still reports the old page ID. If the wiki file changed,
+  an edit in Git or a deletion with `--propagate-deletes` conflicts with
+  that edit.
 - **Every write is conditional.** Each import carries the page version the
   plan classified (`expected_page_id`), or `create_only` for a new page, and
   each delete carries the version too. An edited repository file triggers a
@@ -233,9 +244,10 @@ Safety rules:
   repository delete even if only unexported metadata changed. Pages gone
   from both sides drop out of the state.
 - **Delete safety.** More than `--max-deletes` deletes (default 10) refuses
-  the whole run. A pinned server page is never deleted unless `--prefer repo`
-  is given. A file is deleted only through the same path checks as a write
-  (no symlinked file or directory, nothing outside `--dest`) and only if it
+  the whole run. A pin in the server's wiki file or index blocks deletion
+  unless you pass `--prefer repo`. A file is deleted only through the
+  same path checks as a write (no symlinked file or directory, nothing
+  outside `--dest`) and only if it
   still holds the bytes the plan classified. Before deleting a server page,
   the tool rechecks that its repository file is still absent. A file restored
   during planning keeps the server page and baseline, even with `--prefer repo`;

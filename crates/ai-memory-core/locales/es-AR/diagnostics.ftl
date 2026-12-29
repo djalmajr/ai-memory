@@ -72,6 +72,7 @@ diag-hook-item-was-not-durably-stored-keeping = el ítem de hook { $index } no q
 diag-hook-processing-failed-at-item-keeping-transcript = falló el procesamiento de hooks en el ítem { $index }; se conserva la transcripción para reintentar
 diag-reading-the-transcript = leyendo la transcripción de { $value0 }
 diag-native-transcript-range-no-longer-matches-its = el rango de la transcripción nativa ya no coincide con su identidad semántica ordenada exacta
+diag-native-transcript-pagination-did-not-advance-its = la paginación de la transcripción nativa no avanzó el cursor
 diag-building-the-hook-url-for-backfill = armando la URL de hook para el backfill
 diag-one-sanitized-hook-item-exceeds-the-recovery = un ítem de hook sanitizado supera el límite de bytes de la solicitud de recuperación
 diag-replaying-transcript-events-through-hook-batch = reproduciendo eventos de la transcripción a través de /hook/batch
@@ -86,6 +87,7 @@ diag-opencode-config-path-has-no-parent-directory = la ruta de configuración de
 diag-inspecting = inspeccionando { $value0 }
 diag-refusing-to-archive-bytes-exceeds-the-per = no se puede archivar { $value0 }: { $value1 } bytes superan el límite por elemento de { $value2 }
 diag-refusing-to-archive-stored-size-exceeds-the-per = no se puede archivar { $value0 }: el tamaño guardado de { $size } bytes supera el límite por elemento de { $max_asset_bytes }
+diag-agent-backup-nonportable-name = no se puede archivar { $value0 }. Usá nombres en UTF-8 sin barras invertidas.
 diag-agent-backup-would-exceed-entries-including-manifest = el backup de agentes superaría { $max_archive_entries } entradas, incluido manifest.json. Elegí menos elementos con --agents o --scope.
 diag-agent-backup-exceeds-the-restore-payload-limit = el backup de agentes supera el límite de contenido que acepta la restauración. Elegí menos elementos con --agents o --scope.
 diag-backup-manifest-exceeds-the-byte-limit = el manifiesto del backup supera el límite de { $max_manifest_bytes } bytes. Elegí menos elementos con --agents o --scope.
@@ -178,7 +180,7 @@ diag-could-not-locate-for-omp = no se pudo encontrar $HOME para ~/.omp
 diag-could-not-locate-for-pi-agent-extensions = no se pudo encontrar $HOME para ~/.pi/agent/extensions
 diag-could-not-locate-for-kimi-code-config = no se pudo encontrar $HOME para ~/.kimi-code/config.toml
 diag-could-not-locate-for-kiro = no se pudo encontrar $HOME para ~/.kiro
-diag-could-not-persist-the-hook-auth-token = no se pudo guardar el token de autenticación del hook en { $value0 }; no se va a incrustar en el .claude/settings.local.json local del proyecto. Instalá con un directorio de datos del host con permiso de escritura (por ejemplo, `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` para el wrapper de Docker) o con un binario nativo de `ai-memory`, o usá `--scope global`
+diag-could-not-persist-the-hook-auth-token = no se pudo guardar el token de autenticación del hook en { $value0 }; no se va a incrustar en el { $value1 } local del proyecto. Instalá con un directorio de datos del host con permiso de escritura (por ejemplo, `AI_MEMORY_DATA_DIR=$HOME/.local/share/ai-memory` para el wrapper de Docker) o con un binario nativo de `ai-memory`, o usá `--scope global`
 diag-creating-data-dir = creando el directorio de datos { $value0 }
 diag-as-user-requires-auth-token-issue-one = --as-user '{ $user }' requiere --auth-token (generá uno con `ai-memory api-key add --username { $user } --label <etiqueta>`)
 diag-is-not-auto-wired-by-ai-memory = `ai-memory run` no conecta { $value0 } automáticamente

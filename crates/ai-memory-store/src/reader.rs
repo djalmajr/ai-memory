@@ -423,8 +423,8 @@ fn is_metadata_bullet(line: &str) -> bool {
 
 /// Page-intrinsic descriptor for a retrieval hit.
 ///
-/// The FTS path centres its excerpt on the matched terms through
-/// `snippet(pages_fts, ...)`. The vector, entity-match, graph-neighbour and
+/// The FTS path builds its excerpt around matches with [`FtsSnippet`].
+/// The vector, entity-match, graph-neighbour and
 /// recency paths have no matched term to centre on. They previously returned
 /// `substr(body, 1, 240)`, which on a compiled page is the `# Title` line plus
 /// the `## Session metadata` block under it — the title the hit already
@@ -543,7 +543,10 @@ const AUTHORITY_MAX_EXTRA_CANDIDATES: usize = 300;
 /// page-candidate window it feeds; deduplication by session brings it back
 /// down to at most `candidate_limit` pages.
 const OBSERVATION_STREAM_ROWS_PER_CANDIDATE: usize = 4;
-/// Hard cap on observation rows read per query, whatever the limit.
+/// Extra eligible rows shared by the two indexes when a busy session
+/// crowded other sessions out. Never repeat the FTS rank scan.
+const OBSERVATION_STREAM_REFILL_ROWS: usize = 96;
+/// Hard cap on eligible rows per index, including any refill.
 const OBSERVATION_STREAM_MAX_ROWS: usize = 1_000;
 /// Matched observation ids reported per page in `explain`.
 const OBSERVATION_STREAM_IDS_PER_PAGE: usize = 3;
@@ -559,6 +562,178 @@ const OBSERVATION_SNIPPET_TOKENS: usize = 16;
 pub const FTS_HIGHLIGHT_START: &str = "\u{1e}";
 /// Closing delimiter paired with [`FTS_HIGHLIGHT_START`].
 pub const FTS_HIGHLIGHT_END: &str = "\u{1f}";
+
+/// FTS5 snippet() scores candidate windows across the matches. On a dense
+/// page that dominates the search for a whole prompt (#3225). For long
+/// queries let FTS5 mark the matches once and keep the first body window.
+/// The MATCH expression and rank still use every term.
+struct FtsSnippet {
+    tokens: usize,
+    first_match: bool,
+}
+
+impl FtsSnippet {
+    fn new(query: &str, tokens: usize) -> Self {
+        // A cheap estimate on the normalized query, excluding the ORs
+        // inserted between bare words. This only selects the excerpt.
+        const MAX_BEST_WINDOW_TERMS: usize = 12;
+        let first_match = query
+            .split_whitespace()
+            .filter(|word| !matches!(*word, "OR" | "AND" | "NOT"))
+            .nth(MAX_BEST_WINDOW_TERMS)
+            .is_some();
+        Self {
+            tokens,
+            first_match,
+        }
+    }
+
+    fn sql(&self, table: &'static str) -> String {
+        if self.first_match {
+            format!("highlight({table}, 1, char(30), char(31))")
+        } else {
+            format!(
+                "snippet({table}, 1, char(30), char(31), '…', {})",
+                self.tokens
+            )
+        }
+    }
+
+    fn read(&self, row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<String> {
+        if !self.first_match {
+            return row.get(column);
+        }
+        // Borrow SQLite's highlighted body and keep as many tokens as
+        // snippet() would, a quarter of them before the first match. A
+        // window counted in characters returned excerpts about 1.7 times
+        // longer than snippet() on English text (#3258). Ten characters per
+        // token, delimiters included, still caps unspaced scripts and
+        // oversized tokens.
+        let body = row.get_ref(column)?.as_str()?;
+        let budget = self.tokens * 10;
+        let first = body.find(FTS_HIGHLIGHT_START).unwrap_or(0);
+        let start = token_window_start(&body[..first], self.tokens / 4, budget / 4);
+        let tail = &body[start..];
+        let end = token_window_end(tail, self.tokens, budget);
+        let mut snippet = String::new();
+        if start > 0 {
+            snippet.push('…');
+        }
+        let window = tail[..end].trim_end_matches(FTS_HIGHLIGHT_START);
+        snippet.push_str(window);
+        if end < tail.len() {
+            if window.rfind(FTS_HIGHLIGHT_START) > window.rfind(FTS_HIGHLIGHT_END) {
+                snippet.push_str(FTS_HIGHLIGHT_END);
+            }
+            snippet.push('…');
+        }
+        Ok(snippet)
+    }
+}
+
+/// Fill the excerpts of the observation-stream winners in one FTS pass.
+///
+/// `pending` pairs a slot in `sessions` with the rowid of the observation
+/// that admitted it. The statement evaluates `query` once over the winners'
+/// rowid range. The unary `+` keeps the IN list out of FTS5's index plan,
+/// which would otherwise re-run the MATCH once per listed rowid, so
+/// snippet() runs only for the rows that pass the filter.
+fn fill_observation_excerpts(
+    tx: &rusqlite::Transaction<'_>,
+    query: &str,
+    excerpt: &FtsSnippet,
+    pending: &[(usize, i64)],
+    sessions: &mut [(SessionId, String, Vec<ObservationId>)],
+) -> rusqlite::Result<()> {
+    let (Some(lo), Some(hi)) = (
+        pending.iter().map(|&(_, rowid)| rowid).min(),
+        pending.iter().map(|&(_, rowid)| rowid).max(),
+    ) else {
+        return Ok(());
+    };
+    let mut placeholders = numbered_placeholders(4);
+    let list = pending
+        .iter()
+        .map(|_| placeholders())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = tx.prepare(&format!(
+        "SELECT observations_fts.rowid, {} FROM observations_fts \
+         WHERE observations_fts MATCH ?1 \
+           AND observations_fts.rowid >= ?2 AND observations_fts.rowid <= ?3 \
+           AND +observations_fts.rowid IN ({list})",
+        excerpt.sql("observations_fts"),
+    ))?;
+    let mut values = vec![
+        Value::Text(query.to_owned()),
+        Value::Integer(lo),
+        Value::Integer(hi),
+    ];
+    values.extend(pending.iter().map(|&(_, rowid)| Value::Integer(rowid)));
+    let mut texts = std::collections::HashMap::with_capacity(pending.len());
+    let mut rows = stmt.query(params_from_iter(values))?;
+    while let Some(row) = rows.next()? {
+        texts.insert(row.get::<_, i64>(0)?, excerpt.read(row, 1)?);
+    }
+    for &(slot, rowid) in pending {
+        if let Some(text) = texts.remove(&rowid) {
+            sessions[slot].1 = text;
+        }
+    }
+    Ok(())
+}
+
+/// Characters the FTS tables' `unicode61` tokenizer keeps inside a token:
+/// letters, digits and the `tokenchars '_-'` both tables declare (V97).
+/// Highlight delimiters are separators.
+fn is_fts_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+/// Byte offset of the start of the last `tokens` tokens of `text`, taking
+/// at most `max_chars` characters.
+fn token_window_start(text: &str, tokens: usize, max_chars: usize) -> usize {
+    if tokens == 0 {
+        return text.len();
+    }
+    let mut seen = 0;
+    let mut in_token = false;
+    for (taken, (i, c)) in text.char_indices().rev().enumerate() {
+        let token = is_fts_token_char(c);
+        if in_token && !token {
+            seen += 1;
+            if seen == tokens {
+                return i + c.len_utf8();
+            }
+        }
+        if taken == max_chars {
+            return i + c.len_utf8();
+        }
+        in_token = token;
+    }
+    0
+}
+
+/// Byte length of the prefix of `text` that ends with its `tokens`-th token,
+/// taking at most `max_chars` characters.
+fn token_window_end(text: &str, tokens: usize, max_chars: usize) -> usize {
+    let mut seen = 0;
+    let mut in_token = false;
+    for (taken, (i, c)) in text.char_indices().enumerate() {
+        let token = is_fts_token_char(c);
+        if in_token && !token {
+            seen += 1;
+            if seen == tokens {
+                return i;
+            }
+        }
+        if taken == max_chars {
+            return i;
+        }
+        in_token = token;
+    }
+    text.len()
+}
 
 /// Remove internal FTS highlight delimiters without altering page text.
 #[must_use]
@@ -841,7 +1016,7 @@ fn id_values_clause(page_ids: &[PageId]) -> (String, Vec<Value>) {
 /// Drop fused hits whose authority row could not be resolved. Without it a
 /// hit is returned with the placeholder `ModelGenerated` trust class and no
 /// `tool_result` demotion, which is worse than dropping the hit.
-fn retain_hits_with_authority(
+fn retain_resolved_hits(
     out: &mut Vec<(PageHit, Option<SearchExplain>)>,
     authorities: &std::collections::HashMap<PageId, PageAuthority>,
 ) {
@@ -1872,6 +2047,13 @@ pub enum ManagedRunLeaseState {
 /// reads for one briefing. Past it every session reads `unknown` rather than
 /// risk naming one run while a second, unread run shares its native id.
 pub const MANAGED_RUN_LEASE_CANDIDATES_MAX: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SessionOrder {
+    Started,
+    Ended,
+    Events,
+}
 
 /// One session as listed from a scope by [`ReaderPool::sessions_for_scope`]
 /// and [`ReaderPool::session_summary_scoped`].
@@ -3991,9 +4173,11 @@ impl ReaderPool {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let (visible, visible_params) =
                 readable_elsewhere_filter("pages.project_id", viewer, excluded, 4);
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
@@ -4015,7 +4199,7 @@ impl ReaderPool {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
-                let snippet: String = row.get(3)?;
+                let snippet = excerpt.read(row, 3)?;
                 let rank: f64 = row.get(4)?;
                 let tier: String = row.get(5)?;
                 let pinned = row.get::<_, i64>(6)? != 0;
@@ -4187,9 +4371,11 @@ impl ReaderPool {
             filter.sql("pages", numbered_placeholders(4 + visible_params.len()));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT workspaces.name, projects.name, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.id, pages.trust_class \
                  FROM pages_fts \
@@ -4215,7 +4401,7 @@ impl ReaderPool {
                 let project_name: String = row.get(1)?;
                 let path: String = row.get(2)?;
                 let title: String = row.get(3)?;
-                let snippet: String = row.get(4)?;
+                let snippet = excerpt.read(row, 4)?;
                 let rank: f64 = row.get(5)?;
                 let tier: String = row.get(6)?;
                 let pinned = row.get::<_, i64>(7)? != 0;
@@ -4634,9 +4820,11 @@ impl ReaderPool {
         let (kept, kept_params) = filter.sql("pages", numbered_placeholders(6));
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
@@ -4663,7 +4851,7 @@ impl ReaderPool {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
-                let snippet: String = row.get(3)?;
+                let snippet = excerpt.read(row, 3)?;
                 let rank: f64 = row.get(4)?;
                 let tier: String = row.get(5)?;
                 let pinned = row.get::<_, i64>(6)? != 0;
@@ -4833,9 +5021,11 @@ impl ReaderPool {
         self.with_conn(move |conn| {
             let kind_expr = page_kind_expr("pages.path", "pages.frontmatter_json");
             let limit_placeholder = 7 + kept_params.len();
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("pages_fts");
             let sql = format!(
                 "SELECT pages.id, pages.path, pages.title, \
-                        snippet(pages_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         pages_fts.rank, pages.tier, pages.pinned, \
                         pages.frontmatter_json, {kind_expr} AS kind, pages.trust_class \
                  FROM pages_fts \
@@ -4865,7 +5055,7 @@ impl ReaderPool {
                 let id_bytes: Vec<u8> = row.get(0)?;
                 let path: String = row.get(1)?;
                 let title: String = row.get(2)?;
-                let snippet: String = row.get(3)?;
+                let snippet = excerpt.read(row, 3)?;
                 let rank: f64 = row.get(4)?;
                 let tier: String = row.get(5)?;
                 let pinned = row.get::<_, i64>(6)? != 0;
@@ -5177,7 +5367,7 @@ impl ReaderPool {
         let tool_result_weight = self.tuning.effective_tool_result_weight();
         // Same rule as the hybrid path: a fused id whose version row the
         // authority read did not return would keep the placeholder trust class.
-        retain_hits_with_authority(&mut out, &authorities);
+        retain_resolved_hits(&mut out, &authorities);
         for (hit, details) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let (factor, trust_weight) =
@@ -5256,10 +5446,12 @@ impl ReaderPool {
                        AND s.actor_user IS NULL)"
                 }
             };
+            let excerpt = FtsSnippet::new(&fts_query, 24);
+            let snippet_sql = excerpt.sql("observations_fts");
             let mut stmt = conn.prepare(&format!(
                 "SELECT observations.id, observations.session_id, observations.kind, \
                         observations.title, \
-                        snippet(observations_fts, 1, char(30), char(31), '…', 24) AS snip, \
+                        {snippet_sql} AS snip, \
                         observations_fts.rank, observations.created_at \
                  FROM observations_fts \
                  JOIN observations ON observations.rowid = observations_fts.rowid \
@@ -5290,7 +5482,7 @@ impl ReaderPool {
                 let session_bytes: Vec<u8> = row.get(1)?;
                 let kind: String = row.get(2)?;
                 let title: String = row.get(3)?;
-                let snippet: String = row.get(4)?;
+                let snippet = excerpt.read(row, 4)?;
                 let rank: f64 = row.get(5)?;
                 let created_us: i64 = row.get(6)?;
                 Ok((
@@ -5413,7 +5605,7 @@ impl ReaderPool {
                    ORDER BY last_seen DESC, o.session_id \
                    LIMIT ?4) \
                  SELECT hit.session_id, hit.hits, hit.last_seen, \
-                   (SELECT COUNT(*) FROM observations b \
+                   (SELECT COUNT(*) FROM observations b INDEXED BY idx_observations_session \
                     WHERE b.session_id = hit.session_id \
                       AND b.workspace_id = ?1 AND b.project_id = ?2 \
                       AND (b.created_at, b.id) < \
@@ -5488,13 +5680,14 @@ impl ReaderPool {
         workspace_id: WorkspaceId,
         project_id: ProjectId,
         query: &str,
-        candidate_limit: usize,
+        limit: usize,
         cutoff: i64,
         owner_filter: OwnerFilter,
         filter: PageFilter<'_>,
     ) -> StoreResult<Vec<ObservationVote>> {
         let fts_query = normalize_fts_query(query, &self.fts_stopwords);
         let cjk_query = prepare_cjk_fts5_query(query);
+        let candidate_limit = authority_candidate_limit(limit);
         if fts_query.is_empty() || candidate_limit == 0 {
             return Ok(Vec::new());
         }
@@ -5568,122 +5761,111 @@ impl ReaderPool {
                 // CROSS JOIN pins the FTS table as the outer loop: left to
                 // itself the planner drives from the observations scope index
                 // and re-enters FTS once per row, which is far slower.
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT observations.id, observations.session_id, \
-                            snippet(observations_fts, 1, char(30), char(31), '…', \
-                                    {OBSERVATION_SNIPPET_TOKENS}) \
-                     FROM observations_fts \
-                     CROSS JOIN observations ON observations.rowid = observations_fts.rowid \
-                     WHERE observations_fts MATCH ?1 \
-                       AND observations_fts.rowid >= ?5 \
-                       AND observations_fts.rowid <= ?6 \
-                       AND observations.workspace_id = ?2 \
-                       AND observations.project_id = ?3 \
-                       AND EXISTS ( \
-                         SELECT 1 FROM pages AS candidate_page \
-                         WHERE candidate_page.workspace_id = observations.workspace_id \
-                           AND candidate_page.project_id = observations.project_id \
-                           AND candidate_page.is_latest = 1 \
-                           AND candidate_page.path = {candidate_path} \
-                           {candidate_not_expired}{candidate_kept} \
-                       ) \
-                     ORDER BY observations_fts.rank \
-                     LIMIT ?4",
-                    candidate_not_expired = not_expired("candidate_page", "?7"),
-                ))?;
-                #[allow(clippy::cast_possible_wrap)]
-                let mut candidate_params = vec![
-                    Value::Text(fts_query),
-                    Value::Blob(workspace_id.as_bytes().to_vec()),
-                    Value::Blob(project_id.as_bytes().to_vec()),
-                    Value::Integer(row_limit as i64),
-                    Value::Integer(first_rowid),
-                    Value::Integer(last_rowid),
-                    Value::Integer(cutoff),
-                ];
-                candidate_params.extend(candidate_kept_params.iter().cloned());
-                let rows = stmt.query_map(params_from_iter(candidate_params.iter()), |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
+                let excerpt = FtsSnippet::new(&fts_query, OBSERVATION_SNIPPET_TOKENS);
+                let prepare = |table: &'static str, source: &str| {
+                    tx.prepare(&format!(
+                        "SELECT observations.id, observations.session_id, \
+                                {source} \
+                         FROM {table} \
+                         CROSS JOIN observations ON observations.rowid = {table}.rowid \
+                         WHERE {table} MATCH ?1 \
+                           AND {table}.rowid >= ?5 \
+                           AND {table}.rowid <= ?6 \
+                           AND observations.workspace_id = ?2 \
+                           AND observations.project_id = ?3 \
+                           AND EXISTS ( \
+                             SELECT 1 FROM pages AS candidate_page \
+                             WHERE candidate_page.workspace_id = observations.workspace_id \
+                               AND candidate_page.project_id = observations.project_id \
+                               AND candidate_page.is_latest = 1 \
+                               AND candidate_page.path = {candidate_path} \
+                               {candidate_not_expired}{candidate_kept} \
+                           ) \
+                         ORDER BY {table}.rank \
+                         LIMIT ?4",
+                        candidate_not_expired = not_expired("candidate_page", "?7"),
                     ))
-                })?;
-                for row in rows {
-                    let (id_bytes, session_bytes, snippet) = row?;
-                    let id = ObservationId::from_slice(&id_bytes)?;
-                    let session_id = SessionId::from_slice(&session_bytes)?;
-                    match index.get(&session_id) {
-                        Some(&at) => {
-                            let ids = &mut sessions[at].2;
-                            if ids.len() < OBSERVATION_STREAM_IDS_PER_PAGE {
-                                ids.push(id);
+                };
+                let scan_limit =
+                    (row_limit + OBSERVATION_STREAM_REFILL_ROWS).min(OBSERVATION_STREAM_MAX_ROWS);
+                let bind = |query| {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let mut values = vec![
+                        Value::Text(query),
+                        Value::Blob(workspace_id.as_bytes().to_vec()),
+                        Value::Blob(project_id.as_bytes().to_vec()),
+                        Value::Integer(scan_limit as i64),
+                        Value::Integer(first_rowid),
+                        Value::Integer(last_rowid),
+                        Value::Integer(cutoff),
+                    ];
+                    values.extend(candidate_kept_params.iter().cloned());
+                    params_from_iter(values)
+                };
+                // SQLite computes snippet() for every scanned row, duplicates
+                // included, so the scan reads only rowids. The winners'
+                // excerpts come afterwards from one statement in this
+                // snapshot: a per-winner `rowid = ? AND MATCH` lookup
+                // re-evaluated the whole query once per session and doubled
+                // the search's CPU on long prompts.
+                let mut primary = prepare("observations_fts", "observations.rowid")?;
+                let mut cjk = cjk_query
+                    .as_ref()
+                    .map(|_| prepare("observations_cjk_fts", "substr(observations.body, 1, 240)"))
+                    .transpose()?;
+                let mut streams = vec![(primary.query(bind(fts_query.clone()))?, true)];
+                if let (Some(stmt), Some(query)) = (&mut cjk, cjk_query) {
+                    streams.push((stmt.query(bind(query))?, false));
+                }
+
+                // Finish both ordinary windows first: a later primary match
+                // must not displace a CJK vote or change its evidence. Resume
+                // the same cursors only to fill missing result slots.
+                let mut remaining = scan_limit - row_limit;
+                // (session slot, observation rowid) of each primary winner.
+                let mut pending: Vec<(usize, i64)> = Vec::new();
+                for refill in [false, true] {
+                    for (rows, primary_stream) in &mut streams {
+                        let budget = if refill { remaining } else { row_limit };
+                        for _ in 0..budget {
+                            if refill && sessions.len() >= limit {
+                                break;
                             }
-                        }
-                        None => {
-                            index.insert(session_id, sessions.len());
-                            sessions.push((session_id, snippet, vec![id]));
+                            let Some(row) = rows.next()? else { break };
+                            if refill {
+                                remaining -= 1;
+                            }
+                            let session = SessionId::from_slice(&row.get::<_, [u8; 16]>(1)?)?;
+                            if let Some(&at) = index.get(&session) {
+                                let ids = &mut sessions[at].2;
+                                if !refill && ids.len() < OBSERVATION_STREAM_IDS_PER_PAGE {
+                                    let id =
+                                        ObservationId::from_slice(&row.get::<_, [u8; 16]>(0)?)?;
+                                    if !ids.contains(&id) {
+                                        ids.push(id);
+                                    }
+                                }
+                                continue;
+                            }
+                            // Keep collecting ordinary ids for the admitted
+                            // sessions, even once no new page can get a vote.
+                            if sessions.len() == candidate_limit {
+                                continue;
+                            }
+                            let id = ObservationId::from_slice(&row.get::<_, [u8; 16]>(0)?)?;
+                            let text = if *primary_stream {
+                                pending.push((sessions.len(), row.get::<_, i64>(2)?));
+                                String::new()
+                            } else {
+                                row.get(2)?
+                            };
+                            index.insert(session, sessions.len());
+                            sessions.push((session, text, vec![id]));
                         }
                     }
                 }
-            }
-            if let Some(cjk_query) = cjk_query {
-                let mut stmt = tx.prepare(&format!(
-                    "SELECT observations.id, observations.session_id, \
-                            substr(observations.body, 1, 240) \
-                     FROM observations_cjk_fts \
-                     CROSS JOIN observations ON observations.rowid = observations_cjk_fts.rowid \
-                     WHERE observations_cjk_fts MATCH ?1 \
-                       AND observations_cjk_fts.rowid >= ?5 \
-                       AND observations_cjk_fts.rowid <= ?6 \
-                       AND observations.workspace_id = ?2 \
-                       AND observations.project_id = ?3 \
-                       AND EXISTS ( \
-                         SELECT 1 FROM pages AS candidate_page \
-                         WHERE candidate_page.workspace_id = observations.workspace_id \
-                           AND candidate_page.project_id = observations.project_id \
-                           AND candidate_page.is_latest = 1 \
-                           AND candidate_page.path = {candidate_path} \
-                           {candidate_not_expired}{candidate_kept} \
-                       ) \
-                     ORDER BY observations_cjk_fts.rank LIMIT ?4",
-                    candidate_not_expired = not_expired("candidate_page", "?7"),
-                ))?;
-                #[allow(clippy::cast_possible_wrap)]
-                let mut candidate_params = vec![
-                    Value::Text(cjk_query),
-                    Value::Blob(workspace_id.as_bytes().to_vec()),
-                    Value::Blob(project_id.as_bytes().to_vec()),
-                    Value::Integer(row_limit as i64),
-                    Value::Integer(first_rowid),
-                    Value::Integer(last_rowid),
-                    Value::Integer(cutoff),
-                ];
-                candidate_params.extend(candidate_kept_params);
-                let rows = stmt.query_map(params_from_iter(candidate_params.iter()), |row| {
-                    Ok((
-                        row.get::<_, Vec<u8>>(0)?,
-                        row.get::<_, Vec<u8>>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (id_bytes, session_bytes, snippet) = row?;
-                    let id = ObservationId::from_slice(&id_bytes)?;
-                    let session_id = SessionId::from_slice(&session_bytes)?;
-                    match index.get(&session_id) {
-                        Some(&at) => {
-                            let ids = &mut sessions[at].2;
-                            if ids.len() < OBSERVATION_STREAM_IDS_PER_PAGE && !ids.contains(&id) {
-                                ids.push(id);
-                            }
-                        }
-                        None => {
-                            index.insert(session_id, sessions.len());
-                            sessions.push((session_id, snippet, vec![id]));
-                        }
-                    }
-                }
+                drop(streams);
+                fill_observation_excerpts(&tx, &fts_query, &excerpt, &pending, &mut sessions)?;
             }
             if sessions.is_empty() {
                 return Ok(Vec::new());
@@ -6350,7 +6532,7 @@ impl ReaderPool {
             let mut stmt = tx.prepare_cached(
                 "SELECT id, session_id, workspace_id, project_id, kind, extension, source_event, \
                         title, body, importance, created_at, trust_class \
-                 FROM observations \
+                 FROM observations INDEXED BY idx_observations_session \
                  WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3 \
                  ORDER BY created_at ASC",
             )?;
@@ -6528,7 +6710,7 @@ impl ReaderPool {
             let tx = conn.unchecked_transaction()?;
             let in_scope = tx.query_row(
                 "SELECT EXISTS(\
-                    SELECT 1 FROM observations \
+                    SELECT 1 FROM observations INDEXED BY idx_observations_session \
                     WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3\
                 )",
                 params![
@@ -7539,9 +7721,41 @@ impl ReaderPool {
             None,
             None,
             false,
-            false,
+            SessionOrder::Started,
         )
         .await
+    }
+
+    /// Return the visible session that ended last, excluding the caller.
+    /// A resumed session can still have an end on record. Read one extra
+    /// row so the caller cannot hide the previous session.
+    ///
+    /// # Errors
+    /// Propagates any SQL or pool error.
+    pub async fn latest_completed_session_in_scope(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        owner_filter: OwnerFilter,
+        caller: Option<SessionId>,
+    ) -> StoreResult<Option<SessionSummary>> {
+        let sessions = self
+            .sessions_for_scope_filtered(
+                workspace_id,
+                project_id,
+                owner_filter,
+                false,
+                2,
+                0,
+                None,
+                None,
+                false,
+                SessionOrder::Ended,
+            )
+            .await?;
+        Ok(sessions
+            .into_iter()
+            .find(|session| Some(session.session_id) != caller))
     }
 
     /// List a filtered, optionally event-sorted view of a scope's sessions.
@@ -7568,7 +7782,11 @@ impl ReaderPool {
             None,
             None,
             open_only,
-            sort_events,
+            if sort_events {
+                SessionOrder::Events
+            } else {
+                SessionOrder::Started
+            },
         )
         .await
     }
@@ -7600,7 +7818,7 @@ impl ReaderPool {
                 Some(session_id),
                 None,
                 false,
-                false,
+                SessionOrder::Started,
             )
             .await?;
         Ok(sessions.pop())
@@ -7992,7 +8210,7 @@ impl ReaderPool {
         exact_session_id: Option<SessionId>,
         agent: Option<String>,
         open_only: bool,
-        sort_events: bool,
+        order: SessionOrder,
     ) -> StoreResult<Vec<SessionSummary>> {
         self.with_conn(move |conn| {
             let sql = sessions_for_scope_sql(
@@ -8000,7 +8218,7 @@ impl ReaderPool {
                 &owner_filter,
                 include_open,
                 open_only,
-                sort_events,
+                order,
             );
             let sql = if agent.is_some() {
                 sql.replace("WHERE 1 = 1", "WHERE s.agent_kind = :agent")
@@ -11397,7 +11615,7 @@ impl ReaderPool {
                     workspace_id,
                     project_id,
                     &observation_query,
-                    candidate_limit,
+                    limit,
                     cutoff,
                     owner_filter.clone(),
                     filter,
@@ -11704,7 +11922,7 @@ impl ReaderPool {
         // non-latest, between the stream read and this lookup) has no trust
         // class and no authority factor: keeping it would return it labelled
         // `ModelGenerated` and skip the tool_result demotion. Drop it instead.
-        retain_hits_with_authority(&mut out, &authorities);
+        retain_resolved_hits(&mut out, &authorities);
         for (hit, explain) in &mut out {
             if let Some(authority) = authorities.get(&hit.id) {
                 let base = authority.factor_for(session_recall, tuning.session_recall_bonus);
@@ -18705,7 +18923,7 @@ fn sessions_for_scope_sql(
     owner_filter: &OwnerFilter,
     include_open: bool,
     open_only: bool,
-    sort_events: bool,
+    order: SessionOrder,
 ) -> String {
     // The point lookup lets the primary key narrow first so the scope
     // test is one indexed probe; the listing materializes the scope's
@@ -18745,10 +18963,10 @@ fn sessions_for_scope_sql(
     } else {
         format!(" AND ({effective_end}) IS NOT NULL")
     };
-    let order = if sort_events {
-        "n DESC, s.started_at DESC, s.id DESC"
-    } else {
-        "s.started_at DESC, s.id DESC"
+    let order = match order {
+        SessionOrder::Started => "s.started_at DESC, s.id DESC",
+        SessionOrder::Ended => "s.ended_at DESC, s.started_at DESC, s.id DESC",
+        SessionOrder::Events => "n DESC, s.started_at DESC, s.id DESC",
     };
     format!(
         "SELECT s.id, s.cwd, s.agent_kind, s.started_at, {effective_end} AS ended_at, s.actor_user, \
@@ -18974,6 +19192,14 @@ fn page_meta_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoreResult<P
 /// rows by `created_at` and then `rowid`, which is the order
 /// [`ReaderPool::observations_for_session`] returns them in (the
 /// `(session_id, created_at)` index carries the rowid as its last key).
+///
+/// A query without that ordering names `idx_observations_session` itself. Its
+/// scope filter also matches `idx_observations_project_created`, and the
+/// planner prefers that one, reading every observation of the project, both
+/// without `sqlite_stat1` and with the sampled statistics of
+/// [`crate::ops::optimize_planner_stats`]: `analysis_limit` stops counting
+/// after a few hundred rows, so a project of a million rows is estimated to
+/// be smaller than a session.
 pub struct SessionObservationSnapshot<'c> {
     conn: &'c Connection,
     session_id: Vec<u8>,
@@ -19204,7 +19430,7 @@ impl SessionObservationSnapshot<'_> {
                     MAX(CASE WHEN kind = ?2 THEN created_at END), \
                     COALESCE(SUM(kind = ?6 AND {failed}), 0), \
                     MAX(CASE WHEN kind = ?6 AND {failed} THEN created_at END) \
-             FROM observations \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND workspace_id = ?9 AND project_id = ?10"
         );
         let summary = self.conn.query_row(
@@ -19282,7 +19508,7 @@ impl SessionObservationSnapshot<'_> {
     pub fn projection_totals(&self) -> StoreResult<ObservationProjectionTotals> {
         let (total, first, last): (i64, Option<i64>, Option<i64>) = self.conn.query_row(
             "SELECT COUNT(*), MIN(created_at), MAX(created_at) \
-             FROM observations \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             params![self.session_id, self.workspace_id, self.project_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
@@ -19300,7 +19526,8 @@ impl SessionObservationSnapshot<'_> {
     /// Propagates any SQL error.
     pub fn tool_titles(&self) -> StoreResult<SessionToolTitles> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT kind, title, COUNT(*) FROM observations \
+            "SELECT kind, title, COUNT(*) \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND kind IN (?2, ?3) AND title <> '' \
                AND workspace_id = ?4 AND project_id = ?5 \
              GROUP BY kind, title",
@@ -19646,7 +19873,7 @@ impl SessionObservationSnapshot<'_> {
                  WHEN 'model_generated' THEN 1 \
                  ELSE 2 \
              END) \
-             FROM observations \
+             FROM observations INDEXED BY idx_observations_session \
              WHERE session_id = ?1 AND workspace_id = ?2 AND project_id = ?3",
             params![self.session_id, self.workspace_id, self.project_id],
             |row| row.get(0),
@@ -20895,11 +21122,16 @@ fn open_read_only(path: &Path) -> StoreResult<Connection> {
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     #[test]
     fn hits_without_an_authority_row_are_dropped() {
         use super::{
             PageAuthority, PageHit, PageId, PagePath, SearchExplain, TrustClass,
-            retain_hits_with_authority,
+            retain_resolved_hits,
         };
 
         // A fused hit whose authority row could not be resolved (the page
@@ -20948,7 +21180,7 @@ mod tests {
                 TrustClass::ModelGenerated,
             ),
         );
-        retain_hits_with_authority(&mut out, &authorities);
+        retain_resolved_hits(&mut out, &authorities);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].0.id, keep_id);
     }
@@ -21831,8 +22063,13 @@ mod tests {
                     if exact {
                         named.push((":sid", &sid_bytes));
                     }
-                    let sql =
-                        super::sessions_for_scope_sql(exact, owner, include_open, false, false);
+                    let sql = super::sessions_for_scope_sql(
+                        exact,
+                        owner,
+                        include_open,
+                        false,
+                        super::SessionOrder::Started,
+                    );
                     let label =
                         format!("sessions exact={exact} open={include_open} owner={owner:?}");
                     // The point lookup has two probes (count and membership);
@@ -22278,7 +22515,7 @@ mod tests {
 
         store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws_b,
                 project_id: proj_b,
                 from_session_id: None,
@@ -22290,12 +22527,12 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws_a,
                 project_id: proj_a,
                 from_session_id: None,
@@ -22307,7 +22544,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
 
@@ -22365,7 +22602,7 @@ mod tests {
                 .unwrap();
             let id = store
                 .writer
-                .insert_handoff(NewHandoff {
+                .insert_handoff(sanitized(NewHandoff {
                     workspace_id,
                     project_id,
                     from_session_id: Some(session_id),
@@ -22377,7 +22614,7 @@ mod tests {
                     next_steps: vec![],
                     files_touched: vec![],
                     owner_user: None,
-                })
+                }))
                 .await
                 .unwrap();
             // A SessionEnd baton: its source is over.
@@ -22425,7 +22662,7 @@ mod tests {
         // be swept by automatic-handoff cleanup.
         let manual = store
             .writer
-            .insert_handoff(NewHandoff {
+            .insert_handoff(sanitized(NewHandoff {
                 workspace_id: ws,
                 project_id: proj,
                 from_session_id: None,
@@ -22437,7 +22674,7 @@ mod tests {
                 next_steps: vec![],
                 files_touched: vec![],
                 owner_user: None,
-            })
+            }))
             .await
             .unwrap();
         store

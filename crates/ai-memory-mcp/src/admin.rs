@@ -3052,13 +3052,12 @@ async fn handle_auto_improve(
     headers: HeaderMap,
     Json(req): Json<AutoImproveRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
-    let write_authority = ai_memory_store::ScopeCaller::from_auth(
+    let caller = ai_memory_store::ScopeCaller::from_auth(
         level_ext.as_ref().map(|axum::Extension(level)| *level),
         author_ext
             .as_ref()
             .map(|axum::Extension(author)| ai_memory_core::AuthorizedViewer(*author)),
-    )
-    .write_authority();
+    );
     if req.eval.is_some() {
         return Err((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3118,6 +3117,7 @@ async fn handle_auto_improve(
         max_rule_page_tokens: req.max_rule_page_tokens,
         max_procedure_page_tokens: req.max_procedure_page_tokens,
         eval: state.auto_improve_review_config.eval.clone(),
+        sanitizer: state.wiki.sanitizer().clone(),
         output_language: state.auto_improve_review_config.output_language.clone(),
     };
 
@@ -3181,7 +3181,7 @@ async fn handle_auto_improve(
             require_approval_prefixes: state.auto_improve_require_approval_prefixes.clone(),
             actor,
             author_id,
-            write_authority,
+            caller,
             admission_ctx: Some(AdmissionContext {
                 op: AdmissionOp::WritePage,
                 skip_webhooks,
@@ -3248,7 +3248,7 @@ struct AutoImproveFinalizeContext {
     require_approval_prefixes: Vec<String>,
     actor: ai_memory_core::ActorContext,
     author_id: Option<ai_memory_core::UserId>,
-    write_authority: ai_memory_store::WriteAuthority,
+    caller: ai_memory_store::ScopeCaller,
     admission_ctx: Option<AdmissionContext>,
 }
 
@@ -3295,14 +3295,21 @@ async fn finalize_auto_improve_proposals(
         let approval_actor = auto_improve_auto_approve_actor(ctx.actor.clone());
         match state
             .wiki
-            .approve_auto_improve_proposal_with_authority(
+            .for_caller(
+                ctx.caller,
+                &[(
+                    ctx.workspace_id,
+                    ctx.project_id,
+                    ai_memory_store::ProjectAccess::Write,
+                )],
+            )
+            .approve_auto_improve_proposal(
                 ctx.workspace_id,
                 ctx.project_id,
                 *proposal_id,
                 approval_actor,
                 ctx.author_id,
                 ctx.admission_ctx.clone(),
-                ctx.write_authority,
             )
             .await
         {
@@ -3322,8 +3329,10 @@ async fn finalize_auto_improve_proposals(
                     page_id: None,
                 });
             }
-            Err(WikiError::Store(StoreError::PageWriteForbidden { message, .. })) => {
-                return Err(scope_err(ScopeResolutionError::Forbidden(message)));
+            Err(WikiError::Store(StoreError::Forbidden(reason))) => {
+                return Err(scope_err(ScopeResolutionError::Forbidden(
+                    reason.to_string(),
+                )));
             }
             Err(e) => return Err(internal_err(e.to_string())),
         }
@@ -3463,6 +3472,7 @@ async fn stage_auto_improve_report(
         .writer
         .stage_auto_improve_run_for_owner(
             StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: Some(session_id),
@@ -3605,6 +3615,7 @@ async fn handle_auto_improve_report(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                sanitizer: state.wiki.sanitizer().clone(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -3731,6 +3742,7 @@ async fn handle_curator(
             .writer
             .stage_auto_improve_run_for_owner(
                 StageAutoImproveRun {
+                    sanitizer: state.wiki.sanitizer().clone(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -4138,13 +4150,12 @@ async fn handle_pending_write_approve(
         Ok(ids) => ids,
         Err(e) => return e,
     };
-    let write_authority = ai_memory_store::ScopeCaller::from_auth(
+    let caller = ai_memory_store::ScopeCaller::from_auth(
         level_ext.as_ref().map(|axum::Extension(level)| *level),
         author_ext
             .as_ref()
             .map(|axum::Extension(author)| ai_memory_core::AuthorizedViewer(*author)),
-    )
-    .write_authority();
+    );
     let actor = actor_ext
         .map(|axum::Extension(actor)| actor)
         .unwrap_or_else(ai_memory_core::ActorContext::anonymous);
@@ -4164,15 +4175,8 @@ async fn handle_pending_write_approve(
     }
     match state
         .wiki
-        .approve_auto_improve_proposal_with_authority(
-            ws,
-            proj,
-            proposal_id,
-            actor,
-            author_id,
-            admission_ctx,
-            write_authority,
-        )
+        .for_caller(caller, &[(ws, proj, ai_memory_store::ProjectAccess::Write)])
+        .approve_auto_improve_proposal(ws, proj, proposal_id, actor, author_id, admission_ctx)
         .await
     {
         Ok(ApproveAutoImproveProposalResult::Approved { page_id }) => (
@@ -4183,8 +4187,8 @@ async fn handle_pending_write_approve(
             StatusCode::CONFLICT,
             Json(serde_json::json!({ "status": "conflict" })),
         ),
-        Err(WikiError::Store(StoreError::PageWriteForbidden { message, .. })) => {
-            scope_err(ScopeResolutionError::Forbidden(message))
+        Err(WikiError::Store(StoreError::Forbidden(reason))) => {
+            scope_err(ScopeResolutionError::Forbidden(reason.to_string()))
         }
         Err(WikiError::Store(StoreError::InvalidState(msg))) => (
             StatusCode::CONFLICT,
@@ -5858,6 +5862,8 @@ struct PurgeProjectRequest {
 pub struct PurgeProjectReport {
     /// Human-readable `workspace/project` label.
     pub label: String,
+    /// Stable id resolved for the purge, so the client can forget its binding.
+    pub project_id: String,
     /// Number of `pages` rows deleted (all versions).
     pub pages_deleted: u64,
     /// Number of `sessions` rows deleted.
@@ -6117,6 +6123,7 @@ async fn handle_purge_project(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -6218,6 +6225,7 @@ async fn purge_project_preview(
 
     let report = PurgeProjectReport {
         label: summary.label,
+        project_id: proj_id.to_string(),
         pages_deleted: summary.pages_deleted,
         sessions_deleted: summary.sessions_deleted,
         observations_deleted: summary.observations_deleted,
@@ -7527,6 +7535,9 @@ pub struct MoveProjectReport {
     pub from: String,
     /// `to_workspace/project` label.
     pub to: String,
+    /// Only a true move keeps the managed project's identity and history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moved_scope: Option<ai_memory_core::ManagedProjectScope>,
     /// `true` when the destination workspace already held a same-named
     /// project — the copy MERGED into it rather than creating a fresh one.
     pub merged_into_existing: bool,
@@ -7715,6 +7726,12 @@ async fn true_move_project(
     let report = MoveProjectReport {
         from: format!("{}/{}", req.from_workspace, project_name),
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: Some(ai_memory_core::ManagedProjectScope {
+            workspace_id: dst_ws,
+            project_id: src_proj,
+            workspace: req.to_workspace.clone(),
+            project: project_name.to_owned(),
+        }),
         merged_into_existing: false,
         moved_via: "true-move",
         pages_copied: summary.pages_moved,
@@ -9175,7 +9192,7 @@ async fn copy_purge_merge(
     // are loaded (load_embeddings filters on them), so the "one model per
     // index" invariant holds; any page lacking a current-model embedding is
     // simply copied without one (backfill later via `ai-memory embed`).
-    let copy_wiki = state.wiki.clone().without_embedder();
+    let copy_wiki = state.wiki.clone().without_embedder().for_stored_page_copy();
     let mut src_embeddings: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     let embed_meta: Option<(String, String, u32)> = if let Some(embedder) = &state.embedder {
@@ -9358,6 +9375,7 @@ async fn copy_purge_merge(
         let report = MoveProjectReport {
             from: format!("{}/{}", req.from_workspace, project_name),
             to: format!("{}/{}", req.to_workspace, project_name),
+            moved_scope: None,
             // copy_purge_merge is only reached from the merge branch
             // of handle_move_project; the destination project pre-existed.
             merged_into_existing: true,
@@ -9481,6 +9499,7 @@ async fn copy_purge_merge(
     let report = MoveProjectReport {
         from: label,
         to: format!("{}/{}", req.to_workspace, project_name),
+        moved_scope: None,
         // copy_purge_merge is only reached from the merge branch.
         merged_into_existing: true,
         moved_via: "copy-purge",
@@ -10031,10 +10050,25 @@ async fn handle_write_page(
                     Json(serde_json::json!({ "error": error })),
                 ));
             }
-            Err(e) => return Err(internal_err(e.to_string())),
+            Err(e) => {
+                return Err(match &e {
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_)) => (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": e.to_string() })),
+                    ),
+                    _ => internal_err(e.to_string()),
+                });
+            }
         },
         None => wiki.write_page(request).await.map_err(|e| {
-            with_manifest_warning(internal_err(e.to_string()), manifest_warning.as_ref())
+            let response = match &e {
+                WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_)) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                ),
+                _ => internal_err(e.to_string()),
+            };
+            with_manifest_warning(response, manifest_warning.as_ref())
         })?,
     };
     let kept_redactions = exemption.map(|(_, kept)| {
@@ -10210,11 +10244,21 @@ struct CreateUserRequest {
     role: Option<ai_memory_core::UserRole>,
 }
 
+/// Distinguish an omitted JSON field (`None`) from an explicit `null`
+/// (`Some(None)`) so PATCH requests can clear optional user fields.
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchUserRequest {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     name: Option<Option<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     email: Option<Option<String>>,
     #[serde(default)]
     role: Option<ai_memory_core::UserRole>,
@@ -10401,10 +10445,17 @@ async fn handle_patch_user(
     Json(req): Json<PatchUserRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    // Same rules as creating a user; `Some(None)` is an explicit clear.
+    let name = req.name.map(ai_memory_core::normalize_user_name);
+    let email = req
+        .email
+        .map(ai_memory_core::normalize_user_email)
+        .transpose()
+        .map_err(|e| validation_error(e.to_string()))?;
     let user = lookup_user_by_username(&state, &username).await?;
     state
         .writer
-        .patch_user(user.id, req.name, req.email, req.role)
+        .patch_user(user.id, name, email, req.role)
         .await
         .map_err(map_user_store_err)?;
     let user = state
@@ -10548,6 +10599,7 @@ async fn handle_create_api_credential(
     Json(req): Json<CreateApiCredentialRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, Json<serde_json::Value>)> {
     require_root(level)?;
+    let label = crate::self_service_keys::validate_label(&req.label).map_err(validation_error)?;
     let pepper = require_pepper(&state)?;
     let user = lookup_user_by_username(&state, &req.username).await?;
     let token = ai_memory_store::generate_api_key().map_err(|e| internal_err(e.to_string()))?;
@@ -10558,7 +10610,7 @@ async fn handle_create_api_credential(
         .create_api_credential(
             ai_memory_core::ApiCredentialId::new(),
             user.id,
-            req.label,
+            label.to_owned(),
             token_hash,
             Some(preview),
         )
@@ -11128,6 +11180,11 @@ fn map_user_store_err(e: ai_memory_store::StoreError) -> (StatusCode, Json<serde
 
 #[cfg(test)]
 mod tests {
+    /// Seal a handoff or message as the writer requires, with the built-in rules.
+    fn sanitized<T: ai_memory_core::Scrub>(value: T) -> ai_memory_core::Sanitized<T> {
+        ai_memory_core::Sanitized::new(value, &ai_memory_core::Sanitizer::builtin())
+    }
+
     use super::*;
     use ai_memory_core::{
         ActorContext, AgentKind, IdentityKey, NewObservation, NewSession, ObservationKind,
@@ -11449,6 +11506,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admin_write_page_refuses_a_credential_path_as_a_client_error() {
+        let harness = MessageTextHarness::new().await;
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let response = harness
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/write-page")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "workspace": "default", "project": "sender",
+                            "path": format!("notes/{token}.md"), "body": "body"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(!String::from_utf8_lossy(&body).contains(&token));
+    }
+
+    #[tokio::test]
     async fn admin_message_character_caps_scrub_before_truncating() {
         let h = MessageTextHarness::new().await;
         let fake_key = format!("sk-{}", "A".repeat(48));
@@ -11615,7 +11702,7 @@ mod tests {
         for _ in 0..256 {
             store
                 .writer
-                .insert_message(ai_memory_core::NewAgentMessage {
+                .insert_message(sanitized(ai_memory_core::NewAgentMessage {
                     from_workspace_id: ws,
                     from_project_id: sender,
                     from_agent: AgentKind::Other,
@@ -11633,7 +11720,7 @@ mod tests {
                     evidence: None,
                     expires_at: None,
                     broadcast: false,
-                })
+                }))
                 .await
                 .unwrap();
         }
@@ -14396,6 +14483,7 @@ mod tests {
         let staged = store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: ai_memory_core::Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -15362,6 +15450,135 @@ mod tests {
         );
     }
 
+    // The admin handler must hand the eval gate the server's configured
+    // sanitizer, not the built-in default left in the review config (#3305).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_improve_admin_scrubs_eval_reason_with_configured_sanitizer() {
+        let custom_secret = "ACME_INTERNAL_9F8E7D6C";
+        assert_eq!(Sanitizer::builtin().scrub(custom_secret), custom_secret);
+        let sanitizer = Sanitizer::new(&ai_memory_core::SanitizeConfig {
+            extra_patterns: vec![r"ACME_INTERNAL_[A-Z0-9]{8}".into()],
+            allowlist: Vec::new(),
+        })
+        .unwrap();
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_sanitizer(sanitizer.clone())
+            .with_store_reader(store.reader.clone());
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let session_id = SessionId::new();
+        store
+            .writer
+            .begin_session(NewSession {
+                occurred_at: None,
+                id: session_id,
+                workspace_id: ws,
+                project_id: proj,
+                agent_kind: AgentKind::Other,
+                cwd: None,
+                actor_user: None,
+                origin: None,
+                lineage: None,
+            })
+            .await
+            .unwrap();
+        store
+            .writer
+            .insert_observation(Sanitized::new(
+                NewObservation {
+                    occurred_at: None,
+                    session_id,
+                    workspace_id: ws,
+                    project_id: proj,
+                    kind: ObservationKind::UserPrompt,
+                    extension: None,
+                    source_event: None,
+                    title: "prompt".into(),
+                    body: "focus changed and durable lesson".into(),
+                    importance: 5,
+                    file_path: None,
+                    trust_class: None,
+                },
+                &sanitizer,
+            ))
+            .await
+            .unwrap();
+        let script = tmp.path().join("eval.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf '%s' '{{\"passed\":false,\"reason\":\"saw {custom_secret}; control ok\"}}'\n"
+            ),
+        )
+        .unwrap();
+        let mut state =
+            admin_state_for_store_with_llm(&tmp, &store, wiki, Some(Arc::new(FakeAutoImproveLlm)));
+        state.auto_improve_review_config.eval = ai_memory_consolidate::AutoImproveEvalConfig {
+            enabled: true,
+            command: format!("sh {}", script.display()),
+            builtin: String::new(),
+            timeout_secs: 10,
+            targets: vec!["notes".into()],
+            min_delta: 0.0,
+        };
+        let resp = admin_router(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/auto-improve")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "workspace": "default",
+                            "project": "scratch",
+                            "session_id": session_id.to_string(),
+                            "min_observations": 1,
+                            "min_session_duration_secs": 0,
+                            "min_confidence": 0.75,
+                            "max_proposals_per_run": 5
+                        }))
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let run_id = json["run_id"]
+            .as_str()
+            .unwrap()
+            .parse::<ai_memory_core::AutoImproveRunId>()
+            .unwrap();
+        let db = rusqlite::Connection::open(store.db_path()).unwrap();
+        let config: String = db
+            .query_row(
+                "SELECT config_json FROM auto_improve_runs WHERE id = ?1",
+                rusqlite::params![run_id.as_bytes()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!config.contains(custom_secret), "{config}");
+        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(config["eval_results"][0]["status"], "rejected");
+        let reason = config["eval_results"][0]["reason"].as_str().unwrap();
+        assert!(reason.contains("[REDACTED:"), "{reason}");
+        assert!(reason.contains("control ok"), "{reason}");
+    }
+
     #[tokio::test]
     async fn auto_improve_require_approval_keeps_proposals_pending() {
         let tmp = TempDir::new().unwrap();
@@ -15796,6 +16013,7 @@ mod tests {
             let staged = store
                 .writer
                 .stage_auto_improve_run(StageAutoImproveRun {
+                    sanitizer: ai_memory_core::Sanitizer::builtin(),
                     workspace_id: ws,
                     project_id: proj,
                     session_id: None,
@@ -16289,6 +16507,149 @@ mod tests {
             .unwrap()
             .expect("approve writes target page");
         assert_eq!(page.body, "# Stored\n\nfrom stored proposal");
+    }
+
+    /// The grant the approver holds is revoked while the approve waits on
+    /// admission, after the detail check and before the writer gate. The
+    /// approval is refused with 403, the proposal stays pending and no page
+    /// is written; with the grant back, the same approve lands.
+    #[tokio::test]
+    async fn pending_write_approve_refuses_when_the_grant_is_revoked_at_admission() {
+        use ai_memory_wiki::{AdmissionChain, FailurePolicy, WebhookConfig};
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let armed: std::sync::Arc<std::sync::Mutex<Option<(ai_memory_core::UserId, ProjectId)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let guard_writer = store.writer.clone();
+        let guard_armed = armed.clone();
+        let guard_app = axum::Router::new().route(
+            "/guard",
+            axum::routing::post(move || {
+                let writer = guard_writer.clone();
+                let armed = guard_armed.clone();
+                async move {
+                    let target = armed.lock().unwrap().take();
+                    if let Some((user, project)) = target {
+                        writer.revoke_memory(user, project, None).await.unwrap();
+                    }
+                    StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/guard", listener.local_addr().unwrap());
+        let _server = tokio::spawn(async move { axum::serve(listener, guard_app).await.unwrap() });
+        let chain = AdmissionChain::new(vec![WebhookConfig {
+            name: "approve-guard".into(),
+            url,
+            timeout_ms: 2_000,
+            failure_policy: FailurePolicy::Reject,
+            events: vec![AdmissionOp::WritePage],
+            blocking: true,
+            projects: Vec::new(),
+            headers: Vec::new(),
+        }])
+        .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone())
+            .unwrap()
+            .with_store_reader(store.reader.clone())
+            .with_admission_chain(chain);
+        let (ws, proj, proposal_id) = stage_pending_write(
+            &store,
+            "default",
+            "scratch",
+            "notes/revoked.md",
+            "# Revoked\n\nnever written",
+        )
+        .await;
+        store
+            .writer
+            .set_access_mode(proj, ai_memory_store::AccessMode::Restricted)
+            .await
+            .unwrap();
+        let reviewer = store
+            .writer
+            .create_human_user(
+                ai_memory_core::NewUser {
+                    username: "reviewer".into(),
+                    name: None,
+                    email: None,
+                },
+                ai_memory_core::UserRole::User,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        store
+            .writer
+            .grant_memory(reviewer, proj, ai_memory_store::GrantLevel::Write, None)
+            .await
+            .unwrap();
+        wiki.write_auto_improve_sidecar(ws, proj, proposal_id)
+            .await
+            .unwrap();
+        let router = admin_router(admin_state_for_store(&tmp, &store, wiki));
+        let approve = || {
+            Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/admin/pending-writes/{proposal_id}/approve?workspace=default&project=scratch"
+                ))
+                // Root passes the admin middleware; the author extension
+                // makes the handler's caller the reviewer, so its
+                // `for_caller` gate is what decides.
+                .extension(ai_memory_core::AuthLevel::Root)
+                .extension(reviewer)
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        *armed.lock().unwrap() = Some((reviewer, proj));
+        let resp = router.clone().oneshot(approve()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(
+            armed.lock().unwrap().is_none(),
+            "the grant was never revoked"
+        );
+        let detail = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, proposal_id)
+            .await
+            .unwrap()
+            .expect("proposal still readable");
+        assert_eq!(
+            detail.summary.status,
+            AutoImproveProposalStatus::Pending,
+            "a refused approve must leave the proposal pending"
+        );
+        assert!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "notes/revoked.md")
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused approve must write no page"
+        );
+
+        // Control: with the grant back, the same approve lands.
+        store
+            .writer
+            .grant_memory(reviewer, proj, ai_memory_store::GrantLevel::Write, None)
+            .await
+            .unwrap();
+        let resp = router.clone().oneshot(approve()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            store
+                .reader
+                .page_body_by_ids(ws, proj, "notes/revoked.md")
+                .await
+                .unwrap()
+                .is_some(),
+            "the control approve writes the page"
+        );
     }
 
     /// Approving a proposal that was already decided (a double click on
@@ -21429,7 +21790,7 @@ mod tests {
             let writer = store.writer.clone();
             async move {
                 writer
-                    .insert_handoff(ai_memory_core::NewHandoff {
+                    .insert_handoff(sanitized(ai_memory_core::NewHandoff {
                         workspace_id: ws,
                         project_id: project,
                         from_session_id: None,
@@ -21441,7 +21802,7 @@ mod tests {
                         next_steps: Vec::new(),
                         files_touched: Vec::new(),
                         owner_user: Some(owner),
-                    })
+                    }))
                     .await
                     .unwrap()
             }
@@ -21856,8 +22217,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_api_credential_validates_and_trims_label() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let user = serde_json::json!({"username": "alice"});
+        let resp = post_create_human_user(&router, "root-token", user).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let uri = "/admin/api-credentials";
+        for label in ["", " \t ", &"x".repeat(129), &"é".repeat(129)] {
+            let req = serde_json::json!({"username": "alice", "label": label});
+            let (status, res) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{label:?}");
+            assert_eq!(
+                res["error"],
+                "label must be 1 to 128 characters after trimming"
+            );
+            assert!(res.get("token").is_none());
+        }
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(listed["credentials"].as_array().unwrap().is_empty());
+
+        let req = serde_json::json!({"username": "alice", "label": "  laptop  "});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], "laptop");
+        assert!(created["token"].as_str().unwrap().starts_with("aim_"));
+
+        let max_label = "é".repeat(128);
+        let req = serde_json::json!({"username": "alice", "label": max_label.as_str()});
+        let (status, created) = admin_call(&router, "POST", uri, "root-token", Some(req)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(created["credential"]["label"], max_label);
+
+        let (status, listed) = admin_call(&router, "GET", uri, "root-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let labels: Vec<&str> = listed["credentials"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["label"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.len(), 2);
+        assert!(labels.contains(&"laptop"));
+        assert!(labels.contains(&max_label.as_str()));
+    }
+
+    #[tokio::test]
     async fn rotate_api_credential_issues_a_distinct_secret() {
         let (_tmp, router) = user_admin_test_router("root-token");
+
         let _ = post_create_human_user(
             &router,
             "root-token",
@@ -22184,6 +22594,97 @@ mod tests {
                 .contains("last recoverable root"),
             "409 body must surface the store InvalidState mapping; got {json:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn patch_user_clears_null_fields_and_validates_name_and_email() {
+        let (_tmp, router) = user_admin_test_router("root-token");
+        let send_patch = async |user: &str, body: serde_json::Value| {
+            let resp = patch_user(&router, "root-token", user, body).await;
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, json)
+        };
+        for user in [
+            serde_json::json!({
+                "username": "alice",
+                "name": "Alice Smith",
+                "email": "alice@example.com"
+            }),
+            serde_json::json!({
+                "username": "bob",
+                "email": "bob@example.com"
+            }),
+        ] {
+            let created = post_create_human_user(&router, "root-token", user).await;
+            assert_eq!(created.status(), StatusCode::OK);
+        }
+
+        // Omitting name and email keeps the stored values intact.
+        let body = serde_json::json!({"role": "root"});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice Smith");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+        assert_eq!(json["user"]["role"], "root");
+
+        // Explicit JSON nulls clear the fields as `user patch --name ""` expects.
+        let body = serde_json::json!({"name": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        let body = serde_json::json!({"email": null});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Non-empty strings are trimmed, and emails are lowercased.
+        let body = serde_json::json!({
+            "name": "  Alice  ",
+            "email": "  Alice@Example.COM  "
+        });
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["name"], "Alice");
+        assert_eq!(json["user"]["email"], "alice@example.com");
+
+        // Blank strings normalize to NULL so multiple users do not collide on "".
+        let body = serde_json::json!({"name": "   ", "email": "   "});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["name"].is_null());
+        assert!(json["user"]["email"].is_null());
+
+        let body = serde_json::json!({"email": ""});
+        let (status, json) = send_patch("bob", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(json["user"]["email"].is_null());
+
+        // Invalid emails are rejected with 400 and leave the stored value intact.
+        let body = serde_json::json!({"email": "alice@example.com"});
+        let (status, _) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let too_long = format!("{}@example.com", "a".repeat(250));
+        for bad in [
+            "not-an-email",
+            "a@b@c",
+            "a b@example.com",
+            "alice\n@example.com",
+            too_long.as_str(),
+        ] {
+            let body = serde_json::json!({"email": bad});
+            let (status, _) = send_patch("alice", body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+
+        let body = serde_json::json!({});
+        let (status, json) = send_patch("alice", body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["user"]["email"], "alice@example.com");
     }
 
     #[tokio::test]

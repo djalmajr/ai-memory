@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ai_memory_core::{
-    ActorContext, AutoImproveProposalId, NewPage, PageId, PagePath, ProjectId, Sanitizer,
-    SessionId, Tier, UserId, WorkspaceId,
+    ActorContext, AutoImproveProposalId, MessageEdit, NewPage, PageId, PagePath, ProjectId,
+    Sanitized, Sanitizer, SessionId, Tier, UserId, WorkspaceId,
 };
 use ai_memory_llm::Embedder;
 use ai_memory_store::{
     ApproveAutoImproveProposal, ApproveAutoImproveProposalResult, AutoImproveProposalDetail,
     ConditionalBatchUpsert, ConditionalUpsert, FailAutoImproveProposal, MergeProjectPage,
     MoveSessionSummary, MoveSummary, PagePrecondition, PagesMode, PurgeSessionSummary, ReaderPool,
-    ScopeRow, WriteAuthority, WriterHandle, artifact_path_for, f32_vec_to_bytes,
+    ScopeRow, WriterHandle, artifact_path_for, f32_vec_to_bytes,
 };
 use tokio::sync::RwLock;
 
@@ -196,7 +196,6 @@ enum PageStoreRemoval {
     Delete {
         author_id: Option<UserId>,
         expected_latest_id: Option<PageId>,
-        authority: WriteAuthority,
     },
     Decay {
         expected_latest_id: PageId,
@@ -338,6 +337,10 @@ pub struct Wiki {
     /// tombstones a page whose file vanished — deletions still require
     /// `ai-memory delete-page`, unchanged from before this feature existed.
     reconcile_tombstones_deleted_pages: bool,
+    /// Set only on the handle that copies stored pages into another project
+    /// (`move-project` merge): their paths are already stored, so the
+    /// credential-path refusal for new pages would only strand the source.
+    copies_stored_paths: bool,
 }
 
 /// Key uniquely identifying a page for per-path write serialization.
@@ -381,6 +384,7 @@ impl Wiki {
             manifest_race_barriers: None,
             manifested_scopes: Arc::new(Mutex::new(HashSet::new())),
             reconcile_tombstones_deleted_pages: false,
+            copies_stored_paths: false,
         })
     }
 
@@ -413,6 +417,21 @@ impl Wiki {
     pub fn with_store_reader(mut self, reader: ReaderPool) -> Self {
         self.store_reader = Some(reader);
         self
+    }
+
+    /// This wiki with its store writes re-checked against `caller`'s project
+    /// access as each one runs; see [`WriterHandle::for_caller`]. Shares every
+    /// lock and cache with `self`, so it is cheap to make per request.
+    #[must_use]
+    pub fn for_caller(
+        &self,
+        caller: ai_memory_store::ScopeCaller,
+        checks: &[(WorkspaceId, ProjectId, ai_memory_store::ProjectAccess)],
+    ) -> Self {
+        Self {
+            writer: self.writer.for_caller(caller, checks),
+            ..self.clone()
+        }
     }
 
     /// Opt into the watcher reconcile pass's tombstone-on-missing-file safety
@@ -454,19 +473,8 @@ impl Wiki {
     /// the single writer. Callers must authorize both project coordinates.
     pub async fn send_agent_message(
         &self,
-        message: ai_memory_core::NewAgentMessage,
-        actor: ActorContext,
-    ) -> WikiResult<ai_memory_core::MessageId> {
-        self.send_agent_message_with_authority(message, actor, None)
-            .await
-    }
-
-    /// Send a browser message with transaction-time write authority.
-    pub async fn send_agent_message_with_authority(
-        &self,
         mut message: ai_memory_core::NewAgentMessage,
         actor: ActorContext,
-        authority: WriteAuthority,
     ) -> WikiResult<ai_memory_core::MessageId> {
         message.body = self
             .sanitizer
@@ -494,7 +502,7 @@ impl Wiki {
         );
         let id = self
             .writer
-            .insert_message_with_source_and_recipient_authority(message, authority)
+            .insert_message(Sanitized::new(message, &self.sanitizer))
             .await?;
         if let Some(mut ctx) = admission {
             self.describe_queued_message(&mut ctx, id, to_agent, to_session, from_ws, from_proj)
@@ -520,20 +528,6 @@ impl Wiki {
             .await?)
     }
 
-    /// Take a pending message out for editing with transaction-time authority.
-    pub async fn begin_agent_message_edit_with_authority(
-        &self,
-        to_workspace_id: ai_memory_core::WorkspaceId,
-        to_project_id: ai_memory_core::ProjectId,
-        id: ai_memory_core::MessageId,
-        authority: WriteAuthority,
-    ) -> WikiResult<Option<ai_memory_core::AgentMessage>> {
-        Ok(self
-            .writer
-            .begin_message_edit_with_authority(to_workspace_id, to_project_id, id, authority)
-            .await?)
-    }
-
     /// Return a held message to the queue unchanged. Returns `false` when it
     /// is not being edited in that project.
     pub async fn release_agent_message_edit(
@@ -548,24 +542,11 @@ impl Wiki {
             .await?)
     }
 
-    /// Return a held message with transaction-time authority.
-    pub async fn release_agent_message_edit_with_authority(
-        &self,
-        to_workspace_id: ai_memory_core::WorkspaceId,
-        to_project_id: ai_memory_core::ProjectId,
-        id: ai_memory_core::MessageId,
-        authority: WriteAuthority,
-    ) -> WikiResult<bool> {
-        Ok(self
-            .writer
-            .finish_message_edit_with_authority(to_workspace_id, to_project_id, id, None, authority)
-            .await?)
-    }
-
     /// Save new text for a held message and return it to the queue. The text
     /// goes through the same sanitization, size caps and `message_send`
     /// admission as a new message. Returns `false` when the message is not
     /// being edited in that project.
+    #[allow(clippy::too_many_arguments)]
     pub async fn save_agent_message_edit(
         &self,
         to_workspace_id: ai_memory_core::WorkspaceId,
@@ -574,30 +555,6 @@ impl Wiki {
         subject: Option<String>,
         body: String,
         actor: ActorContext,
-    ) -> WikiResult<bool> {
-        self.save_agent_message_edit_with_authority(
-            to_workspace_id,
-            to_project_id,
-            id,
-            subject,
-            body,
-            actor,
-            None,
-        )
-        .await
-    }
-
-    /// Save a held message with transaction-time write authority.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn save_agent_message_edit_with_authority(
-        &self,
-        to_workspace_id: ai_memory_core::WorkspaceId,
-        to_project_id: ai_memory_core::ProjectId,
-        id: ai_memory_core::MessageId,
-        subject: Option<String>,
-        body: String,
-        actor: ActorContext,
-        authority: WriteAuthority,
     ) -> WikiResult<bool> {
         let body: String = self.sanitizer.scrub(&body).chars().take(8_000).collect();
         let subject =
@@ -613,12 +570,14 @@ impl Wiki {
             .await?;
         let saved = self
             .writer
-            .finish_message_edit_with_authority(
+            .finish_message_edit(
                 to_workspace_id,
                 to_project_id,
                 id,
-                Some((subject, body)),
-                authority,
+                Some(Sanitized::new(
+                    MessageEdit { subject, body },
+                    &self.sanitizer,
+                )),
             )
             .await?;
         if saved && let Some(mut ctx) = admission {
@@ -705,6 +664,16 @@ impl Wiki {
     #[must_use]
     pub fn without_embedder(mut self) -> Self {
         self.embedder = None;
+        self
+    }
+
+    /// Return a handle for copying pages that are already stored to another
+    /// project. A new page path that carries a credential is refused on every
+    /// other handle; here the path comes from an existing row, so refusing it
+    /// would only leave the source project impossible to merge.
+    #[must_use]
+    pub fn for_stored_page_copy(mut self) -> Self {
+        self.copies_stored_paths = true;
         self
     }
 
@@ -1861,6 +1830,56 @@ impl Wiki {
         crate::confinement::inspect_tree_if_present(&root)
     }
 
+    /// Refuse to create a page whose path carries a credential
+    /// ([`Sanitizer::path_carries_credential`]). A path cannot be redacted the
+    /// way a body can, and it reaches rows, file names and git.
+    ///
+    /// A page already on disk stays writable, so a path stored before a rule
+    /// existed (or a false positive) does not freeze it. The error never
+    /// repeats the path; a batch names the refused entry by its index.
+    fn refuse_credential_path(
+        &self,
+        workspace_id: WorkspaceId,
+        project_id: ProjectId,
+        path: &PagePath,
+        batch_entry: Option<usize>,
+    ) -> WikiResult<()> {
+        if self.copies_stored_paths
+            || !self.sanitizer.path_carries_credential(path.as_str())
+            || self.abs_path(workspace_id, project_id, path).is_file()
+        {
+            return Ok(());
+        }
+        let message = match batch_entry {
+            Some(index) => {
+                format!("batch entry {index}: the path contains a credential; choose another path")
+            }
+            None => "the path contains a credential; choose another path".into(),
+        };
+        Err(ai_memory_core::MemoryError::InvalidPagePath(message).into())
+    }
+
+    /// Scrub the path a page-path validation error repeats. A path the
+    /// credential refusal let through (a page already stored there) can still
+    /// fail portability, the manifest check or confinement, and the error
+    /// reaches clients and logs. Only a path that carries a credential is
+    /// scrubbed, so an ordinary name (`sk-learn-…`) stays readable.
+    fn scrub_path_error(&self, path: &PagePath, error: WikiError) -> WikiError {
+        if !self.sanitizer.path_carries_credential(path.as_str()) {
+            return error;
+        }
+        match error {
+            WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(message)) => {
+                ai_memory_core::MemoryError::InvalidPagePath(self.sanitizer.scrub(&message)).into()
+            }
+            WikiError::Confinement { path, reason } => WikiError::Confinement {
+                path: PathBuf::from(self.sanitizer.scrub(&path.to_string_lossy())),
+                reason,
+            },
+            other => other,
+        }
+    }
+
     fn confined_page_path(
         &self,
         workspace_id: WorkspaceId,
@@ -2129,27 +2148,6 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<ai_memory_core::UserId>,
     ) -> WikiResult<bool> {
-        self.delete_page_with_authority(
-            workspace_id,
-            project_id,
-            path,
-            admission_ctx,
-            author_id,
-            None,
-        )
-        .await
-    }
-
-    /// Delete a page with the authority re-evaluated by the writer transaction.
-    pub async fn delete_page_with_authority(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        path: &PagePath,
-        admission_ctx: Option<AdmissionContext>,
-        author_id: Option<ai_memory_core::UserId>,
-        authority: WriteAuthority,
-    ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.read().await;
         // Same-path writers hold this from file rename through upsert; without
@@ -2166,7 +2164,6 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: None,
-                authority,
             },
         )
         .await
@@ -2192,31 +2189,6 @@ impl Wiki {
         admission_ctx: Option<AdmissionContext>,
         author_id: Option<UserId>,
     ) -> WikiResult<bool> {
-        self.delete_page_if_latest_with_authority(
-            workspace_id,
-            project_id,
-            path,
-            expected_latest_id,
-            admission_ctx,
-            author_id,
-            None,
-        )
-        .await
-    }
-
-    /// Conditional delete with the final authority checked in the delete
-    /// transaction. A refusal restores the quarantined file.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn delete_page_if_latest_with_authority(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        path: &PagePath,
-        expected_latest_id: PageId,
-        admission_ctx: Option<AdmissionContext>,
-        author_id: Option<UserId>,
-        authority: WriteAuthority,
-    ) -> WikiResult<bool> {
         self.confined_page_path(workspace_id, project_id, path, Prepare::Inspect)?;
         let _guard = self.mutation_lock.write().await;
         self.ensure_project_scope_rows(workspace_id, project_id)
@@ -2240,7 +2212,6 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: Some(expected_latest_id),
-                authority,
             },
         )
         .await
@@ -2428,33 +2399,24 @@ impl Wiki {
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: Some(expected),
-                authority,
             } => {
                 self.writer
-                    .delete_page_if_latest_with_authority(
+                    .delete_page_if_latest(
                         workspace_id,
                         project_id,
                         path.clone(),
                         expected,
                         author_id,
-                        authority,
                     )
                     .await
             }
             PageStoreRemoval::Delete {
                 author_id,
                 expected_latest_id: None,
-                authority,
             } => {
                 // A hand-edited file can exist before the watcher indexes it.
                 self.writer
-                    .delete_page_with_authority(
-                        workspace_id,
-                        project_id,
-                        path.clone(),
-                        author_id,
-                        authority,
-                    )
+                    .delete_page(workspace_id, project_id, path.clone(), author_id)
                     .await
                     .map(|deleted| deleted || quarantined.is_some())
             }
@@ -3157,6 +3119,7 @@ impl Wiki {
     /// Approve a staged auto-improvement proposal by applying its stored body
     /// through the normal wiki write pipeline, then atomically marking the DB
     /// proposal approved.
+    #[allow(clippy::too_many_arguments)]
     pub async fn approve_auto_improve_proposal(
         &self,
         workspace_id: WorkspaceId,
@@ -3165,30 +3128,6 @@ impl Wiki {
         actor: ActorContext,
         author_id: Option<UserId>,
         admission_ctx: Option<AdmissionContext>,
-    ) -> WikiResult<ApproveAutoImproveProposalResult> {
-        self.approve_auto_improve_proposal_with_authority(
-            workspace_id,
-            project_id,
-            proposal_id,
-            actor,
-            author_id,
-            admission_ctx,
-            None,
-        )
-        .await
-    }
-
-    /// Approve a proposal with the caller authority checked in the store transaction.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn approve_auto_improve_proposal_with_authority(
-        &self,
-        workspace_id: WorkspaceId,
-        project_id: ProjectId,
-        proposal_id: AutoImproveProposalId,
-        actor: ActorContext,
-        author_id: Option<UserId>,
-        admission_ctx: Option<AdmissionContext>,
-        authority: WriteAuthority,
     ) -> WikiResult<ApproveAutoImproveProposalResult> {
         self.inspect_project_tree(workspace_id, project_id)?;
         let reader = self
@@ -3201,9 +3140,12 @@ impl Wiki {
             .ok_or_else(|| ai_memory_wiki_error("auto-improve proposal not found in scope"))?;
 
         let path = detail.summary.target_path.clone();
-        path.ensure_portable()?;
-        refuse_scope_manifest(&path)?;
-        self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)?;
+        self.refuse_credential_path(workspace_id, project_id, &path, None)?;
+        path.ensure_portable()
+            .map_err(|e| self.scrub_path_error(&path, e.into()))?;
+        refuse_scope_manifest(&path).map_err(|e| self.scrub_path_error(&path, e))?;
+        self.confined_page_path(workspace_id, project_id, &path, Prepare::Inspect)
+            .map_err(|e| self.scrub_path_error(&path, e))?;
         let mut frontmatter = serde_json::json!({
             "kind": detail.summary.kind,
             "title": detail.summary.title,
@@ -3294,18 +3236,15 @@ impl Wiki {
                 replace_file_with_rollback_snapshot(&self.git, &abs, emitted.as_bytes())?;
             match self
                 .writer
-                .approve_auto_improve_proposal_with_authority(
-                    ApproveAutoImproveProposal {
-                        workspace_id,
-                        project_id,
-                        proposal_id,
-                        page,
-                        actor: actor.clone(),
-                        author_id,
-                        checkpoint: None,
-                    },
-                    authority,
-                )
+                .approve_auto_improve_proposal(ApproveAutoImproveProposal {
+                    workspace_id,
+                    project_id,
+                    proposal_id,
+                    page,
+                    actor: actor.clone(),
+                    author_id,
+                    checkpoint: None,
+                })
                 .await
             {
                 Ok(ApproveAutoImproveProposalResult::Approved { page_id }) => {
@@ -4087,7 +4026,7 @@ impl Wiki {
     /// Returns [`WikiError`] for any filesystem, parsing, or store
     /// error.
     pub async fn apply_batch(&self, requests: Vec<WritePageRequest>) -> WikiResult<Vec<PageId>> {
-        match self.apply_batch_inner(requests, None, None, false).await? {
+        match self.apply_batch_inner(requests, None, false).await? {
             ConditionalBatchWrite::Written(ids) => Ok(ids),
             ConditionalBatchWrite::Mismatch { .. } => Err(ai_memory_wiki_error(
                 "an unconditional page batch reported a precondition mismatch",
@@ -4104,18 +4043,8 @@ impl Wiki {
         &self,
         requests: Vec<(WritePageRequest, PagePrecondition)>,
     ) -> WikiResult<ConditionalBatchWrite> {
-        self.apply_batch_if_with_authority(requests, None).await
-    }
-
-    /// Conditional batch write with the authority checked for every page in
-    /// the writer transaction before any file or row is committed.
-    pub async fn apply_batch_if_with_authority(
-        &self,
-        requests: Vec<(WritePageRequest, PagePrecondition)>,
-        authority: WriteAuthority,
-    ) -> WikiResult<ConditionalBatchWrite> {
         let (requests, preconditions): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        self.apply_batch_inner(requests, Some(preconditions), authority, false)
+        self.apply_batch_inner(requests, Some(preconditions), false)
             .await
     }
 
@@ -4129,22 +4058,8 @@ impl Wiki {
         &self,
         requests: Vec<(WritePageRequest, PagePrecondition)>,
     ) -> WikiResult<ConditionalBatchWrite> {
-        self.apply_batch_if_non_escalating_with_authority(requests, None)
-            .await
-    }
-
-    /// [`Self::apply_batch_if_non_escalating`] with the authority checked for
-    /// every page in the writer transaction.
-    ///
-    /// # Errors
-    /// As [`Self::apply_batch_if`], plus the write refusal.
-    pub async fn apply_batch_if_non_escalating_with_authority(
-        &self,
-        requests: Vec<(WritePageRequest, PagePrecondition)>,
-        authority: WriteAuthority,
-    ) -> WikiResult<ConditionalBatchWrite> {
         let (requests, preconditions): (Vec<_>, Vec<_>) = requests.into_iter().unzip();
-        self.apply_batch_inner(requests, Some(preconditions), authority, true)
+        self.apply_batch_inner(requests, Some(preconditions), true)
             .await
     }
 
@@ -4152,7 +4067,6 @@ impl Wiki {
         &self,
         requests: Vec<WritePageRequest>,
         preconditions: Option<Vec<PagePrecondition>>,
-        authority: WriteAuthority,
         cap_to_prior_lineage: bool,
     ) -> WikiResult<ConditionalBatchWrite> {
         if requests.is_empty() {
@@ -4160,15 +4074,19 @@ impl Wiki {
         }
         // Reject any path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
-        for req in &requests {
-            req.path.ensure_portable()?;
-            refuse_scope_manifest(&req.path)?;
+        for (index, req) in requests.iter().enumerate() {
+            self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, Some(index))?;
+            req.path
+                .ensure_portable()
+                .map_err(|e| self.scrub_path_error(&req.path, e.into()))?;
+            refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(&req.path, e))?;
             self.confined_page_path(
                 req.workspace_id,
                 req.project_id,
                 &req.path,
                 Prepare::Inspect,
-            )?;
+            )
+            .map_err(|e| self.scrub_path_error(&req.path, e))?;
         }
         // Pre-compute markdown for each request. Filesystem work happens only
         // after the mutation guard + project/workspace validation below.
@@ -4363,17 +4281,15 @@ impl Wiki {
                         .collect();
                     if cap_to_prior_lineage {
                         self.writer
-                            .upsert_pages_batch_if_non_escalating_with_authority(pages, authority)
+                            .upsert_pages_batch_if_non_escalating(pages)
                             .await
                     } else {
-                        self.writer
-                            .upsert_pages_batch_if_with_authority(pages, authority)
-                            .await
+                        self.writer.upsert_pages_batch_if(pages).await
                     }
                 }
                 None => self
                     .writer
-                    .upsert_pages_batch_with_authority(pages, authority)
+                    .upsert_pages_batch(pages)
                     .await
                     .map(ConditionalBatchUpsert::Upserted),
             };
@@ -4479,19 +4395,7 @@ impl Wiki {
     /// # Errors
     /// Returns [`WikiError`] for any filesystem, parsing, or store error.
     pub async fn write_page(&self, req: WritePageRequest) -> WikiResult<PageId> {
-        self.write_page_with_authority(req, None).await
-    }
-
-    /// Write a page with the authority re-evaluated in the writer transaction.
-    ///
-    /// # Errors
-    /// As [`Self::write_page`], plus the write refusal.
-    pub async fn write_page_with_authority(
-        &self,
-        req: WritePageRequest,
-        authority: WriteAuthority,
-    ) -> WikiResult<PageId> {
-        self.write_page_unconditional(req, authority, false).await
+        self.write_page_unconditional(req, false).await
     }
 
     /// [`Self::write_page`], capping any explicit `trust_class` against the
@@ -4501,31 +4405,16 @@ impl Wiki {
     /// # Errors
     /// As [`Self::write_page`].
     pub async fn write_page_non_escalating(&self, req: WritePageRequest) -> WikiResult<PageId> {
-        self.write_page_non_escalating_with_authority(req, None)
-            .await
-    }
-
-    /// [`Self::write_page_non_escalating`] with the authority re-evaluated in
-    /// the writer transaction.
-    ///
-    /// # Errors
-    /// As [`Self::write_page`], plus the write refusal.
-    pub async fn write_page_non_escalating_with_authority(
-        &self,
-        req: WritePageRequest,
-        authority: WriteAuthority,
-    ) -> WikiResult<PageId> {
-        self.write_page_unconditional(req, authority, true).await
+        self.write_page_unconditional(req, true).await
     }
 
     async fn write_page_unconditional(
         &self,
         req: WritePageRequest,
-        authority: WriteAuthority,
         cap_to_prior_lineage: bool,
     ) -> WikiResult<PageId> {
         match self
-            .write_page_inner(req, None, None, authority, cap_to_prior_lineage, None)
+            .write_page_inner(req, None, None, cap_to_prior_lineage, None)
             .await?
         {
             ConditionalWrite::Written(id) => Ok(id),
@@ -4548,7 +4437,7 @@ impl Wiki {
         operator: Option<UserId>,
     ) -> WikiResult<PageId> {
         match self
-            .write_page_inner(req, None, None, None, false, Some(Operator(operator)))
+            .write_page_inner(req, None, None, false, Some(Operator(operator)))
             .await?
         {
             ConditionalWrite::Written(id) => Ok(id),
@@ -4575,22 +4464,7 @@ impl Wiki {
         req: WritePageRequest,
         precondition: PagePrecondition,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_if_with_authority(req, precondition, None)
-            .await
-    }
-
-    /// Conditional page write with the final authority checked in the same
-    /// transaction as the version precondition.
-    ///
-    /// # Errors
-    /// As [`Self::write_page_if`], plus the write refusal.
-    pub async fn write_page_if_with_authority(
-        &self,
-        req: WritePageRequest,
-        precondition: PagePrecondition,
-        authority: WriteAuthority,
-    ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None, authority, false, None)
+        self.write_page_inner(req, Some(precondition), None, false, None)
             .await
     }
 
@@ -4604,22 +4478,7 @@ impl Wiki {
         req: WritePageRequest,
         precondition: PagePrecondition,
     ) -> WikiResult<ConditionalWrite> {
-        self.write_page_if_non_escalating_with_authority(req, precondition, None)
-            .await
-    }
-
-    /// [`Self::write_page_if_non_escalating`] with the authority checked in
-    /// the same transaction as the version precondition.
-    ///
-    /// # Errors
-    /// As [`Self::write_page_if`], plus the write refusal.
-    pub async fn write_page_if_non_escalating_with_authority(
-        &self,
-        req: WritePageRequest,
-        precondition: PagePrecondition,
-        authority: WriteAuthority,
-    ) -> WikiResult<ConditionalWrite> {
-        self.write_page_inner(req, Some(precondition), None, authority, true, None)
+        self.write_page_inner(req, Some(precondition), None, true, None)
             .await
     }
 
@@ -4641,7 +4500,7 @@ impl Wiki {
         // waits for this task, and cancellation never starts further pages.
         let wiki = self.clone();
         tokio::spawn(async move {
-            wiki.write_page_inner(req, Some(precondition), Some(candidate), None, false, None)
+            wiki.write_page_inner(req, Some(precondition), Some(candidate), false, None)
                 .await
         })
         .await
@@ -4653,16 +4512,17 @@ impl Wiki {
         req: WritePageRequest,
         precondition: Option<PagePrecondition>,
         backfill: Option<ai_memory_store::SessionSummaryBackfillCandidate>,
-        authority: WriteAuthority,
         cap_to_prior_lineage: bool,
         operator: Option<Operator>,
     ) -> WikiResult<ConditionalWrite> {
+        self.refuse_credential_path(req.workspace_id, req.project_id, &req.path, None)?;
         self.confined_page_path(
             req.workspace_id,
             req.project_id,
             &req.path,
             Prepare::Inspect,
-        )?;
+        )
+        .map_err(|e| self.scrub_path_error(&req.path, e))?;
         // Reject a path that cannot be materialised and checkpointed on every
         // supported platform, before anything is written.
         //
@@ -4673,8 +4533,10 @@ impl Wiki {
         // catching it later leaves the worst outcome observed in #462 — a
         // page written successfully but uncheckpointable and undeletable
         // through the normal API.
-        req.path.ensure_portable()?;
-        refuse_scope_manifest(&req.path)?;
+        req.path
+            .ensure_portable()
+            .map_err(|e| self.scrub_path_error(&req.path, e.into()))?;
+        refuse_scope_manifest(&req.path).map_err(|e| self.scrub_path_error(&req.path, e))?;
 
         let WritePageRequest {
             workspace_id,
@@ -4846,27 +4708,21 @@ impl Wiki {
                     }
                     (None, None, true) => self
                         .writer
-                        .upsert_page_non_escalating_with_authority(page, authority)
+                        .upsert_page_non_escalating(page)
                         .await
                         .map(ConditionalUpsert::Upserted),
                     (None, None, false) => self
                         .writer
-                        .upsert_page_with_authority(page, authority)
+                        .upsert_page(page)
                         .await
                         .map(ConditionalUpsert::Upserted),
                     (None, Some(precondition), true) => {
                         self.writer
-                            .upsert_page_if_non_escalating_with_authority(
-                                page,
-                                precondition,
-                                authority,
-                            )
+                            .upsert_page_if_non_escalating(page, precondition)
                             .await
                     }
                     (None, Some(precondition), false) => {
-                        self.writer
-                            .upsert_page_if_with_authority(page, precondition, authority)
-                            .await
+                        self.writer.upsert_page_if(page, precondition).await
                     }
                 }
             };
@@ -5526,23 +5382,10 @@ fn restore_quarantined_file(
     }
 }
 
+/// Scrub frontmatter keys and string values in place, including secrets the
+/// sanitizer only recognises from a key and its value together.
 fn scrub_frontmatter_strings(value: &mut serde_json::Value, sanitizer: &Sanitizer) {
-    match value {
-        serde_json::Value::String(s) => {
-            *s = sanitizer.scrub(s);
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Object(map) => {
-            for item in map.values_mut() {
-                scrub_frontmatter_strings(item, sanitizer);
-            }
-        }
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
-    }
+    *value = sanitizer.scrub_json(std::mem::take(value));
 }
 
 /// Keep the engine's typed write contract after an admission webhook has
@@ -7021,10 +6864,10 @@ mod tests {
         );
     }
 
-    /// The capped writes carry the caller to the writer transaction: a caller
-    /// without write access leaves neither a row nor a file.
+    /// Capped writes through a `for_caller` wiki refuse a caller without
+    /// write access: neither a row nor a file is left behind.
     #[tokio::test]
-    async fn capped_writes_recheck_the_authority_and_leave_no_file() {
+    async fn capped_writes_recheck_access_and_leave_no_file() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path()).unwrap();
         let ws = store.writer.get_or_create_workspace("w").await.unwrap();
@@ -7045,19 +6888,21 @@ mod tests {
         let absent = PagePrecondition::Absent;
         let paths = ["notes/one.md", "notes/two.md", "notes/three.md"];
         let write = async |caller| {
+            let gated =
+                wiki.for_caller(caller, &[(ws, proj, ai_memory_store::ProjectAccess::Write)]);
             [
-                wiki.write_page_non_escalating_with_authority(request(paths[0]), caller)
+                gated
+                    .write_page_non_escalating(request(paths[0]))
                     .await
                     .map(drop),
-                wiki.write_page_if_non_escalating_with_authority(request(paths[1]), absent, caller)
+                gated
+                    .write_page_if_non_escalating(request(paths[1]), absent)
                     .await
                     .map(drop),
-                wiki.apply_batch_if_non_escalating_with_authority(
-                    vec![(request(paths[2]), absent)],
-                    caller,
-                )
-                .await
-                .map(drop),
+                gated
+                    .apply_batch_if_non_escalating(vec![(request(paths[2]), absent)])
+                    .await
+                    .map(drop),
             ]
         };
         let files = || {
@@ -7066,20 +6911,18 @@ mod tests {
         };
 
         let stranger = ai_memory_store::ScopeCaller::User(ai_memory_core::UserId::new());
-        for result in write(Some(stranger)).await {
+        for result in write(stranger).await {
             assert!(
                 matches!(
                     result,
-                    Err(WikiError::Store(
-                        ai_memory_store::StoreError::PageWriteForbidden { .. }
-                    ))
+                    Err(WikiError::Store(ai_memory_store::StoreError::Forbidden(_)))
                 ),
                 "{result:?}"
             );
         }
         assert_eq!(files(), [false; 3]);
 
-        for result in write(Some(ai_memory_store::ScopeCaller::Unrestricted)).await {
+        for result in write(ai_memory_store::ScopeCaller::Unrestricted).await {
             result.unwrap();
         }
         assert_eq!(files(), [true; 3]);
@@ -7118,10 +6961,13 @@ mod tests {
         let write_wiki = wiki.clone();
         let write_task = tokio::spawn(async move {
             write_wiki
-                .write_page_with_authority(
-                    req(from, proj, "notes/race.md", "race", serde_json::json!({})),
-                    Some(ai_memory_store::ScopeCaller::Unrestricted),
-                )
+                .write_page(req(
+                    from,
+                    proj,
+                    "notes/race.md",
+                    "race",
+                    serde_json::json!({}),
+                ))
                 .await
         });
         finish_lock_test(write_paused.wait()).await;
@@ -7472,6 +7318,7 @@ mod tests {
         store
             .writer
             .stage_auto_improve_run(StageAutoImproveRun {
+                sanitizer: Sanitizer::builtin(),
                 workspace_id: ws,
                 project_id: proj,
                 session_id: None,
@@ -7921,6 +7768,125 @@ mod tests {
         assert!(!content.contains("sk-ant-leak"));
         assert!(!content.contains("hunter2"));
         assert!(!content.contains("ghp_"));
+
+        // The stored row every other reader (pending detail, diff, approval)
+        // serves must be scrubbed too, not just this sidecar
+        // (GHSA-6fpm-xh8x-r46x).
+        let detail = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = format!(
+            "{}\n{}\n{}",
+            detail.body_markdown, detail.rationale, detail.evidence_json
+        );
+        assert!(stored.contains("[REDACTED:"));
+        assert!(!stored.contains("sk-ant-leak"));
+        assert!(!stored.contains("hunter2"));
+        assert!(!stored.contains("ghp_"));
+    }
+
+    /// Frontmatter secrets recognisable only from key and value together
+    /// (`password: …`) are redacted like any other, keys and ordinary
+    /// entries surviving.
+    #[tokio::test]
+    async fn write_page_scrubs_key_dependent_frontmatter_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let (_store, wiki, ws, proj) = scoped(&tmp).await;
+        let fm = serde_json::json!({
+            "title": "Rotation notes",
+            "password": "hunter2hunter2",
+            "nested": { "api_key": "abcdefgh12345678", "count": 2 },
+            "tier": "semantic",
+            "pinned": true,
+            "expires_at": "2099-01-01T00:00:00Z",
+            "tags": ["ops", "rotation"],
+            "generated": { "by": "human:operator", "at": "2026-01-02T03:04:05Z" },
+        });
+        let mut request = req(ws, proj, "notes/fm-secret.md", "body", fm.clone());
+        request.pinned = true;
+        wiki.write_page(request).await.unwrap();
+        let on_disk = std::fs::read_to_string(wiki.abs_path(
+            ws,
+            proj,
+            &PagePath::new("notes/fm-secret.md").unwrap(),
+        ))
+        .unwrap();
+        assert!(!on_disk.contains("hunter2hunter2"), "{on_disk}");
+        assert!(!on_disk.contains("abcdefgh12345678"), "{on_disk}");
+        assert!(on_disk.contains("[REDACTED:"), "{on_disk}");
+        let parsed = crate::markdown::parse(&on_disk).unwrap().frontmatter;
+        for key in ["title", "tier", "pinned", "expires_at", "tags"] {
+            assert_eq!(parsed[key], fm[key], "{key}: {on_disk}");
+        }
+        // `generated.at` is re-stamped by the write itself.
+        assert_eq!(
+            parsed["generated"]["by"], fm["generated"]["by"],
+            "{on_disk}"
+        );
+        assert!(parsed["generated"]["at"].is_string(), "{on_disk}");
+        assert_eq!(parsed["nested"]["count"], 2, "{on_disk}");
+    }
+
+    /// Approval writes the stored (already scrubbed) body, so a proposal whose
+    /// body and patch carried a credential still applies cleanly: the page
+    /// gets the redacted text and the stage-time hash check still passes.
+    #[tokio::test]
+    async fn auto_improve_approval_applies_a_proposal_scrubbed_at_staging() {
+        let secret = concat!("ghp_", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF");
+        let tmp = TempDir::new().unwrap();
+        let (store, wiki, ws, proj) = scoped(&tmp).await;
+        wiki.write_page(req(
+            ws,
+            proj,
+            "notes/scrubbed-update.md",
+            "old body",
+            serde_json::json!({ "title": "Old" }),
+        ))
+        .await
+        .unwrap();
+        let id = stage_one_op(
+            &store,
+            ws,
+            proj,
+            NewAutoImproveProposal {
+                patch_json: Some(serde_json::json!([{ "content": format!("set {secret}") }])),
+                ..proposal(
+                    "notes/scrubbed-update.md",
+                    AutoImproveProposalOperation::Update,
+                    &format!("new body with {secret}\nkeep this line"),
+                )
+            },
+        )
+        .await;
+        let staged = store
+            .reader
+            .auto_improve_proposal_detail(ws, proj, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!staged.patch_json.unwrap().to_string().contains(secret));
+        let result = wiki
+            .approve_auto_improve_proposal(ws, proj, id, ActorContext::default(), None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            result,
+            ApproveAutoImproveProposalResult::Approved { .. }
+        ));
+        let body = store
+            .reader
+            .page_body_by_ids(ws, proj, "notes/scrubbed-update.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .body;
+        assert_eq!(body, staged.body_markdown);
+        assert!(body.contains("[REDACTED:"));
+        assert!(body.contains("keep this line"));
+        assert!(!body.contains(secret));
     }
 
     #[tokio::test]
@@ -14431,5 +14397,133 @@ mod tests {
             "at least one concurrent commit must record the pending page writes"
         );
         rt.block_on(store.close());
+    }
+
+    #[tokio::test]
+    async fn a_new_page_path_carrying_a_credential_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path()).unwrap();
+        let ws = store
+            .writer
+            .get_or_create_workspace("default")
+            .await
+            .unwrap();
+        let proj = store
+            .writer
+            .get_or_create_project(ws, "scratch", None)
+            .await
+            .unwrap();
+        let wiki = Wiki::new(tmp.path(), store.writer.clone()).unwrap();
+        let token = format!("ghp_{}", "c4n4ry".repeat(6));
+        let leaky = format!("notes/{token}.md");
+        let page = |path: &str| req(ws, proj, path, "body", serde_json::json!({}));
+
+        for error in [
+            wiki.write_page(page(&leaky)).await.unwrap_err(),
+            wiki.apply_batch(vec![page("notes/fine.md"), page(&leaky)])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_))
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&token), "{error}");
+        }
+        let batch_error = wiki
+            .apply_batch(vec![page("notes/fine.md"), page(&leaky)])
+            .await
+            .unwrap_err();
+        assert!(
+            batch_error.to_string().contains("batch entry 1"),
+            "{batch_error}"
+        );
+        for leaky in [
+            format!(
+                "notes/{}.md",
+                concat!("aim_", "FAKEfake0123456789FAKEfake0123456789FAKEf")
+            ),
+            format!("notes/ghp_{}.md", "FAKEfake0123456789FAKEfake01234567890"),
+            format!("notes/key-{}.md", concat!("AKIA", "FAKEFAKE01234567")),
+            format!("x/MY_TOKEN={}.md", "abcdef123456"),
+        ] {
+            let error = wiki.write_page(page(&leaky)).await.unwrap_err();
+            assert!(!error.to_string().contains(&leaky), "{error}");
+            let path = PagePath::new(leaky.as_str()).unwrap();
+            assert!(!wiki.abs_path(ws, proj, &path).exists(), "{leaky} written");
+        }
+        for path in ["notes/fine.md", leaky.as_str()] {
+            let path = PagePath::new(path).unwrap();
+            assert!(!wiki.abs_path(ws, proj, &path).exists(), "nothing written");
+        }
+
+        // A path that names a credential without carrying one is admitted.
+        for path in [
+            "notes/password-reset-flow.md",
+            "docs/token-bucket.md",
+            "notes/api_key-rotation.md",
+            "gotchas/AWS_SECRET_ACCESS_KEY.md",
+            "procedures/rotate-the-SECRET_KEY_BASE.md",
+            "notes/ghp_tokens-explained.md",
+            // A credential rule matching mid-word, a word slug after a token
+            // prefix, and a dotted directory named like a credential store.
+            "decisions/claim_handoff_before_starting_work_in_parallel_sessions.md",
+            "gotchas/teams_should_use_separate_workspaces_per_client.md",
+            "notes/streams_merge_order_for_observation_and_vector_rrf.md",
+            "notes/sk-learn-pipeline-tuning.md",
+            "ops/.aws-setup.md",
+            "dotfiles/.ssh/config.md",
+        ] {
+            wiki.write_page(page(path)).await.unwrap();
+        }
+
+        // A stored credential path the refusal lets through must not be
+        // repeated by the next check that fails it (here: portability).
+        let unportable = format!("notes/{token}/page.md.");
+        let stored_unportable =
+            wiki.abs_path(ws, proj, &PagePath::new(unportable.clone()).unwrap());
+        std::fs::create_dir_all(stored_unportable.parent().unwrap()).unwrap();
+        std::fs::write(&stored_unportable, "old").unwrap();
+        for error in [
+            wiki.write_page(page(&unportable)).await.unwrap_err(),
+            wiki.apply_batch(vec![page(&unportable)]).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    error,
+                    WikiError::Memory(ai_memory_core::MemoryError::InvalidPagePath(_))
+                ),
+                "{error}"
+            );
+            assert!(!error.to_string().contains(&token), "{error}");
+        }
+
+        // An ordinary name the text rules would redact keeps its error
+        // readable: only a path that carries a credential is scrubbed.
+        let ordinary = "notes/sk-learn-pipeline-tuning-guide.md.";
+        let error = wiki.write_page(page(ordinary)).await.unwrap_err();
+        assert!(error.to_string().contains(ordinary), "{error}");
+
+        // A path stored before the rule existed stays writable, and a
+        // deleted one can be restored from its checkpoint.
+        let stored = wiki.abs_path(ws, proj, &PagePath::new(leaky.clone()).unwrap());
+        std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
+        std::fs::write(&stored, "old").unwrap();
+        wiki.write_page(page(&leaky)).await.unwrap();
+        let leaky_path = PagePath::new(leaky.clone()).unwrap();
+        let rev = wiki.commit_all("stored").unwrap().unwrap().to_string();
+        assert!(
+            wiki.delete_page(ws, proj, &leaky_path, None, None)
+                .await
+                .unwrap()
+        );
+        assert!(!stored.exists());
+        wiki.restore_page_from_checkpoint(ws, proj, leaky_path, &rev)
+            .await
+            .unwrap();
+        assert!(stored.is_file());
     }
 }

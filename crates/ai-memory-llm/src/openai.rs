@@ -746,16 +746,38 @@ struct OpenAiMessageResponse {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiUsage {
-    prompt_tokens: u32,
-    completion_tokens: u32,
+    prompt_tokens: Option<u32>,
+    completion_tokens: Option<u32>,
 }
 
-impl From<OpenAiUsage> for Usage {
-    fn from(usage: OpenAiUsage) -> Self {
-        Self {
-            input_tokens: usage.prompt_tokens,
-            output_tokens: usage.completion_tokens,
+impl OpenAiUsage {
+    fn reported(self) -> Option<Usage> {
+        Usage::from_counts(self.prompt_tokens, self.completion_tokens)
+    }
+}
+
+impl OpenAiResponse {
+    // A length stop is terminal for structured output, even when the
+    // partial JSON parses. Check before normalizing usage for health
+    // totals so an absent completion count stays distinct from zero.
+    fn check_structured_length(&self, model: &str) -> LlmResult<()> {
+        let reason = self
+            .choices
+            .first()
+            .and_then(|c| c.finish_reason.as_deref());
+        if is_length_truncated(reason) {
+            crate::keep_cut_text(
+                self.choices
+                    .first()
+                    .and_then(|c| c.message.content.as_deref())
+                    .unwrap_or_default(),
+            );
+            return Err(LlmError::TruncatedResponse {
+                model: model.to_owned(),
+                completion_tokens: self.usage.as_ref().and_then(|u| u.completion_tokens),
+            });
         }
+        Ok(())
     }
 }
 
@@ -828,27 +850,24 @@ impl LlmProvider for OpenAiProvider {
 }
 
 impl OpenAiProvider {
-    /// Plain chat completion that also reports the engine's
-    /// `finish_reason` for the first choice, so the openai-compat tolerant
-    /// path can classify a `length`-truncated response before trying to
-    /// parse it. The [`LlmProvider`] [`Self::complete_with_operation_id`]
-    /// path deliberately drops the field: prose cut at the token budget is
-    /// a normal outcome there, not an error.
-    pub(crate) async fn complete_with_operation_id_and_finish_reason(
+    /// The tolerant parser requests plain text but still needs complete JSON.
+    /// Ordinary prose completions may stop at the token budget.
+    pub(crate) async fn complete_for_tolerant_parser(
         &self,
         request: ChatRequest,
         operation_id: LlmOperationId,
-    ) -> LlmResult<(ChatResponse, Option<String>)> {
+    ) -> LlmResult<ChatResponse> {
         ensure_images_accepted(self, &request)?;
-        let response = self
+        let mut response = self
             .post(&self.build_request(&request, None), operation_id)
             .await
             .map_err(|error| hide_image_data(error, request.has_images()))?;
-        let finish_reason = response
-            .choices
-            .first()
-            .and_then(|c| c.finish_reason.clone());
-        Ok((self.to_chat_response(response), finish_reason))
+        if request.has_images() {
+            // Errors name the model, and a reply can repeat its input there.
+            response.model.clone_from(&self.model);
+        }
+        response.check_structured_length(&response.model)?;
+        Ok(self.to_chat_response(response))
     }
 
     async fn complete_structured(
@@ -876,26 +895,7 @@ impl OpenAiProvider {
                 operation_id,
             )
             .await?;
-        // A `length` stop on a structured response means the engine hit
-        // its output budget before the JSON could finish (observed on
-        // vLLM-hosted Qwen3 with the thinking pass on). Surface a
-        // terminal, content-free error: a tolerant retry would just
-        // re-truncate and double the token spend, and a parse failure is
-        // the wrong class — nothing is wrong with the JSON, it is cut
-        // short.
-        let finish_reason = response
-            .choices
-            .first()
-            .and_then(|c| c.finish_reason.clone());
-        if is_length_truncated(finish_reason.as_deref()) {
-            let choice = response.choices.first();
-            let text = choice.and_then(|choice| choice.message.content.as_deref());
-            crate::keep_cut_text(text.unwrap_or_default());
-            return Err(LlmError::TruncatedResponse {
-                model: self.model.clone(),
-                completion_tokens: response.usage.as_ref().map(|u| u.completion_tokens),
-            });
-        }
+        response.check_structured_length(&self.model)?;
         // No content at all (missing, empty, or whitespace-only) is a
         // distinct terminal failure, not a JSON parse error: there is
         // nothing to parse and no retry can conjure output.
@@ -911,7 +911,7 @@ impl OpenAiProvider {
         };
         Ok(StructuredResponse {
             value: serde_json::from_str(text)?,
-            usage: response.usage.map(Usage::from),
+            usage: response.usage.and_then(OpenAiUsage::reported),
         })
     }
 
@@ -1007,7 +1007,7 @@ impl OpenAiProvider {
             .unwrap_or_default();
         ChatResponse {
             text,
-            usage: response.usage.map(Usage::from),
+            usage: response.usage.and_then(OpenAiUsage::reported),
             model: response.model,
         }
     }
